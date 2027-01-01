@@ -59,7 +59,7 @@ What was observed, not what is supported:
    ([Dockerfile.debian:98](../../docker/Dockerfile.debian#L98), [Dockerfile.alpine:90](../../docker/Dockerfile.alpine#L90)).
 6. For S3, every **client** has to reach the configured endpoint, as downloads go there directly. An internal host name doesn't work.
    The web vault also needs the endpoint in `ALLOWED_CONNECT_SRC`, which only accepts `https://`
-   ([config.rs:1113](../../src/config.rs#L1113), [util.rs:115](../../src/util.rs#L115)), and a CORS rule on the bucket that allows `GET` from `DOMAIN`.
+   ([config.rs:1088](../../src/config.rs#L1088), [util.rs:115](../../src/util.rs#L115)), and a CORS rule on the bucket that allows `GET` from `DOMAIN`.
 7. Use the same limits everywhere: `USER_ATTACHMENT_LIMIT`, `ORG_ATTACHMENT_LIMIT` and `USER_SEND_LIMIT`. The use is counted in the shared
    database, and the limit is that of the replica that handles the request. For an attachment that happens twice, when it is reserved and when it is
    uploaded ([ciphers.rs:1866](../../src/api/core/ciphers.rs#L1866), [:1936](../../src/api/core/ciphers.rs#L1936)), and for a Send when it is reserved ([sends.rs:281](../../src/api/core/sends.rs#L281)). **CFG-05** owns this.
