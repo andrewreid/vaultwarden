@@ -377,9 +377,17 @@ impl DbConn {
             err!("Previous database transaction did not close")
         }
 
-        self.run(|conn| conn.batch_execute(begin_transaction_stmt(conn)))
-            .await
-            .map_res("Error starting database transaction")?;
+        self.run(|conn| {
+            #[cfg(mysql)]
+            if matches!(conn, DbConnInner::Mysql(_)) {
+                // MariaDB's snapshot checks can reject a write to a row changed since an earlier consistent read.
+                // Use a fresh snapshot for each statement of this write transaction.
+                conn.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?;
+            }
+            conn.batch_execute(begin_transaction_stmt(conn))
+        })
+        .await
+        .map_res("Error starting database transaction")?;
         self.transaction_open.store(true, Ordering::Release);
         self.deferred_revisions().get_or_insert_default();
         let result = operation().await;
@@ -428,6 +436,18 @@ impl DbConn {
         } else {
             tries
         }
+    }
+
+    #[cfg(mysql)]
+    pub(crate) async fn is_mysql(&self) -> bool {
+        self.run(|conn| matches!(conn, DbConnInner::Mysql(_))).await
+    }
+
+    #[cfg(mysql)]
+    pub(crate) fn revision_users_not_queued(&self, users: &[UserId]) -> Option<Vec<UserId>> {
+        self.deferred_revisions()
+            .as_ref()
+            .map(|queued| users.iter().filter(|user| !queued.contains(user)).cloned().collect())
     }
 
     #[cfg(postgresql)]

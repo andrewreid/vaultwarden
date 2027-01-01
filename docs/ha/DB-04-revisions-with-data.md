@@ -9,23 +9,34 @@ response can leave the whole change committed.
 | Cipher create and edit | Cipher, attachment metadata, folder, favorite and archive writes. The acting user's metadata and the cipher's vault audience contribute to one revision batch. |
 | Share, import and collection assignment | Use the existing transaction for each share, each import and each collection-assignment request. Queue the users gaining or losing visibility, including direct and group grants and My Items owners. |
 | Move and partial edit | Folder links and the actor's revision commit together for the move batch. A partial edit also includes its favorite write. |
-| Trash, restore, archive and hard delete | Commit each item's changes and revisions together. Hard delete resolves recipients before removing collection links. Organization purge keeps its existing enclosing transaction. |
+| Trash, restore, archive and hard delete | Commit each item's changes and revisions together. Hard delete resolves recipients before removing collection links, locks the cipher before deleting its links, and commits before deleting bytes. Organization purge retains its earlier transaction and file ordering. |
 | Folder create, edit and delete | Commit the folder row, any link deletions and its owner's revision together. |
 | Send save, reservation, counted access and delete | Each save or reservation includes the owner's revision. The access write still checks the maximum in the increment statement and revises only on success. Delete includes the Send and its OTP rows. |
 | Attachment reservation, metadata correction and direct delete | Commit the metadata mutation and revisions together. Byte storage and deletion retain their relative order. |
-| Collection, membership and group access | Save or remove the rows with their revisions. Existing edit, invite and group transactions include their full revision batch. A member removal also includes the visibility changes from converting My Items. New organizations and collections can still commit in stages. |
+| Collection, membership and group access | Save or remove the rows with their revisions. Collection renames and deletions now also revise members with group-only access. A member removal includes visibility changes from converting My Items. New organizations and collections can still commit in stages. |
+| Emergency access save, status transition and delete | Commit the grant with the grantor's revision for saves and deletes. Conditional status transitions commit with the grantee's revision. |
 
-PostgreSQL locks the users in UUID order with `FOR NO KEY UPDATE` and revises them in one set-based statement before
-commit. Single-row Send saves, counted access and personal attachment saves use one PostgreSQL statement with a
-data-modifying CTE and the owner's revision. MySQL and MariaDB use an ordered primary-index update in the mutation
-transaction. SQLite uses `BEGIN IMMEDIATE` and set-based updates under its single writer lock. The revision queue
-sorts and deduplicates UUIDs before writing. Dropping a request rolls its open transaction back before the connection
-returns to the pool.
+PostgreSQL takes ordered `FOR NO KEY UPDATE` locks in a separate statement when more than one user is affected.
+The subsequent set-based update reads a fresh snapshot after waiting. Single-user updates lock directly. Send saves,
+counted access and personal attachment saves use a single PostgreSQL statement with a data-modifying CTE. MySQL and
+MariaDB use READ COMMITTED for these transactions, acquire exclusive user locks before writes that would otherwise
+take shared foreign-key locks, and flush revisions using ordered primary-index updates. SQLite uses
+`BEGIN IMMEDIATE` and set-based updates under its writer lock. The revision queue sorts and deduplicates recipients.
+Dropping a request rolls back the open transaction before the connection returns to the pool.
 
-The stored revision advances to the later of the application time sampled at the flush and the stored value
-truncated to milliseconds plus one millisecond. The database compares against the row under its write lock, so
-concurrent writers and backwards application clocks still advance the value returned by `/api/accounts/revision-date`.
-A sufficiently fast burst can put the revision ahead of the wall clock. Column types and client formatting are unchanged.
+The revision is the later of the application time sampled at the flush and the stored value truncated to
+milliseconds plus one millisecond. The database compares under its write lock. The numeric wire format and stored
+column types stay the same. Sustained bursts or a writer with a fast clock can put a user's revision ahead of wall
+time, potentially by the entire clock error and until real time catches up. DB-04 imposes no clamp, since a clamp
+could repeat or move the client revision backwards. LAB-01 owns reference deployment clock alignment. OBS-02 and
+OBS-04 own detection and operator recovery for skew.
+
+The timestamp is assigned before COMMIT. A client that starts a sync after that timestamp but while the transaction
+is still uncommitted can get the old data and record a local sync-start time later than the revision that eventually
+commits. If it misses the post-commit hint, a subsequent revision check can miss the edit. The PostgreSQL test holds
+COMMIT to reproduce this window, which can include time waiting for synchronous replication. BUS-04 owns delivery of
+committed hints and BUS-05 owns recovery from missed hints. Import and user-save notifications read back the stored
+revision to use that value in their payload.
 
 ## PostgreSQL round trips
 
@@ -36,29 +47,36 @@ These are warm-connection counts from the standalone proxy. Each revised measure
 | Create own cipher | 18 | 16 |
 | Edit own cipher | 20 | 19 |
 | Edit own cipher with folder and favorite changes | 26 | 24 |
-| Edit shared cipher, 2 recipients | 32 | 26 |
-| Edit shared cipher, 2 recipients with overlapping grants | 34 | 26 |
-| Edit shared cipher, 11 recipients | 50 | 26 |
-| Import 1 / 10 / 100 personal ciphers | 14 / 59 / 509 | 13 / 49 / 409 |
+| Edit shared cipher, 2 recipients | 32 | 27 |
+| Edit shared cipher, 2 recipients with overlapping grants | 34 | 27 |
+| Edit shared cipher, 11 recipients | 50 | 27 |
+| Import 1 / 10 / 100 personal ciphers | 14 / 59 / 509 | 14 / 50 / 410 |
+| Create folder | 6 | 8 |
+| Trash personal cipher | 9 | 10 |
+| Delete text Send | 9 | 10 |
 | Reserve personal attachment | 13 | 12 |
 | Reserve file Send | 7 | 6 |
 | Grant file Send | 5 | 3 |
 
 Cipher edits replace repeated revision writes with one batch and resolve the shared audience once. New ciphers skip
 the archive deletion for a row they cannot already have. Imports save that query per item and move their revision
-write inside the existing transaction. The attachment and Send CTEs combine data and revision writes. The Send grant
-also avoids its redundant second revision update.
+write inside the existing transaction, with one read after commit for the notification date. Shared edits add one
+ordered lock query, independent of recipient count. Folder creation, trash, and text Send deletion make an explicit
+BEGIN and COMMIT, replacing multiple autocommitted writes with one durable commit. The attachment and Send CTEs
+combine data and revision writes. The Send grant also avoids its redundant second revision update.
 
 The PostgreSQL fixtures cut the connection at each statement of own edit, shared edit with overlapping grants, and
 delete, including after commit. The wire tests exercise concurrent edits and 60 edits against a future stored revision.
-Rust tests cover ordering, deduplication, clock skew, millisecond rollover and cancellation with pool reuse.
+The same parallel create, folder, Send, favorite, mixed shared edit and collection probes run on all four databases.
+The InnoDB fixtures also exercise the future revision directly. Rust tests cover ordering, deduplication, clock skew,
+emergency access rollback, millisecond rollover and request cancellation.
 
 ## Remaining boundaries
 
 DB-05 owns account-key rotation and password changes as complete operations. DB-06 owns conflict handling and the
 transaction boundaries of compound organization creation and multi-item actions that still commit in stages.
 DB-06 and BUS-04 own event, mail and notification ordering. FIL-03 owns byte and row consistency, including file Send
-upload completion, which changes only stored bytes. While a hard delete is waiting on storage, other connections see
-the last committed cipher and attachment rows. A later SQL failure can roll attachment rows back after bytes have
-been deleted. A standalone hard delete that hits a storage error still commits the SQL deletions already performed,
-now with their revision. Organization purge rolls those SQL changes back as before.
+upload completion, which changes only stored bytes, and the organization purge path that still deletes bytes inside
+its existing transaction. Standalone hard deletes release SQL locks before deleting bytes. A failed object removal
+returns the storage error after SQL and revisions have committed, and can leave orphaned bytes for FIL-04 to reconcile.
+The pause fixture proves that an independent writer can create a folder and log in while the object request is held.

@@ -525,37 +525,47 @@ impl User {
             err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
         }
 
-        self.updated_at = Utc::now().naive_utc();
-
-        let now = self.updated_at;
-        db_run! { conn:
+        let now = Utc::now().naive_utc();
+        self.updated_at = now;
+        let user = &*self;
+        let stored: Option<NaiveDateTime> = db_run! { conn:
             mysql {
                 diesel::insert_into(users::table)
-                    .values(&*self)
+                    .values(user)
                     .on_conflict(diesel::dsl::DuplicatedKeys)
                     .do_update()
-                    .set((&*self, users::updated_at.eq(mysql_revision_at!(now))))
+                    .set((user, users::updated_at.eq(mysql_revision_at!(now))))
                     .execute(conn)
+                    .map(|_| None)
                     .map_res("Error saving user")
             }
             postgresql {
-                diesel::insert_into(users::table) // Insert or update
-                    .values(&*self)
+                diesel::insert_into(users::table)
+                    .values(user)
                     .on_conflict(users::uuid)
                     .do_update()
-                    .set((&*self, users::updated_at.eq(postgresql_revision_at!(now))))
-                    .execute(conn)
+                    .set((user, users::updated_at.eq(postgresql_revision_at!(now))))
+                    .returning(users::updated_at)
+                    .get_result(conn)
+                    .map(Some)
                     .map_res("Error saving user")
             }
             sqlite {
-                diesel::insert_into(users::table) // Insert or update
-                    .values(&*self)
+                diesel::insert_into(users::table)
+                    .values(user)
                     .on_conflict(users::uuid)
                     .do_update()
-                    .set((&*self, users::updated_at.eq(sqlite_revision_at!(now))))
+                    .set((user, users::updated_at.eq(sqlite_revision_at!(now))))
                     .execute(conn)
+                    .map(|_| None)
                     .map_res("Error saving user")
             }
+        }?;
+        if let Some(stored) = stored {
+            self.updated_at = stored;
+            Ok(())
+        } else {
+            self.read_revision(conn).await
         }
     }
 
@@ -638,10 +648,39 @@ impl User {
     }
 
     pub async fn try_update_uuid_revisions(uuids: &[UserId], conn: &DbConn) -> EmptyResult {
-        if uuids.is_empty() || conn.defer_revisions(uuids) {
+        if uuids.is_empty() {
+            return Ok(());
+        }
+        #[cfg(mysql)]
+        if let Some(users) = conn.revision_users_not_queued(uuids) {
+            Self::lock_mysql_revision_users(users, conn).await?;
+        }
+        if conn.defer_revisions(uuids) {
             return Ok(());
         }
         Self::write_revisions(uuids.to_vec(), conn).await
+    }
+
+    #[cfg(mysql)]
+    pub(crate) async fn lock_mysql_revision_users(mut users: Vec<UserId>, conn: &DbConn) -> EmptyResult {
+        if users.is_empty() || !conn.is_mysql().await {
+            return Ok(());
+        }
+        sort_revision_users(&mut users);
+        db_run! { conn:
+            mysql {
+                for batch in users.chunks(10_000) {
+                    users::table
+                        .filter(users::uuid.eq_any(batch))
+                        .order(users::uuid)
+                        .select(users::uuid)
+                        .for_update()
+                        .load::<UserId>(conn)?;
+                }
+                Ok(())
+            }
+            postgresql, sqlite { let _ = conn; unreachable!() }
+        }
     }
 
     #[cfg(postgresql)]
@@ -669,18 +708,19 @@ impl User {
         let tries = conn.max_tries(10);
         db_run! { conn:
             postgresql {
-                use diesel::sql_types::{Array, Text, Timestamp};
-                // Acquire the locks in UUID order before updating them. NO KEY UPDATE is compatible with the
-                // key-share locks taken by foreign-key checks on the earlier data writes.
+                if uuids.len() > 1 && tries == 1 {
+                    // Lock with a separate statement so the UPDATE takes its snapshot after any wait for a writer.
+                    users::table
+                        .filter(users::uuid.eq_any(&uuids))
+                        .order(users::uuid)
+                        .select(users::uuid)
+                        .for_no_key_update()
+                        .load::<UserId>(conn)?;
+                }
                 retry(|| {
-                    diesel::sql_query(
-                        "WITH locked AS (SELECT uuid FROM users WHERE uuid = ANY($1) ORDER BY uuid FOR NO KEY UPDATE) \
-                         UPDATE users SET updated_at = GREATEST($2, date_trunc('milliseconds', updated_at) + INTERVAL '1 millisecond') \
-                         WHERE uuid IN (SELECT uuid FROM locked)",
-                    )
-                    .bind::<Array<Text>, _>(&uuids)
-                    .bind::<Timestamp, _>(now)
-                    .execute(conn)
+                    diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
+                        .set(users::updated_at.eq(postgresql_revision_at!(now)))
+                        .execute(conn)
                 }, tries).map_res("Error updating user revisions")
             }
             mysql {
@@ -726,8 +766,16 @@ impl User {
     }
 
     pub async fn update_revision(&mut self, conn: &DbConn) -> EmptyResult {
-        self.updated_at = Utc::now().naive_utc();
-        Self::try_update_uuid_revision(&self.uuid, conn).await
+        Self::try_update_uuid_revision(&self.uuid, conn).await?;
+        self.read_revision(conn).await
+    }
+
+    pub async fn read_revision(&mut self, conn: &DbConn) -> EmptyResult {
+        self.updated_at = conn
+            .run(|conn| users::table.find(&self.uuid).select(users::updated_at).first(conn))
+            .await
+            .map_res("Error reading user revision")?;
+        Ok(())
     }
 
     pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {
@@ -1093,6 +1141,7 @@ mod revision_tests {
             // A profile or password save must preserve the same rule against the stored row.
             user.save(&conn).await.unwrap();
             assert_eq!(wire().await, first + 1347);
+            assert_eq!(user.updated_at.and_utc().timestamp_millis(), first + 1347);
         });
     }
 }

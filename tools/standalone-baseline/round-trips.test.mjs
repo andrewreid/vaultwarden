@@ -8,7 +8,7 @@ import { before, describe, test } from "node:test";
 import { encrypted, matchesExpected, signUp } from "./lib.mjs";
 import {
     collectionsOf, createOrganization, fileContent, fileSendData, importData, invite, join, login, many, migrate,
-    needsPostgres, startThroughProxy, sync,
+    needsPostgres, sendData, startThroughProxy, sync,
 } from "./through-proxy.mjs";
 
 // With one connection, which statements it has prepared before doesn't depend on which connection a request gets.
@@ -197,6 +197,23 @@ describe("round trips", { ...needsPostgres, concurrency: true }, () => {
         await join(carol, shared.id, shared.collections, members);
         counts["edit, shared with 11 members"] = await warm(proxy, editShared);
         matchesExpected(t, "round-trips.shared", counts);
+    });
+
+    test("of folder create, trash and Send delete", async (t) => {
+        const { proxy, recorder } = await start(t);
+        const owner = await signUp(recorder, "revision-boundaries");
+        const counts = {};
+        counts["folder create"] = await warm(proxy, () => owner.ok("POST", "/api/folders", { name: encrypted("folder") }));
+        for (const [name, create, method, path] of [
+            ["trash cipher", () => owner.ok("POST", "/api/ciphers", login("trash")), "PUT", (id) => `/api/ciphers/${id}/delete`],
+            ["delete text Send", () => owner.ok("POST", "/api/sends", sendData(recorder)), "DELETE", (id) => `/api/sends/${id}`],
+        ]) {
+            const first = await create();
+            await owner.ok(method, path(first.id));
+            const second = await create();
+            counts[name] = summarize(await proxy.record(() => owner.ok(method, path(second.id))));
+        }
+        matchesExpected(t, "round-trips.revisions", counts);
     });
 
     test("of a file", async (t) => {

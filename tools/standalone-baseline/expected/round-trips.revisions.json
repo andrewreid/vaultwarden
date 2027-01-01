@@ -1,0 +1,60 @@
+{
+  "folder create": {
+    "roundTrips": 8,
+    "statements": 6,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 1,
+    "waits": 1,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "BEGIN",
+      "INSERT folders",
+      "UPDATE users",
+      "COMMIT"
+    ]
+  },
+  "trash cipher": {
+    "roundTrips": 10,
+    "statements": 8,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 1,
+    "waits": 1,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "SELECT ciphers",
+      "SELECT ciphers_collections",
+      "BEGIN",
+      "INSERT ciphers",
+      "UPDATE users",
+      "COMMIT"
+    ]
+  },
+  "delete text Send": {
+    "roundTrips": 10,
+    "statements": 8,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 1,
+    "waits": 1,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "SELECT sends",
+      "BEGIN",
+      "DELETE sends_otp",
+      "DELETE sends",
+      "UPDATE users",
+      "COMMIT"
+    ]
+  }
+}

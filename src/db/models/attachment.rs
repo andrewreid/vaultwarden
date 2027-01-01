@@ -120,8 +120,9 @@ impl Attachment {
         }
 
         conn.transaction(async || {
+            let users = cipher.revise_users(conn).await?;
             self.save(conn).await?;
-            cipher.revise_users(conn).await
+            Ok(users)
         })
         .await
     }
@@ -129,8 +130,9 @@ impl Attachment {
     pub async fn delete_with_revision(&self, cipher: &Cipher, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
         let users = conn
             .transaction(async || {
+                let users = cipher.revise_users(conn).await?;
                 self.delete_row(conn).await?;
-                cipher.revise_users(conn).await
+                Ok(users)
             })
             .await?;
         self.delete_file().await?;

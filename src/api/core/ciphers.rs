@@ -707,6 +707,18 @@ async fn save_cipher_data(
 
     let affected_users = conn
         .transaction(async || {
+            // InnoDB checks user foreign keys on the data writes. Lock the whole current audience first
+            // so that another write cannot also acquire a shared lock and then wait for our revision.
+            let defer_audience = shared_to_collections.is_some() && !emit_side_effects;
+            let mut users = if defer_audience {
+                Vec::new()
+            } else {
+                cipher.revision_users(conn).await?
+            };
+            users.push(headers.user.uuid.clone());
+            User::try_update_uuid_revisions(&users, conn).await?;
+            users.pop();
+
             // Modify attachments name and keys when rotating
             if let Some(attachments) = data.attachments2.take() {
                 for (id, attachment) in attachments {
@@ -748,12 +760,7 @@ async fn save_cipher_data(
                 None => (),
             }
 
-            // Sharing resolves recipients after its collection links are stored.
-            if shared_to_collections.is_some() && !emit_side_effects {
-                Ok(Vec::new())
-            } else {
-                cipher.revise_users(conn).await
-            }
+            Ok(users)
         })
         .await?;
 
@@ -924,12 +931,7 @@ struct RelationsData {
 }
 
 #[post("/ciphers/import", data = "<data>")]
-async fn post_ciphers_import(
-    data: Json<ImportData>,
-    mut headers: Headers,
-    conn: DbConn,
-    nt: Notify<'_>,
-) -> EmptyResult {
+async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
     enforce_personal_ownership_policy(None, &headers, &conn).await?;
 
     let data: ImportData = data.into_inner();
@@ -943,8 +945,9 @@ async fn post_ciphers_import(
     let relations = data.folder_relationships.into_iter().map(|r| (r.key, r.value));
 
     // In one transaction: a failure at any cipher must not leave a part of the import behind
-    let headers = conn
+    let mut headers = conn
         .transaction(async || {
+            User::try_update_uuid_revision(&headers.user.uuid, &conn).await?;
             let cipher_folders = import_folders(data.folders, relations, &headers.user.uuid, &conn).await?;
 
             // Read and create the ciphers
@@ -969,10 +972,10 @@ async fn post_ciphers_import(
                 .await?;
             }
 
-            headers.user.update_revision(&conn).await?;
             Ok(headers)
         })
         .await?;
+    headers.user.read_revision(&conn).await?;
     nt.send_user_update(UpdateType::SyncVault, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
 
     Ok(())
@@ -2396,14 +2399,14 @@ async fn move_cipher_selected(
     let accessible_ciphers = Cipher::find_by_user_and_ciphers(user_id, &data.ids, &conn).await;
     let accessible_ciphers_count = accessible_ciphers.len();
     conn.transaction(async || {
+        if accessible_ciphers_count > 0 {
+            User::try_update_uuid_revision(user_id, &conn).await?;
+        }
         for cipher in accessible_ciphers {
             cipher.move_to_folder_without_revision_update(data.folder_id.clone(), user_id, &conn).await?;
             if cipher_count == 1 {
                 single_cipher = Some(cipher);
             }
-        }
-        if accessible_ciphers_count > 0 {
-            User::try_update_uuid_revision(user_id, &conn).await?;
         }
         Ok(())
     })

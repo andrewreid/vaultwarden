@@ -236,6 +236,7 @@ impl Send {
         }
 
         conn.transaction(async || {
+            User::try_update_uuid_revision(&send.user_uuid, conn).await?;
             let saved: EmptyResult = db_run! { conn:
                 mysql {
                     diesel::insert_into(sends::table)
@@ -257,8 +258,7 @@ impl Send {
                 }
                 postgresql { let _ = conn; unreachable!() }
             };
-            saved?;
-            User::try_update_uuid_revision(&send.user_uuid, conn).await
+            saved
         })
         .await
     }
@@ -295,6 +295,8 @@ impl Send {
             changed
         } else {
             conn.transaction(async || {
+                #[cfg(mysql)]
+                User::lock_mysql_revision_users(vec![owner.clone()], conn).await?;
                 let changed = conn.run(move |conn| write().execute(conn)).await? != 0;
                 if changed {
                     User::try_update_uuid_revision(owner, conn).await?;

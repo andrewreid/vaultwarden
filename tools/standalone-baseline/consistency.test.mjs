@@ -22,7 +22,7 @@ const NOW = {
     "rotation, item added meanwhile": CURRENT, // DB-05
     "password change, interrupted": CURRENT, // DB-05, which has to take it on: no package names it
     "item edit, interrupted": TARGET, // DB-06
-    "item delete, interrupted": CURRENT, // DB-06
+    "item delete, interrupted": TARGET, // DB-06
     "organization creation, interrupted": CURRENT, // DB-06
     "collection access, interrupted": CURRENT, // DB-06
     "member removal, failed": CURRENT, // DB-06
@@ -366,7 +366,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             file: (await download()) === fileContent,
         };
         leaves("item delete, interrupted", state, {
-            current: { inFolder: true, favorite: true, attachments: 1, file: false },
+            current: { inFolder: false, favorite: false, attachments: 0, file: false },
             target: { inFolder: true, favorite: true, attachments: 1, file: true },
         });
     });
@@ -425,6 +425,27 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
                 current: { collections: 1, grantees: [views[0].profile.id], seenBy: [true, false] },
                 target: { collections: 0, grantees: [], seenBy: [false, false] },
             });
+        });
+
+        await t.test("a collection grant rolls back with its own revision", async () => {
+            const name = encrypted("failed revision grant");
+            const granted = encrypted("successful revision grant");
+            const initial = await revisionOf(bob);
+            await alice.ok("POST", `/api/organizations/${org.id}/collections`, {
+                name: granted, externalId: null, groups: [],
+                users: [{ id: ids[0], readOnly: false, hidePasswords: false, manage: false }],
+            });
+            const before = await revisionOf(bob);
+            assert.ok(before > initial, "committing the grant advances the recipient's revision");
+            assert.ok((await sync(bob)).collections.some((collection) => collection.name === granted));
+            const answer = await interrupted(["fail", REVISION, { skip: 1 }], () =>
+                alice.call("POST", `/api/organizations/${org.id}/collections`, {
+                    name, externalId: null, groups: [],
+                    users: [{ id: ids[0], readOnly: false, hidePasswords: false, manage: false }],
+                }));
+            assert.equal(answer.status, 400);
+            assert.equal(await revisionOf(bob), before);
+            assert.ok(!(await sync(bob)).collections.some((collection) => collection.name === name));
         });
 
         await t.test("removal that fails", async () => {
@@ -505,6 +526,45 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         });
     });
 
+    test("a sync begun while COMMIT is held can outrun the committed revision", async (t) => {
+        const { recorder, whileHeld } = await start(t);
+        const alice = await signUp(recorder, "commit-clock");
+        const second = await secondDevice(alice);
+        const revision = await revisionOf(second);
+        const hub = await second.hub(t);
+        let lastSync;
+        const [folder, before] = await whileHeld(COMMIT, () => createFolder(alice, "held folder"), async () => {
+            const holding = Date.now();
+            do {
+                await new Promise(setImmediate);
+                lastSync = Date.now();
+            } while (lastSync <= holding);
+            assert.equal(await revisionOf(second), revision);
+            const before = await sync(second);
+            const messages = await hub.throughKeepAlive();
+            assert.ok(messages.every((message) => message[4]?.[0]?.Type !== FOLDER_CREATED));
+            return before;
+        });
+        assert.ok(!before.folders.some(({ id }) => id === folder.id));
+        const after = await revisionOf(second);
+        assert.ok(after > revision);
+        assert.ok(after < lastSync);
+        assert.ok((await sync(second)).folders.some(({ id }) => id === folder.id));
+        await hub.through((message) => message[4]?.[0]?.Type === FOLDER_CREATED && message[4][0].Payload.Id === folder.id);
+    });
+
+    test("folder delete rolls back when its revision cannot be written", async (t) => {
+        const { recorder, interrupted } = await start(t);
+        const alice = await signUp(recorder, "folder-rollback");
+        const folder = await createFolder(alice, "rollback folder");
+        const before = await revisionOf(alice);
+        const result = await interrupted(["fail", REVISION, { always: true }], () =>
+            alice.call("DELETE", `/api/folders/${folder.id}`));
+        assert.equal(result.status, 400);
+        assert.equal(await revisionOf(alice), before);
+        assert.ok((await sync(alice)).folders.some(({ id }) => id === folder.id));
+    });
+
     test("Sends", async (t) => {
         const { recorder, interrupted } = await start(t);
         const alice = await signUp(recorder, "alice");
@@ -538,6 +598,9 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             const send = await alice.ok("POST", "/api/sends", sendData(recorder, { maxAccessCount: 1 }));
             const token = await accessToken(send.accessId);
             const access = () => recorder.call("anyone", "POST", "/api/sends/access", { token });
+            const failed = await interrupted(["fail", REVISION], access);
+            assert.equal(failed.status, 400);
+            assert.equal((await alice.ok("GET", `/api/sends/${send.id}`)).accessCount, 0);
             const { status } = await interrupted(["cut-after", /\bUPDATE "sends"/, { completed: "UPDATE 1" }], access);
             assert.equal(status, 400);
             // Nobody saw it and nobody will. That is the side to fail on, so there is no other target.
@@ -765,5 +828,10 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             assert.equal(revision, last + 1);
             last = revision;
         }
+        const second = await secondDevice(alice);
+        const hub = await second.hub(t);
+        await alice.ok("POST", "/api/ciphers/import", importData(1));
+        const frames = await hub.through((message) => message[4]?.[0]?.Type === 5);
+        assert.equal(Date.parse(frames.at(-1)[4][0].Payload.Date), await revisionOf(alice));
     });
 });

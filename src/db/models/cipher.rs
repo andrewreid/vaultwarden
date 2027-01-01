@@ -536,7 +536,7 @@ impl Cipher {
         type_data_json
     }
 
-    async fn revision_users(&self, conn: &DbConn) -> QueryResult<Vec<UserId>> {
+    pub async fn revision_users(&self, conn: &DbConn) -> QueryResult<Vec<UserId>> {
         if let Some(user_uuid) = &self.user_uuid {
             return Ok(vec![user_uuid.clone()]);
         }
@@ -565,8 +565,9 @@ impl Cipher {
 
     pub async fn save(&mut self, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
         conn.transaction(async || {
+            let users = self.revise_users(conn).await?;
             self.save_row(conn).await?;
-            self.revise_users(conn).await
+            Ok(users)
         })
         .await
     }
@@ -597,36 +598,48 @@ impl Cipher {
     }
 
     pub async fn delete(&self, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
-        let in_outer_transaction = conn.in_transaction();
-        conn.transaction(async || {
-            let users = self.revise_users(conn).await?;
+        let (users, attachments) = conn.transaction(async || self.delete_rows(conn, false).await).await?;
+        let mut result = Ok(());
+        for attachment in attachments {
+            result = result.and(attachment.delete_file().await);
+        }
+        result.map(|()| users)
+    }
 
-            FolderCipher::delete_all_by_cipher(&self.uuid, conn).await?;
-            CollectionCipher::delete_all_by_cipher(&self.uuid, conn).await?;
-            for attachment in Attachment::find_by_cipher(&self.uuid, conn).await {
-                attachment.delete_row(conn).await?;
-                if let Err(error) = attachment.delete_file().await {
-                    // The standalone delete historically stops here with its SQL deletions visible. A purge
-                    // already rolled those rows back. In either case the revisions follow the SQL outcome.
-                    if in_outer_transaction {
-                        return Err(error);
-                    }
-                    return Ok(Err(error));
-                }
+    async fn delete_rows(
+        &self,
+        conn: &DbConn,
+        delete_files_in_transaction: bool,
+    ) -> Result<(Vec<UserId>, Vec<Attachment>), crate::Error> {
+        let users = self.revise_users(conn).await?;
+        db_run! { conn:
+            mysql, postgresql {
+                ciphers::table.find(&self.uuid).select(ciphers::uuid).for_update().first::<CipherId>(conn)
+                    .optional().map(|_| ())
             }
-            Favorite::delete_all_by_cipher(&self.uuid, conn).await?;
-            Archive::delete_all_by_cipher(&self.uuid, conn).await?;
+            sqlite { let _ = conn; QueryResult::Ok(()) }
+        }
+        .map_res("Error locking cipher for deletion")?;
+        FolderCipher::delete_all_by_cipher(&self.uuid, conn).await?;
+        CollectionCipher::delete_all_by_cipher(&self.uuid, conn).await?;
+        let attachments = Attachment::find_by_cipher(&self.uuid, conn).await;
+        for attachment in &attachments {
+            attachment.delete_row(conn).await?;
+            if delete_files_in_transaction {
+                attachment.delete_file().await?;
+            }
+        }
+        Favorite::delete_all_by_cipher(&self.uuid, conn).await?;
+        Archive::delete_all_by_cipher(&self.uuid, conn).await?;
 
-            let () = conn
-                .run(move |conn| {
-                    diesel::delete(ciphers::table.filter(ciphers::uuid.eq(&self.uuid)))
-                        .execute(conn)
-                        .map_res("Error deleting cipher")
-                })
-                .await?;
-            Ok(Ok(users))
-        })
-        .await?
+        let () = conn
+            .run(|conn| {
+                diesel::delete(ciphers::table.filter(ciphers::uuid.eq(&self.uuid)))
+                    .execute(conn)
+                    .map_res("Error deleting cipher")
+            })
+            .await?;
+        Ok((users, attachments))
     }
 
     pub async fn delete_all_by_organization(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
@@ -645,7 +658,7 @@ impl Cipher {
             let my_items = CollectionCipher::find_my_items_by_org(org_uuid, conn).await;
             for cipher in Self::find_by_org(org_uuid, conn).await {
                 if !my_items.contains_key(&cipher.uuid) {
-                    cipher.delete(conn).await?;
+                    cipher.delete_rows(conn, true).await?;
                 }
             }
 

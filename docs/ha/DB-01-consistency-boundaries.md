@@ -514,7 +514,7 @@ It acts on the statement itself, so nothing depends on timing.
 | Rotation, another device adds an item | Both succeed, and the item is under the old key | One of them is refused | DB-05 |
 | Password change, lost before the account | Old password, other device logged out and its refresh token refused. Its access token is still accepted | Nothing changed | DB-05, owner to confirm |
 | Edit with folder, favorite and attachment, lost at three points | Each time a part, and a newer revision. First the name and the key of the attachment | DB-06 · SQL target verified by DB-04 |
-| Delete of an item, lost before its own row | An item without folder, favorite, attachment and file | DB-06 / FIL-03 · SQL rolls back after DB-04 |
+| Delete of an item, lost before its own row | An item without folder, favorite, attachment and file | DB-04 · Target verified for standalone hard delete |
 | New organization, lost before its collection | The rows of the organization and the membership, and no collection | No rows | DB-06 |
 | New collection for two members, lost between them | The rows of the collection and of one grant | No rows | DB-06 |
 | Removal of a member that fails | It is announced | It isn't | DB-06 |
@@ -532,8 +532,8 @@ It acts on the statement itself, so nothing depends on timing.
 | Emergency contact that can't be read, invited by two accounts | 200 and no contacts. Both invitations are deleted, and the other account has a newer revision | A 5xx, and both invitations are there | IAM-04, owner to confirm |
 
 **DB-04 verification.** The four DB-04 fixtures in this table now assert their target. The compound edit fixture also
-asserts its target for SQL rows. The interrupted delete fixture now expects the cipher and its SQL relations to roll
-back while the attachment file remains deleted. See [DB-04](DB-04-revisions-with-data.md) for the new boundaries and
+asserts its target for SQL rows. The interrupted standalone hard delete fixture asserts that both SQL rows and
+attachment bytes survive a cut before the cipher delete commits. See [DB-04](DB-04-revisions-with-data.md) for the new boundaries and
 measurements.
 
 **To flip one**, change its line in `NOW` at the top of the file from `CURRENT` to `TARGET`. Both states are written in

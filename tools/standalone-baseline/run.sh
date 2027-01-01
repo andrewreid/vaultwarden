@@ -63,6 +63,10 @@ if [[ -z "${VW_BASELINE_URL:-}" ]]; then
     address="$(compose port "${service}" "${port}")"
     VW_BASELINE_DATABASE_URL="${scheme}://$(setting USER):$(setting PASSWORD)@${address}/$(setting "DB|DATABASE")"
     export VW_BASELINE_DATABASE_URL
+    if [[ "$scheme" == mysql ]]; then
+      export VW_BASELINE_MYSQL_CONTAINER="$(compose ps -q "$service")"
+      export VW_BASELINE_MYSQL_CLIENT="$backend"
+    fi
   fi
 fi
 

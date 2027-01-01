@@ -497,6 +497,7 @@ test("FIL-01 size, quota, mismatch and legacy upload", managed, async (t) => {
 test("FIL-01 cipher, organization and user deletion cascades", managed, async (t) => {
     const fixture = await setup(t);
     const { owner, recorder, store, bytes } = fixture;
+    const other = store ? await signUp(recorder, "unrelated-writer") : null;
     const { id } = await owner.ok("POST", "/api/ciphers", note("hard delete"));
     const hard = await attach(owner, id);
     const { cipher, purge } = await organizationCipher(owner);
@@ -517,9 +518,11 @@ test("FIL-01 cipher, organization and user deletion cascades", managed, async (t
     const revision = () => owner.ok("GET", "/api/accounts/revision-date");
     const before = await revision();
     const hardResult = await observe(owner, hub, () => store ? store.whilePaused("DELETE", hardKey, hardDelete, async () => {
-        // The attachment DELETE ran inside the cipher transaction. A separate request still sees its committed row.
-        assert.equal(files(await owner.ok("GET", cipherPath(id)))[0]?.id, hard.attachmentId);
-        assert.equal(await revision(), before);
+        assert.notEqual((await owner.call("GET", cipherPath(id))).status, 200);
+        assert.ok((await revision()) > before);
+        // A different user can still write while the storage request is paused.
+        await other.ok("POST", "/api/folders", { name: encrypted("folder during hard delete") });
+        expectStatus(await other.login(), 200);
         assert.equal(await bytes(hardKey), CONTENT);
         assert.deepEqual((await hub.throughKeepAlive()).filter(event), []);
     }) : hardDelete(), [TYPE.hardDelete]);
@@ -541,8 +544,7 @@ test("FIL-01 cipher, organization and user deletion cascades", managed, async (t
     const userResult = store ? await store.whilePaused("DELETE", userAttachmentKey, deleteUser, async () => {
         expectStatus(await account.call("GET", "/api/accounts/profile"), 200);
         expectStatus(await account.call("GET", sendPath(accountSend.id)), 404);
-        // The earlier Send delete committed. The current cipher's rows are still visible until its own commit.
-        expectStatus(await getAttachment(account, accountCipher.id, accountFile), 200);
+        expectStatus(await getAttachment(account, accountCipher.id, accountFile), 400);
         assert.equal(await bytes(userSendKey), null);
         assert.equal(await bytes(userAttachmentKey), CONTENT);
         assert.deepEqual((await accountHub.throughKeepAlive()).filter(event), []);
@@ -636,9 +638,9 @@ test("FIL-01 storage faults leave reservations or orphaned objects", {
     const cipherDelete = await observe(owner, hub, () => fault("DELETE", attachmentKey(cascade, cascadeFile), 500,
         () => owner.call("DELETE", cipherPath(cascade))), []);
     expectStatus(cipherDelete, 400);
-    assert.equal(files(await owner.ok("GET", cipherPath(cascade))).length, 0);
+    expectStatus(await owner.call("GET", cipherPath(cascade)), 400);
     assert.equal(await bytes(attachmentKey(cascade, cascadeFile)), CONTENT);
-    expectStatus(await observe(owner, hub, () => owner.call("DELETE", cipherPath(cascade)), [TYPE.hardDelete]), 200);
+    expectStatus(await observe(owner, hub, () => owner.call("DELETE", cipherPath(cascade)), []), 400);
     assert.equal(await bytes(attachmentKey(cascade, cascadeFile)), CONTENT, "retry can't find the orphan");
     outcomes.cipherDelete = wire(cipherDelete);
 
@@ -670,7 +672,7 @@ test("FIL-01 storage faults leave reservations or orphaned objects", {
     expectStatus(userResult, 400);
     expectStatus(await account.call("GET", "/api/accounts/profile"), 200);
     expectStatus(await account.call("GET", sendPath(accountSend.id)), 404);
-    assert.equal(files(await account.ok("GET", cipherPath(accountCipher.id))).length, 0);
+    expectStatus(await account.call("GET", cipherPath(accountCipher.id)), 400);
     assert.equal(await bytes(sendKey(accountSend)), null);
     assert.equal(await bytes(accountKey), CONTENT);
     expectStatus(await deleteUser(), 200);
@@ -757,7 +759,9 @@ test("FIL-01 scheduled purge of file Sends and trashed attachments", sqlite, asy
         });
         await store.fail("DELETE", attachmentKey(orphanCipher.id, orphanFile), 500, async () => {
             backdateTrash.run(orphanCipher.id);
-            await until("the next trash purge removes the cipher without its attachment row", () => !findCipher.get(orphanCipher.id));
+            await until("the trash purge attempts object deletion", () => store.requests.some(({ key, status }) =>
+                key === attachmentKey(orphanCipher.id, orphanFile) && status === 500));
+            assert.equal(findCipher.get(orphanCipher.id), undefined);
         });
         assert.equal(await bytes(sendKey(orphanSend)), CONTENT);
         assert.equal(await bytes(attachmentKey(orphanCipher.id, orphanFile)), CONTENT);
@@ -767,7 +771,7 @@ test("FIL-01 scheduled purge of file Sends and trashed attachments", sqlite, asy
 
     await until("the scheduler deletes the old trash", () => !findCipher.get(id));
     assert.equal(await bytes(sendKey(due)), null);
-    assert.equal(await bytes(attachmentKey(id, file)), null);
+    await until("the scheduler deletes the trash attachment bytes", async () => (await bytes(attachmentKey(id, file))) === null);
     assert.equal(await bytes(attachmentKey(id, reserved)), null);
     expectStatus(await owner.call("GET", sendPath(expirationOnly.id)), 200);
     assert.equal(await bytes(sendKey(expirationOnly)), CONTENT);

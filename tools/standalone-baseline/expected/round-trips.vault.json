@@ -153,8 +153,8 @@
     ]
   },
   "import of 1 items": {
-    "roundTrips": 13,
-    "statements": 11,
+    "roundTrips": 14,
+    "statements": 12,
     "pings": 2,
     "prepared": 0,
     "commits": 1,
@@ -172,12 +172,13 @@
       "SELECT folders_ciphers",
       "SELECT favorites",
       "UPDATE users",
-      "COMMIT"
+      "COMMIT",
+      "SELECT users"
     ]
   },
   "import of 10 items": {
-    "roundTrips": 49,
-    "statements": 47,
+    "roundTrips": 50,
+    "statements": 48,
     "pings": 2,
     "prepared": 0,
     "commits": 1,
@@ -192,12 +193,13 @@
       "SELECT folders",
       "10 x (SELECT org_policies, INSERT ciphers, SELECT folders_ciphers, SELECT favorites)",
       "UPDATE users",
-      "COMMIT"
+      "COMMIT",
+      "SELECT users"
     ]
   },
   "import of 100 items": {
-    "roundTrips": 409,
-    "statements": 407,
+    "roundTrips": 410,
+    "statements": 408,
     "pings": 2,
     "prepared": 0,
     "commits": 1,
@@ -212,7 +214,8 @@
       "SELECT folders",
       "100 x (SELECT org_policies, INSERT ciphers, SELECT folders_ciphers, SELECT favorites)",
       "UPDATE users",
-      "COMMIT"
+      "COMMIT",
+      "SELECT users"
     ]
   }
 }

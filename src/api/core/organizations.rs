@@ -2303,8 +2303,7 @@ async fn post_org_import(
             }
         }
 
-        let mut user = headers.user;
-        user.update_revision(&conn).await
+        User::try_update_uuid_revision(&headers.user.uuid, &conn).await
     })
     .await
 }

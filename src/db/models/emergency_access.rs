@@ -160,29 +160,32 @@ pub enum EmergencyAccessStatus {
 
 impl EmergencyAccess {
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        User::update_uuid_revision(&self.grantor_uuid, conn).await;
-        self.updated_at = Utc::now().naive_utc();
+        conn.transaction(async || {
+            User::try_update_uuid_revision(&self.grantor_uuid, conn).await?;
+            self.updated_at = Utc::now().naive_utc();
 
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(emergency_access::table)
-                    .values(&*self)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving emergency access")
+            db_run! { conn:
+                mysql {
+                    diesel::insert_into(emergency_access::table)
+                        .values(&*self)
+                        .on_conflict(diesel::dsl::DuplicatedKeys)
+                        .do_update()
+                        .set(&*self)
+                        .execute(conn)
+                        .map_res("Error saving emergency access")
+                }
+                postgresql, sqlite {
+                    diesel::insert_into(emergency_access::table)
+                        .values(&*self)
+                        .on_conflict(emergency_access::uuid)
+                        .do_update()
+                        .set(&*self)
+                        .execute(conn)
+                        .map_res("Error saving emergency access")
+                }
             }
-            postgresql, sqlite {
-                diesel::insert_into(emergency_access::table)
-                    .values(&*self)
-                    .on_conflict(emergency_access::uuid)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving emergency access")
-            }
-        }
+        })
+        .await
     }
 
     pub async fn update_access_status_and_save(
@@ -192,36 +195,30 @@ impl EmergencyAccess {
         date: &NaiveDateTime,
         conn: &DbConn,
     ) -> EmptyResult {
-        let uuid = self.uuid.clone();
-        let updated_at = *date;
-        let res = conn
-            .run(move |conn| {
-                crate::util::retry(
-                    || {
-                        diesel::update(
-                            emergency_access::table
-                                .filter(emergency_access::uuid.eq(&uuid))
-                                .filter(emergency_access::status.eq(from_status)),
-                        )
-                        .set((emergency_access::status.eq(to_status), emergency_access::updated_at.eq(updated_at)))
-                        .execute(conn)
-                    },
-                    10,
-                )
-            })
-            .await;
-
-        match res {
-            Ok(1) => {} // One record updated, which is valid
-            Ok(_) => err!("Emergency access status was changed already"),
-            Err(e) => err!("Error updating emergency access status", format!("{e}")),
-        }
+        let grantee = self.grantee_uuid.as_ref().expect("Error getting grantee");
+        conn.transaction(async || {
+            User::try_update_uuid_revision(grantee, conn).await?;
+            let count: usize = conn
+                .run(|conn| {
+                    diesel::update(
+                        emergency_access::table
+                            .filter(emergency_access::uuid.eq(&self.uuid))
+                            .filter(emergency_access::status.eq(from_status)),
+                    )
+                    .set((emergency_access::status.eq(to_status), emergency_access::updated_at.eq(date)))
+                    .execute(conn)
+                })
+                .await
+                .map_res("Error updating emergency access status")?;
+            if count != 1 {
+                err!("Emergency access status was changed already");
+            }
+            Ok(())
+        })
+        .await?;
 
         self.status = to_status;
-        self.updated_at = updated_at;
-
-        // Update the grantee so that it will refresh it's status.
-        User::update_uuid_revision(self.grantee_uuid.as_ref().expect("Error getting grantee"), conn).await;
+        self.updated_at = *date;
         Ok(())
     }
 
@@ -261,12 +258,15 @@ impl EmergencyAccess {
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        User::update_uuid_revision(&self.grantor_uuid, conn).await;
+        conn.transaction(async || {
+            User::try_update_uuid_revision(&self.grantor_uuid, conn).await?;
 
-        conn.run(move |conn| {
-            diesel::delete(emergency_access::table.filter(emergency_access::uuid.eq(self.uuid)))
-                .execute(conn)
-                .map_res("Error removing user from emergency access")
+            conn.run(move |conn| {
+                diesel::delete(emergency_access::table.filter(emergency_access::uuid.eq(self.uuid)))
+                    .execute(conn)
+                    .map_res("Error removing user from emergency access")
+            })
+            .await
         })
         .await
     }
@@ -431,3 +431,83 @@ impl EmergencyAccess {
     UuidFromParam,
 )]
 pub struct EmergencyAccessId(String);
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use super::*;
+    use crate::db::test_db;
+    use diesel::connection::SimpleConnection;
+
+    #[test]
+    fn emergency_access_writes_roll_back_with_their_revision() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let mut grantor = User::new("grantor@example.com", None);
+            grantor.save(&conn).await.unwrap();
+            let mut grantee = User::new("grantee@example.com", None);
+            grantee.save(&conn).await.unwrap();
+            let mut access = EmergencyAccess::new(
+                grantor.uuid.clone(),
+                grantee.email.clone(),
+                EmergencyAccessStatus::Accepted as i32,
+                EmergencyAccessType::View as i32,
+                7,
+            );
+            access.grantee_uuid = Some(grantee.uuid.clone());
+            let access_id = access.uuid.clone();
+            let before = async || {
+                (
+                    User::find_by_uuid(&grantor.uuid, &conn).await.unwrap().updated_at,
+                    User::find_by_uuid(&grantee.uuid, &conn).await.unwrap().updated_at,
+                )
+            };
+            let status = async || {
+                conn.run(|conn| {
+                    emergency_access::table
+                        .find(&access_id)
+                        .select(emergency_access::status)
+                        .first::<i32>(conn)
+                        .optional()
+                })
+                .await
+                .unwrap()
+            };
+            let fault = async || {
+                conn.run(|conn| {
+                    conn.batch_execute(
+                        "CREATE TRIGGER refuse_revision BEFORE UPDATE ON users
+                    BEGIN SELECT RAISE(ABORT, 'refused revision'); END",
+                    )
+                })
+                .await
+                .unwrap();
+            };
+            let original = before().await;
+            fault().await;
+            assert!(access.save(&conn).await.is_err());
+            assert_eq!(status().await, None);
+            assert_eq!(before().await, original);
+            conn.run(|conn| conn.batch_execute("DROP TRIGGER refuse_revision")).await.unwrap();
+            access.save(&conn).await.unwrap();
+            let stored = before().await;
+            assert!(stored.0 > original.0);
+            assert_eq!(stored.1, original.1);
+
+            fault().await;
+            let accepted = EmergencyAccessStatus::Accepted as i32;
+            let confirmed = EmergencyAccessStatus::Confirmed as i32;
+            assert!(
+                access
+                    .update_access_status_and_save(accepted, confirmed, &Utc::now().naive_utc(), &conn)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(access.status, accepted);
+            assert_eq!(status().await, Some(accepted));
+            assert_eq!(before().await, stored);
+            assert!(access.delete(&conn).await.is_err());
+            assert_eq!(status().await, Some(accepted));
+            assert_eq!(before().await, stored);
+        });
+    }
+}
