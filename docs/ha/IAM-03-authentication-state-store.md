@@ -3,7 +3,7 @@
 What an authentication keeps between its steps is now behind one interface, `AuthenticationStateStore`. The only store is
 the SQL one, on the tables that were there before. Work package IAM-03 of the
 [HA campaign](https://github.com/andrewreid/vaultwarden/wiki/HA-Identity-and-Sessions#iam-03-extract-authenticationstatestore-with-sql-first), after [IAM-01](IAM-01-authentication-state.md)
-and [IAM-02](IAM-02-identity-proof.md), and under the rules of [FND-05](FND-05-provider-rules.md#rel-00-parallel-work-rules).
+and [IAM-02](IAM-02-identity-proof.md), with the errors of [IAM-04](IAM-04-outages-and-rejection.md), and under the rules of [FND-05](FND-05-provider-rules.md#rel-00-parallel-work-rules).
 
 It comes in two parts, as separate commits:
 
@@ -94,11 +94,7 @@ Before, most of this state was found with one statement and used up with another
 there. **Two requests at the same time could both pass with the same code or challenge**, on one server as well as on two.
 They had to hold what one of them needed anyway, so this weakens single use, not the secrets themselves. The scenario shows it
 on a build of `main`: both replicas accept the same TOTP code, code by email, code for a protected action, answer to a login
-request, and SSO authorization with an identity. With a security key both got past the challenge, and one of them then failed
-to save the counter of the key. Duo and the provider of SSO exchange their own code once, which limits those two.
-
-The whole row was also written back where only one value changed. So a request that read it earlier could restore what was
-used up in between.
+request, and SSO authorization with an identity. With a security key both got past the challenge. Duo and the provider of SSO exchange their own code once, which limits those two.
 
 Now each of these is **one conditional write, and only who changed the row goes on**:
 
@@ -138,23 +134,35 @@ the id of the row, so this makes no difference.
 - Two requests for a code at the same time can both get past the wait of 30 seconds.
 - Two first steps of a login from the same new device can collide when they record the pending second factor.
 
+## Outages
+
+The store keeps what [IAM-04](IAM-04-outages-and-rejection.md) established: **a failed statement is never an answer.** Each `find`
+and each conditional write of the SQL store returns a database error as `Error::auth_storage` classifies it, so an outage
+becomes the 503 of IAM-04 and not a missing challenge, a lost race or an unused TOTP step. `None` and `false` only come from a
+statement that ran. A `save` or `mark` returns the error as it is, and its caller classifies it as on `main`.
+
+Nothing is used up by a lookup that failed, so the same code works when the database is back. After a write whose outcome is
+unknown it may be used up, and the client has to start again.
+
+Two lookups on `main` still took a failure for an absent row, and are outages now as well: the challenge to register a
+security key, and the last code for a protected action when another one is requested.
+
 ## Exceptions
 
-**Files.** FND-05 gives IAM-03 `src/auth.rs`, `src/api/identity.rs`, `src/sso.rs` and their submodules. The state is also used in
-`src/api/core/accounts.rs`, `src/api/core/webauthn_login.rs` and `src/api/core/two_factor/` (`authenticator.rs`, `duo_oidc.rs`,
-`email.rs`, `protected_actions.rs`, `webauthn.rs`), which change only where they call the store. This is the
-exception that IAM-02 got for most of these files, and is for the orchestrator to grant. The conditional statements are in `src/db/models` (`auth_request.rs`, `sso_auth.rs`, `two_factor.rs`,
-`two_factor_duo_context.rs`), next to those that they replace.
-
-**Errors.** No mapping changes. The models still turn a failed lookup into "not found", so no `find` of the SQL store
-returns an error yet.
+**Files**, approved by the orchestrator. FND-05 gives IAM-03 `src/auth.rs`, `src/api/identity.rs`, `src/sso.rs` and their
+submodules. The state is also used in `src/api/core/accounts.rs`, `src/api/core/webauthn_login.rs` and
+`src/api/core/two_factor/` (`authenticator.rs`, `duo_oidc.rs`, `email.rs`, `protected_actions.rs`, `webauthn.rs`), which change
+only where they call the store. The conditional statements are in `src/db/models` (`auth_request.rs`, `sso_auth.rs`,
+`two_factor.rs`, `two_factor_duo_context.rs`), next to those that they replace.
 
 ## Old and new
 
-- **Statements.** 42 steps of all flows except Duo ran on SQLite with the query log on, on builds of `main` and of the
-  extraction. Their 277 statements, all log lines, and the answers are the same. With atomic consumption, each
-  changed statement replaces one other, and their number and order stay. For Duo, the diff shows the calls one to one.
-- **Fixtures.** `identity.test.mjs` and `oidc.test.mjs` pass on all three builds. Their expectations didn't change.
+- **Statements.** 42 steps of all flows except Duo ran on SQLite with the query log on. The extraction alone was compared
+  with `main` before IAM-04: the 277 statements, all log lines and the answers are the same. The branch with atomic
+  consumption and the errors of IAM-04 was compared with `main` after it (`ea8c9a9b`): also 277 statements in the same
+  order, where each changed one replaces one other, and the same log lines and answers. For Duo, the diff shows the calls
+  one to one.
+- **Fixtures.** The expectations of `identity.test.mjs`, `oidc.test.mjs` and `consistency.test.mjs` didn't change.
 - **Gaps of IAM-02.** That SSO asks for the second factor of the account, that the PKCE verifier is checked again with it,
   and the deadline of a Duo context are now pinned. These pass on `main` as well.
 
@@ -165,7 +173,9 @@ returns an error yet.
 | The contract: each step finds the last, expiry on either side, replacement, other accounts and unknown ids, one use of two that found it, and nothing restored | `auth::state::tests`, on SQLite with `cargo test` |
 | TOTP, codes by email and for protected actions: wrong codes, the limit of attempts, expiry on either side, reuse on another connection | The same |
 | Eight connections at the same time, for each kind of state: exactly one wins | The same |
+| Each lookup and conditional write, and each check of a factor, while the database fails: 503, nothing used up, and each code still works once after it | The same |
 | All of that on PostgreSQL, MariaDB and MySQL | [`auth-state.test.mjs`](../../tools/standalone-baseline/auth-state.test.mjs), with `VW_BASELINE_TEST_BIN` |
+| A failed read of each challenge, over HTTP: security key with its registration, code by email, code for a protected action | The same file, on PostgreSQL |
 | Two replicas, with a lock that makes both read before either writes | [`auth-state.mjs`](../../tools/fault-environment/auth-state.mjs) |
 
 **Not covered from end to end:** Duo, which needs its service. The store, the races and the deadline are tested, the
@@ -206,12 +216,15 @@ Each mutation was built and run on its own. All of them fail, and without one ev
 | SSO login: verifier not checked the second time | `oidc.test.mjs`, second factor |
 | Approval: login ignores that it was used | `auth-state.mjs`, a login that another device approves |
 | Remember token: compared to nothing | `identity.test.mjs`, remembered device |
+| Challenge: failed read counts as absent | `sql_store_on_sqlite` |
+| Challenge: failed consumption counts as a lost race | `sql_store_on_sqlite` |
+| TOTP: failed read of the last step counts as unused | `sql_store_on_sqlite` |
+| SSO authorization: failed read by code counts as absent | `sql_store_on_sqlite` |
+| Pending second factor: failed read counts as not pending | `sql_store_on_sqlite` |
+| Approval: failed use isn't an outage | `sql_store_on_sqlite` |
 
 ## Hand-offs
 
-- **IAM-04**: each `find_*` returns an `ApiResult`, so the SQL store can tell a failed lookup from a missing one without another
-  change of the trait. `false` always means that the state was used or is gone: keep it a rejection, and make outages an error.
-  After a write whose outcome is unknown, the state may be used up, so the client has to start again. Don't repeat it.
 - **IAM-05**: the whole-row saves of a device can still restore a replaced remember token or refresh token. The conditional
   writes here show a way. The limiters and `REFRESH_CACHE` are its as well.
 - **IAM-06**: a client that is offline needs none of this state. It matters at the reconnect: somebody who has to log in again

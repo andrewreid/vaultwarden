@@ -4,6 +4,9 @@ use std::sync::{
 };
 
 use chrono::{TimeDelta, Utc};
+use diesel::{RunQueryDsl, sql_query};
+#[cfg(mysql)]
+use diesel::{dsl::sql, select, sql_types::BigInt};
 use tokio::{sync::Barrier, task::JoinSet};
 use totp_lite::{Sha1, totp_custom};
 
@@ -14,9 +17,10 @@ use crate::{
         authenticator::validate_totp_code_str,
         email::{EmailTokenData, validate_email_code_str},
         protected_actions::{ProtectedActionData, validate_protected_action_otp},
+        webauthn::validate_webauthn_login,
     },
     db::{
-        DbPool,
+        ACTIVE_DB_TYPE, DbConnType, DbPool,
         models::{DeviceType, OIDCAuthenticatedUser, OIDCCodeResponseError, User},
     },
     sso::SSO_AUTH_EXPIRATION,
@@ -667,6 +671,172 @@ async fn races(pool: &DbPool) {
     }
 }
 
+fn outage<T>(operation: &str, result: ApiResult<T>) {
+    let error = result.err().unwrap_or_else(|| panic!("{operation}: an outage looks like an answer"));
+    assert_eq!(error.get_code(), 503, "{operation}: {error:?}");
+}
+
+/// State of each kind, as a request found it before the database went away
+struct Found {
+    sso: SsoAuth,
+    duo: TwoFactorDuoContext,
+    request: AuthRequest,
+    totp: TwoFactor,
+    challenges: Vec<(ChallengeKind, TwoFactor)>,
+}
+
+async fn find_all(conn: &DbConn, accounts: &Accounts) -> Found {
+    let (store, alice) = (store(conn), &accounts.alice);
+    let sso = answered_sso(&store, &new_code()).await;
+    let duo = crate::util::get_uuid();
+    store.save_duo_context(&duo, "alice@example.test", "nonce", 300).await.unwrap();
+    let request = new_auth_request(alice);
+    store.save_auth_request(&request).await.unwrap();
+    checks::enable_totp(alice, conn).await;
+    let email = EmailTokenData::new("alice@example.test".into(), Some("123456".into())).to_json();
+    let otp = ProtectedActionData::new("123456".into()).to_json();
+    let mut challenges = Vec::new();
+    for kind in KINDS {
+        let data = match kind {
+            ChallengeKind::EmailCode => &email,
+            ChallengeKind::ProtectedAction => &otp,
+            ChallengeKind::WebauthnLogin | ChallengeKind::WebauthnRegistration => "challenge",
+        };
+        store.save_challenge(&challenge(alice, kind, data)).await.unwrap();
+        challenges.push((kind, store.find_challenge(&alice.uuid, kind).await.unwrap().unwrap()));
+    }
+    Found {
+        sso,
+        duo: store.find_duo_context(&duo).await.unwrap().unwrap(),
+        request,
+        totp: TwoFactor::try_find_by_user_and_type(&alice.uuid, TwoFactorType::Authenticator, conn)
+            .await
+            .unwrap()
+            .unwrap(),
+        challenges,
+    }
+}
+
+/// Without an answer from the database, no state counts as absent, as used up or as used by this request
+async fn unreachable_contract(store: &impl AuthenticationStateStore, accounts: &Accounts, found: &Found) {
+    let alice = &accounts.alice.uuid;
+    outage("find SSO by state", store.find_sso_by_state(&found.sso.state).await);
+    outage("find SSO by code", store.find_sso_by_code(found.sso.code_response.as_ref().unwrap()).await);
+    outage("answer SSO", store.answer_sso(&found.sso).await);
+    outage("identify SSO", store.identify_sso(&found.sso).await);
+    let mut sso = new_sso();
+    sso.state = found.sso.state.clone();
+    outage("consume SSO", store.consume_sso(sso).await);
+    for (kind, challenge) in &found.challenges {
+        outage(&format!("find {kind:?}"), store.find_challenge(alice, *kind).await);
+        outage(&format!("update {kind:?}"), store.update_challenge(challenge, &challenge.data, "changed").await);
+        let same = TwoFactor {
+            uuid: challenge.uuid.clone(),
+            ..TwoFactor::new(alice.clone(), (*kind).into(), challenge.data.clone())
+        };
+        outage(&format!("consume {kind:?}"), store.consume_challenge(same).await);
+    }
+    outage("accept a TOTP step", store.accept_totp_step(&found.totp, 1).await);
+    let passkey = store.consume_passkey_challenge(&accounts.credential, 1_000, &accounts.passkey).await;
+    outage("consume a passkey challenge", passkey);
+    outage("find a Duo context", store.find_duo_context(&found.duo.state).await);
+    outage("consume a Duo context", store.consume_duo_context(&found.duo).await);
+    let id = &found.request.uuid;
+    outage("find a login request", store.find_auth_request(id).await);
+    outage("find a login request of a user", store.find_auth_request_of_user(id, alice).await);
+    outage("list login requests", store.auth_requests_of_user(alice).await);
+    outage("approve a login request", store.approve_auth_request(&found.request).await);
+    outage("deny a login request", store.deny_auth_request(&found.request).await);
+    outage("consume a login request", store.consume_auth_request(id).await);
+    outage("find a pending second factor", store.is_second_factor_pending(alice, &"device".to_owned().into()).await);
+}
+
+#[cfg(any(sqlite, postgresql))]
+const TABLES: [&str; 6] =
+    ["sso_auth", "twofactor", "webauthn_credentials", "twofactor_duo_ctx", "auth_requests", "twofactor_incomplete"];
+
+async fn execute(statement: String, conn: &DbConn) {
+    conn.run(move |conn| sql_query(statement).execute(conn)).await.unwrap();
+}
+
+/// Makes each statement on `lost` fail, while `other` keeps its connection
+#[allow(unused_variables, reason = "not every database needs both")]
+async fn lose(lost: &DbConn, other: &DbConn) {
+    match ACTIVE_DB_TYPE.get().unwrap() {
+        #[cfg(sqlite)]
+        DbConnType::Sqlite => {
+            for table in TABLES {
+                execute(format!("ALTER TABLE {table} RENAME TO unavailable_{table}"), lost).await;
+            }
+        }
+        #[cfg(mysql)]
+        DbConnType::Mysql => {
+            let id = sql::<BigInt>("CAST(CONNECTION_ID() AS SIGNED)");
+            let id: i64 = lost.run(move |conn| select(id).get_result(conn)).await.unwrap();
+            execute(format!("KILL {id}"), other).await;
+        }
+        #[cfg(postgresql)]
+        DbConnType::Postgresql => {
+            execute("SET lock_timeout = 1".into(), lost).await;
+            execute("BEGIN".into(), other).await;
+            execute(format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", TABLES.join(", ")), other).await;
+        }
+    }
+}
+
+/// Lets `other` use all of it again
+#[allow(unused_variables, reason = "not every database needs both")]
+async fn restore(lost: &DbConn, other: &DbConn) {
+    match ACTIVE_DB_TYPE.get().unwrap() {
+        #[cfg(sqlite)]
+        DbConnType::Sqlite => {
+            for table in TABLES {
+                execute(format!("ALTER TABLE unavailable_{table} RENAME TO {table}"), lost).await;
+            }
+        }
+        // The connection stays lost
+        #[cfg(mysql)]
+        DbConnType::Mysql => {}
+        #[cfg(postgresql)]
+        DbConnType::Postgresql => {
+            execute("ROLLBACK".into(), other).await;
+            execute("RESET lock_timeout".into(), lost).await;
+        }
+    }
+}
+
+async fn outages(pool: &DbPool) {
+    let (lost, other) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+    let accounts = Accounts::new(&other).await;
+    let alice = &accounts.alice.uuid;
+    let found = find_all(&other, &accounts).await;
+    let email = checks::email_row(alice, &other).await;
+    let step = Utc::now().timestamp() / 30;
+    lose(&lost, &other).await;
+    unreachable_contract(&store(&lost), &accounts, &found).await;
+    outage("TOTP code", checks::use_totp(alice, step, &lost).await);
+    outage("email code", validate_email_code_str(alice, "123456", &email, &ip().ip, &lost).await);
+    outage("wrong email code", validate_email_code_str(alice, "000000", &email, &ip().ip, &lost).await);
+    outage("protected action", validate_protected_action_otp("123456", alice, &lost).await);
+    outage("security key", validate_webauthn_login(alice, "{}", &lost).await);
+    restore(&lost, &other).await;
+
+    // All of it is as it was, and each code still works, once
+    for (kind, challenge) in &found.challenges {
+        assert_eq!(challenge_data(&store(&other), &accounts.alice, *kind).await.as_ref(), Some(&challenge.data));
+    }
+    assert!(store(&other).find_sso_by_state(&found.sso.state).await.unwrap().unwrap().auth_response.is_none());
+    assert!(store(&other).find_duo_context(&found.duo.state).await.unwrap().is_some());
+    let request = found_request(&store(&other), &found.request.uuid).await;
+    assert!(request.approved.is_none() && request.authentication_date.is_none());
+    for passes in [true, false] {
+        assert_eq!(checks::use_totp(alice, step, &other).await.is_ok(), passes);
+        let code = validate_email_code_str(alice, "123456", &email, &ip().ip, &other).await;
+        assert_eq!(code.is_ok(), passes);
+        assert_eq!(validate_protected_action_otp("123456", alice, &other).await.is_ok(), passes);
+    }
+}
+
 /// What tools/standalone-baseline/auth-state.test.mjs runs for each database server
 #[test]
 #[ignore = "needs a process of its own, and a database at DATABASE_URL"]
@@ -681,6 +851,7 @@ fn sql_store_on_a_database() {
         checks::protected_action(&a, &b, &Accounts::new(&a).await).await;
         drop((a, b));
         races(&pool).await;
+        outages(&pool).await;
     });
 }
 
