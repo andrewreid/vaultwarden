@@ -333,7 +333,7 @@ every field in declaration order.
 | `_enable_yubico` | Public | Live | MustAgree | Determines whether YubiKey is available as an MFA method. |
 | `yubico_client_id` | DerivedSensitive | Live | MustAgree | Identifies the MFA provider registration. |
 | `yubico_secret_key` | Secret | Live | MustAgree | Authenticates requests to the Yubico verifier. |
-| `yubico_server` | DerivedSensitive | Live | MustAgree | Selects the trusted service to which OTPs are submitted. |
+| `yubico_server` | DerivedSensitive | Live | MustAgree | Selects the trusted service that receives one-time passwords. |
 | `_enable_duo` | Public | Reinitialize(Scheduler) | MustAgree | Enables the Duo factor and determines whether to register its context cleanup. |
 | `duo_ikey` | DerivedSensitive | Live | MustAgree | Selects the deployment's Duo MFA integration. |
 | `duo_skey` | Secret | Live | MustAgree | Signs the Duo client authentication assertion. |
