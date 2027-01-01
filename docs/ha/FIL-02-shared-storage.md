@@ -104,7 +104,7 @@ what the ledger says.
 Each check has a negative control that has to fail: bytes that were acknowledged and not stored, truncated bytes, other bytes of the same
 length, bytes that stay after a deletion, and an attachment row that returns.
 
-The scratch folders are resolved and have to be outside of everything that is shared. With two mounts, they also have to be on another
+The scratch folders are resolved and have to be outside of everything that is shared. A name that begins with `..`, such as `..tmp-A`, doesn't lead out of a folder. With two mounts, they also have to be on another
 file system, and the two mounts have to differ. A local write is interrupted with a signal, which can come too late. The suite notices that,
 checks that the upload succeeded, and tries again with a new file. After five attempts it reports the run as inconclusive.
 
@@ -130,7 +130,8 @@ tools/fault-environment/real-store.sh
 ```
 
 It is not part of CI. It takes five and a half minutes, as it follows a link for a Send until it expires, and it depends on a third-party image.
-`VW_FAULT_S3_UPSTREAM` takes the `s3://` folder of any other server that accepts requests for a foreign `Host` header.
+The runner removes its container, and the images that were not there before, also after a signal. `VW_KEEP_IMAGES=1` keeps them. If only the cleanup fails, it exits with 1.
+`VW_FAULT_S3_UPSTREAM` takes the `s3://` folder of any other server that accepts requests for a foreign `Host` header. Its bucket has to be disposable and unversioned, as [below](#qualify-the-store-of-a-deployment).
 
 Observed on 2027-01-01 (UTC), on macOS arm64 with the server in a Linux VM:
 
@@ -153,7 +154,7 @@ Vaultwarden reports a 409 of the store to the client as a failed upload, as Open
 
 | Mutation | Failing drills |
 | --- | --- |
-| Scratch folders moved below the shared `DATA_FOLDER`, behind links with the old names | `standard paths …` |
+| Scratch folders moved below the shared `DATA_FOLDER`, behind links with the old names, or there as `..tmp-A` and `..tmp-B` | `standard paths …` |
 | The stub still answers a `GET` for a deleted object | 8: `reserve on …, delete on …`, the cascades, the purge and others |
 | The stub answers an `UploadPart` with another ETag | 11: each that uploads more than 5 MiB, and what depends on it |
 | The bytes of the loser replace those of the winner after a race for an attachment | `acknowledged files are present and intact after both replicas restart` |
@@ -242,28 +243,37 @@ P
 LAB-01, or the operator, runs this once for the chosen store, and again after a change of its version, provider, endpoint or configuration.
 No result of this page replaces it.
 
-**1. The store, by script.** It takes the folder setting of the replicas, with credentials from there or from `AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. It needs Node.js 24, writes below a folder of its own and empties it again. Run it in the network of
-the **clients**, and once more in that of the replicas.
+**1. The store, by script.** It needs a **disposable bucket that never had versioning**, with the provider, region, storage class, credentials policy
+and CORS rule of the deployment, and nothing else in it. In a versioned bucket each deletion would keep the bytes and add a marker, so the script
+refuses one before it writes anything, also if versioning is suspended. It also refuses if it can't tell, so the credentials need
+`s3:GetBucketVersioning`, next to what Vaultwarden needs. If the bucket of the deployment is to be versioned, what that means for deletion and recovery is a question for FIL-05, and not covered here.
+
+The script takes the folder setting of the replicas, with the disposable bucket in it, and credentials from there or from `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. It needs Node.js 24. Run it in the network of the **clients**, and once more in that of the replicas.
 
 ```sh
 ATTACHMENTS_FOLDER='s3://bucket/attachments?region=…' VW_DOMAIN=https://vault.example.com \
   node tools/fault-environment/qualify-object-store.mjs
 ```
 
-It prints a line for each check and ends with an exit status of 1 if one fails. **Pass:** each line says `pass`, and the last one says `Store: passed.` and nothing of checks that were not run.
+It prints a line for each check. The exit status is 0 if all passed, 1 if a check or the cleanup failed, 2 if it refused to start, and 130 or 143 after a signal.
+**Pass:** the status is 0, and the last line says `Store: passed.` and nothing of checks that were not run.
 
 | Checks | Pass if |
 | --- | --- |
-| `read-after-write` | `GET`, `HEAD` and `LIST` agree with each write, overwrite and deletion at once, for 20 objects |
+| `read-after-write` | `GET`, `HEAD` and `LIST` agree with each write, overwrite and deletion at once, for 20 objects. `HEAD` has to succeed, with the right length, and `LIST` has to name only what is below the prefix |
 | `storage-class` | The configured class, or `INTELLIGENT_TIERING`, is accepted |
 | `conditional-put`, `…-race`, `conditional-multipart-race` | One of several simultaneous writes is accepted, the others get 412 or 409, and the accepted one is stored |
 | `conditional-…-during-delete` | After a 200 the new object is there, after a 409 or 412 none is |
 | `multipart` | 6 MiB in two parts are complete, and a wrong ETag or order is refused |
 | `signatures`, `lifetimes` | Altered and unsigned links are refused. Links of 60 and 300 seconds work 10 seconds before they expire, and are refused 2 seconds after |
 | `https-endpoint` | The endpoint is HTTPS, and a link works with the certificates that this client trusts |
-| `bucket-cors` | The store allows the origin of `VW_DOMAIN` to read the answer |
-| `web-vault-csp` | The `connect-src` of the web vault names the origin of the links |
+| `bucket-cors` | A `GET` from the origin of `VW_DOMAIN` returns 200 and the bytes of the file, without a redirect, and allows that origin to read them |
+| `web-vault-csp` | The web vault answers 200, and **each** enforcing Content-Security-Policy that arrives allows the links, by `connect-src` or else `default-src`. A proxy that adds a second policy can forbid what the first allows |
+| `cleanup` | Each object and multipart upload that the run created is gone. It deletes by its own record and never by what the store lists, waits for requests in flight, and also runs after a failure, SIGINT and SIGTERM. After a SIGKILL, remove the folder `fil-02-…` by hand |
+
+`node --test tools/fault-environment/qualify-object-store.test.mjs` holds the negative controls of the script, and runs in CI: a store that ignores the prefix, has no `HEAD`, keeps deleted
+files or has versioning, cross-origin answers that are refused, redirected or other bytes, a second policy that forbids, and signals while requests are in flight.
 
 **2. What a script can't see.** Record for each: the date, the version and the result.
 

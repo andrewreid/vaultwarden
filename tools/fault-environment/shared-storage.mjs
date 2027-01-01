@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { randomUUID, sign } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { test } from "node:test";
 import { PASSWORD_HASH, Recorder, encrypted, until } from "../standalone-baseline/lib.mjs";
 import { Lab } from "./lab.mjs";
@@ -21,6 +21,11 @@ const superseded = "acknowledged-superseded";
 const gone = "acknowledged-delete-absent";
 const lost = "acknowledged-and-LOST";
 const partial = "partial-effect";
+// Whether a path leads out of a folder. A name such as `..tmp` inside of it doesn't.
+function isOutside(root, path) {
+    const way = relative(root, path);
+    return way === ".." || way.startsWith(`..${sep}`) || isAbsolute(way);
+}
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 const literal = (value) => `'${value.replaceAll("'", "''")}'`;
 const attachmentPath = (cipher, file = "") => `/api/ciphers/${cipher}/attachment${file && `/${file}`}`;
@@ -321,6 +326,7 @@ test("shared storage across two replicas", { timeout: 600_000 }, async (t) => {
         for (const [type, seconds] of [["attachment", 60], ["send", 300]]) {
             const target = await reserve[type](setup, "A", 6 * MIB);
             const content = Buffer.alloc(6 * MIB, "d");
+            s3.store.created.keys.add(target.key); // B stores it past the proxy, which notes the others
             ok(await upload(setup, "B", target, content));
             const { url } = ok(await grant("B", target));
             assert.equal(new URL(url).origin, s3.store.endpoint, "the link names the server");
@@ -355,11 +361,9 @@ test("shared storage across two replicas", { timeout: 600_000 }, async (t) => {
     await drill("standard paths, local scratch space and the S3 feature", async () => {
         const roots = [...new Set([lab.data, lab.files.A, lab.files.B].map((folder) => realpathSync(folder)))];
         const folders = ["A", "B"].map(scratchFolder);
-        for (const folder of folders) {
-            for (const root of roots) {
-                const inside = relative(root, folder);
-                assert.ok(inside.startsWith("..") || isAbsolute(inside), `the scratch folder ${folder} is outside the shared ${root}`);
-            }
+        for (const root of roots) {
+            for (const folder of folders) assert.ok(isOutside(root, folder), `the scratch folder ${folder} is outside the shared ${root}`);
+            for (const name of ["", "tmp", "..tmp-A", "../" + basename(root)]) assert.ok(!isOutside(root, join(root, name)), `negative control: ${name || "the root"} is shared`);
         }
         assert.notEqual(folders[0], folders[1], "each replica has its own");
         if (lab.mounted) {
@@ -1003,13 +1007,13 @@ test("shared storage across two replicas", { timeout: 600_000 }, async (t) => {
                 return results.filter(({ result }) => result === "FAIL").map(({ name }) => name).sort();
             } finally {
                 lab.serviceFault("s3", "ok");
-                await s3.store.clear("qualification/");
+                for (const key of s3.objects.keys()) if (key.startsWith("qualification/")) s3.objects.delete(key);
             }
         };
         assert.deepEqual(await failing("ok"), []);
         const basic = ["conditional-put", "read-after-write"];
         assert.deepEqual(await failing("drop", basic), basic);
-        assert.deepEqual(await failing("keep", basic), ["read-after-write"]);
+        assert.deepEqual(await failing("keep", basic), ["cleanup", "read-after-write"]);
         const conditional = ["conditional-multipart-race", "conditional-put", "conditional-put-race"];
         assert.deepEqual(await failing("unconditional", conditional), conditional);
     });

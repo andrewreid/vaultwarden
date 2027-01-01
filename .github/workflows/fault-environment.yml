@@ -49,8 +49,8 @@ jobs:
 
       - name: Check runner
         run: |
-          shellcheck tools/fault-environment/run.sh
-          node --test tools/fault-environment/ledger.test.mjs
+          shellcheck tools/fault-environment/run.sh tools/fault-environment/real-store.sh
+          node --test tools/fault-environment/ledger.test.mjs tools/fault-environment/qualify-object-store.test.mjs
 
       - name: Build PostgreSQL and S3 binary
         id: build

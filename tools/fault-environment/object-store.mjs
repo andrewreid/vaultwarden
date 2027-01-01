@@ -32,6 +32,12 @@ export function signedLifetime(link) {
 }
 
 export class ObjectStore {
+    // Everything that this run asked the store to create. The cleanup deletes only that: what a store lists can be somebody
+    // else's, even for a prefix that only this run uses.
+    created = { keys: new Set(), uploads: new Map() };
+    stopped = false;
+    #pending = new Set();
+
     // Takes an `s3://` folder in the form of ATTACHMENTS_FOLDER. Credentials that it leaves out come from the environment.
     constructor(folder, env = process.env) {
         const url = new URL(folder);
@@ -63,7 +69,22 @@ export class ObjectStore {
             signedHeaders: Object.keys(headers).sort().join(";"), region: this.region, secret: this.secret });
     }
 
-    async request(method, key, { query, headers = {}, body = "", secret } = {}) {
+    // The cleanup waits for it, as it can still create something.
+    track(promise) {
+        this.#pending.add(promise);
+        const settled = () => this.#pending.delete(promise);
+        promise.then(settled, settled);
+        return promise;
+    }
+
+    async request(...args) {
+        if (this.stopped) throw new Error("interrupted");
+        return this.track(this.#send(...args));
+    }
+
+    async #send(method, key, { query, headers = {}, body = "", secret } = {}) {
+        // Before the request, as it can take effect without an answer
+        if (key && (method === "PUT" ? !query?.uploadId : method === "POST" && query?.uploadId)) this.created.keys.add(key);
         const url = this.url(key, query);
         const time = amzDate(Date.now());
         const signed = { ...headers, host: url.host, "x-amz-date": time, "x-amz-content-sha256": digest(body),
@@ -76,6 +97,7 @@ export class ObjectStore {
             headers: { ...sent, Authorization: `AWS4-HMAC-SHA256 Credential=${this.accessKey}/${time.slice(0, 8)}/${this.region}/s3/aws4_request, `
                 + `SignedHeaders=${Object.keys(signed).sort().join(";")}, Signature=${proof}` } });
         const bytes = Buffer.from(await response.arrayBuffer());
+        if (method === "POST" && query?.uploads === "" && response.status === 200) this.created.uploads.set(/<UploadId>([^<]+)</.exec(bytes)[1], key);
         return { status: response.status, headers: response.headers, bytes, code: /<Code>(\w+)</.exec(bytes.subarray(0, 4096))?.[1] };
     }
 
@@ -102,22 +124,77 @@ export class ObjectStore {
     put = (key, body) => this.expect([200], "PUT", key, { body });
     delete = (key) => this.expect([200, 204], "DELETE", key);
 
-    // What is stored below `prefix`, relative to the folder. One page, which is enough for a single test.
-    async #entries(prefix, query, element) {
+    // What the store lists below `prefix`, relative to the folder. One page, which is enough for a single test. A key that
+    // isn't in the folder at all shows that the store ignored the prefix, so it is kept, and marked.
+    async #entries(send, prefix, query, element) {
         const root = this.prefix && `${this.prefix}/`;
-        const { bytes } = await this.expect([200], "GET", "", { query: { ...query, prefix: root + prefix } });
-        return Array.from(bytes.toString().matchAll(new RegExp(`<${element}>.*?</${element}>`, "gs")), ([entry]) => ({
-            key: /<Key>([^<]+)</.exec(entry)[1].slice(root.length), uploadId: /<UploadId>([^<]+)</.exec(entry)?.[1],
-        }));
+        const { status, bytes, code } = await send("GET", "", { query: { ...query, prefix: root + prefix } });
+        if (status !== 200) throw new Error(`S3 listing answered ${status} ${code ?? ""}`);
+        return Array.from(bytes.toString().matchAll(new RegExp(`<${element}>.*?</${element}>`, "gs")), ([entry]) => {
+            const key = /<Key>([^<]+)</.exec(entry)[1];
+            return { key: key.startsWith(root) ? key.slice(root.length) : `outside the folder: ${key}`, uploadId: /<UploadId>([^<]+)</.exec(entry)?.[1] };
+        });
     }
 
-    list = async (prefix) => (await this.#entries(prefix, { "list-type": "2" }, "Contents")).map(({ key }) => key);
+    #sending = (...args) => this.request(...args);
+    list = async (prefix, send = this.#sending) => (await this.#entries(send, prefix, { "list-type": "2" }, "Contents")).map(({ key }) => key);
     // Multipart uploads that were neither completed nor aborted
-    uploads = (prefix) => this.#entries(prefix, { uploads: "" }, "Upload");
+    uploads = (prefix, send = this.#sending) => this.#entries(send, prefix, { uploads: "" }, "Upload");
 
-    async clear(prefix) {
-        await Promise.all([...(await this.list(prefix)).map((key) => this.delete(key)), ...(await this.uploads(prefix)).map(({ key, uploadId }) =>
-            this.expect([200, 204, 404], "DELETE", key, { query: { uploadId } }))]);
+    // In a versioned bucket, a deletion adds a marker and keeps the bytes, so nothing here could clean up.
+    async assertUnversioned() {
+        const { status, code, bytes } = await this.request("GET", "", { query: { versioning: "" } });
+        if (status === 501 || code === "NotImplemented") return;
+        const text = bytes.toString();
+        if (status !== 200 || !text.includes("<VersioningConfiguration")) {
+            throw new Error(`Refused: can't tell whether the bucket ${this.bucket} is versioned, as the store answered ${status} ${code ?? ""}. This needs s3:GetBucketVersioning.`);
+        }
+        const state = /<Status>(\w+)</.exec(text)?.[1];
+        if (state) throw new Error(`Refused: versioning of the bucket ${this.bucket} is ${state}, so deleted test objects would stay. Use a disposable bucket that never had versioning.`);
+    }
+
+    // Stops new requests, waits for those in flight, and then removes what this run created. All of it has to be below
+    // `prefix`, which only this run uses. Throws if something is left there, which it names and doesn't delete.
+    async cleanup(prefix) {
+        this.stopped = true;
+        while (this.#pending.size) await Promise.allSettled(this.#pending);
+        const failures = [];
+        const send = (...args) => this.#send(...args);
+        const each = async (items, run) => {
+            const queue = [...items];
+            await Promise.all(Array.from({ length: 16 }, async () => {
+                while (queue.length) {
+                    const item = queue.shift();
+                    await run(item).catch((error) => failures.push(`${[item].flat().at(-1)}: ${error.message}`));
+                }
+            }));
+        };
+        const remove = async (key, query) => {
+            if (!key.startsWith(prefix)) throw new Error(`not below ${prefix}, so it was not deleted`);
+            for (let attempt = 1; ; attempt++) {
+                const answer = await send("DELETE", key, { query }).catch((error) => ({ status: error.message }));
+                if ([200, 204, 404].includes(answer.status)) return;
+                if (attempt === 3) throw new Error(`deletion answered ${answer.status} ${answer.code ?? ""}`);
+                await new Promise((done) => setTimeout(done, attempt * 200));
+            }
+        };
+        await each(this.created.uploads, ([uploadId, key]) => remove(key, { uploadId }));
+        await each(this.created.keys, (key) => remove(key));
+        await each(this.created.keys, async (key) => {
+            const { status } = await send("GET", key);
+            if (status !== 404) throw new Error(`GET answers ${status} after its deletion`);
+        });
+        for (const list of [async () => (await this.list(prefix, send)).map((key) => ({ key })), () => this.uploads(prefix, send)]) {
+            try {
+                for (const { key, uploadId } of await list()) {
+                    if (key.startsWith(prefix)) failures.push(`${key}: still listed${uploadId ? `, as the upload ${uploadId}` : ""}`);
+                }
+            } catch (error) {
+                failures.push(error.message);
+            }
+        }
+        if (failures.length) throw new Error(`${failures.length} problems: ${failures.slice(0, 5).join("; ")}`);
+        return `${this.created.keys.size} objects and ${this.created.uploads.size} multipart uploads removed`;
     }
 
     async multipart(key, parts) {

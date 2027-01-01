@@ -291,6 +291,7 @@ export class Lab {
             if (folder) folder.pathname = `${folder.pathname.replace(/\/$/, "")}/${this.db.project}`;
             this.s3 = await s3Stub(folder?.href);
             this.#services.push(this.s3);
+            if (upstream) await this.s3.store.assertUnversioned();
         }
         await this.db.start();
         this.event("postgres-ready", { version: await this.db.sql("SHOW server_version") });

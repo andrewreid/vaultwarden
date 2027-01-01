@@ -178,17 +178,27 @@ function signatureError(request, url, body, now) {
     if (presigned && now >= signedLifetime(url).expiresAt) return "AccessDenied";
 }
 
-// Passes a request on as it arrived, with the Host header that its signature covers, and its answer back.
+// Passes a request on as it arrived, with the Host header that its signature covers, and its answer back. Resolves with the
+// body of the answer, or with nothing if there was none.
 function forward(endpoint, request, body, response) {
     const { protocol, hostname, port } = new URL(endpoint);
-    const relay = (protocol === "https:" ? httpsRequest : httpRequest)({ hostname, port, method: request.method, path: request.url,
-        headers: request.headers, setHost: false }, (answer) => {
-        response.writeHead(answer.statusCode, answer.headers);
-        answer.pipe(response);
-        answer.on("error", () => response.destroy());
+    return new Promise((resolve) => {
+        const failed = () => {
+            response.destroy();
+            resolve();
+        };
+        const relay = (protocol === "https:" ? httpsRequest : httpRequest)({ hostname, port, method: request.method, path: request.url,
+            headers: request.headers, setHost: false }, (answer) => {
+            const chunks = [];
+            response.writeHead(answer.statusCode, answer.headers);
+            answer.on("data", (chunk) => chunks.push(chunk));
+            answer.on("end", () => resolve(Buffer.concat(chunks)));
+            answer.on("error", failed);
+            answer.pipe(response);
+        });
+        relay.on("error", failed);
+        relay.end(body);
     });
-    relay.on("error", () => response.destroy());
-    relay.end(body);
 }
 
 // The S3 endpoint of the replicas. By itself it keeps objects in memory and follows the S3 API for signatures, conditional
@@ -200,8 +210,8 @@ function forward(endpoint, request, body, response) {
 export async function s3Stub(upstream) {
     const real = upstream && new ObjectStore(upstream);
     // `now` replaces the clock of the store. `conflicts` makes it refuse a conditional write with 409 when the object is
-    // deleted meanwhile, as AWS does. Other stores let such a write in.
-    const stub = Object.assign(controls("drop", "keep", "unconditional"), { now: undefined, conflicts: true });
+    // deleted meanwhile, as AWS does. Other stores let such a write in. `versioning` is the state of the bucket.
+    const stub = Object.assign(controls("drop", "keep", "unconditional"), { now: undefined, conflicts: true, versioning: undefined });
     const objects = new Map();
     const uploads = new Map();
     const conditional = new Set();
@@ -224,7 +234,7 @@ export async function s3Stub(upstream) {
 
             const uploadId = query.get("uploadId");
             const operation = {
-                GET: query.get("list-type") === "2" ? "LIST" : query.has("uploads") ? "UPLOADS" : "GET",
+                GET: query.get("list-type") === "2" ? "LIST" : query.has("uploads") ? "UPLOADS" : query.has("versioning") ? "VERSIONING" : "GET",
                 POST: query.has("uploads") ? "INITIATE" : uploadId && "COMPLETE",
                 PUT: uploadId ? "PART" : "PUT",
                 DELETE: uploadId ? "ABORT" : "DELETE",
@@ -248,7 +258,14 @@ export async function s3Stub(upstream) {
                 return xml(200, '<CompleteMultipartUploadResult><ETag>"dropped-1"</ETag></CompleteMultipartUploadResult>');
             }
             if (mode === "keep" && operation === "DELETE") return xml(204);
-            if (real) return forward(real.endpoint, request, body, response);
+            if (real) {
+                if (store.stopped) return response.destroy();
+                if (["PUT", "COMPLETE"].includes(operation)) store.created.keys.add(key);
+                const answer = await store.track(forward(real.endpoint, request, body, response));
+                const started = operation === "INITIATE" && /<UploadId>([^<]+)</.exec(answer)?.[1];
+                if (started) store.created.uploads.set(started, key);
+                return;
+            }
 
             // Checked and applied in one step, as the store does for concurrent conditional writes
             const write = (bytes, tag, answer) => {
@@ -313,6 +330,9 @@ export async function s3Stub(upstream) {
                         .sort(([a], [b]) => a < b ? -1 : 1).map(([name, bytes]) => `<Contents><Key>${name}</Key><Size>${bytes.length}</Size>`
                             + "<LastModified>2024-01-01T00:00:00Z</LastModified></Contents>").join("")}</ListBucketResult>`);
                     break;
+                case "VERSIONING":
+                    xml(200, `<VersioningConfiguration>${stub.versioning ? `<Status>${stub.versioning}</Status>` : ""}</VersioningConfiguration>`);
+                    break;
                 case "UPLOADS":
                     xml(200, `<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>${[...uploads].filter(([, entry]) => entry.key.startsWith(key))
                         .map(([id, entry]) => `<Upload><Key>${entry.key}</Key><UploadId>${id}</UploadId></Upload>`).join("")}</ListMultipartUploadsResult>`);
@@ -353,10 +373,10 @@ export async function s3Stub(upstream) {
     };
     // What is stored, asked from the store itself
     const store = new ObjectStore(folder("", { direct: Boolean(real) }));
-    return Object.assign(stub, listener, { endpoint, folder, objects, hold, store, real: Boolean(real),
+    return Object.assign(stub, listener, { endpoint, folder, objects, uploads, hold, store, real: Boolean(real),
         async close() {
             try {
-                if (real) await store.clear("");
+                if (real) await store.cleanup("");
             } finally {
                 await listener.close();
             }
