@@ -1,0 +1,214 @@
+{
+  "light read": {
+    "roundTrips": 3,
+    "statements": 2,
+    "pings": 1,
+    "prepared": 0,
+    "commits": 0,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users"
+    ]
+  },
+  "login, known device": {
+    "roundTrips": 8,
+    "statements": 7,
+    "pings": 1,
+    "prepared": 0,
+    "commits": 1,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT users",
+      "SELECT devices",
+      "SELECT twofactor",
+      "SELECT users_organizations",
+      "INSERT devices",
+      "SELECT org_policies",
+      "SELECT webauthn_credentials"
+    ]
+  },
+  "login, new device": {
+    "roundTrips": 9,
+    "statements": 8,
+    "pings": 1,
+    "prepared": 0,
+    "commits": 2,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT users",
+      "SELECT devices",
+      "INSERT devices",
+      "SELECT twofactor",
+      "SELECT users_organizations",
+      "INSERT devices",
+      "SELECT org_policies",
+      "SELECT webauthn_credentials"
+    ]
+  },
+  "refresh": {
+    "roundTrips": 5,
+    "statements": 4,
+    "pings": 1,
+    "prepared": 0,
+    "commits": 2,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "INSERT devices",
+      "SELECT users",
+      "INSERT devices"
+    ]
+  },
+  "create": {
+    "roundTrips": 18,
+    "statements": 16,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 6,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "SELECT org_policies",
+      "UPDATE users",
+      "INSERT ciphers",
+      "UPDATE users",
+      "SELECT folders_ciphers",
+      "SELECT favorites",
+      "UPDATE users",
+      "DELETE archives",
+      "UPDATE users",
+      "SELECT attachments",
+      "SELECT ciphers_collections",
+      "SELECT folders_ciphers",
+      "SELECT favorites",
+      "SELECT archives"
+    ]
+  },
+  "edit": {
+    "roundTrips": 20,
+    "statements": 18,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 6,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "SELECT ciphers",
+      "SELECT ciphers_collections",
+      "SELECT org_policies",
+      "UPDATE users",
+      "INSERT ciphers",
+      "UPDATE users",
+      "SELECT folders_ciphers",
+      "SELECT favorites",
+      "UPDATE users",
+      "DELETE archives",
+      "UPDATE users",
+      "SELECT attachments",
+      "SELECT ciphers_collections",
+      "SELECT folders_ciphers",
+      "SELECT favorites",
+      "SELECT archives"
+    ]
+  },
+  "edit, with another folder and a favorite": {
+    "roundTrips": 26,
+    "statements": 24,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 10,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "SELECT ciphers",
+      "SELECT ciphers_collections",
+      "SELECT org_policies",
+      "SELECT folders",
+      "UPDATE users",
+      "INSERT ciphers",
+      "UPDATE users",
+      "2 x (SELECT folders_ciphers)",
+      "DELETE folders_ciphers",
+      "INSERT folders_ciphers",
+      "SELECT favorites",
+      "UPDATE users",
+      "INSERT favorites",
+      "UPDATE users",
+      "DELETE archives",
+      "UPDATE users",
+      "SELECT attachments",
+      "SELECT ciphers_collections",
+      "SELECT folders_ciphers",
+      "SELECT favorites",
+      "SELECT archives"
+    ]
+  },
+  "import of 1 items": {
+    "roundTrips": 14,
+    "statements": 12,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 2,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "SELECT org_policies",
+      "BEGIN",
+      "SELECT folders",
+      "SELECT org_policies",
+      "INSERT ciphers",
+      "SELECT folders_ciphers",
+      "SELECT favorites",
+      "DELETE archives",
+      "COMMIT",
+      "UPDATE users"
+    ]
+  },
+  "import of 10 items": {
+    "roundTrips": 59,
+    "statements": 57,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 2,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "SELECT org_policies",
+      "BEGIN",
+      "SELECT folders",
+      "10 x (SELECT org_policies, INSERT ciphers, SELECT folders_ciphers, SELECT favorites, DELETE archives)",
+      "COMMIT",
+      "UPDATE users"
+    ]
+  },
+  "import of 100 items": {
+    "roundTrips": 509,
+    "statements": 507,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 2,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "SELECT org_policies",
+      "BEGIN",
+      "SELECT folders",
+      "100 x (SELECT org_policies, INSERT ciphers, SELECT folders_ciphers, SELECT favorites, DELETE archives)",
+      "COMMIT",
+      "UPDATE users"
+    ]
+  }
+}
