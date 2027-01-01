@@ -1,22 +1,12 @@
 // NET-01: ingress and client-visible behavior on a standalone process.
 import assert from "node:assert/strict";
-import http from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { EXTERNAL_URL, Recorder, Server, encrypted, matchesExpected, normalize, signUp, upgradeStatus } from "./lib.mjs";
+import { EXTERNAL_URL, Recorder, Server, encrypted, matchesExpected, normalize, signUp, until, upgradeStatus } from "./lib.mjs";
 
 const options = { skip: EXTERNAL_URL && "needs a local server with controlled configuration" };
-
-function upgradeWithHeaders(url, headers) {
-    return new Promise((resolve, reject) => {
-        const request = http.get(url, { headers: { ...headers, Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "MDEyMzQ1Njc4OWFiY2RlZg==" }, signal: AbortSignal.timeout(5000) });
-        request.on("upgrade", (_response, socket) => { socket.destroy(); resolve(); });
-        request.on("response", (response) => { response.destroy(); resolve(); });
-        request.on("error", reject);
-    });
-}
 
 test("NET-01 forwarded addresses and device approval", options, async (t) => {
     const server = await Server.start({ IP_HEADER: "X-Forwarded-For", IP_HEADER_TRUSTED_PROXIES: "127.0.0.1,10.0.0.0/8" });
@@ -40,6 +30,11 @@ test("NET-01 forwarded addresses and device approval", options, async (t) => {
         const same = await recorder.call("same address", "GET", path, { headers });
         assert.notEqual(different.status, 200);
         assert.equal(same.status, 200);
+        const form = { grant_type: "password", username: alice.account.email, password: "synthetic code", scope: "api offline_access", client_id: "web", deviceType: "9", deviceIdentifier: requester.id, deviceName: requester.name, authRequest: created.body.id };
+        const wrongGrant = await recorder.call("wrong grant IP", "POST", "/identity/connect/token", { form, headers: { "X-Forwarded-For": "203.0.113.9" } });
+        const rightGrant = await recorder.call("matching grant IP", "POST", "/identity/connect/token", { form, headers });
+        assert.notEqual(wrongGrant.status, 200);
+        assert.equal(rightGrant.status, 200);
         matchesExpected(t, "net01.address-and-approval", normalize(recorder.calls, recorder));
     } finally { await server.stop(); }
 });
@@ -50,6 +45,7 @@ test("NET-01 header trust and path prefix", options, async (t) => {
     writeFileSync(join(vault, "index.html"), "fixture");
     try {
         const results = {};
+        const alice = await signUp(new Recorder(server), "prefix");
         for (const [name, env, headers] of [
             ["unconfigured header", {}, { "X-Forwarded-For": "203.0.113.8" }],
             ["configured header", { IP_HEADER: "X-Forwarded-For" }, { "X-Forwarded-For": "203.0.113.8" }],
@@ -61,9 +57,8 @@ test("NET-01 header trust and path prefix", options, async (t) => {
             await server.restart(env);
             // The anonymous hub logs the selected client address before validating the token.
             const before = server.log.length;
-            await upgradeWithHeaders(`${server.url}/notifications/anonymous-hub?token=x`, headers);
-            const log = server.log.slice(before);
-            const match = log.match(/Accepting Anonymous Rocket WS connection from ([^\s]+)/);
+            await upgradeStatus(`${server.url}/notifications/anonymous-hub?token=x`, headers);
+            const match = await until("the address is logged", () => server.log.slice(before).match(/Accepting Anonymous Rocket WS connection from ([^\s]+)/));
             results[name] = match?.[1] ?? "not observed";
         }
         await server.restart({ DOMAIN: `${server.url}/vault`, WEB_VAULT_ENABLED: "true", WEB_VAULT_FOLDER: vault });
@@ -72,6 +67,8 @@ test("NET-01 header trust and path prefix", options, async (t) => {
             results[path] = { status: response.status, location: response.headers.get("location") };
             await response.arrayBuffer();
         }
+        results["prefixed hub"] = await upgradeStatus(`${server.url}/vault/notifications/hub?access_token=${alice.token}`);
+        results["prefixed anonymous hub"] = await upgradeStatus(`${server.url}/vault/notifications/anonymous-hub?Token=x`);
         matchesExpected(t, "net01.headers-prefix", results);
     } finally { await server.stop(); rmSync(vault, { recursive: true, force: true }); }
 });
@@ -82,6 +79,8 @@ test("NET-01 oversize attachment reservation", options, async (t) => {
         const recorder = new Recorder(server);
         const alice = await signUp(recorder, "alice");
         const cipher = await alice.ok("POST", "/api/ciphers", { type: 1, name: encrypted("name"), notes: null, favorite: false, login: { username: encrypted("user"), password: encrypted("password"), uris: null, totp: null } });
+        recorder.calls = [];
+        await alice.ok("POST", `/api/ciphers/${cipher.id}/attachment/v2`, { key: encrypted("key"), fileName: encrypted("name"), fileSize: 550502400 });
         recorder.calls = [];
         const response = await alice.call("POST", `/api/ciphers/${cipher.id}/attachment/v2`, { key: encrypted("key"), fileName: encrypted("name"), fileSize: 550502401 });
         assert.equal(response.status, 400);
@@ -101,6 +100,7 @@ test("NET-01 hub upgrade and anonymous limit", options, async (t) => {
             missing: await upgradeStatus(`${base}/hub`),
             invalid: await upgradeStatus(`${base}/hub?access_token=invalid`),
             anonymous: await upgradeStatus(`${base}/anonymous-hub?token=test`),
+            anonymousCapitalized: await upgradeStatus(`${base}/anonymous-hub?Token=test`),
             anonymousMissing: await upgradeStatus(`${base}/anonymous-hub`),
         };
         for (let i = 0; i < 25; i++) {
@@ -117,4 +117,27 @@ test("NET-01 hub upgrade and anonymous limit", options, async (t) => {
         for (const socket of sockets) socket.close();
         await server.stop();
     }
+});
+
+
+test("NET-01 both hubs echo SignalR keep-alives", options, async (t) => {
+    const server = await Server.start();
+    try {
+        const alice = await signUp(new Recorder(server), "echo");
+        for (const path of [`/notifications/hub?access_token=${alice.token}`, "/notifications/anonymous-hub?Token=x"]) {
+            const socket = new WebSocket(server.url.replace(/^http/, "ws") + path);
+            t.after(() => socket.close());
+            socket.binaryType = "arraybuffer";
+            const messages = [];
+            socket.onmessage = ({ data }) => messages.push(Buffer.from(data));
+            await Promise.race([new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; }), new Promise((_, reject) => setTimeout(() => reject(new Error("open timeout")), 5000).unref())]);
+            socket.send('{"protocol":"messagepack","version":1}\x1e');
+            await until("handshake", () => messages.shift());
+            const ping = Buffer.from([2, 0x91, 6]);
+            socket.send(ping);
+            const echoed = await until("keep-alive echo", () => messages.shift());
+            assert.deepEqual(echoed, ping);
+            socket.close();
+        }
+    } finally { await server.stop(); }
 });

@@ -3,6 +3,7 @@
   "missing": 401,
   "invalid": 401,
   "anonymous": 101,
+  "anonymousCapitalized": 101,
   "anonymousMissing": 422,
   "limit": 429
 }

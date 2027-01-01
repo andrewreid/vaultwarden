@@ -353,7 +353,7 @@ export class Hub {
 }
 
 // The status a hub answers a WebSocket upgrade with.
-export function upgradeStatus(url) {
+export function upgradeStatus(url, headers = {}) {
     return new Promise((resolve, reject) => {
         const { request: send } = url.startsWith("https:") ? https : http;
         const request = send(url, {
@@ -364,6 +364,7 @@ export function upgradeStatus(url) {
                 Upgrade: "websocket",
                 "Sec-WebSocket-Version": "13",
                 "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
+                ...headers,
             },
         });
         request.on("response", (response) => {

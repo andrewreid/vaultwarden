@@ -16,5 +16,7 @@
   "/vault/api/config": {
     "status": 200,
     "location": null
-  }
+  },
+  "prefixed hub": 101,
+  "prefixed anonymous hub": 101
 }
