@@ -1,0 +1,22 @@
+{
+  "unconfigured header": "127.0.0.1",
+  "configured header": "203.0.113.8",
+  "duplicate headers": "203.0.113.8",
+  "malformed rightmost": "127.0.0.1",
+  "header disabled": "127.0.0.1",
+  "untrusted peer": "127.0.0.1",
+  "/vault/index.html": {
+    "status": 303,
+    "location": "/vault/"
+  },
+  "/index.html": {
+    "status": 404,
+    "location": null
+  },
+  "/vault/api/config": {
+    "status": 200,
+    "location": null
+  },
+  "prefixed hub": 101,
+  "prefixed anonymous hub": 101
+}
