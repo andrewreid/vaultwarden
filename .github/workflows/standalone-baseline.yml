@@ -70,3 +70,11 @@ jobs:
       - name: "PostgreSQL"
         if: ${{ !cancelled() }}
         run: tools/standalone-baseline/run.sh postgresql
+
+      - name: "SQLite with loopback S3"
+        if: ${{ !cancelled() }}
+        env:
+          VW_BASELINE_FILE_STORAGE: s3
+        run: |
+          cargo build --locked --features sqlite,mysql,postgresql,s3
+          tools/standalone-baseline/run.sh sqlite

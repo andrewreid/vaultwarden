@@ -1,0 +1,48 @@
+{
+  "reservation": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    }
+  },
+  "put": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    }
+  },
+  "grant": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    }
+  },
+  "link": {
+    "shape": "application download token",
+    "seconds": 60
+  },
+  "download": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    }
+  },
+  "delete": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    }
+  },
+  "afterDelete": {
+    "status": 404,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "text/html; charset=utf-8"
+    }
+  }
+}
