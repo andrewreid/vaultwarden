@@ -159,13 +159,12 @@ impl Attachment {
     }
 
     pub async fn find_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) -> Vec<Self> {
-        conn.run(move |conn| {
-            attachments::table
-                .filter(attachments::cipher_uuid.eq(cipher_uuid))
-                .load::<Self>(conn)
-                .expect("Error loading attachments")
-        })
-        .await
+        Self::try_find_by_cipher(cipher_uuid, conn).await.expect("Error loading attachments")
+    }
+
+    pub(crate) async fn try_find_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) -> QueryResult<Vec<Self>> {
+        conn.run(move |conn| attachments::table.filter(attachments::cipher_uuid.eq(cipher_uuid)).load::<Self>(conn))
+            .await
     }
 
     pub async fn size_by_user(user_uuid: &UserId, conn: &DbConn) -> i64 {

@@ -116,6 +116,7 @@ export class Mailbox {
     #mails = [];
     #server;
     #refusing = false;
+    #deliveryHold;
 
     static async open() {
         const mailbox = new Mailbox();
@@ -150,7 +151,13 @@ export class Mailbox {
                 if (content) {
                     this.#mails.push(part);
                     content = false;
-                    socket.write("250 OK\r\n");
+                    const hold = this.#deliveryHold;
+                    if (hold) {
+                        hold.arrived();
+                        hold.released.then(() => socket.write("250 OK\r\n"));
+                    } else {
+                        socket.write("250 OK\r\n");
+                    }
                 } else if (this.#refusing && /^MAIL FROM:/i.test(part)) {
                     socket.write("550 Mail refused for this test\r\n");
                 } else if (/^DATA/i.test(part)) {
@@ -175,6 +182,20 @@ export class Mailbox {
                 return code;
             }
         });
+    }
+
+    holdDelivery() {
+        const started = Promise.withResolvers();
+        const released = Promise.withResolvers();
+        this.#deliveryHold = { arrived: started.resolve, released: released.promise };
+        return {
+            arrived: started.promise,
+            release: () => { this.#deliveryHold = undefined; released.resolve(); },
+        };
+    }
+
+    deliveryCountFor(deviceName) {
+        return this.#mails.filter((mail) => mail.toLowerCase().includes(deviceName.toLowerCase())).length;
     }
 
     get deliveryCount() {

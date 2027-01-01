@@ -2348,10 +2348,12 @@ pub async fn prelogin(data: Json<PreloginData>, ip: ClientIp, conn: DbConn) -> J
     // Normalized once, so the lookup and the settings for an unknown email use the same value
     let email = data.email.trim().to_lowercase();
 
-    let (kdf_type, kdf_iter, kdf_mem, kdf_para) = match User::try_find_by_mail(&email, &conn)
-        .await
-        .map_err(Error::auth_storage)?
-    {
+    let user = if email.contains('\0') {
+        None
+    } else {
+        User::try_find_by_mail(&email, &conn).await.map_err(Error::auth_storage)?
+    };
+    let (kdf_type, kdf_iter, kdf_mem, kdf_para) = match user {
         Some(user) => (user.client_kdf_type, user.client_kdf_iter, user.client_kdf_memory, user.client_kdf_parallelism),
         None => unknown_email_kdf(&email),
     };
@@ -2671,7 +2673,7 @@ async fn post_auth_request(
     crate::ratelimit::check_limit_unauthenticated(&client_headers.ip.ip)?;
 
     let data = data.into_inner();
-    if !data.device_identifier.fits_storage() || data.email.contains('\0') {
+    if !data.device_identifier.fits_auth_request_storage() || data.email.contains('\0') {
         err!("AuthRequest doesn't exist", "Invalid auth request identifiers")
     }
 

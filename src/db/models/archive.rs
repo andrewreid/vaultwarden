@@ -20,14 +20,18 @@ pub struct Archive {
 
 impl Archive {
     // Returns the date the specified cipher was archived
-    pub async fn get_archived_at(cipher_uuid: &CipherId, user_uuid: &UserId, conn: &DbConn) -> Option<NaiveDateTime> {
+    pub async fn get_archived_at(
+        cipher_uuid: &CipherId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> QueryResult<Option<NaiveDateTime>> {
         conn.run(move |conn| {
             archives::table
                 .filter(archives::cipher_uuid.eq(cipher_uuid))
                 .filter(archives::user_uuid.eq(user_uuid))
                 .select(archives::archived_at)
                 .first::<NaiveDateTime>(conn)
-                .ok()
+                .optional()
         })
         .await
     }

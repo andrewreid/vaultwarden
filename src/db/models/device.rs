@@ -495,9 +495,25 @@ pub struct DeviceId(String);
 
 impl DeviceId {
     pub(crate) fn fits_storage(&self) -> bool {
-        // Device identifiers are opaque, and the server also accepts legacy non-UUID identifiers.
-        // The strictest schema stores up to 36 characters and PostgreSQL text cannot contain NUL.
-        !self.0.is_empty() && !self.0.contains('\0') && self.0.chars().count() <= 36
+        // Device identifiers are opaque and existing installations may have empty or non-UUID IDs.
+        let max = match crate::db::ACTIVE_DB_TYPE.get() {
+            #[cfg(mysql)]
+            Some(crate::db::DbConnType::Mysql) => 36,
+            #[cfg(postgresql)]
+            Some(crate::db::DbConnType::Postgresql) => 40,
+            _ => usize::MAX,
+        };
+        !self.0.contains('\0') && self.0.chars().count() <= max
+    }
+
+    pub(crate) fn fits_auth_request_storage(&self) -> bool {
+        // The approval record has a narrower column than devices on PostgreSQL.
+        self.fits_storage()
+            && match crate::db::ACTIVE_DB_TYPE.get() {
+                #[cfg(postgresql)]
+                Some(crate::db::DbConnType::Postgresql) => self.0.chars().count() <= 36,
+                _ => true,
+            }
     }
 }
 

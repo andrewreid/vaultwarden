@@ -421,5 +421,15 @@ test("SSO requires independent identity, email and approving-device lookups", ne
         }
         assert.ok(fault.fired, label);
     }
-    assert.equal((await (await exchange(recorder.server, idp, device))()).status, 200);
+    const recovered = await (await exchange(recorder.server, idp, device))();
+    assert.equal(recovered.status, 200);
+    const sync = () => device.call("GET", "/api/sync", undefined, { token: recovered.body.access_token });
+    const fault = proxy.interrupt("fail", /^SELECT .* FROM "sso_users" WHERE/s);
+    try {
+        expectUnavailable(await sync(), "SSO link in sync");
+    } finally {
+        proxy.clear();
+    }
+    assert.ok(fault.fired);
+    assert.equal((await sync()).status, 200);
 });

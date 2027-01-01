@@ -417,7 +417,12 @@ async fn verify_password_login(
     // Get the user
     let username = data.username.as_ref().unwrap().trim();
     let log_username = username.escape_debug();
-    let Some(mut user) = User::try_find_by_mail(username, conn).await? else {
+    let user = if username.contains('\0') {
+        None
+    } else {
+        User::try_find_by_mail(username, conn).await?
+    };
+    let Some(mut user) = user else {
         err!("Username or password is incorrect. Try again", format!("IP: {}. Username: {log_username}.", ip.ip))
     };
 
@@ -684,8 +689,14 @@ fn client_version_error(
 // the notification aborts the login. When it is disabled (the default) the email
 // is best-effort and is spawned onto a background task, so a slow SMTP server can
 // no longer block (and thereby time out) the login response. See #5856.
-async fn send_new_device_email(user: &User, device: &Device, now: NaiveDateTime, ip: &ClientIp) -> EmptyResult {
-    if CONFIG.require_device_email() {
+async fn send_new_device_email(
+    user: &User,
+    device: &Device,
+    now: NaiveDateTime,
+    ip: &ClientIp,
+    required: bool,
+) -> EmptyResult {
+    if required {
         if let Err(e) =
             mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, &device.name, device.atype).await
         {
@@ -715,8 +726,7 @@ async fn send_new_device_email(user: &User, device: &Device, now: NaiveDateTime,
     Ok(())
 }
 
-// Required delivery must succeed before the device stops being new. Rolling back its save keeps
-// that check in force on the next attempt. Best-effort delivery starts after the save and response reads.
+// Deliver required mail before marking the device as seen. Best-effort mail waits for the save and response reads.
 async fn finish_device_login<T>(
     user: &User,
     device: &mut Device,
@@ -727,18 +737,15 @@ async fn finish_device_login<T>(
     let notify = CONFIG.mail_enabled() && device.is_new();
     if notify && CONFIG.require_device_email() {
         let response_data = read_response_data(device).await?;
-        conn.transaction(async || {
-            device.save(true, conn).await?;
-            send_new_device_email(user, device, Utc::now().naive_utc(), ip).await
-        })
-        .await?;
+        send_new_device_email(user, device, Utc::now().naive_utc(), ip, true).await?;
+        device.save(true, conn).await?;
         return Ok(response_data);
     }
 
     device.save(true, conn).await?;
     let response_data = read_response_data(device).await?;
     if notify {
-        send_new_device_email(user, device, Utc::now().naive_utc(), ip).await?;
+        send_new_device_email(user, device, Utc::now().naive_utc(), ip, false).await?;
     }
     Ok(response_data)
 }

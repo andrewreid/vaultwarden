@@ -19,13 +19,21 @@ pub struct Favorite {
 impl Favorite {
     // Returns whether the specified cipher is a favorite of the specified user.
     pub async fn is_favorite(cipher_uuid: &CipherId, user_uuid: &UserId, conn: &DbConn) -> bool {
+        Self::try_is_favorite(cipher_uuid, user_uuid, conn).await.unwrap_or_default()
+    }
+
+    pub(crate) async fn try_is_favorite(
+        cipher_uuid: &CipherId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> QueryResult<bool> {
         conn.run(move |conn| {
             let query = favorites::table
                 .filter(favorites::cipher_uuid.eq(cipher_uuid))
                 .filter(favorites::user_uuid.eq(user_uuid))
                 .count();
 
-            query.first::<i64>(conn).ok().unwrap_or(0) != 0
+            query.first::<i64>(conn).map(|count| count != 0)
         })
         .await
     }

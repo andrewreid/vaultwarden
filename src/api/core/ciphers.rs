@@ -249,7 +249,7 @@ async fn get_cipher_impl(
     scope: CipherAccessScope,
     conn: &DbConn,
 ) -> JsonResult {
-    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, conn).await else {
+    let Some(cipher) = Cipher::try_find_by_uuid(&cipher_id, conn).await.map_err(Error::auth_storage)? else {
         err!("Cipher doesn't exist")
     };
 

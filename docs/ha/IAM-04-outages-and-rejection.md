@@ -10,16 +10,22 @@ The small `Error` change retains diagnostic information privately, adds an auth-
 
 | Condition | Response |
 | --- | --- |
-| Connection pool unavailable, connection lost, temporary SQL resource or lock failure | 503 |
+| Connection pool unavailable | 503 on every backend |
+| PostgreSQL connection loss, rollback, resource/lock failure, operator intervention or system I/O error | 503 for the relevant typed Diesel errors or SQLSTATE classes 08, 40, 53, 57, 58 and `55P03` |
+| MySQL or MariaDB connection loss, lock timeout, read-only error or full disk | 503 for the relevant typed Diesel errors, transaction interruption `70100` or unclassified `HY000` |
+| SQLite lock or storage failure without a distinct Diesel error kind | 503 |
 | Optional SQL lookup completes with `NotFound` | Existing behavior for an absent record, including genuine credential rejection |
-| Invalid request identifier, including a NUL or device identifier exceeding 36 characters | Existing 400 response family. The unauthenticated approval creation and email 2FA routes reject uniformly before account lookup. |
+| Malformed identifier | Existing 400 response family. The unauthenticated approval creation and email 2FA routes reject uniformly before account lookup. |
+| NUL in a password-grant or prelogin email | Password grant returns the existing credential rejection. Prelogin returns the existing unknown-email KDF response. |
 | Driver encoding, serialization, length, or constraint error | 500 for unexpected database errors. Identifiers rejected by application validation receive 400. |
 | Provider unreachable, timeout, 408, 429, 5xx, `server_error` or `temporarily_unavailable` | 503 |
 | Provider rejects a credential, including token endpoint `invalid_grant`, plain 400/401 during code exchange, or userinfo 401/403 during login | Existing rejection. A refresh userinfo 403 still signals a provider or scope configuration problem. |
 | Provider `invalid_client` | 503 for an operator configuration problem |
 | Required new-device notification or email 2FA transport failure | 503 |
 
-PostgreSQL and MySQL supply SQLSTATE for server errors. A missing dependency relation and a lock or execution timeout are temporary service failures at these boundaries. For SQLite, Diesel identifies key and check constraints but its unclassified errors have no SQLite result code. Authentication therefore uses 503 for unclassified SQLite errors from these queries after identifier validation. This also covers storage errors that the SQLite adapter cannot separate from lock failures.
+A missing relation is an internal error on PostgreSQL and the MySQL family when the driver supplies the specific SQLSTATE. Diesel exposes MySQL/MariaDB SQLSTATE and selected error kinds. Its public error interface omits the native driver number. The `HY000` fallback therefore also covers unclassified server or driver failures reported with that generic state. Specific constraint and data errors keep their classification. SQLite exposes selected constraint kinds and omits extended result codes, so validated queries with an unclassified SQLite error are retryable, including some permanent schema errors.
+
+Device identifiers are opaque. Login permits empty identifiers and follows the column limits of 36 characters on MySQL and MariaDB, 40 on PostgreSQL, and no length limit on SQLite. The approval table has a 36-character column on PostgreSQL. Both unauthenticated routes reject NUL before account lookup.
 
 ## Before and after
 
@@ -48,7 +54,8 @@ PostgreSQL and MySQL supply SQLSTATE for server errors. A missing dependency rel
 | Provider-backed refresh and refresh userinfo | Provider connection, timeout, 408, 429 or 5xx | 503 with legacy body. Transient exchange errors could be cached. | 503 | The client keeps its session and can reattempt after recovery. The cache still deduplicates successful exchanges. |
 | Provider-backed refresh | Provider gives a verified 400/401 `invalid_grant` | 400 `invalid_grant` | 400 `invalid_grant` | Clients take their existing logout path. |
 | TOTP, email, WebAuthn and protected-action verification | Factor, challenge, pending state or replay-state query/write fails | 400, missing/invalid factor or generic storage error. The initial factor-list query could panic and return 500. | 503 | No factor is verified through missing evidence. Required replay state must be stored. |
-| Recovery code or removing the last factor | Required org 2FA policy query fails | A failed recovery policy read could be treated as empty. Factor settings read the policy after deletion. | 503 | The policy read succeeds before the factor is removed. Concurrent settings removals are serialized by the account lock, and membership changes commit with factor removal. |
+| Recovery code or removing the last factor | Required org 2FA policy query fails | A failed recovery policy read could be treated as empty. Factor settings read the policy after deletion. | 503 | The policy read succeeds before the factor is removed. Concurrent settings removals are serialized by the account lock, and membership changes commit with factor removal. The audit event keeps its organization recipients from before revocation and is written after commit. |
+| Individual cipher read | Main row, folder, favorite, archive, attachment or user collection query fails | A failed read could look like a missing item or return 200 with incomplete metadata. | 503 | No incomplete item payload is issued. |
 | Sync and profile | An authoritative organization, cipher, folder, favorite, archive, attachment, collection, Send, policy or decryption read fails | Some reads returned an incomplete 200. Others returned 500. | 503 | The client receives no replacement cache data. |
 | Member restoration, personal ownership and single-organization checks | Policy, membership or count read fails | A policy could look absent or inapplicable. A failed count could look like zero. | 503 | No permission decision is taken from missing evidence. |
 | Emergency trusted contacts | Account lookup fails during an invitation read | 200 with contacts missing. An invitation could be removed. | 503 | Invitation state is kept. |
@@ -57,7 +64,7 @@ PostgreSQL and MySQL supply SQLSTATE for server errors. A missing dependency rel
 | YubiKey second factor | Required remote verification is temporarily unavailable | 400 | 503 | Loopback verifies transport refusal separately from a locally unregistered key. |
 | Send access grant and access route | Send/OTP query or required count update fails | 404, missing/inaccessible Send, or 400 from a failed count update | 503 | No grant or successful access response is produced from an unknown decision. A count update may already have committed. |
 
-For required device mail, the server completes the response reads, saves the device in a transaction, sends the mail, and commits before issuing credentials. Failure to save prevents delivery. A transport failure rolls back the change that marks the device as seen. Delivery can already have succeeded if the final commit fails or its result is lost. Best-effort mail starts only after the device save and required reads succeed. The required-device-mail fixture now expects 503 and verifies the same device still requires mail on retry. The email 2FA fixture also verifies 503 and successful delivery after recovery.
+For required device mail, the server completes the response reads, sends mail outside a write transaction, then saves the device and issues credentials. If delivery succeeds and the save fails, a retry can send another notice. Best-effort mail starts after the device save and required reads succeed. The SQLite fixture holds SMTP delivery and verifies that another account can write during the wait. The email 2FA fixture also verifies 503 and successful delivery after recovery.
 
 The OIDC HTTP client retains its ten-second per-request timeout. No production database timeout or retry is introduced here. Pausing PostgreSQL can stall an already dispatched query, including the database's own timers. FND-04 therefore pauses in-flight work and terminates the blocked sessions after resuming it. DB-07 owns bounding a stalled database I/O path and its recovery. The SSO userinfo request follows a single-use code exchange. If that code was spent before the outage surfaced, the user may need to start a fresh authorization. IAM-05 owns provider exchange and rotation ambiguity across processes.
 
@@ -138,3 +145,8 @@ Each disposable mutant built successfully and the corresponding fixture failed.
 | Approving device | The trusted-device response requires the PostgreSQL device list. |
 | Pending email login | A failed PostgreSQL read prevents sending the code. The same client sends it after recovery. |
 | YubiKey verification | A local transport refusal is retryable. An unregistered key still fails. |
+
+The follow-up regression fixtures cover best-effort mail ordering, a paused required-mail delivery, database-family device ID limits, the MySQL-family connection cut, policy dependencies, the password-reset membership count, and auditing and clearing remembered devices during factor removal. The classifier test checks temporary resource and intervention states, missing relations, and ordinary data and constraint failures.
+
+
+The follow-up mutation runs caught premature best-effort mail delivery (L4), omitted disablement audit events (F6), and the three SQLSTATE classification variants (C2, C3, C5). The restore and password-reset fixtures also rejected response-classification variants (P7 and P8) when a failed query returned a credential rejection. The remaining statement-level assertions are regression tests.

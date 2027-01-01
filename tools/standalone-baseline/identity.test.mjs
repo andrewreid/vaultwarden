@@ -37,6 +37,10 @@ const ownServer = { skip: EXTERNAL_URL && "needs to start the server itself" };
 // These make SQL statements fail by changing the database behind the back of the server
 const sqliteOnly = { skip: (EXTERNAL_URL || process.env.VW_BASELINE_DATABASE_URL) && "needs a SQLite database" };
 
+const databaseUrl = process.env.VW_BASELINE_DATABASE_URL ?? "";
+const mysqlBackend = databaseUrl.startsWith("mysql:");
+const postgresBackend = databaseUrl.startsWith("postgresql:");
+
 const PROVIDER = { authenticator: 0, email: 1, remember: 5, webauthn: 7, recovery: 8 };
 const MESSAGE = { folderCreate: 7, logOut: 11 };
 const OTHER_PASSWORD_HASH = Buffer.from("another synthetic master password").toString("base64");
@@ -836,7 +840,11 @@ test("invalid login identifiers are rejected uniformly and mail outages are retr
             const { id } = await alice.ok("GET", "/api/accounts/profile");
             const known = alice.account.email;
             const unknown = recorder.account("unknown").email;
-            for (const deviceIdentifier of ["id".repeat(19), "device\0id"]) {
+            const events = () => sql(own, `SELECT COUNT(*) FROM event WHERE user_uuid = '${id}'`);
+            const invalidIdentifiers = ["device\0id"];
+            if (databaseUrl) invalidIdentifiers.push("x".repeat(41));
+            for (const deviceIdentifier of invalidIdentifiers) {
+                const originalEvents = await events();
                 const request = (email) => ({
                     json: { deviceIdentifier, email, accessCode: ACCESS_CODE, publicKey: "a2V5" },
                 });
@@ -857,13 +865,26 @@ test("invalid login identifiers are rejected uniformly and mail outages are retr
                     assert.equal(missing.status, existing.status);
                     assert.deepEqual(missing.body, existing.body);
                 }
+                assert.deepEqual(await events(), originalEvents);
             }
 
             const failures = () => sql(own, `SELECT COUNT(*) FROM event WHERE user_uuid = '${id}' AND event_type = 1005`);
             const [before] = await failures();
-            assertRefused(await login(alice, withRequest("x".repeat(37))), "Auth request not found. Try again.");
-            assert.deepEqual(await failures(), [String(Number(before) + 1)]);
-            assertRefused(await login(alice, { deviceIdentifier: "x".repeat(37) }), "Error saving device");
+            for (const invalid of ["x".repeat(37), "auth\0request"]) {
+                assertRefused(await login(alice, withRequest(invalid)), "Auth request not found. Try again.");
+            }
+            assert.deepEqual(await failures(), [String(Number(before) + 2)]);
+            const tooLong = mysqlBackend ? 37 : 41;
+            if (databaseUrl) {
+                assertRefused(await login(alice, { deviceIdentifier: "x".repeat(tooLong) }), "Error saving device");
+            }
+            assertRefused(await login(alice, { deviceIdentifier: "device\0id" }), "Error saving device");
+            assertRefused(await login(alice, { username: known + "\0" }), "Username or password is incorrect. Try again");
+            const prelogin = () => recorder.call("anyone", "POST", "/identity/accounts/prelogin", {
+                json: { email: known + "\0" },
+            });
+            assert.equal((await prelogin()).status, 200);
+            assert.deepEqual(await failures(), [String(Number(before) + 2)]);
 
             await enableEmailFactor(alice, mailbox);
             const sendCode = () => alice.call("POST", "/api/two-factor/send-email-login", { email: known, ...secret });
@@ -1602,33 +1623,103 @@ test("login and factor operations keep required SQL failures separate from best-
 });
 
 
-test("a failed login device save sends no required notification", needsPostgres, async (t) => {
+test("best-effort new-device mail waits for the device save", needsPostgres, async (t) => {
     await migrate();
     const mailbox = await Mailbox.open();
     t.after(() => mailbox.close());
-    const { proxy, recorder, stop } = await startThroughProxy({ ...mailbox.env, REQUIRE_DEVICE_EMAIL: "true" });
+    const { proxy, recorder, stop } = await startThroughProxy(mailbox.env);
     t.after(stop);
-    const alice = await signUp(recorder, "required-notice");
-    const before = mailbox.deliveryCount;
-    const device = recorder.device(alice.account, "new device");
-    // Let the initial pending-device insert succeed and fail the final device save.
-    const fault = proxy.interrupt("fail", /^INSERT INTO "devices"/, { skip: 1 });
+    const alice = await signUp(recorder, "notification");
+    const device = recorder.device(alice.account, "iam-notice-specific-fixture");
+    const sentToDevice = () => mailbox.deliveryCountFor(device.name);
+    const fault = proxy.interrupt("fail", /^INSERT INTO "devices"/, { skip: 1, always: true });
     try {
-        expectUnavailable(await login(device), "device save before notification");
-        assert.equal(mailbox.deliveryCount, before);
+        expectUnavailable(await login(device), "device save before best-effort notification");
+        assert.equal(sentToDevice(), 0);
     } finally {
         proxy.clear();
     }
     assert.ok(fault.fired);
     assert.equal((await login(device)).status, 200);
-    assert.equal(mailbox.deliveryCount, before + 1);
+    await until("the new-device notification is delivered", () => sentToDevice() === 1);
 });
 
+test("required device mail does not block a different SQLite writer", sqliteOnly, async () => {
+    const mailbox = await Mailbox.open();
+    try {
+        await withServer({ ...mailbox.env, REQUIRE_DEVICE_EMAIL: "true" }, async (_own, recorder) => {
+            const alice = await signUp(recorder, "waiting-for-notice");
+            const bob = await signUp(recorder, "other-writer");
+            const device = recorder.device(alice.account, "new device");
+            const hold = mailbox.holdDelivery();
+            const pending = login(device);
+            let deadline;
+            try {
+                await Promise.race([hold.arrived, pending.then(() => assert.fail("mail was not held"))]);
+                const write = bob.call("POST", "/api/folders", { name: encrypted("unblocked write") });
+                const limit = new Promise((_, reject) => {
+                    deadline = setTimeout(() => reject(new Error("SQLite writer waited on mail")), 3000);
+                });
+                assert.equal((await Promise.race([write, limit])).status, 200);
+            } finally {
+                clearTimeout(deadline);
+                hold.release();
+                assert.equal((await pending).status, 200);
+            }
+        });
+    } finally {
+        mailbox.close();
+    }
+});
+
+test("password login keeps previously supported device identifiers", ownServer, async () => {
+    await withServer({}, async (_own, recorder) => {
+        const alice = await signUp(recorder, "legacy-device-id");
+        const allowed = ["", "a".repeat(36)];
+        if (!mysqlBackend) allowed.push("b".repeat(38), "c".repeat(40));
+        if (!databaseUrl) allowed.push("d".repeat(41));
+        for (const deviceIdentifier of allowed) {
+            const device = recorder.device(alice.account, "legacy device");
+            assert.equal((await login(device, { deviceIdentifier })).status, 200, `register ${deviceIdentifier.length}`);
+            assert.equal((await login(device, { deviceIdentifier })).status, 200, `return ${deviceIdentifier.length}`);
+        }
+    });
+});
+
+test("MySQL-family request guard reports a lost database connection", { skip: !mysqlBackend || Boolean(EXTERNAL_URL) }, async () => {
+    await withServer({}, async (own, recorder) => {
+        const alice = await signUp(recorder, "connection-loss");
+        const marker = "iam04-owned-fixture";
+        const holding = sql(own, `LOCK TABLES devices WRITE; SELECT SLEEP(10), '${marker}'; UNLOCK TABLES`).catch(() => {});
+        const connectionId = async (predicate) => {
+            const [id] = await sql(own, `SELECT ID FROM information_schema.PROCESSLIST WHERE DB = DATABASE()
+                AND ID <> CONNECTION_ID() AND COMMAND <> 'Sleep' AND (${predicate}) LIMIT 1`);
+            return /^\d+$/.test(id) ? id : undefined;
+        };
+        let wrapper;
+        let request;
+        try {
+            wrapper = await until("the fixture holds the device table", () => connectionId(`INFO LIKE 'SELECT SLEEP(10), %' AND INFO LIKE '%${marker}%'`));
+            request = profile(alice);
+            const probe = await Promise.race([
+                until("the guard is reading a device", () => connectionId("STATE LIKE '%metadata lock%' AND INFO LIKE '%devices%'")),
+                request.then(({ status }) => assert.fail(`device guard answered before its query was interrupted (${status})`)),
+            ]);
+            await sql(own, `KILL CONNECTION ${probe}`);
+            expectUnavailable(await request, "lost guard connection");
+        } finally {
+            if (wrapper) await sql(own, `KILL CONNECTION ${wrapper}`).catch(() => {});
+            await holding;
+            if (request) await Promise.allSettled([request]);
+        }
+        assert.equal((await profile(alice)).status, 200);
+    });
+});
 
 test("concurrent factor removals enforce policy when the last provider goes away", needsPostgres, async (t) => {
     await migrate();
     const origin = "http://localhost";
-    const { proxy, recorder, stop } = await startThroughProxy({ DOMAIN: origin });
+    const { proxy, recorder, stop } = await startThroughProxy({ DOMAIN: origin, ORG_EVENTS_ENABLED: "true" });
     t.after(stop);
     const owner = await signUp(recorder, "factor-policy-owner");
     const member = await signUp(recorder, "concurrent-factor-removal");
@@ -1645,10 +1736,26 @@ test("concurrent factor removals enforce policy when the last provider goes away
     await joinOrganization(owner, organization.id, [], [member]);
     await owner.ok("PUT", `/api/organizations/${organization.id}/policies/0`, { policy: { enabled: true, data: null } });
     const profile = () => member.ok("GET", "/api/accounts/profile");
-    assert.equal((await profile()).organizations.length, 1);
+    const before = await profile();
+    assert.equal(before.organizations.length, 1);
+    const db = recorder.server;
+    await sql(db, `UPDATE devices SET twofactor_remember = 'fixture-state' WHERE user_uuid = '${before.id}'`);
+    assert.deepEqual(await sql(db, `SELECT twofactor_remember FROM devices WHERE uuid = '${member.id}'`), ["fixture-state"]);
 
     const totp = await member.ok("POST", "/api/two-factor/get-authenticator", secret);
     const webauthn = await member.ok("POST", "/api/two-factor/get-webauthn", secret);
+    assert.match(before.id, /^[a-f0-9-]+$/i);
+    await sql(db, `UPDATE twofactor SET data = jsonb_set(data::jsonb, '{0,migrated}', 'true')::text
+        WHERE user_uuid = '${before.id}' AND atype = 7`);
+    const removeWebauthn = () => member.call("DELETE", "/api/two-factor/webauthn", { id: 1, userVerificationToken: webauthn.userVerificationToken });
+    const legacyLookup = proxy.interrupt("fail", /^SELECT .* FROM "twofactor" WHERE .*"atype" =/s, { skip: 1 });
+    try {
+        expectUnavailable(await removeWebauthn(), "legacy factor lookup");
+        assert.equal((await profile()).twoFactorEnabled, true);
+    } finally {
+        proxy.clear();
+    }
+    assert.ok(legacyLookup.fired);
     const hold = proxy.interrupt("hold", /^SELECT .* FROM "twofactor" WHERE .*"atype" </s);
     const first = member.call("DELETE", "/api/two-factor/authenticator", {
         key: totp.authenticator.key, userVerificationToken: totp.userVerificationToken,
@@ -1656,10 +1763,10 @@ test("concurrent factor removals enforce policy when the last provider goes away
     let second;
     try {
         await Promise.race([hold.held, first.then(() => assert.fail("first removal did not reach the factor list"))]);
-        second = member.call("DELETE", "/api/two-factor/webauthn", { id: 1, userVerificationToken: webauthn.userVerificationToken });
+        second = removeWebauthn();
         await until("second removal is waiting for the account lock", async () => {
             const [waiting] = await sql(recorder.server, `SELECT COUNT(*) FROM pg_stat_activity
-                WHERE wait_event_type = 'Lock' AND query LIKE '%FROM "users"%FOR UPDATE%'`);
+                WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FROM "users"%FOR UPDATE%'`);
             return Number(waiting) === 1;
         });
         proxy.clear();
@@ -1672,4 +1779,8 @@ test("concurrent factor removals enforce policy when the last provider goes away
     const state = await profile();
     assert.equal(state.organizations.length, 0);
     assert.equal(state.twoFactorEnabled, false);
+    assert.deepEqual(await sql(db, `SELECT COUNT(*) FROM devices WHERE user_uuid = '${state.id}' AND twofactor_remember IS NOT NULL`), ["0"]);
+    for (const scope of ["org_uuid IS NULL", `org_uuid = '${organization.id}'`]) {
+        assert.deepEqual(await sql(db, `SELECT COUNT(*) FROM event WHERE user_uuid = '${state.id}' AND event_type = 1003 AND ${scope}`), ["2"]);
+    }
 });

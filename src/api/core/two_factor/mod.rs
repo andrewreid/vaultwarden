@@ -9,7 +9,7 @@ use crate::{
     CONFIG,
     api::{
         ApiResult, EmptyResult, JsonResult, PasswordOrOtpData,
-        core::{log_event, log_user_event},
+        core::{events::log_user_event_with_memberships, log_event},
     },
     auth::Headers,
     crypto,
@@ -130,11 +130,15 @@ async fn generate_recover_code(user: &mut User, conn: &DbConn) {
 pub(super) struct FactorRemoval {
     revoked: Vec<(Membership, Option<Organization>)>,
     pub(super) disabled: bool,
+    audit_memberships: Vec<Membership>,
 }
 
 impl FactorRemoval {
     /// Check the current factor list and any required policies before deleting a provider.
     pub(super) async fn prepare(&mut self, user: &User, removed_types: &[i32], conn: &DbConn) -> EmptyResult {
+        if CONFIG.org_events_enabled() {
+            self.audit_memberships = Membership::try_find_confirmed_by_user(&user.uuid, conn).await?;
+        }
         if TwoFactor::try_find_by_user(&user.uuid, conn)
             .await?
             .iter()
@@ -162,8 +166,17 @@ pub(super) async fn remove_2fa<T>(
         .await
         .map_err(Error::auth_storage)?;
     let user = &headers.user;
-    if effects.disabled {
-        log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
+    if effects.disabled && CONFIG.org_events_enabled() {
+        log_user_event_with_memberships(
+            EventType::UserDisabled2fa as i32,
+            &user.uuid,
+            headers.device.atype,
+            None,
+            &headers.ip.ip,
+            effects.audit_memberships,
+            conn,
+        )
+        .await;
     }
     report_2fa_revocations(user, &user.uuid, headers.device.atype, &headers.ip.ip, effects.revoked, conn).await;
     Ok(response)

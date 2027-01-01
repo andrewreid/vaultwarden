@@ -173,31 +173,15 @@ impl Error {
 
     /// Preserve typed database failures at authentication boundaries.
     pub(crate) fn auth_storage(error: impl Into<Self>) -> Self {
-        use diesel::result::{DatabaseErrorKind, SqlStateClass};
-
         let error = error.into();
         let status = match &error.kind {
-            ErrorKind::Db(DieselErr::DatabaseError(kind, info)) => match kind {
-                DatabaseErrorKind::ClosedConnection
-                | DatabaseErrorKind::SerializationFailure
-                | DatabaseErrorKind::ReadOnlyTransaction => Status::ServiceUnavailable,
-                _ => match info.sqlstate() {
-                    Some(code) => match code.class() {
-                        SqlStateClass::CONNECTION_EXCEPTION => Status::ServiceUnavailable,
-                        // Driver codes for lock not available, timeout and a missing dependency relation.
-                        _ if matches!(code.class().as_str(), "53" | "57")
-                            || matches!(code.as_str(), "55P03" | "HYT00" | "HYT01" | "42P01" | "42S02") =>
-                        {
-                            Status::ServiceUnavailable
-                        }
-                        _ => Status::InternalServerError,
-                    },
-                    // SQLite has no SQLSTATE and Diesel reports lock and storage failures as Unknown.
-                    // Auth statements validate client-controlled identifiers before they reach storage.
-                    None if *kind == DatabaseErrorKind::Unknown => Status::ServiceUnavailable,
-                    None => Status::InternalServerError,
-                },
-            },
+            ErrorKind::Db(DieselErr::DatabaseError(kind, info)) => {
+                #[cfg(mysql)]
+                let mysql = crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Mysql);
+                #[cfg(not(mysql))]
+                let mysql = false;
+                storage_error_status(*kind, info.sqlstate(), mysql)
+            }
             ErrorKind::Db(
                 DieselErr::BrokenTransactionManager
                 | DieselErr::RollbackErrorOnCommit {
@@ -237,6 +221,64 @@ impl Error {
     pub fn with_silent(mut self, silent: bool) -> Self {
         self.silent = silent;
         self
+    }
+}
+
+fn storage_error_status(
+    kind: diesel::result::DatabaseErrorKind,
+    sqlstate: Option<diesel::result::SqlState>,
+    mysql: bool,
+) -> Status {
+    use diesel::result::DatabaseErrorKind as Kind;
+    let retryable = match kind {
+        Kind::ClosedConnection | Kind::SerializationFailure | Kind::ReadOnlyTransaction => true,
+        Kind::Unknown => match sqlstate {
+            Some(code) => {
+                matches!(code.class().as_str(), "08" | "40" | "53" | "57" | "58")
+                    || matches!(code.as_str(), "55P03" | "70100" | "HYT00" | "HYT01")
+                    || (mysql && code.as_str() == "HY000")
+            }
+            // SQLite does not expose an extended result code through Diesel.
+            None => true,
+        },
+        _ => false,
+    };
+    if retryable {
+        Status::ServiceUnavailable
+    } else {
+        Status::InternalServerError
+    }
+}
+
+#[cfg(test)]
+mod storage_error_tests {
+    use super::*;
+    use diesel::result::DatabaseErrorKind as Kind;
+
+    #[test]
+    fn classifies_driver_errors() {
+        for code in ["08006", "40P01", "53000", "57014", "58030", "70100", "55P03"] {
+            assert_eq!(
+                storage_error_status(Kind::Unknown, Some(code.parse().unwrap()), false),
+                Status::ServiceUnavailable,
+                "{code}"
+            );
+        }
+        for code in ["42P01", "42S02", "23505", "22001", "22021", "HY000"] {
+            assert_eq!(
+                storage_error_status(Kind::Unknown, Some(code.parse().unwrap()), false),
+                Status::InternalServerError,
+                "{code}"
+            );
+        }
+        assert_eq!(
+            storage_error_status(Kind::Unknown, Some("HY000".parse().unwrap()), true),
+            Status::ServiceUnavailable
+        );
+        assert_eq!(
+            storage_error_status(Kind::UniqueViolation, Some("HY000".parse().unwrap()), true),
+            Status::InternalServerError
+        );
     }
 }
 
