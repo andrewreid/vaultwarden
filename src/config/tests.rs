@@ -50,7 +50,9 @@ fn with_fixture(check_child: impl FnOnce(&Path, &mut Command), test: impl AsyncF
         let current = env::current_dir().unwrap().canonicalize().unwrap();
         assert_eq!(current, Path::new(&directory));
         assert!(current.file_name().unwrap().to_string_lossy().starts_with("vaultwarden-config-"));
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(test());
+        // With a single thread for file operations, a test that occupies it pauses them all.
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_all().max_blocking_threads(1).build().unwrap().block_on(test());
         return;
     }
 

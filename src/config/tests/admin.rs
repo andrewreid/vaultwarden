@@ -261,6 +261,7 @@ fn save_keeps_settings_and_cached_web_css_until_the_file_is_written() {
             .unwrap();
         },
         async || {
+            use futures::FutureExt as _;
             use rocket::local::asynchronous::Client;
 
             let client = Client::tracked(rocket::build().mount("/", crate::api::web_routes())).await.unwrap();
@@ -268,21 +269,19 @@ fn save_keeps_settings_and_cached_web_css_until_the_file_is_written() {
             assert!(web_css().await.contains(".sends-enabled"));
 
             let update = serde_json::from_str(r#"{"sends_allowed":false}"#).unwrap();
+            let (resume, paused) = std::sync::mpsc::channel::<()>();
+            let pause = tokio::task::spawn_blocking(move || paused.recv());
             let mut save = std::pin::pin!(CONFIG.update_config(update, true));
-            let mut requests = 0;
-            loop {
-                tokio::select! {
-                    biased;
-                    saved = &mut save => break saved.unwrap(),
-                    () = tokio::task::yield_now() => {
-                        // Had the cache been cleared by now, this request would fill it with the old settings again.
-                        assert!(CONFIG.sends_allowed());
-                        assert!(web_css().await.contains(".sends-enabled"));
-                        requests += 1;
-                    }
-                }
-            }
-            assert!(requests > 0, "the save never waited for the file");
+            assert!(save.as_mut().now_or_never().is_none(), "the save didn't wait for the file");
+
+            // Had the cache been cleared by now, this request would fill it with the old settings again.
+            assert!(CONFIG.sends_allowed());
+            assert!(web_css().await.contains(".sends-enabled"));
+            assert!(!Path::new("data/config.json").exists());
+
+            resume.send(()).unwrap();
+            pause.await.unwrap().unwrap();
+            save.await.unwrap();
             assert!(!CONFIG.sends_allowed());
             assert!(web_css().await.contains(".sends-disabled"));
         },
