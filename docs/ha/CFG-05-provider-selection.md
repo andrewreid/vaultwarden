@@ -27,7 +27,7 @@ CFG-05 selects providers before reading policy and defines admission for immutab
 
 Bootstrap and config mode are derived from the nine FND-05 inputs. Each accepts a `_FILE` companion.
 
-- **Bootstrap** is legacy or independent. A non-default input selects the stricter input checks. A non-default profile, config mode or provider requires independent bootstrap and both identity IDs. Identity inputs on their own are refused as unused.
+- **Bootstrap** is legacy or independent. A non-default profile, config mode or provider requires independent bootstrap and both identity IDs. Identity inputs on their own are refused as unused.
 - **Config mode** is `standalone` (writable JSON, legacy precedence), `managed` (immutable release) or `distributed` (CFG-06).
 
 | Input | Values | At CFG-05 |
@@ -47,7 +47,7 @@ Selection validation runs before any store opens.
 2. Value grammar.
 3. Validate the mode/store pair. Managed requires `json`. Distributed requires `postgresql`.
 4. Required and unused identity inputs.
-5. Check feature support. A missing feature reports `<Boundary> postgresql requires feature postgresql`.
+5. Check feature support for all selected extensions and the PostgreSQL database required by independent bootstrap. A missing feature reports `<Boundary> postgresql requires feature postgresql`.
 6. Implemented.
 7. Capability gate.
 
@@ -120,7 +120,7 @@ Steps 2–6 run inside the `CONFIG` initialiser thread.
 | No new log line | `server*.stdout` goldens |
 | Panic on `ENV_FILE` plus `ENV_FILE_FILE` unchanged | Existing `conflict_on_the_dotenv_file_still_panics` (this is why D13) |
 
-Each PR records the result of `git diff --exit-code origin/main -- tests/fixtures tools/standalone-baseline/expected` or runs the check in CI. A PR can change an expectation only when its scope lists that file.
+PR 1 records the passing `git diff --exit-code origin/main -- tests/fixtures tools/standalone-baseline/expected` check in its description. A PR can change an expectation only when its scope lists that file.
 
 ## 2. Bootstrap inputs
 
@@ -143,7 +143,7 @@ No new variables and no reclassification.
 - `KEY` and `KEY_FILE` together are a conflict.
 - Read with the strict `provider::read_input`, never the panicking `get_env`.
 - Independent bootstrap requires an explicit `DATABASE_URL`.
-- `DB_CONNECTION_RETRIES` and `DATABASE_TIMEOUT` are positive integers (zero is rejected), with the macro defaults.
+- `DB_CONNECTION_RETRIES` and `DATABASE_TIMEOUT` accept only ASCII digits and must be greater than zero. Omitted values use the macro defaults.
 
 **The same keys elsewhere:**
 
@@ -208,8 +208,8 @@ Nothing is added per request. A mismatch on a pool connection discards it. A mis
 
 - The URL matrix below.
 - Identity on every database and bus session.
-- The bus receives the exact bootstrap URL (there is no separate bus locator).
-- A refusal when any libpq `PG*` variable is set. libpq merges those silently and the listener does not, so the validated URL would not be the effective connection.
+- The bus uses the same validated `WriterUrl` as bootstrap.
+- A refusal when any libpq `PG*` variable is set. Those overrides could change the effective libpq connection independently of the listener. PR 3 also sets `gssencmode=disable` in the managed libpq connection string.
 
 **Documented as operator requirements:**
 
@@ -218,7 +218,7 @@ Nothing is added per request. A mismatch on a pool connection discards it. A mis
 - Use a direct or session-mode endpoint.
 - Keep the release file mount read-only.
 
-**Ruling on BUS-03 TLS (D11).** Extend `Writer::new` to take `sslrootcert`, `sslcert` and `sslkey` out of the URL and build the rustls configuration from them. A file path builds a root store exclusively from that PEM. Use the platform verifier for `system` and `with_client_auth_cert` for a client certificate. Hostname verification stays on.
+**Ruling on BUS-03 TLS (D11).** PR 6 builds the listener configuration from `WriterUrl`'s parsed values. `tokio-postgres` rejects `sslmode=verify-full` and the certificate parameters as URL options, so the listener must apply their semantics when constructing the Rust TLS configuration. A file path builds a root store exclusively from that PEM. Use the platform verifier for `system` and `with_client_auth_cert` for a client certificate. Hostname verification stays on.
 
 **Supported `DATABASE_URL` matrix (Independent, enforced by `WriterUrl::parse`, exit 12 naming the parameter and never the value):**
 
@@ -235,7 +235,9 @@ Nothing is added per request. A mismatch on a pool connection discards it. A mis
 | Others allowed | `application_name`, `connect_timeout`, `keepalives`, `keepalives_idle`, `keepalives_interval`, `tcp_user_timeout`, `channel_binding` |
 | Refused | `options`, `service`, `passfile`, `sslpassword`, `sslcrl*`, `hostaddr`, `keepalives_count`, `load_balance_hosts`, `gssencmode`, any unknown key |
 
-A unit test feeds every allowed parameter to `tokio_postgres::Config`, so the allow-list cannot drift from the pinned driver.
+`sslrootcert=system` requires libpq 16 or later. PR 3 exercised libpq 19, so confirm the minimum version with a test that connects using libpq 16. [PostgreSQL 16 release notes](https://www.postgresql.org/docs/16/release-16.html)
+
+PR 6 owns the driver-acceptance test because BUS-03 introduces `tokio-postgres`. Exercise the listener parameters built from `WriterUrl` against the pinned driver.
 
 ## 5. Managed-mode refusals
 
@@ -376,6 +378,12 @@ pub(super) fn assemble(release: Release, env: ConfigBuilder, boot: &Independent)
 | AVL-01 row K | PEM identity, web release, compatible build and schema | Deployment and contracts in CFG-05. PEM and web release are NET-02. Build and schema are OBS-03. |
 | AVL-02 | Construct `Availability` from the selector | Selector parsed in PR 1. Construction is deferred to AVL-03, because the module is `#[cfg(test)]` on `main` and nothing consumes it. |
 | OBS-01 | Intended versus applied release; non-secret fingerprint apart from local settings | `Report` and the `ha` object (PR 4, PR 5) |
+| CFG-04, CFG-05 | Name the setting that failed effective-configuration validation, reject non-Unicode Shared environment input, and retain the `client_kdf_iter` warning | PR 4 |
+| CFG-05 | Decide how to preserve non-Unicode `DATABASE_URL`, `DB_CONNECTION_RETRIES` and `DATABASE_TIMEOUT` as errors when dotenv can replace them | PR 4 |
+| CFG-05 | Reconcile `activate` with `SKIP_CONFIG_VALIDATION` for offline commands | PR 4 |
+| DB-02, CFG-05 | Account for libpq home-directory defaults such as `~/.pgpass` and `~/.postgresql/`. Bound bootstrap so at most one connection attempt remains unfinished. | PR 4 |
+| CFG-03, OBS-01 | Document that the fingerprint excludes the values of Secret-classed paths and include the revision in the store refusal text | PR 5 |
+| BUS-03 | Test driver acceptance and construct listener TLS settings from the parsed `WriterUrl` | PR 6 |
 
 ## 9. Work breakdown
 
@@ -383,12 +391,12 @@ pub(super) fn assemble(release: Release, env: ConfigBuilder, boot: &Independent)
 |---|---|---|---|---|---|---|
 | 1 Selection model | Parse the nine inputs into `Selection`; gates; contract constants; every non-default still exits 12, with precise reasons | `src/provider.rs`, `src/config.rs` (one call), `tests/provider_startup.rs` | None | Table test over every value and combination; standalone goldens byte-equal; feature-off builds | Profile fills a missing selector; misspelt key accepted as HA; capability gate skipped; unused identity accepted; zero retries accepted | ~450 lines |
 | 2 Release assembly | `Release`, digest, `$release`, key validation, `assemble`, fingerprint, `ManagedJsonRelease`, `SelectedConfigStore`, `ConfigManager::activate`; not wired | `src/config/release.rs` (new), `schema.rs`, `store.rs`, `manager.rs`, `config.rs` (macro helpers), `src/config/tests/` | None (takes plain expected-pin structs). Parallel with 1 and 3. | Store contract suite on both variants; two-site unit test; classification golden with `generated` | Environment Shared value honoured; unknown or null key ignored; digest compared after parsing; fallback to defaults on load error; Secret value in the fingerprint; `save` reaching the file | ~700 lines |
-| 3 Database admission helpers | `WriterUrl`, `PG*` refusal, bounded connect, shared identity SQL and classifier, pool `on_acquire` identity check | `src/db/bootstrap.rs`, `src/db/mod.rs`, `src/db/tests.rs` | None. Parallel with 1 and 2. | Matrix table test, plus `tokio_postgres::Config` acceptance under `postgresql`; pool test against a database with a wrong comment | `sslmode=require` accepted; multi-host accepted; parameter value echoed in the error; identity check skipped for new pool connections; check run in standalone | ~350 lines |
-| 4 Managed startup | `admit`, the `Config::load` branch, the `main` pool path, `Report`, exit mapping | `src/config.rs`, `src/main.rs`, `src/db/bootstrap.rs`, `tests/managed_startup.rs` (new), `tools/fault-environment/cfg-05.test.mjs` (new) | 1, 2, 3, **#29** | Every row of the section 5 table; two-site black-box; baseline unchanged on four backends | Migrate before verify; verify outside the lock only; pool opened on mismatch; jobs or listener before refusal; driver text on stderr; `--version` connects | ~900 lines |
+| 3 Database admission helpers | `WriterUrl`, `PG*` refusal, bounded connect, shared identity SQL and classifier, pool `on_acquire` identity check | `src/db/bootstrap.rs`, `src/db/mod.rs`, `src/db/tests.rs` | None. Parallel with 1 and 2. | Matrix table test and pool test against a database with a wrong comment | `sslmode=require` accepted; multi-host accepted; parameter value echoed in the error; identity check skipped for new pool connections; check run in standalone | ~350 lines |
+| 4 Managed startup | `admit`, the `Config::load` branch, the `main` pool path, `Report`, exit mapping, and the decision on dotenv replacing non-Unicode bootstrap inputs | `src/provider.rs`, `src/config.rs`, `src/main.rs`, `src/db/bootstrap.rs`, `tests/managed_startup.rs` (new), `tools/fault-environment/cfg-05.test.mjs` (new) | 1, 2, 3, **#29** | Every row of the section 5 table; two-site black-box; baseline unchanged on four backends | Migrate before verify; verify outside the lock only; pool opened on mismatch; jobs or listener before refusal; driver text on stderr; `--version` connects | ~900 lines |
 | 5 Admin in managed mode | 409 on the two routes; settings panel; `ha` diagnostics; support projection | `src/api/admin.rs`, `src/config.rs`, `settings.hbs`, `diagnostics.hbs`, `src/config/tests/admin.rs` | 2 (unit), 4 (black-box) | Both routes 409 with file bytes and the snapshot `Arc` unchanged; no secret in the HTML; standalone goldens equal | Route guard removed (store still refuses); store guard removed (route still refuses); a secret rendered; `ha` key present in standalone | ~250 lines |
-| 6 Bus activation | `SelectedBus`, `start_bus`, TLS from the URL, identity per session, shutdown | `src/api/notifications.rs`, `notifications/postgres.rs`, `src/main.rs`, `src/db/mod.rs` (lab declaration), `tools/fault-environment/run.sh` | 1, 3, 4, **#28** | Lab build with two replicas delivering across; release build exits 12; private CA accepted and a wrong CA refused; comment changed under a live listener | Local fallback when the bus is unavailable; identity checked only at start; platform roots used despite `sslrootcert`; bus admitted in a release build | ~400 lines |
+| 6 Bus activation | `SelectedBus`, `start_bus`, TLS from parsed `WriterUrl`, identity per session, shutdown | `src/provider.rs`, `src/api/notifications.rs`, `notifications/postgres.rs`, `src/main.rs`, `src/db/mod.rs` (lab declaration), `tools/fault-environment/run.sh` | 1, 3, 4, **#28** | Driver-acceptance test; lab build with two replicas delivering across; release build exits 12; private CA accepted and a wrong CA refused; comment changed under a live listener | Local fallback when the bus is unavailable; identity checked only at start; platform roots used despite `sslrootcert`; bus admitted in a release build | ~400 lines |
 
-PRs 1, 2 and 3 can merge independently. PR 4 joins their interfaces once DB-03 lands. PR 6 requires BUS-03.
+PRs 1, 2 and 3 can merge independently. PR 4 joins their interfaces once DB-03 lands. It removes the temporary managed refusal, adds `OFFLINE_COMMAND` and `Report`, and uses the adapters' capability constants. When `Independent.database` becomes a `WriterUrl`, update the equality derives on `Independent` and `Selection` because `WriterUrl` has no `PartialEq`. PR 6 requires BUS-03 and updates the bus capability declaration.
 
 ## 10. Risks, contradictions and owner decisions
 

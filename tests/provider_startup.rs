@@ -28,6 +28,17 @@ const POSTGRESQL_JOBS: &str = if cfg!(postgresql) {
 } else {
     "JobStore postgresql requires feature postgresql"
 };
+const DATABASE_FEATURE: &str = "Database postgresql requires feature postgresql";
+const MANAGED_REFUSAL: &str = if cfg!(postgresql) {
+    "ConfigStore managed is not implemented"
+} else {
+    DATABASE_FEATURE
+};
+const HA_DEFAULT_REFUSAL: &str = if cfg!(postgresql) {
+    "ConfigStore json does not declare Managed"
+} else {
+    DATABASE_FEATURE
+};
 const REVISION: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const DATABASE_URL: &str = "postgresql://fixture:fixture@127.0.0.1:1/fixture?sslmode=disable";
 const IDENTITIES: [(&str, &str); 2] = [("VW_HA_DEPLOYMENT_ID", "prod"), ("VW_HA_SITE_ID", "site-1")];
@@ -260,12 +271,20 @@ fn selectors_refuse_precisely_in_both_input_forms() {
         ("VW_PROVIDER_CONFIG", "postgresql", POSTGRESQL_CONFIG),
         ("VW_PROVIDER_BUS", "postgresql", POSTGRESQL_BUS),
         ("VW_PROVIDER_JOBS", "postgresql", POSTGRESQL_JOBS),
-        ("VW_PROVIDER_AVAILABILITY", "verified", "Availability verified is not implemented"),
-        ("VW_HA_CONFIG_MODE", "managed", "ConfigStore managed is not implemented"),
+        (
+            "VW_PROVIDER_AVAILABILITY",
+            "verified",
+            if cfg!(postgresql) {
+                "Availability verified is not implemented"
+            } else {
+                DATABASE_FEATURE
+            },
+        ),
+        ("VW_HA_CONFIG_MODE", "managed", MANAGED_REFUSAL),
         ("VW_HA_CONFIG_MODE", "distributed", "VW_HA_CONFIG_MODE=distributed requires VW_PROVIDER_CONFIG=postgresql"),
-        ("VW_HA_PROFILE", "one-site", "ConfigStore json does not declare Managed"),
-        ("VW_HA_PROFILE", "active-passive", "ConfigStore json does not declare Managed"),
-        ("VW_HA_PROFILE", "active-active", "ConfigStore json does not declare Managed"),
+        ("VW_HA_PROFILE", "one-site", HA_DEFAULT_REFUSAL),
+        ("VW_HA_PROFILE", "active-passive", HA_DEFAULT_REFUSAL),
+        ("VW_HA_PROFILE", "active-active", HA_DEFAULT_REFUSAL),
     ] {
         for from_file in [false, true] {
             assert_server_rejected(reason, |fixture| {
@@ -325,14 +344,19 @@ fn selection_validation_order() {
 #[test]
 fn profiles_do_not_select_providers() {
     for typo in [false, true] {
-        assert_server_rejected("ConfigStore json does not declare Managed", |fixture| {
+        assert_server_rejected(HA_DEFAULT_REFUSAL, |fixture| {
             fixture.command.envs(IDENTITIES).env("DATABASE_URL", DATABASE_URL).env("VW_HA_PROFILE", "active-active");
             if typo {
                 fixture.command.env("VW_PROVIDER_JOB", "postgresql").env("VW_PROVIDER_JOB_FILE", "missing");
             }
         });
     }
-    assert_server_rejected("Database postgresql does not declare Durable", |fixture| {
+    let reason = if cfg!(postgresql) {
+        "Database postgresql does not declare Durable"
+    } else {
+        DATABASE_FEATURE
+    };
+    assert_server_rejected(reason, |fixture| {
         fixture.command.envs(IDENTITIES).env("VW_HA_PROFILE", "active-active").env("VW_HA_CONFIG_MODE", "managed");
         fixture.command.env("VW_HA_POLICY_REVISION", REVISION);
     });
@@ -361,7 +385,7 @@ fn identity_forms_grammar_and_usage() {
         fixture.command.envs(IDENTITIES).env("VW_PROVIDER_BUS", "postgresql").env("VW_HA_POLICY_REVISION", REVISION);
     });
 
-    assert_server_rejected("ConfigStore managed is not implemented", |fixture| {
+    assert_server_rejected(MANAGED_REFUSAL, |fixture| {
         fixture.command.env("VW_HA_CONFIG_MODE", "managed");
         for (key, value) in
             IDENTITIES.into_iter().chain([("VW_HA_POLICY_REVISION", REVISION), ("DATABASE_URL", DATABASE_URL)])
@@ -372,6 +396,7 @@ fn identity_forms_grammar_and_usage() {
     });
 }
 
+#[cfg(postgresql)]
 #[test]
 fn independent_bootstrap_requires_explicit_database_and_positive_limits() {
     assert_server_rejected("database: DATABASE_URL is required", |fixture| {
@@ -381,7 +406,7 @@ fn independent_bootstrap_requires_explicit_database_and_positive_limits() {
 
     for key in ["DB_CONNECTION_RETRIES", "DATABASE_TIMEOUT"] {
         let reason = format!("database: {key} must be a positive integer");
-        for invalid in ["0", "secret", "4294967296"] {
+        for invalid in ["0", "+5", "secret", "4294967296"] {
             assert_server_rejected(&reason, |fixture| {
                 configure_managed(fixture);
                 fixture.command.env(key, invalid);
@@ -396,6 +421,7 @@ fn independent_bootstrap_requires_explicit_database_and_positive_limits() {
     }
 }
 
+#[cfg(postgresql)]
 fn configure_managed(fixture: &mut Fixture) {
     fixture
         .command

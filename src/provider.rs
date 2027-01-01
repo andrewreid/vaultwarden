@@ -281,7 +281,7 @@ impl Selection {
             AvailabilityProvider::Verified => Adapter::pending("Availability", self.availability.name()),
         };
         let selected = [config, bus, jobs, availability];
-        for adapter in selected {
+        for adapter in selected.into_iter().chain([POSTGRESQL]) {
             if adapter.is_postgresql() && !cfg!(postgresql) {
                 return Err(adapter.refusal("requires feature postgresql"));
             }
@@ -292,20 +292,14 @@ impl Selection {
             }
         }
 
-        self.check_capabilities(config, POSTGRESQL, bus, jobs, availability)
+        self.check_capabilities(&[config, POSTGRESQL, bus, jobs, SQL_AUTH_STATE, availability])
     }
 
-    fn check_capabilities(
-        &self,
-        config: Adapter,
-        database: Adapter,
-        bus: Adapter,
-        jobs: Adapter,
-        availability: Adapter,
-    ) -> Result<(), Refusal> {
+    fn check_capabilities(&self, adapters: &[Adapter; 6]) -> Result<(), Refusal> {
         use Capability::{Broadcast, Conditional, Durable, Fenced, Managed, PerOperation, Shared, Writer};
 
         const WRITER: &[Capability] = &[Durable, Shared, Writer];
+        let &[config, database, bus, jobs, auth_state, availability] = adapters;
         for extension in [config, bus, jobs].into_iter().filter(Adapter::is_postgresql) {
             if let Some(need) = database.missing(WRITER) {
                 return Err(
@@ -320,7 +314,7 @@ impl Selection {
             (database, WRITER, false),
             (bus, &[Broadcast][..], self.bus != BusProvider::Local),
             (jobs, &[Durable, Shared, Conditional, Fenced][..], self.jobs != JobsProvider::Local),
-            (SQL_AUTH_STATE, &[Durable, Shared, Conditional][..], false),
+            (auth_state, &[Durable, Shared, Conditional][..], false),
             (availability, &[PerOperation][..], self.availability != AvailabilityProvider::Standalone),
         ] {
             if (ha || extended)
@@ -450,10 +444,10 @@ fn read_positive(
     key: &str,
     default: u32,
 ) -> Result<NonZeroU32, Refusal> {
+    let invalid = || Refusal::config(format!("database: {key} must be a positive integer"));
     match read(key)? {
-        Some(value) => {
-            value.parse().map_err(|_| Refusal::config(format!("database: {key} must be a positive integer")))
-        }
+        Some(value) if value.bytes().all(|byte| byte.is_ascii_digit()) => value.parse().map_err(|_| invalid()),
+        Some(_) => Err(invalid()),
         // These are the independent-bootstrap equivalents of the defaults in make_config!.
         None => Ok(NonZeroU32::new(default).expect("positive bootstrap default")),
     }
@@ -502,8 +496,30 @@ mod tests {
             })
             .is_ok_and(|selected| selected == DEFAULT)
         );
-        assert!(resolve().is_ok());
-        assert!(*selection() == DEFAULT);
+    }
+
+    #[test]
+    fn resolve_reads_inputs_once() {
+        const CHILD: &str = "VW_TEST_RESOLVE_ONCE_CHILD";
+        if env::var_os(CHILD).is_some() {
+            let initial = resolve().unwrap();
+            assert!(*initial == DEFAULT);
+            dotenvy::from_read("VW_HA_PROFILE=active-active\n".as_bytes()).unwrap();
+            assert!(Selection::read(read_input).is_err());
+            assert!(std::ptr::eq(resolve().unwrap(), initial));
+            assert!(std::ptr::eq(selection(), initial));
+            return;
+        }
+
+        // Change dotenv inputs only in a child that runs this test alone.
+        let mut child = std::process::Command::new(env::current_exe().unwrap());
+        for key in INPUTS {
+            child.env_remove(key).env_remove(format!("{key}_FILE"));
+        }
+        let output =
+            child.env(CHILD, "1").args(["--exact", "provider::tests::resolve_reads_inputs_once"]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{:?}", output.stderr);
     }
 
     #[test]
@@ -558,6 +574,7 @@ mod tests {
                 };
                 Some(format!("{boundary} postgresql {suffix}"))
             }
+            _ if independent && !cfg!(postgresql) => Some("Database postgresql requires feature postgresql".to_owned()),
             (_, _, _, "verified", _) => Some("Availability verified is not implemented".to_owned()),
             ("managed", _, _, _, profile) if profile != "standalone" => {
                 Some("Database postgresql does not declare Durable".to_owned())
@@ -587,29 +604,175 @@ mod tests {
     }
 
     #[test]
-    fn postgresql_extensions_require_a_database_writer_declaration() {
+    fn capability_declarations() {
+        for (adapter, expected) in [
+            (JSON_FILE, &[][..]),
+            (MANAGED_JSON, &[Capability::Managed][..]),
+            (POSTGRESQL, &[]),
+            (LOCAL_BUS, &[]),
+            (LOCAL_JOBS, &[]),
+            (SQL_AUTH_STATE, &[]),
+            (STANDALONE_AVAILABILITY, &[]),
+        ] {
+            assert_eq!(adapter.capabilities, expected, "{}", adapter.boundary);
+        }
+    }
+
+    const QUALIFIED: [Adapter; 6] = {
+        use Capability::{Broadcast, Conditional, Durable, Fenced, PerOperation, Shared, Writer};
+
+        [
+            MANAGED_JSON,
+            Adapter::available("Database", "postgresql", &[Durable, Shared, Writer]),
+            Adapter::available("Bus", "local", &[Broadcast]),
+            Adapter::available("JobStore", "local", &[Durable, Shared, Conditional, Fenced]),
+            Adapter::available("AuthState", "sql", &[Durable, Shared, Conditional]),
+            Adapter::available("Availability", "standalone", &[PerOperation]),
+        ]
+    };
+
+    #[test]
+    fn ha_requires_each_boundary_capability() {
         let selected = Selection {
-            bus: BusProvider::Postgresql,
+            profile: Profile::OneSite,
             ..DEFAULT
         };
-        let bus = Adapter::available("Bus", "postgresql", &[Capability::Broadcast]);
-        let database = Adapter::available("Database", "postgresql", &[Capability::Durable, Capability::Shared]);
-        let result = selected.check_capabilities(JSON_FILE, database, bus, LOCAL_JOBS, STANDALONE_AVAILABILITY);
-        assert_eq!(
-            result.unwrap_err().reason,
-            "Bus postgresql needs Writer from Database, which postgresql does not declare"
-        );
+        assert!(selected.check_capabilities(&QUALIFIED).is_ok());
+
+        for (index, adapter) in QUALIFIED.iter().enumerate() {
+            let (omitted, remaining) = adapter.capabilities.split_last().unwrap();
+            let mut unqualified = QUALIFIED;
+            unqualified[index].capabilities = remaining;
+            let refusal = selected.check_capabilities(&unqualified).unwrap_err();
+            assert_eq!(refusal.reason, format!("{} {} does not declare {omitted:?}", adapter.boundary, adapter.name));
+        }
+    }
+
+    #[test]
+    fn single_process_extensions_require_their_boundary_capabilities() {
+        for (selected, index, name, capability) in [
+            (
+                Selection {
+                    config_mode: ConfigMode::Managed,
+                    ..DEFAULT
+                },
+                0,
+                "managed",
+                Capability::Managed,
+            ),
+            (
+                Selection {
+                    config: ConfigProvider::Postgresql,
+                    ..DEFAULT
+                },
+                0,
+                "postgresql",
+                Capability::Managed,
+            ),
+            (
+                Selection {
+                    bus: BusProvider::Postgresql,
+                    ..DEFAULT
+                },
+                2,
+                "postgresql",
+                Capability::Broadcast,
+            ),
+            (
+                Selection {
+                    jobs: JobsProvider::Postgresql,
+                    ..DEFAULT
+                },
+                3,
+                "postgresql",
+                Capability::Fenced,
+            ),
+            (
+                Selection {
+                    availability: AvailabilityProvider::Verified,
+                    ..DEFAULT
+                },
+                5,
+                "verified",
+                Capability::PerOperation,
+            ),
+        ] {
+            let mut adapters = QUALIFIED;
+            adapters[index].name = name;
+            assert!(selected.check_capabilities(&adapters).is_ok());
+            let (_, remaining) = adapters[index].capabilities.split_last().unwrap();
+            adapters[index].capabilities = remaining;
+            let refusal = selected.check_capabilities(&adapters).unwrap_err();
+            assert_eq!(refusal.reason, format!("{} {name} does not declare {capability:?}", adapters[index].boundary));
+        }
+    }
+
+    #[test]
+    fn postgresql_extensions_require_a_database_writer_declaration() {
+        use Capability::{Durable, Shared};
+
+        for (selected, index) in [
+            (
+                Selection {
+                    config: ConfigProvider::Postgresql,
+                    ..DEFAULT
+                },
+                0,
+            ),
+            (
+                Selection {
+                    bus: BusProvider::Postgresql,
+                    ..DEFAULT
+                },
+                2,
+            ),
+            (
+                Selection {
+                    jobs: JobsProvider::Postgresql,
+                    ..DEFAULT
+                },
+                3,
+            ),
+        ] {
+            let mut adapters = QUALIFIED;
+            adapters[index].name = "postgresql";
+            adapters[1].capabilities = &[Durable, Shared];
+            let refusal = selected.check_capabilities(&adapters).unwrap_err();
+            assert_eq!(
+                refusal.reason,
+                format!(
+                    "{} postgresql needs Writer from Database, which postgresql does not declare",
+                    adapters[index].boundary
+                )
+            );
+        }
     }
 
     #[test]
     fn identity_grammar_bounds() {
         assert!(check_id(SITE_ID, Some("a")).is_ok());
         assert!(check_id(SITE_ID, Some(&"a".repeat(63))).is_ok());
-        for invalid in ["a".repeat(64), "Ü".to_owned(), "UPPERCASE".to_owned()] {
+        for invalid in ["a".repeat(64), "Ü".to_owned(), "UPPERCASE".to_owned(), "west_1".to_owned()] {
             assert!(check_id(SITE_ID, Some(&invalid)).is_err());
         }
         assert!(Revision::parse(PIN.to_owned()).is_ok());
         assert!(Revision::parse(format!("{PIN}0")).is_err());
         assert!(Revision::parse(PIN.replace('f', "F")).is_err());
+        assert!(Revision::parse(PIN[..PIN.len() - 1].to_owned()).is_err());
+        assert!(Revision::parse("sha256:0".to_owned()).is_err());
+        assert!(Revision::parse(PIN.replace('f', "g")).is_err());
+    }
+
+    #[test]
+    fn id_grammar_precedes_mode_store_pair() {
+        let result = Selection::read(|key| {
+            Ok(match key {
+                SITE_ID => Some("west_1".to_owned()),
+                "VW_HA_CONFIG_MODE" => Some("distributed".to_owned()),
+                "VW_PROVIDER_CONFIG" => Some("json".to_owned()),
+                _ => None,
+            })
+        });
+        assert_eq!(result.err().unwrap().reason, "VW_HA_SITE_ID must match [a-z0-9][a-z0-9-]{0,62}");
     }
 }
