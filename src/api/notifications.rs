@@ -33,6 +33,8 @@ use super::{
 };
 
 mod local;
+#[cfg(postgresql)]
+mod postgres;
 #[cfg(test)]
 mod tests;
 
@@ -40,7 +42,7 @@ use local::LocalNotificationBus;
 
 const ENVELOPE_VERSION: u16 = 1;
 
-/// Publishes a best-effort hint without waiting for subscribers.
+/// Publishes a best-effort hint after the originating write commits, without waiting for subscribers.
 pub(crate) trait NotificationBus {
     #[allow(dead_code, reason = "pending provider integration")]
     fn capabilities(&self) -> &'static [crate::provider::Capability];
@@ -50,11 +52,11 @@ pub(crate) trait NotificationBus {
 
 /// Internal metadata for a single publication. The client frames carry only the event.
 pub(crate) struct NotificationEnvelope<'a> {
-    #[allow(dead_code, reason = "pending provider integration")]
+    #[cfg_attr(not(postgresql), allow(dead_code, reason = "local delivery does not use transport metadata"))]
     version: u16,
-    #[allow(dead_code, reason = "pending provider integration")]
+    #[cfg_attr(not(postgresql), allow(dead_code, reason = "local delivery does not use transport metadata"))]
     event_id: uuid::Uuid,
-    #[allow(dead_code, reason = "pending provider integration")]
+    #[cfg_attr(not(postgresql), allow(dead_code, reason = "local delivery does not use transport metadata"))]
     origin: uuid::Uuid,
     event: NotificationEvent<'a>,
 }
@@ -65,6 +67,16 @@ impl<'a> NotificationEnvelope<'a> {
             version: ENVELOPE_VERSION,
             event_id: uuid::Uuid::new_v4(),
             origin: *INSTANCE_ID,
+            event,
+        }
+    }
+
+    #[cfg(postgresql)]
+    fn received(version: u16, event_id: uuid::Uuid, origin: uuid::Uuid, event: NotificationEvent<'a>) -> Self {
+        Self {
+            version,
+            event_id,
+            origin,
             event,
         }
     }
@@ -375,16 +387,18 @@ impl WebSocketUsers {
         context_id: Option<&DeviceId>,
         payload: UpdatePayload<'_>,
     ) {
-        LocalNotificationBus {
-            users: self,
-            anonymous: &WS_ANONYMOUS_SUBSCRIPTIONS,
-        }
-        .publish(NotificationEnvelope::new(NotificationEvent::Users {
-            recipients,
-            update_type,
-            context_id,
-            payload: &payload,
-        }));
+        publish_websocket(
+            &LocalNotificationBus {
+                users: self,
+                anonymous: &WS_ANONYMOUS_SUBSCRIPTIONS,
+            },
+            NotificationEnvelope::new(NotificationEvent::Users {
+                recipients,
+                update_type,
+                context_id,
+                payload: &payload,
+            }),
+        );
     }
 
     // NOTE: The last modified date needs to be updated before calling these methods
@@ -623,21 +637,33 @@ impl AnonymousWebSocketSubscriptions {
         if !CONFIG.enable_websocket() {
             return;
         }
-        LocalNotificationBus {
-            users: &WS_USERS,
-            anonymous: self,
-        }
-        .publish(NotificationEnvelope::new(NotificationEvent::AnonymousApproval {
-            user_id,
-            request_id: auth_request_id,
-        }));
+        publish_websocket(
+            &LocalNotificationBus {
+                users: &WS_USERS,
+                anonymous: self,
+            },
+            NotificationEnvelope::new(NotificationEvent::AnonymousApproval {
+                user_id,
+                request_id: auth_request_id,
+            }),
+        );
     }
+}
+
+fn publish_websocket(local: &LocalNotificationBus<'_>, envelope: NotificationEnvelope<'_>) {
+    #[cfg(all(postgresql, test))]
+    if let Some(bus) = postgres::lab_bus() {
+        bus.publish(envelope);
+        return;
+    }
+    local.publish(envelope);
 }
 
 /// Why a logout was pushed, absent for a plain one.
 ///
 /// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Core/Enums/PushNotificationLogOutReason.cs#L3-L7>
 #[derive(Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(postgresql, derive(serde_repr::Serialize_repr, serde_repr::Deserialize_repr), repr(u8))]
 pub enum LogOutReason {
     KdfChange = 0,
     KeyRotation = 1,
@@ -645,6 +671,7 @@ pub enum LogOutReason {
 
 // https://github.com/bitwarden/server/blob/375af7c43b10d9da03525d41452f95de3f921541/src/Core/Enums/PushType.cs
 #[derive(Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(postgresql, derive(serde_repr::Serialize_repr, serde_repr::Deserialize_repr), repr(u8))]
 pub enum UpdateType {
     SyncCipherUpdate = 0,
     SyncCipherCreate = 1,

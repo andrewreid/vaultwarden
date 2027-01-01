@@ -87,6 +87,15 @@ jobs:
           mkdir -p "$VW_FAULT_EVIDENCE_DIR"
           node --test tools/fault-environment/interrupt.test.mjs
 
+      - name: PostgreSQL notification transport
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          test_bin="$(cargo test --locked --features postgresql,s3 --bin vaultwarden --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "vaultwarden" and .profile.test) | .executable')"
+          test -x "${test_bin}"
+          VW_BASELINE_TEST_BIN="${test_bin}" node --test tools/fault-environment/bus-03.test.mjs
+
       - name: Upload fault evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
