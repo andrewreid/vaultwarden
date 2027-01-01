@@ -5,12 +5,12 @@
 // A package that gets there changes its line in `NOW` from CURRENT to TARGET, and nothing else here.
 
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { before, describe, test } from "node:test";
 
 import { PASSWORD_HASH, encrypted, signUp } from "./lib.mjs";
 import {
-    collectionsOf, createOrganization, fileContent, fileSendData, importData, join, login, needsPostgres, organizationData,
-    sendData, startThroughProxy, sync,
+    collectionsOf, createOrganization, fileContent, fileSendData, importData, join, login, migrate, needsPostgres,
+    organizationData, sendData, startThroughProxy, sync,
 } from "./through-proxy.mjs";
 
 const CURRENT = "current";
@@ -87,6 +87,8 @@ async function notified(hub, device) {
 
 // Each has a server of its own, so they can run at the same time.
 describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () => {
+    before(migrate);
+
     const NEW_PASSWORD = Buffer.from("another synthetic hash").toString("base64");
     const OLD = "old";
     const NEW = "new";

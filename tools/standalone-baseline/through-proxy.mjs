@@ -10,6 +10,12 @@ export const needsPostgres = {
     skip: (EXTERNAL_URL || !DATABASE_URL?.startsWith("postgresql:")) && "needs a server of its own on PostgreSQL",
 };
 
+// Creates the tables, for suites whose tests each start a server at the same time. Servers that start together on an
+// empty database run the same migrations and fail.
+export async function migrate() {
+    await (await startThroughProxy()).stop();
+}
+
 // `stop` ends the server, then the proxy.
 export async function startThroughProxy(env = {}) {
     const proxy = await PostgresProxy.start(DATABASE_URL);
@@ -19,7 +25,8 @@ export async function startThroughProxy(env = {}) {
         return { proxy, recorder: new Recorder(server), stop: () => server.stop().finally(() => proxy.stop()) };
     } catch (e) {
         await proxy.stop();
-        throw e;
+        // Without most of the log that it has. `--test-force-exit` can cut a long report off, and then Node.js never ends.
+        throw new Error(e.message.length > 2000 ? `${e.message.slice(0, 200)}\n...\n${e.message.slice(-1800)}` : e.message);
     }
 }
 

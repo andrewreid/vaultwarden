@@ -3,12 +3,12 @@
 // docs/ha/DB-01-consistency-boundaries.md.
 
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { before, describe, test } from "node:test";
 
 import { encrypted, matchesExpected, signUp } from "./lib.mjs";
 import {
-    collectionsOf, createOrganization, fileContent, fileSendData, importData, invite, join, login, many, needsPostgres,
-    startThroughProxy, sync,
+    collectionsOf, createOrganization, fileContent, fileSendData, importData, invite, join, login, many, migrate,
+    needsPostgres, startThroughProxy, sync,
 } from "./through-proxy.mjs";
 
 // With one connection, which statements it has prepared before doesn't depend on which connection a request gets.
@@ -86,6 +86,8 @@ function folded(list) {
 
 // Each has a server of its own, so they can run at the same time.
 describe("round trips", { ...needsPostgres, concurrency: true }, () => {
+    before(migrate);
+
     test("of a sync", async (t) => {
         const { proxy, recorder } = await start(t);
         const counts = {};

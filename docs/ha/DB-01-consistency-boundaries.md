@@ -447,6 +447,10 @@ They are part of the baseline, and CI runs them with it. Each part starts a serv
 time: about 12 and 6 seconds. Three of the tests take five seconds longer than needed, as the server tries to write a
 revision or a device ten times. Everything else proceeds as soon as it can, and a request that isn't answered fails after 15 seconds.
 
+**A report can hang the run.** `--test-force-exit`, which `run.sh` uses, can end a test file in the middle of its report.
+The runner of Node.js 24.15 then waits for the rest in an endless loop. It happened when servers failed to start and the
+errors held their whole logs, so these tests shorten that error. Other files of the harness can still run into it.
+
 ### Other databases
 
 They are skipped on SQLite and MySQL. The proxy speaks the protocol of PostgreSQL, and SQLite has no connection to cut.
@@ -464,6 +468,8 @@ The sequences are those of the same code, so the gaps between the writes are the
 - **DB-02** Nothing here runs before the pool exists. A connection costs a check at each use and its prepared
   statements when it is new. A separate one for the bootstrap must not come out of the pool of the requests: each of them
   takes two, one after the other.
+- **DB-03** Servers that start together on an empty database run the same migrations, and all but one end with an error.
+  It was seen while writing these tests, which therefore start one server by itself first.
 - **DB-04** Write the revision in the same transaction as the data, in one statement for all users in a stable order, and
   return its error. Take its time **as late as possible**: clients compare it with their own clock at the start of their
   last sync, so a revision that was taken before another device synced, and committed after, is still missed. The test for
