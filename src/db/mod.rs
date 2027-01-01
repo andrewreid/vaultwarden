@@ -135,6 +135,25 @@ impl CustomizeConnection<DbConnInner, diesel::r2d2::Error> for DbConnOptions {
     }
 }
 
+/// What the pool does with each new connection. It drops one that fails here, and tries again.
+#[derive(Debug)]
+struct PoolConnOptions {
+    /// The deployment that the database has to belong to. A standalone server has none, and then nothing is asked.
+    deployment_id: Option<String>,
+    options: DbConnOptions,
+}
+
+impl CustomizeConnection<DbConnInner, diesel::r2d2::Error> for PoolConnOptions {
+    fn on_acquire(&self, conn: &mut DbConnInner) -> Result<(), diesel::r2d2::Error> {
+        // First, as the statements of the options aren't meant for the database of another deployment
+        if let Some(deployment_id) = &self.deployment_id {
+            bootstrap::verify_deployment(conn, deployment_id)
+                .map_err(|e| diesel::r2d2::Error::QueryError(diesel::result::Error::QueryBuilderError(e.into())))?;
+        }
+        self.options.on_acquire(conn)
+    }
+}
+
 #[derive(Clone)]
 pub struct DbPool {
     // This is an 'Option' so that we can drop the pool in a 'spawn_blocking'.
@@ -205,6 +224,11 @@ impl DbPool {
     /// Opens the configured number of connections to a database that is already migrated. The URL alone decides which
     /// backend that is, and with it the initial statements and the active type.
     pub(crate) fn open(db_url: &str) -> Result<Self, Error> {
+        Self::open_deployment(db_url, None)
+    }
+
+    /// The same, and with a `deployment_id` each new connection is only used if its database belongs to that deployment.
+    pub(crate) fn open_deployment(db_url: &str, deployment_id: Option<String>) -> Result<Self, Error> {
         let conn_type = DbConnType::from_url(db_url)?;
         let max_conns = CONFIG.database_max_conns();
         let manager = DbConnManager::new(db_url);
@@ -213,8 +237,11 @@ impl DbPool {
             .min_idle(Some(CONFIG.database_min_conns()))
             .idle_timeout(Some(Duration::from_secs(u64::from(CONFIG.database_idle_timeout()))))
             .connection_timeout(Duration::from_secs(u64::from(CONFIG.database_timeout())))
-            .connection_customizer(Box::new(DbConnOptions {
-                init_stmts: conn_type.get_init_stmts(),
+            .connection_customizer(Box::new(PoolConnOptions {
+                deployment_id,
+                options: DbConnOptions {
+                    init_stmts: conn_type.get_init_stmts(),
+                },
             }))
             .build(manager)
             .map_res("Failed to create pool")?;
