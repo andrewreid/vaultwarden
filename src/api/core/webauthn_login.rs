@@ -148,14 +148,18 @@ fn encode_state<T: Serialize>(scope: TokenScope, user: Option<&UserId>, state: &
 }
 
 /// The token must be for this scope and this user, where `None` means a login token.
-fn decode_state<T: DeserializeOwned>(token: &str, scope: TokenScope, user: Option<&UserId>) -> ApiResult<(i64, T)> {
+fn decode_state<T: DeserializeOwned>(
+    token: &str,
+    scope: TokenScope,
+    user: Option<&UserId>,
+) -> ApiResult<(i64, i64, T)> {
     let claims = match auth::decode_jwt::<StateClaims>(token, JWT_WEBAUTHN_ISSUER.to_string()) {
         Ok(claims) if claims.scope == scope && claims.sub.as_ref() == user => claims,
         _ => err!(
             "The token associated with your request is invalid or has expired. A valid token is required to continue."
         ),
     };
-    Ok((claims.issued_at, serde_json::from_value(claims.state)?))
+    Ok((claims.issued_at, claims.exp, serde_json::from_value(claims.state)?))
 }
 
 fn assertion_options(scope: TokenScope, user: Option<&UserId>) -> JsonResult {
@@ -182,12 +186,13 @@ pub async fn assert_login(
     device_response: &str,
     ip: &IpAddr,
     conn: &DbConn,
-) -> ApiResult<(User, WebauthnCredential)> {
-    let (issued_at, state) = decode_state(token, TokenScope::Authentication, None)?;
+) -> ApiResult<(User, WebauthnCredential, i64)> {
+    let (issued_at, expires_at, state) = decode_state(token, TokenScope::Authentication, None)?;
     let Ok(response) = serde_json::from_str::<PublicKeyCredentialCopy>(device_response) else {
         err!("Invalid credential", format!("IP: {ip}."))
     };
-    assert_credential(issued_at, state, &response.into(), ip, conn).await
+    let (user, credential) = assert_credential(issued_at, state, &response.into(), ip, conn).await?;
+    Ok((user, credential, expires_at))
 }
 
 /// On success, the token's challenge is marked as answered and the passkey's new counter stored.
@@ -321,7 +326,8 @@ async fn post_credential(data: Json<CreateCredentialData>, headers: Headers, con
     let data: CreateCredentialData = data.into_inner();
     let user = headers.user;
 
-    let (_, state): (_, PasskeyRegistration) = decode_state(&data.token, TokenScope::Registration, Some(&user.uuid))?;
+    let (_, _, state): (_, _, PasskeyRegistration) =
+        decode_state(&data.token, TokenScope::Registration, Some(&user.uuid))?;
     if data.name.trim().is_empty() || data.name.encode_utf16().count() > 50 {
         err!("The field Name must be a string with a maximum length of 50.")
     }
@@ -381,7 +387,7 @@ async fn put_credential(data: Json<UpdateCredentialData>, headers: Headers, conn
     validate_prf_key(&data.encrypted_public_key, "EncryptedPublicKey", false)?;
     validate_prf_key(&data.encrypted_private_key, "EncryptedPrivateKey", false)?;
 
-    let (issued_at, state) = decode_state(&data.token, TokenScope::UpdateKeySet, Some(&headers.user.uuid))?;
+    let (issued_at, _, state) = decode_state(&data.token, TokenScope::UpdateKeySet, Some(&headers.user.uuid))?;
     let (user, credential) =
         assert_credential(issued_at, state, &data.device_response.into(), &headers.ip.ip, &conn).await?;
     // The assertion names its own user, which must be the caller

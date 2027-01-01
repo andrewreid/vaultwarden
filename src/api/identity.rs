@@ -30,9 +30,9 @@ use crate::{
     db::{
         DbConn,
         models::{
-            AuthRequest, AuthRequestId, Device, DeviceId, DeviceType, EventType, Invitation, OIDCCodeResponseError,
-            OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser, TwoFactor, TwoFactorIncomplete,
-            TwoFactorType, User, UserId,
+            AuthRequest, AuthRequestId, Device, DeviceId, DeviceType, EventType, Invitation, OIDCAuthenticatedUser,
+            OIDCCodeResponseError, OrgApiKeyId, OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser,
+            TwoFactor, TwoFactorIncomplete, TwoFactorType, User, UserId, WebauthnCredential,
         },
     },
     error::MapResult,
@@ -63,10 +63,10 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
 
     let mut user_id: Option<UserId> = None;
 
-    let login_result = match data.grant_type.as_ref() {
+    let proof = match data.grant_type.as_ref() {
         "refresh_token" => {
             check_is_some(data.refresh_token.as_ref(), "refresh_token cannot be blank")?;
-            refresh_login(data, &conn, &client_header.ip).await
+            verify_refresh_login(data, &conn, &client_header.ip).await
         }
         "password" | "webauthn" if CONFIG.sso_enabled() && CONFIG.sso_only() => err!("SSO sign-in is required"),
         "password" => {
@@ -79,14 +79,14 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
             check_is_some(data.device_name.as_ref(), "device_name cannot be blank")?;
             check_is_some(data.device_type.as_ref(), "device_type cannot be blank")?;
 
-            password_login(data, &mut user_id, &conn, &client_header).await
+            verify_password_login(data, &mut user_id, &conn, &client_header).await
         }
         "client_credentials" => {
             check_is_some(data.client_id.as_ref(), "client_id cannot be blank")?;
             check_is_some(data.client_secret.as_ref(), "client_secret cannot be blank")?;
             check_is_some(data.scope.as_ref(), "scope cannot be blank")?;
 
-            api_key_login(data, &mut user_id, &conn, &client_header).await
+            verify_api_key_login(data, &mut user_id, &conn, &client_header).await
         }
         "authorization_code" if CONFIG.sso_enabled() => {
             check_is_some(data.client_id.as_ref(), "client_id cannot be blank")?;
@@ -97,7 +97,7 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
             check_is_some(data.device_name.as_ref(), "device_name cannot be blank")?;
             check_is_some(data.device_type.as_ref(), "device_type cannot be blank")?;
 
-            sso_login(data, &mut user_id, &conn, &client_header).await
+            verify_sso_login(data, &mut user_id, &conn, &client_header).await
         }
         "authorization_code" => err!("SSO sign-in is not available"),
         "webauthn" => {
@@ -110,7 +110,7 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
             check_is_some(data.device_name.as_ref(), "device_name cannot be blank")?;
             check_is_some(data.device_type.as_ref(), "device_type cannot be blank")?;
 
-            passkey_login(data, &mut user_id, &conn, &client_header).await
+            verify_passkey_login(data, &mut user_id, &conn, &client_header).await
         }
         "send_access" => {
             crate::ratelimit::check_limit_unauthenticated(&client_header.ip.ip)?;
@@ -126,9 +126,14 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
                 &conn,
             )
             .await?;
-            Ok(Json(tokens.to_json()))
+            return Ok(Json(tokens.to_json()));
         }
         t => err!("Invalid type", t.escape_debug().to_string()),
+    };
+
+    let login_result = match proof {
+        Ok(proof) => issue_session(proof, &conn, &client_header.ip).await,
+        Err(err) => Err(err),
     };
 
     if let Some(user_id) = user_id {
@@ -156,14 +161,14 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
 
 // Clients log out on 400 invalid_grant, so a provider outage keeps its 5xx code.
 // The provider details only go to the log, the client gets a generic message.
-fn refresh_failed(err: &crate::error::Error) -> JsonResult {
+fn refresh_failed<T>(err: &crate::error::Error) -> ApiResult<T> {
     if err.is_server_error() {
         err_code!("Unable to refresh login credentials, try again later", err.message(), err.get_code())
     }
     err_json!(json!({"error": "invalid_grant"}), format!("Unable to refresh login credentials: {}", err.message()))
 }
 
-async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonResult {
+async fn verify_refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> ApiResult<IdentityProof> {
     // When a refresh token is invalid or missing we need to respond with an HTTP BadRequest (400)
     // It also needs to return a json which holds at least a key `error` with the value `invalid_grant`
     // See the link below for details
@@ -179,32 +184,29 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
     // See: https://github.com/dani-garcia/vaultwarden/issues/4156
     // ---
     // let members = Membership::find_confirmed_by_user(&user.uuid, conn).await;
-    match auth::refresh_tokens(ip, &refresh_token, data.client_id, conn).await {
+    match auth::verify_refresh(ip, &refresh_token, conn).await {
         Err(err) => refresh_failed(&err),
-        Ok((mut device, auth_tokens)) => {
-            // Save to update `device.updated_at` to track usage and toggle new status
-            device.save(true, conn).await?;
-
-            let result = json!({
-                "refresh_token": auth_tokens.refresh_token(),
-                "access_token": auth_tokens.access_token(),
-                "expires_in": auth_tokens.expires_in(),
-                "token_type": "Bearer",
-                "scope": auth_tokens.scope(),
-            });
-
-            Ok(Json(result))
-        }
+        Ok(verified) => Ok(IdentityProof::device(
+            verified.user,
+            verified.device,
+            data.client_id,
+            ProofMethod::Refresh {
+                method: verified.method,
+                provider: verified.provider,
+            },
+            Some(verified.expires_at),
+            SecondFactorProof::default(),
+        )),
     }
 }
 
 // After exchanging the code we need to check first if 2FA is needed before continuing
-async fn sso_login(
+async fn verify_sso_login(
     data: ConnectData,
     user_id: &mut Option<UserId>,
     conn: &DbConn,
     client_header: &ClientHeaders,
-) -> JsonResult {
+) -> ApiResult<IdentityProof> {
     let ip = &client_header.ip;
     AuthMethod::Sso.check_scope(data.scope.as_ref())?;
 
@@ -306,7 +308,7 @@ async fn sso_login(
 
     let now = Utc::now().naive_utc();
     // Will trigger 2FA flow if needed
-    let (user, mut device, twofactor_token, sso_user) = match user_with_sso {
+    let (user, device, second_factor, sso_user) = match user_with_sso {
         None => {
             if !CONFIG.is_sso_signup_allowed(&user_infos.email) {
                 if CONFIG.signups_domains_whitelist().is_empty() {
@@ -350,7 +352,7 @@ async fn sso_login(
 
             let device = get_device(&data, conn, &user).await?;
 
-            (user, device, None, None)
+            (user, device, SecondFactorProof::default(), None)
         }
         Some((user, _)) if !user.enabled => {
             // Set in both arms, not only after the match, so that their failed logins are logged
@@ -369,7 +371,7 @@ async fn sso_login(
 
             let mut device = get_device(&data, conn, &user).await?;
 
-            let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
+            let second_factor = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
 
             if user.private_key.is_none() {
                 // User was invited a stub was created
@@ -388,25 +390,32 @@ async fn sso_login(
                 info!("User {} email changed in SSO provider from {} to {}", user.uuid, user.email, user_infos.email);
             }
 
-            (user, device, twofactor_token, sso_user)
+            (user, device, second_factor, sso_user)
         }
     };
 
     // Set the user_uuid here to be passed back used for event logging.
     *user_id = Some(user.uuid.clone());
 
-    // We passed 2FA get auth tokens
-    let auth_tokens = sso::redeem(&device, &user, data.client_id, sso_user, sso_auth, user_infos, conn).await?;
+    let expires_at = sso_auth.created_at.and_utc().timestamp() + sso::SSO_AUTH_EXPIRATION.num_seconds();
+    sso::redeem(&user, sso_user, sso_auth, &user_infos.identifier, conn).await?;
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip, true).await
+    Ok(IdentityProof::device(
+        user,
+        device,
+        data.client_id,
+        ProofMethod::Oidc(user_infos),
+        Some(expires_at),
+        second_factor,
+    ))
 }
 
-async fn password_login(
+async fn verify_password_login(
     data: ConnectData,
     user_id: &mut Option<UserId>,
     conn: &DbConn,
     client_header: &ClientHeaders,
-) -> JsonResult {
+) -> ApiResult<IdentityProof> {
     let ip = &client_header.ip;
     // Validate scope
     AuthMethod::Password.check_scope(data.scope.as_ref())?;
@@ -427,7 +436,7 @@ async fn password_login(
     let password = data.password.as_ref().unwrap();
 
     // If we get an auth request, we don't check the user's password, but the access code of the auth request
-    if let Some(ref auth_request_id) = data.auth_request {
+    let (method, expires_at) = if let Some(ref auth_request_id) = data.auth_request {
         let Some(auth_request) = AuthRequest::find_by_uuid_and_user(auth_request_id, &user.uuid, conn).await else {
             err!(
                 "Auth request not found. Try again.",
@@ -456,15 +465,19 @@ async fn password_login(
                 }
             )
         }
-    } else if !user.check_valid_password(password) {
-        err!(
-            "Username or password is incorrect. Try again",
-            format!("IP: {}. Username: {log_username}.", ip.ip),
-            ErrorEvent {
-                event: EventType::UserFailedLogIn,
-            }
-        )
-    }
+        (ProofMethod::DeviceApproval, Some(expiration_time.and_utc().timestamp()))
+    } else {
+        if !user.check_valid_password(password) {
+            err!(
+                "Username or password is incorrect. Try again",
+                format!("IP: {}. Username: {log_username}.", ip.ip),
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn,
+                }
+            )
+        }
+        (ProofMethod::Password, None)
+    };
 
     // Check if the user is disabled
     if !user.enabled {
@@ -499,7 +512,7 @@ async fn password_login(
 
     let mut device = get_device(&data, conn, &user).await?;
 
-    let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
+    let second_factor = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
 
     // Like upstream, an auth request can be used for one login only. Marked after 2FA so a 2FA prompt doesn't use it up.
     if let Some(ref auth_request_id) = data.auth_request
@@ -514,18 +527,16 @@ async fn password_login(
         )
     }
 
-    let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Password, data.client_id);
-
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip, false).await
+    Ok(IdentityProof::device(user, device, data.client_id, method, expires_at, second_factor))
 }
 
 /// Ref: <https://github.com/bitwarden/server/blob/341acc9d3d8988cec8fe05debfa6d557cf5ab749/src/Identity/IdentityServer/RequestValidators/TwoFactorAuthenticationValidator.cs#L50-L53>
-async fn passkey_login(
+async fn verify_passkey_login(
     data: ConnectData,
     user_id: &mut Option<UserId>,
     conn: &DbConn,
     client_header: &ClientHeaders,
-) -> JsonResult {
+) -> ApiResult<IdentityProof> {
     let ip = &client_header.ip;
     AuthMethod::Webauthn.check_scope(data.scope.as_ref())?;
     crate::ratelimit::check_limit_login(&ip.ip)?;
@@ -533,7 +544,7 @@ async fn passkey_login(
         err!("Passkey login is not available")
     }
 
-    let (mut user, credential) = webauthn_login::assert_login(
+    let (mut user, credential, expires_at) = webauthn_login::assert_login(
         data.token.as_deref().unwrap_or_default(),
         data.device_response.as_deref().unwrap_or_default(),
         &ip.ip,
@@ -569,7 +580,7 @@ async fn passkey_login(
         )
     }
 
-    let mut device = get_device(&data, conn, &user).await?;
+    let device = get_device(&data, conn, &user).await?;
 
     // The authenticator's user verification replaces two-step login, but an organization's two-step login policy still
     // applies, as for passwords
@@ -577,12 +588,14 @@ async fn passkey_login(
         enforce_2fa_policy(&user, &user.uuid, device.atype, &ip.ip, false, conn).await?;
     }
 
-    let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Webauthn, data.client_id);
-    let mut result = authenticated_response(&user, &mut device, auth_tokens, None, conn, ip, false).await?;
-    if let Some(prf_option) = credential.to_login_prf_option() {
-        result.0["UserDecryptionOptions"]["WebAuthnPrfOption"] = prf_option;
-    }
-    Ok(result)
+    Ok(IdentityProof::device(
+        user,
+        device,
+        data.client_id,
+        ProofMethod::Passkey(credential),
+        Some(expires_at),
+        SecondFactorProof::default(),
+    ))
 }
 
 /// For a login refused because the email isn't verified yet: sends another verification email, at most once per
@@ -703,6 +716,135 @@ async fn send_new_device_email(user: &User, device: &Device, now: NaiveDateTime,
     Ok(())
 }
 
+// Proofs stay inside this request. A user proof identifies the account by user.uuid, and the
+// organization variant identifies the organization and its API key by their stored IDs.
+enum IdentityProof {
+    Device(Box<DeviceProof>),
+    OrganizationApiKey {
+        organization_id: OrganizationId,
+        key_id: OrgApiKeyId,
+    },
+}
+
+struct DeviceProof {
+    user: User,
+    device: Device,
+    client_id: Option<String>,
+    method: ProofMethod,
+    #[allow(dead_code, reason = "pending policy integration")]
+    expires_at: Option<i64>,
+    second_factor: SecondFactorProof,
+}
+
+// The variant identifies the primary proof and carries any data still needed to issue the existing response.
+enum ProofMethod {
+    Password,
+    DeviceApproval,
+    Passkey(WebauthnCredential),
+    Oidc(OIDCAuthenticatedUser),
+    UserApiKey,
+    Refresh {
+        method: AuthMethod,
+        provider: Option<sso::ProviderRefresh>,
+    },
+}
+
+#[derive(Default)]
+struct SecondFactorProof {
+    #[allow(dead_code, reason = "pending policy integration")]
+    method: Option<TwoFactorType>,
+    expires_at: Option<i64>,
+    remember_token: Option<String>,
+}
+
+impl IdentityProof {
+    fn device(
+        user: User,
+        device: Device,
+        client_id: Option<String>,
+        method: ProofMethod,
+        expires_at: Option<i64>,
+        second_factor: SecondFactorProof,
+    ) -> Self {
+        let expires_at = expires_at.into_iter().chain(second_factor.expires_at).min();
+        Self::Device(Box::new(DeviceProof {
+            user,
+            device,
+            client_id,
+            method,
+            expires_at,
+            second_factor,
+        }))
+    }
+}
+
+async fn issue_session(proof: IdentityProof, conn: &DbConn, ip: &ClientIp) -> JsonResult {
+    let DeviceProof {
+        user,
+        mut device,
+        client_id,
+        method,
+        second_factor,
+        ..
+    } = match proof {
+        IdentityProof::Device(proof) => *proof,
+        IdentityProof::OrganizationApiKey {
+            organization_id,
+            key_id,
+        } => return issue_organization_api_key(organization_id, key_id),
+    };
+    let (auth_tokens, sso_login, passkey) = match method {
+        ProofMethod::UserApiKey => return issue_user_api_key(user, device, client_id, conn, ip).await,
+        ProofMethod::Refresh {
+            method,
+            provider,
+        } => {
+            let auth_tokens = match provider {
+                Some(provider) => match provider.issue(&device, &user, client_id) {
+                    Ok(tokens) => tokens,
+                    Err(err) => return refresh_failed(&err),
+                },
+                None => auth::AuthTokens::new(&device, &user, method, client_id),
+            };
+            // Save to update `device.updated_at` to track usage and toggle new status
+            device.save(true, conn).await?;
+            return Ok(Json(json!({
+                "refresh_token": auth_tokens.refresh_token(),
+                "access_token": auth_tokens.access_token(),
+                "expires_in": auth_tokens.expires_in(),
+                "token_type": "Bearer",
+                "scope": auth_tokens.scope(),
+            })));
+        }
+        ProofMethod::Password | ProofMethod::DeviceApproval => {
+            (auth::AuthTokens::new(&device, &user, AuthMethod::Password, client_id), false, None)
+        }
+        ProofMethod::Passkey(credential) => {
+            (auth::AuthTokens::new(&device, &user, AuthMethod::Webauthn, client_id), false, Some(credential))
+        }
+        ProofMethod::Oidc(provider) => (
+            sso::create_auth_tokens(
+                &device,
+                &user,
+                client_id,
+                provider.refresh_token,
+                provider.access_token,
+                provider.expires_in,
+            )?,
+            true,
+            None,
+        ),
+    };
+
+    let mut result =
+        authenticated_response(&user, &mut device, auth_tokens, second_factor.remember_token, conn, ip, sso_login)
+            .await?;
+    if let Some(prf_option) = passkey.and_then(|credential| credential.to_login_prf_option()) {
+        result.0["UserDecryptionOptions"]["WebAuthnPrfOption"] = prf_option;
+    }
+    Ok(result)
+}
+
 async fn authenticated_response(
     user: &User,
     device: &mut Device,
@@ -766,12 +908,12 @@ async fn authenticated_response(
     Ok(Json(result))
 }
 
-async fn api_key_login(
+async fn verify_api_key_login(
     data: ConnectData,
     user_id: &mut Option<UserId>,
     conn: &DbConn,
     client_header: &ClientHeaders,
-) -> JsonResult {
+) -> ApiResult<IdentityProof> {
     let ip = &client_header.ip;
     // Ratelimit the login
     crate::ratelimit::check_limit_login(&ip.ip)?;
@@ -784,19 +926,21 @@ async fn api_key_login(
             check_is_some(data.device_name.as_ref(), "device_name cannot be blank")?;
             check_is_some(data.device_type.as_ref(), "device_type cannot be blank")?;
 
-            user_api_key_login(data, user_id, conn, client_header).await
+            verify_user_api_key_login(data, user_id, conn, client_header).await
         }
-        Some(scope) if scope == &AuthMethod::OrgApiKey.scope() => organization_api_key_login(data, conn, ip).await,
+        Some(scope) if scope == &AuthMethod::OrgApiKey.scope() => {
+            verify_organization_api_key_login(data, conn, ip).await
+        }
         _ => err!("Scope not supported"),
     }
 }
 
-async fn user_api_key_login(
+async fn verify_user_api_key_login(
     data: ConnectData,
     user_id: &mut Option<UserId>,
     conn: &DbConn,
     client_header: &ClientHeaders,
-) -> JsonResult {
+) -> ApiResult<IdentityProof> {
     let ip = &client_header.ip;
     // Get the user via the client_id
     let client_id = data.client_id.as_ref().unwrap();
@@ -836,8 +980,18 @@ async fn user_api_key_login(
 
     check_client_version(&user, client_header)?;
 
-    let mut device = get_device(&data, conn, &user).await?;
+    let device = get_device(&data, conn, &user).await?;
 
+    Ok(IdentityProof::device(user, device, data.client_id, ProofMethod::UserApiKey, None, SecondFactorProof::default()))
+}
+
+async fn issue_user_api_key(
+    user: User,
+    mut device: Device,
+    client_id: Option<String>,
+    conn: &DbConn,
+    ip: &ClientIp,
+) -> JsonResult {
     if CONFIG.mail_enabled() && device.is_new() {
         let now = Utc::now().naive_utc();
         send_new_device_email(&user, &device, now, ip).await?;
@@ -849,7 +1003,7 @@ async fn user_api_key_login(
     // See: https://github.com/dani-garcia/vaultwarden/issues/4156
     // ---
     // let orgs = Membership::find_confirmed_by_user(&user.uuid, conn).await;
-    let access_claims = auth::LoginJwtClaims::default(&device, &user, &AuthMethod::UserApiKey, data.client_id);
+    let access_claims = auth::LoginJwtClaims::default(&device, &user, &AuthMethod::UserApiKey, client_id);
 
     // Save to update `device.updated_at` to track usage and toggle new status
     device.save(true, conn).await?;
@@ -883,7 +1037,11 @@ async fn user_api_key_login(
     Ok(Json(result))
 }
 
-async fn organization_api_key_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonResult {
+async fn verify_organization_api_key_login(
+    data: ConnectData,
+    conn: &DbConn,
+    ip: &ClientIp,
+) -> ApiResult<IdentityProof> {
     // Get the org via the client_id
     let client_id = data.client_id.as_ref().unwrap();
     let Some(org_id) = client_id.strip_prefix("organization.") else {
@@ -900,7 +1058,14 @@ async fn organization_api_key_login(data: ConnectData, conn: &DbConn, ip: &Clien
         err!("Incorrect client_secret", format!("IP: {}. Organization: {}.", ip.ip, org_api_key.org_uuid))
     }
 
-    let claim = generate_organization_api_key_login_claims(org_api_key.uuid, org_api_key.org_uuid);
+    Ok(IdentityProof::OrganizationApiKey {
+        organization_id: org_api_key.org_uuid,
+        key_id: org_api_key.uuid,
+    })
+}
+
+fn issue_organization_api_key(organization_id: OrganizationId, key_id: OrgApiKeyId) -> JsonResult {
+    let claim = generate_organization_api_key_login_claims(key_id, organization_id);
     let access_token = auth::encode_jwt(&claim);
 
     Ok(Json(json!({
@@ -936,13 +1101,13 @@ async fn twofactor_auth(
     device: &mut Device,
     ip: &ClientIp,
     conn: &DbConn,
-) -> ApiResult<Option<String>> {
+) -> ApiResult<SecondFactorProof> {
     let twofactors = TwoFactor::find_by_user(&user.uuid, conn).await;
 
     // No twofactor token if twofactor is disabled
     if twofactors.is_empty() {
         enforce_2fa_policy(user, &user.uuid, device.atype, &ip.ip, false, conn).await?;
-        return Ok(None);
+        return Ok(SecondFactorProof::default());
     }
 
     TwoFactorIncomplete::mark_incomplete(&user.uuid, &device.uuid, &device.name, device.atype, ip, conn).await?;
@@ -975,13 +1140,20 @@ async fn twofactor_auth(
 
     let selected_data = selected_data(selected_twofactor);
 
-    match TwoFactorType::from_i32(selected_id) {
+    let method = TwoFactorType::from_i32(selected_id);
+    let expires_at = match method {
         Some(TwoFactorType::Authenticator) => {
-            authenticator::validate_totp_code_str(&user.uuid, twofactor_code, &selected_data?, ip, conn).await?;
+            Some(authenticator::validate_totp_code_str(&user.uuid, twofactor_code, &selected_data?, ip, conn).await?)
         }
-        Some(TwoFactorType::Webauthn) => webauthn::validate_webauthn_login(&user.uuid, twofactor_code, conn).await?,
-        Some(TwoFactorType::YubiKey) => yubikey::validate_yubikey_login(twofactor_code, &selected_data?).await?,
-        Some(TwoFactorType::Duo) => {
+        Some(TwoFactorType::Webauthn) => {
+            webauthn::validate_webauthn_login(&user.uuid, twofactor_code, conn).await?;
+            None
+        }
+        Some(TwoFactorType::YubiKey) => {
+            yubikey::validate_yubikey_login(twofactor_code, &selected_data?).await?;
+            None
+        }
+        Some(TwoFactorType::Duo) => Some(
             duo_oidc::validate_duo_login(
                 &user.email,
                 twofactor_code,
@@ -989,33 +1161,31 @@ async fn twofactor_auth(
                 data.device_identifier.as_ref().unwrap(),
                 conn,
             )
-            .await?;
-        }
+            .await?,
+        ),
         Some(TwoFactorType::Email) => {
-            email::validate_email_code_str(&user.uuid, twofactor_code, &selected_data?, &ip.ip, conn).await?;
+            Some(email::validate_email_code_str(&user.uuid, twofactor_code, &selected_data?, &ip.ip, conn).await?)
         }
         Some(TwoFactorType::Remember) => {
-            match device.twofactor_remember {
-                // When a 2FA Remember token is used, check and validate this JWT token, if it is valid, just continue
-                // If it is invalid we need to trigger the 2FA Login prompt
-                Some(ref token)
-                    if !CONFIG.disable_2fa_remember()
-                        && (crypto::ct_eq(token, twofactor_code)
-                            && auth::decode_2fa_remember(twofactor_code)
-                                .is_ok_and(|t| t.sub == device.uuid && t.user_uuid == user.uuid)) => {}
-                _ => {
-                    // Always delete the current twofactor remember token here if it exists
-                    if device.twofactor_remember.is_some() {
-                        device.delete_twofactor_remember();
-                        // We need to save here, since we send a err_json!() which prevents saving `device` at a later stage
-                        device.save(true, conn).await?;
-                    }
-                    err_json!(
-                        json_err_twofactor(&twofactor_ids, user, data, conn).await?,
-                        "2FA Remember token not provided or expired"
-                    )
+            let claims = device
+                .twofactor_remember
+                .as_ref()
+                .filter(|token| !CONFIG.disable_2fa_remember() && crypto::ct_eq(token, twofactor_code))
+                .and_then(|_| auth::decode_2fa_remember(twofactor_code).ok())
+                .filter(|claims| claims.sub == device.uuid && claims.user_uuid == user.uuid);
+            let Some(claims) = claims else {
+                // Always delete the current twofactor remember token here if it exists
+                if device.twofactor_remember.is_some() {
+                    device.delete_twofactor_remember();
+                    // Save here because the 2FA prompt returns before issuance can save the device.
+                    device.save(true, conn).await?;
                 }
-            }
+                err_json!(
+                    json_err_twofactor(&twofactor_ids, user, data, conn).await?,
+                    "2FA Remember token not provided or expired"
+                )
+            };
+            Some(claims.exp)
         }
         Some(TwoFactorType::RecoveryCode) => {
             // Like upstream, spaces and case don't matter
@@ -1051,6 +1221,7 @@ async fn twofactor_auth(
             // Remove the recovery code, not needed without twofactors
             user.totp_recover = None;
             user.save(conn).await?;
+            None
         }
         _ => err!(
             "Invalid two factor provider",
@@ -1058,12 +1229,16 @@ async fn twofactor_auth(
                 event: EventType::UserFailedLogIn2fa
             }
         ),
-    }
+    };
 
     TwoFactorIncomplete::mark_complete(&user.uuid, &device.uuid, conn).await?;
 
     let remember = data.two_factor_remember.unwrap_or(0);
-    Ok((!CONFIG.disable_2fa_remember() && remember == 1).then(|| device.refresh_twofactor_remember()))
+    Ok(SecondFactorProof {
+        method,
+        expires_at,
+        remember_token: (!CONFIG.disable_2fa_remember() && remember == 1).then(|| device.refresh_twofactor_remember()),
+    })
 }
 
 fn selected_data(tf: Option<TwoFactor>) -> ApiResult<String> {
@@ -1535,12 +1710,13 @@ mod tests {
 
     #[test]
     fn test_refresh_failed() {
-        let outage = refresh_failed(&crate::error::Error::new_msg("provider detail").with_code(503)).err().unwrap();
+        let outage =
+            refresh_failed::<()>(&crate::error::Error::new_msg("provider detail").with_code(503)).err().unwrap();
         assert_eq!(outage.get_code(), 503);
         assert!(outage.to_string().contains("try again later"));
         assert!(!outage.to_string().contains("provider detail"));
 
-        let rejected = refresh_failed(&crate::error::Error::new_msg("provider detail")).err().unwrap();
+        let rejected = refresh_failed::<()>(&crate::error::Error::new_msg("provider detail")).err().unwrap();
         assert_eq!(rejected.get_code(), 400);
         assert!(rejected.to_string().contains("invalid_grant"));
     }
