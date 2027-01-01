@@ -1,10 +1,14 @@
 use std::{
+    fs, mem,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
 };
+
+use futures::{StreamExt as _, stream};
+use tokio::task::yield_now;
 
 use super::{
     ConfigFileStatus,
@@ -20,10 +24,13 @@ use crate::{
     provider::Capability,
 };
 
-/// A store that fails on demand and counts the changes that it has completed.
+/// A store that fails or takes its time on demand, and counts the changes that it has completed.
 struct Probe<S> {
     inner: S,
     failing: AtomicBool,
+    /// How often each of the next changes yields before it starts, in order.
+    yields: Mutex<Vec<usize>>,
+    writing: AtomicBool,
     completed: AtomicUsize,
 }
 
@@ -32,6 +39,8 @@ impl<S: ConfigStore> Probe<S> {
         Self {
             inner,
             failing: AtomicBool::new(false),
+            yields: Mutex::default(),
+            writing: AtomicBool::new(false),
             completed: AtomicUsize::new(0),
         }
     }
@@ -50,6 +59,33 @@ impl<S: ConfigStore> Probe<S> {
         }
         Ok(())
     }
+
+    fn delay_changes(&self, yields: &[usize]) {
+        *self.yields.lock().unwrap() = yields.to_vec();
+    }
+
+    async fn change(&self, operation: impl Future<Output = Result<(), Error>> + Send) -> Result<(), Error> {
+        assert!(!self.writing.swap(true, Ordering::SeqCst), "two changes reached the store at the same time");
+        let yields = {
+            let mut pending = self.yields.lock().unwrap();
+            if pending.is_empty() {
+                0
+            } else {
+                pending.remove(0)
+            }
+        };
+        for _ in 0..yields {
+            yield_now().await;
+        }
+        let result = match self.check() {
+            Ok(()) => operation.await,
+            failed => failed,
+        };
+        self.writing.store(false, Ordering::SeqCst);
+        result?;
+        self.completed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 impl<S: ConfigStore> ConfigStore for &Probe<S> {
@@ -59,17 +95,12 @@ impl<S: ConfigStore> ConfigStore for &Probe<S> {
     }
 
     async fn save(&self, config_json: String) -> Result<(), Error> {
-        self.check()?;
-        self.inner.save(config_json).await?;
-        self.completed.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        // The in-memory store already writes when it is called, not when it is awaited.
+        self.change(async { self.inner.save(config_json).await }).await
     }
 
     async fn delete(&self) -> Result<(), Error> {
-        self.check()?;
-        self.inner.delete().await?;
-        self.completed.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        self.change(async { self.inner.delete().await }).await
     }
 
     fn capabilities(&self) -> &'static [Capability] {
@@ -233,4 +264,149 @@ fn readers_only_see_whole_snapshots() {
         done.store(true, Ordering::SeqCst);
         changed.unwrap();
     });
+}
+
+/// Runs `change` to its end, and checks that the active snapshot stays the same until the store has completed it.
+async fn assert_active_until_stored<S: ConfigStore>(
+    store: &Probe<S>,
+    manager: &ConfigManager<&Probe<S>>,
+    change: impl Future<Output = Result<(), Error>>,
+) {
+    let before = manager.active();
+    let completed = store.completed();
+    store.delay_changes(&[9]);
+    let mut change = std::pin::pin!(change);
+    let mut checks = 0;
+    loop {
+        tokio::select! {
+            biased;
+            changed = &mut change => break changed.unwrap(),
+            () = yield_now() => {
+                assert!(Arc::ptr_eq(&before, &manager.active()), "active before it was stored");
+                checks += 1;
+            }
+        }
+    }
+    assert!(checks > 0);
+    assert_eq!(store.completed(), completed + 1);
+}
+
+async fn changes_are_stored_before_they_are_active(store: impl ConfigStore) {
+    let store = Probe::new(store);
+    let manager = load(&store).await;
+
+    assert_active_until_stored(&store, &manager, manager.save(settings(SAVED), || ())).await;
+    assert_saved(&manager.active());
+    assert_active_until_stored(&store, &manager, manager.reset(|| ())).await;
+    assert_environment(&manager.active());
+}
+
+#[tokio::test]
+async fn in_memory_changes_are_stored_before_they_are_active() {
+    changes_are_stored_before_they_are_active(InMemoryConfigStore::default()).await;
+}
+
+#[tokio::test]
+async fn json_file_changes_are_stored_before_they_are_active() {
+    let (_fixture, _, store) = json_file_fixture();
+    changes_are_stored_before_they_are_active(store).await;
+}
+
+async fn failed_changes_keep_the_active_snapshot(store: impl ConfigStore) {
+    let store = Probe::new(store);
+    let manager = load(&store).await;
+    let refresh = || panic!("refreshed without a change");
+
+    let initial = manager.active();
+    store.set_failing(true);
+    let error = manager.save(settings(SAVED), refresh).await.unwrap_err();
+    assert!(error.to_string().contains("Fixture store unavailable"), "{error:?}");
+    assert!(Arc::ptr_eq(&initial, &manager.active()));
+    assert_environment(&initial);
+
+    // A failed change doesn't block the next one.
+    store.set_failing(false);
+    manager.save(settings(SAVED), || ()).await.unwrap();
+    let saved = manager.active();
+    assert_saved(&saved);
+
+    store.set_failing(true);
+    manager.save(settings("{}"), refresh).await.unwrap_err();
+    manager.reset(refresh).await.unwrap_err();
+    assert!(Arc::ptr_eq(&saved, &manager.active()));
+
+    store.set_failing(false);
+    assert_saved(&load(&store).await.active());
+}
+
+#[tokio::test]
+async fn in_memory_failed_changes_keep_the_active_snapshot() {
+    failed_changes_keep_the_active_snapshot(InMemoryConfigStore::default()).await;
+}
+
+#[tokio::test]
+async fn json_file_failed_changes_keep_the_active_snapshot() {
+    let (_fixture, _, store) = json_file_fixture();
+    failed_changes_keep_the_active_snapshot(store).await;
+}
+
+async fn concurrent_changes_reach_the_store_one_at_a_time(store: impl ConfigStore) {
+    let store = Probe::new(store);
+    let manager = load(&store).await;
+
+    // Without an order, the change that starts first would be stored last.
+    store.delay_changes(&[9, 5, 1]);
+    let (first, second, third) = tokio::join!(
+        manager.save(settings(SAVED), || ()),
+        manager.reset(|| ()),
+        manager.save(settings(r#"{"invitation_org_name":"last"}"#), || ()),
+    );
+    first.and(second).and(third).unwrap();
+    assert_eq!(store.completed(), 3);
+
+    let active = manager.active();
+    let stored = load(&store).await.active();
+    assert_eq!(active.config.invitation_org_name, "last");
+    assert_eq!(active.config.invitation_org_name, stored.config.invitation_org_name);
+    assert_eq!(active.config.signups_allowed, stored.config.signups_allowed);
+    assert_eq!(active.overrides, stored.overrides);
+    assert_eq!(mem::discriminant(&active.status), mem::discriminant(&stored.status));
+}
+
+#[tokio::test]
+async fn in_memory_concurrent_changes_reach_the_store_one_at_a_time() {
+    concurrent_changes_reach_the_store_one_at_a_time(InMemoryConfigStore::default()).await;
+}
+
+#[tokio::test]
+async fn json_file_concurrent_changes_reach_the_store_one_at_a_time() {
+    let (_fixture, _, store) = json_file_fixture();
+    concurrent_changes_reach_the_store_one_at_a_time(store).await;
+}
+
+/// The JSON store on its own can't keep overlapping saves apart. They truncate and write the same file.
+#[tokio::test]
+async fn overlapping_saves_leave_the_active_settings_in_the_json_file() {
+    let (_fixture, path, store) = json_file_fixture();
+    let manager = ConfigManager::load(environment(), store, "fixture").await.unwrap();
+    let manager = &manager;
+
+    for burst in 0..5 {
+        let results: Vec<_> = stream::iter(0..40)
+            .map(async |save| {
+                // Different lengths, so that an overlap leaves more than one document.
+                let name = format!("{burst}-{save}-{}", "x".repeat(save * 97 % 400));
+                manager.save(settings(&serde_json::json!({"invitation_org_name": name}).to_string()), || ()).await
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+
+        let saved = fs::read_to_string(&path).unwrap();
+        let document: serde_json::Value = serde_json::from_str(&saved).unwrap_or_else(|e| panic!("{e}: {saved}"));
+        assert_eq!(document["invitation_org_name"], manager.active().config.invitation_org_name);
+        for result in results {
+            result.unwrap();
+        }
+    }
 }

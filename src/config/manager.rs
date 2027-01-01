@@ -2,6 +2,8 @@
 
 use std::sync::{Arc, RwLock, atomic::Ordering};
 
+use tokio::sync::Mutex;
+
 use super::{
     ConfigBuilder, ConfigItems, SKIP_CONFIG_VALIDATION,
     store::{ConfigFileStatus, ConfigStore},
@@ -23,6 +25,8 @@ pub(super) struct ConfigManager<S> {
     /// The environment as it was at startup, which a save or reset doesn't read again.
     env: ConfigBuilder,
     active: RwLock<Arc<EffectiveConfig>>,
+    /// Held while a change is stored and activated, so that they have one order. Readers never wait for it.
+    changes: Mutex<()>,
 }
 
 impl<S: ConfigStore> ConfigManager<S> {
@@ -72,6 +76,7 @@ impl<S: ConfigStore> ConfigManager<S> {
                 overrides,
                 status,
             })),
+            changes: Mutex::new(()),
         })
     }
 
@@ -86,19 +91,23 @@ impl<S: ConfigStore> ConfigManager<S> {
     }
 
     /// Replaces the saved settings with `saved`. `refresh` runs after they are stored and active.
+    /// If this fails, the active snapshot stays as it was.
     pub(super) async fn save(&self, saved: ConfigBuilder, refresh: impl FnOnce()) -> Result<(), Error> {
         let config_json = serde_json::to_string_pretty(&saved)?;
         let next = self.assemble(&saved, ConfigFileStatus::Loaded);
         validate_config(&next.config, true)?;
 
-        self.activate(next);
+        let _change = self.changes.lock().await;
         self.store.save(config_json).await?;
+        self.activate(next);
         refresh();
         Ok(())
     }
 
     /// Deletes the saved settings. `refresh` runs after they are gone and the environment is active.
+    /// If this fails, the active snapshot stays as it was.
     pub(super) async fn reset(&self, refresh: impl FnOnce()) -> Result<(), Error> {
+        let _change = self.changes.lock().await;
         self.store.delete().await?;
         self.activate(self.assemble(&ConfigBuilder::default(), ConfigFileStatus::NotFound));
         refresh();

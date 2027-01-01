@@ -22,15 +22,15 @@ fn config_file_reports_s3_as_unsupported_without_the_feature() {
             let update = serde_json::from_str(r#"{"signups_allowed":true}"#).unwrap();
             let error = config.update_config(update, true).await.unwrap_err();
             assert!(format!("{error:?}").contains(UNSUPPORTED), "{error:?}");
-            assert!(config.signups_allowed());
-            assert_eq!(config.get_overrides(), ["SIGNUPS_ALLOWED"]);
-            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Loaded));
+            assert!(!config.signups_allowed());
+            assert_eq!(config.get_overrides(), Vec::<&str>::new());
+            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Error));
 
             let error = config.delete_user_config().await.unwrap_err();
             assert!(format!("{error:?}").contains(UNSUPPORTED), "{error:?}");
-            assert!(config.signups_allowed());
-            assert_eq!(config.get_overrides(), ["SIGNUPS_ALLOWED"]);
-            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Loaded));
+            assert!(!config.signups_allowed());
+            assert_eq!(config.get_overrides(), Vec::<&str>::new());
+            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Error));
             assert_eq!(fs::read_to_string("data/config.json").unwrap(), LOCAL_JSON);
         },
     );
@@ -93,16 +93,16 @@ mod enabled {
                 denied_method.set(Some("PUT"));
                 let write_error = forbidden.update_config(update, true).await.unwrap_err();
                 assert!(format!("{write_error:?}").contains("Fixture access denied"), "{write_error:?}");
-                assert_eq!(forbidden.signups_domains_whitelist(), "rejected.example");
-                assert_eq!(forbidden.get_overrides(), ["SIGNUPS_DOMAINS_WHITELIST"]);
-                assert!(matches!(forbidden.get_config_file_status(), ConfigFileStatus::Loaded));
+                assert_eq!(forbidden.signups_domains_whitelist(), "environment.example");
+                assert_eq!(forbidden.get_overrides(), Vec::<&str>::new());
+                assert!(matches!(forbidden.get_config_file_status(), ConfigFileStatus::Error));
 
                 denied_method.set(Some("DELETE"));
                 let delete_error = forbidden.delete_user_config().await.unwrap_err();
                 assert!(format!("{delete_error:?}").contains("Fixture access denied"), "{delete_error:?}");
-                assert_eq!(forbidden.signups_domains_whitelist(), "rejected.example");
-                assert_eq!(forbidden.get_overrides(), ["SIGNUPS_DOMAINS_WHITELIST"]);
-                assert!(matches!(forbidden.get_config_file_status(), ConfigFileStatus::Loaded));
+                assert_eq!(forbidden.signups_domains_whitelist(), "environment.example");
+                assert_eq!(forbidden.get_overrides(), Vec::<&str>::new());
+                assert!(matches!(forbidden.get_config_file_status(), ConfigFileStatus::Error));
 
                 denied_method.set(None);
                 let reloaded = Config::load().await.unwrap();
