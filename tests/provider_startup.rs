@@ -1,5 +1,4 @@
-//! Checks the guard on the provider and HA inputs from the outside, see "FND-05a scope" in
-//! docs/ha/FND-05-provider-rules.md.
+//! Checks selection and refusals at startup. See docs/ha/CFG-05-provider-selection.md.
 //!
 //! The golden files hold all that the binary wrote to stdout before it had the guard. Only the version in the banner, the
 //! time of a log line and the port that the server listens on have a placeholder, as they differ between builds or runs.
@@ -14,7 +13,24 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(60);
-const UNSUPPORTED_JOBS: &str = "VW_PROVIDER_JOBS has an unsupported value, only `local` is supported";
+const POSTGRESQL_CONFIG: &str = if cfg!(postgresql) {
+    "ConfigStore postgresql is not implemented"
+} else {
+    "ConfigStore postgresql requires feature postgresql"
+};
+const POSTGRESQL_BUS: &str = if cfg!(postgresql) {
+    "Bus postgresql is not implemented"
+} else {
+    "Bus postgresql requires feature postgresql"
+};
+const POSTGRESQL_JOBS: &str = if cfg!(postgresql) {
+    "JobStore postgresql is not implemented"
+} else {
+    "JobStore postgresql requires feature postgresql"
+};
+const REVISION: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const DATABASE_URL: &str = "postgresql://fixture:fixture@127.0.0.1:1/fixture?sslmode=disable";
+const IDENTITIES: [(&str, &str); 2] = [("VW_HA_DEPLOYMENT_ID", "prod"), ("VW_HA_SITE_ID", "site-1")];
 // The build script passes it to this test as well
 const VERSION: Option<&str> = option_env!("VW_VERSION");
 const INPUTS: [&str; 9] = [
@@ -221,47 +237,183 @@ fn assert_server_rejected(reason: &str, configure: impl FnOnce(&mut Fixture)) {
 }
 
 #[test]
-fn unsupported_and_invalid_values_are_rejected() {
-    for (key, accepted, values) in [
-        ("VW_PROVIDER_CONFIG", "json", ["postgresql", "JSON", "json "].as_slice()),
-        ("VW_PROVIDER_BUS", "local", &["postgresql", "Local", " local"]),
-        ("VW_PROVIDER_JOBS", "local", &["postgresql", "none", "local\n"]),
-        ("VW_PROVIDER_AVAILABILITY", "standalone", &["verified", "local"]),
-        ("VW_HA_PROFILE", "standalone", &["one-site", "active-passive", "active-active", "secret-typo"]),
-        ("VW_HA_CONFIG_MODE", "standalone", &["managed", "distributed", "json"]),
+fn unknown_selector_values_are_rejected() {
+    for (key, expected, values) in [
+        ("VW_PROVIDER_CONFIG", "json, postgresql", ["JSON", "json "].as_slice()),
+        ("VW_PROVIDER_BUS", "local, postgresql", &["Local", " local"]),
+        ("VW_PROVIDER_JOBS", "local, postgresql", &["none", "local\n"]),
+        ("VW_PROVIDER_AVAILABILITY", "standalone, verified", &["local"]),
+        ("VW_HA_PROFILE", "standalone, one-site, active-passive, active-active", &["secret-typo"]),
+        ("VW_HA_CONFIG_MODE", "standalone, managed, distributed", &["json"]),
     ] {
-        let reason = format!("has an unsupported value, only `{accepted}` is supported");
         for value in values {
-            assert_server_rejected(&format!("{key} {reason}"), |fixture| {
+            assert_server_rejected(&format!("{key} has an unsupported value, expected {expected}"), |fixture| {
                 fixture.command.env(key, value);
             });
         }
-        assert_server_rejected(&format!("{key} {reason}"), |fixture| {
-            fixture.write("input", format!("{}\n", values[0]));
-            fixture.command.env(format!("{key}_FILE"), "input");
-        });
     }
 }
 
 #[test]
-fn ha_identity_and_revision_are_rejected() {
-    for key in ["VW_HA_DEPLOYMENT_ID", "VW_HA_SITE_ID", "VW_HA_POLICY_REVISION"] {
-        let reason = format!("{key} is not supported by a standalone server");
-        assert_server_rejected(&reason, |fixture| {
-            fixture.command.env(key, "standalone");
-        });
-        assert_server_rejected(&reason, |fixture| {
-            fixture.write("input", "standalone\n");
-            fixture.command.env(format!("{key}_FILE"), "input").env("VW_HA_PROFILE", "standalone");
+fn selectors_refuse_precisely_in_both_input_forms() {
+    for (key, value, reason) in [
+        ("VW_PROVIDER_CONFIG", "postgresql", POSTGRESQL_CONFIG),
+        ("VW_PROVIDER_BUS", "postgresql", POSTGRESQL_BUS),
+        ("VW_PROVIDER_JOBS", "postgresql", POSTGRESQL_JOBS),
+        ("VW_PROVIDER_AVAILABILITY", "verified", "Availability verified is not implemented"),
+        ("VW_HA_CONFIG_MODE", "managed", "ConfigStore managed is not implemented"),
+        ("VW_HA_CONFIG_MODE", "distributed", "VW_HA_CONFIG_MODE=distributed requires VW_PROVIDER_CONFIG=postgresql"),
+        ("VW_HA_PROFILE", "one-site", "ConfigStore json does not declare Managed"),
+        ("VW_HA_PROFILE", "active-passive", "ConfigStore json does not declare Managed"),
+        ("VW_HA_PROFILE", "active-active", "ConfigStore json does not declare Managed"),
+    ] {
+        for from_file in [false, true] {
+            assert_server_rejected(reason, |fixture| {
+                fixture.command.envs(IDENTITIES).env("DATABASE_URL", DATABASE_URL);
+                if value == "managed" {
+                    fixture.command.env("VW_HA_POLICY_REVISION", REVISION);
+                }
+                if from_file {
+                    fixture.write("input", format!("  {value} \n"));
+                    fixture.command.env(format!("{key}_FILE"), "input");
+                } else {
+                    fixture.command.env(key, value);
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn selection_validation_order() {
+    for (inputs, reason) in [
+        ([("VW_PROVIDER_BUS", "invalid"), ("VW_HA_SITE_ID", "")], "VW_HA_SITE_ID is empty"),
+        (
+            [("VW_PROVIDER_BUS", "invalid"), ("VW_HA_CONFIG_MODE", "distributed")],
+            "VW_PROVIDER_BUS has an unsupported value, expected local, postgresql",
+        ),
+        (
+            [("VW_PROVIDER_CONFIG", "postgresql"), ("VW_HA_CONFIG_MODE", "managed")],
+            "VW_HA_CONFIG_MODE=managed requires VW_PROVIDER_CONFIG=json",
+        ),
+        (
+            [("VW_PROVIDER_CONFIG", "postgresql"), ("VW_HA_CONFIG_MODE", "distributed")],
+            "VW_HA_DEPLOYMENT_ID is required by VW_HA_CONFIG_MODE=distributed",
+        ),
+        (
+            [("VW_HA_CONFIG_MODE", "managed"), ("VW_HA_DEPLOYMENT_ID", "prod")],
+            "VW_HA_SITE_ID is required by VW_HA_CONFIG_MODE=managed",
+        ),
+    ] {
+        assert_server_rejected(reason, |fixture| {
+            fixture.command.envs(inputs);
         });
     }
+
+    assert_server_rejected("VW_HA_POLICY_REVISION is required by VW_HA_CONFIG_MODE=managed", |fixture| {
+        fixture.command.envs(IDENTITIES).env("VW_HA_CONFIG_MODE", "managed");
+    });
+    assert_server_rejected(POSTGRESQL_CONFIG, |fixture| {
+        fixture
+            .command
+            .envs(IDENTITIES)
+            .env("VW_HA_CONFIG_MODE", "distributed")
+            .env("VW_PROVIDER_CONFIG", "postgresql");
+    });
+}
+
+#[test]
+fn profiles_do_not_select_providers() {
+    for typo in [false, true] {
+        assert_server_rejected("ConfigStore json does not declare Managed", |fixture| {
+            fixture.command.envs(IDENTITIES).env("DATABASE_URL", DATABASE_URL).env("VW_HA_PROFILE", "active-active");
+            if typo {
+                fixture.command.env("VW_PROVIDER_JOB", "postgresql").env("VW_PROVIDER_JOB_FILE", "missing");
+            }
+        });
+    }
+    assert_server_rejected("Database postgresql does not declare Durable", |fixture| {
+        fixture.command.envs(IDENTITIES).env("VW_HA_PROFILE", "active-active").env("VW_HA_CONFIG_MODE", "managed");
+        fixture.command.env("VW_HA_POLICY_REVISION", REVISION);
+    });
+}
+
+#[test]
+fn identity_forms_grammar_and_usage() {
+    for (key, valid, invalid, grammar) in [
+        ("VW_HA_DEPLOYMENT_ID", "prod", "prod/secret", "must match [a-z0-9][a-z0-9-]{0,62}"),
+        ("VW_HA_SITE_ID", "0-west", "-west", "must match [a-z0-9][a-z0-9-]{0,62}"),
+        ("VW_HA_POLICY_REVISION", REVISION, "sha256:secret", "must be sha256: followed by 64 lowercase hex digits"),
+    ] {
+        assert_server_rejected(&format!("{key} {grammar}"), |fixture| {
+            fixture.command.env(key, invalid);
+        });
+        assert_server_rejected(&format!("{key} is unused by this selection"), |fixture| {
+            fixture.command.env(key, valid);
+        });
+        assert_server_rejected(&format!("{key} is unused by this selection"), |fixture| {
+            fixture.write("input", format!(" {valid}\n"));
+            fixture.command.env(format!("{key}_FILE"), "input");
+        });
+    }
+
+    assert_server_rejected("VW_HA_POLICY_REVISION is unused by this selection", |fixture| {
+        fixture.command.envs(IDENTITIES).env("VW_PROVIDER_BUS", "postgresql").env("VW_HA_POLICY_REVISION", REVISION);
+    });
+
+    assert_server_rejected("ConfigStore managed is not implemented", |fixture| {
+        fixture.command.env("VW_HA_CONFIG_MODE", "managed");
+        for (key, value) in
+            IDENTITIES.into_iter().chain([("VW_HA_POLICY_REVISION", REVISION), ("DATABASE_URL", DATABASE_URL)])
+        {
+            fixture.write(key, format!(" {value}\n"));
+            fixture.command.env_remove(key).env(format!("{key}_FILE"), key);
+        }
+    });
+}
+
+#[test]
+fn independent_bootstrap_requires_explicit_database_and_positive_limits() {
+    assert_server_rejected("database: DATABASE_URL is required", |fixture| {
+        configure_managed(fixture);
+        fixture.command.env_remove("DATABASE_URL");
+    });
+
+    for key in ["DB_CONNECTION_RETRIES", "DATABASE_TIMEOUT"] {
+        let reason = format!("database: {key} must be a positive integer");
+        for invalid in ["0", "secret", "4294967296"] {
+            assert_server_rejected(&reason, |fixture| {
+                configure_managed(fixture);
+                fixture.command.env(key, invalid);
+            });
+        }
+
+        assert_server_rejected(&reason, |fixture| {
+            configure_managed(fixture);
+            fixture.write("input", "0\n");
+            fixture.command.env_remove(key).env(format!("{key}_FILE"), "input");
+        });
+    }
+}
+
+fn configure_managed(fixture: &mut Fixture) {
+    fixture
+        .command
+        .envs(IDENTITIES)
+        .env("VW_HA_CONFIG_MODE", "managed")
+        .env("VW_HA_POLICY_REVISION", REVISION)
+        .env("DATABASE_URL", DATABASE_URL);
 }
 
 #[test]
 fn postgresql_jobs_are_rejected_with_polling_on_and_off() {
     for interval in ["30000", "0"] {
-        assert_server_rejected(UNSUPPORTED_JOBS, |fixture| {
-            fixture.command.env("VW_PROVIDER_JOBS", "postgresql").env("JOB_POLL_INTERVAL_MS", interval);
+        assert_server_rejected(POSTGRESQL_JOBS, |fixture| {
+            fixture
+                .command
+                .envs(IDENTITIES)
+                .env("VW_PROVIDER_JOBS", "postgresql")
+                .env("JOB_POLL_INTERVAL_MS", interval);
         });
     }
 }
@@ -327,7 +479,8 @@ fn inputs_that_are_not_unicode_are_rejected() {
 #[test]
 fn inputs_from_dotenv_are_rejected() {
     let stdout = banner() + "[INFO] Using environment file `.env` for configuration.\n\n";
-    assert_rejected(&[], &stdout, UNSUPPORTED_JOBS, |fixture| {
+    assert_rejected(&[], &stdout, POSTGRESQL_JOBS, |fixture| {
+        fixture.command.envs(IDENTITIES);
         fixture.write(".env", "VW_PROVIDER_JOBS=postgresql\n");
     });
     assert_rejected(&[], &stdout, "VW_PROVIDER_BUS and VW_PROVIDER_BUS_FILE are both set", |fixture| {
@@ -464,8 +617,8 @@ fn commands_that_load_the_config_reject_inputs() {
         &["--version"]
     };
     for command in commands {
-        assert_rejected(&[command], "", UNSUPPORTED_JOBS, |fixture| {
-            fixture.command.env("VW_PROVIDER_JOBS", "postgresql");
+        assert_rejected(&[command], "", POSTGRESQL_JOBS, |fixture| {
+            fixture.command.envs(IDENTITIES).env("VW_PROVIDER_JOBS", "postgresql");
         });
     }
 }
@@ -568,10 +721,12 @@ mod server {
         #[cfg(not(unix))]
         let mut fixture = Fixture::new(&[]);
         configure(&mut fixture);
+        let has_saved_config = fixture.root.join("cwd/data/config.json").is_file();
         fixture.spawn();
         let status = fixture.wait_for("Rocket has launched from http://127.0.0.1:");
         assert_eq!(status, None, "{}\n{}", fixture.stream("stdout"), fixture.stream("stderr"));
 
+        assert_data_entries(&fixture, has_saved_config);
         let expected = server_golden(expected);
         #[cfg(unix)]
         {
@@ -584,6 +739,7 @@ mod server {
                 received
             });
             assert_eq!(fixture.wait().code(), Some(0), "{}", fixture.stream("stdout"));
+            assert_data_entries(&fixture, has_saved_config);
         }
         // There is no signal for a graceful shutdown elsewhere
         #[cfg(not(unix))]
@@ -591,6 +747,22 @@ mod server {
 
         assert_eq!(normalize(&fixture.stream("stdout")), expected);
         assert_eq!(fixture.stream("stderr"), "");
+    }
+
+    #[track_caller]
+    fn assert_data_entries(fixture: &Fixture, has_saved_config: bool) {
+        let mut actual: Vec<_> = std::fs::read_dir(fixture.root.join("cwd/data"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        // SQLite can retire its WAL and shared-memory files when it closes the last connection.
+        actual.retain(|name| !matches!(name.as_str(), "db.sqlite3-wal" | "db.sqlite3-shm"));
+        actual.sort_unstable();
+        let mut expected = vec!["db.sqlite3", "rsa_key.pem", "tmp"];
+        if has_saved_config {
+            expected.insert(0, "config.json");
+        }
+        assert_eq!(actual, expected);
     }
 
     #[test]
