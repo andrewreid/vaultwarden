@@ -2,7 +2,7 @@
 
 [Foundations](https://github.com/andrewreid/vaultwarden/wiki/HA-Foundations#fnd-05-define-provider-selection-and-compatibility-rules) · [Architecture](https://github.com/andrewreid/vaultwarden/wiki/High-Availability-Architecture#provider-boundaries) · [FND-01 fences](FND-01-failure-contracts.md#fences-and-recovery) · [Release gates](https://github.com/andrewreid/vaultwarden/wiki/HA-Release-Gates)
 
-This is a design contract. Source references describe [main at c130e031](https://github.com/andrewreid/vaultwarden/tree/c130e031e2e730a2a438b8faf0f28a8ff7b423c5). New selectors, capabilities and admission checks below are requirements for later packages. No release gate is claimed.
+This is a design contract. Source references describe [main at 42fab506](https://github.com/andrewreid/vaultwarden/tree/42fab506d9ca7d6d5baff85678b47ab69cc5f7ad). New selectors, capabilities and admission checks below are requirements for later packages. No release gate is claimed.
 
 ## Boundaries and defaults
 
@@ -19,17 +19,31 @@ This is a design contract. Source references describe [main at c130e031](https:/
 
 ## REL-00 parallel work rules
 
-**Merge one prerequisite PR first.** FND-05a is the configuration lead’s implementation follow-up to this document. It precedes all six extractions, BUS-03 and JOB-03. It has no dependency on CFG-02 through CFG-05.
+### FND-05a scope
+
+**Merge one prerequisite PR first.** FND-05a is the configuration lead’s implementation follow-up to this document. It precedes the six parallel extractions, IAM-03, BUS-03 and JOB-03. It has no dependency on CFG-02 through CFG-05.
 
 | FND-05a owns | Exact scope |
 | --- | --- |
 | `src/main.rs` | Add only `mod provider;`. |
 | `src/provider.rs` | Define `pub(crate) enum Capability { Durable, Shared, Conditional, Fenced, Broadcast, Writer, Managed, PerOperation }` deriving `Clone, Copy, Debug, Eq, PartialEq`. Define `pub(crate) static INSTANCE_ID: LazyLock<uuid::Uuid>` initialized once with `uuid::Uuid::new_v4`. Use it for bus origin and job owner, fresh per process, with no setting or identity file (`Cargo.toml:137`). |
 | `src/config.rs` | Extract the existing dotenv block (`src/config.rs:229-263`) into `fn load_dotenv()`. In `ConfigBuilder::from_env` call it once, then `crate::provider::check_standalone_inputs()` before builder population or reading saved config. Preserve the lazy load and legacy errors. |
-| `src/provider.rs` guard | `pub(crate) fn check_standalone_inputs() -> Result<(), String>` accepts only absent inputs or the four provider defaults above and `standalone` for both profile and mode. Reject any supplied deployment ID, site ID or policy revision and every unsupported value, even with worker opt-out. Return only field name and safe reason. Config prints the error with `eprintln!` and exits 12. |
-| `tests/provider_startup.rs` | Own the binary transcript and input rejection fixtures [below](#contract-fixtures-and-rel-00). No new dependencies. |
+| `src/provider.rs` guard | `pub(crate) fn check_standalone_inputs() -> Result<(), String>` accepts omission or the exact defaults `VW_PROVIDER_CONFIG=json`, `VW_PROVIDER_BUS=local`, `VW_PROVIDER_JOBS=local`, `VW_PROVIDER_AVAILABILITY=standalone`, `VW_HA_PROFILE=standalone` and `VW_HA_CONFIG_MODE=standalone`. Reject any supplied `VW_HA_DEPLOYMENT_ID`, `VW_HA_SITE_ID` or `VW_HA_POLICY_REVISION` and every unsupported value, even with worker opt-out. Return only field name and safe reason. Config intentionally uses `eprintln!` and exit 12 for these new rejections only. Keep legacy config errors on stdout. |
+| `tests/provider_startup.rs` | Run `CARGO_BIN_EXE_vaultwarden` in isolated environments. Store golden files in `tests/fixtures/provider_startup/`. Capture legacy behavior once from the pre-guard binary. Pin an ordered subsequence of stable markers per stream and the exit status. No new dependencies. |
 
-**Merge the six in this order** after their other campaign prerequisites. Develop in parallel from FND-05a. Each owns its module, submodules and tests. Only the listed edits to `src/main.rs` are allowed (`src/main.rs:50-69`, `src/main.rs:90-96`, `src/main.rs:585-587`).
+The guard reads only those nine keys and their `_FILE` companions after dotenv. Check presence with `var_os`. Preserve direct strings and trim file contents. Reject both forms together, unreadable files, empty and non-Unicode values. Ignore unrelated names including service links.
+
+Scope any temporary `#[allow(dead_code, reason = "pending provider integration")]` to the unused declaration and remove it at first production use. An unconditional `expect(dead_code)` can fail when tests use the item (`Cargo.toml:355`, `.github/workflows/build.yml:47-49`).
+
+| Startup fixtures | Expected result |
+| --- | --- |
+| Successful server | Gate with `#[cfg(sqlite)]`. Compare omitted and explicit defaults, dotenv, `_FILE`, service-link names and malformed JSON. Include a `JOB_POLL_INTERVAL_MS=0` startup transcript. Assert the marker `[vaultwarden][INFO] Job scheduler disabled.` on stdout. On Unix only, use `std::process::Command` to run `kill -TERM <pid>` after readiness and verify graceful shutdown and exit 0 (`src/main.rs:624-641`). |
+| Rejections | Run on every build without a running database, including MySQL-only and PostgreSQL-only CI (`.github/workflows/build.yml:166-176`). Assert exit 12 before store access, jobs or public bind. Cover unsupported requests, invalid values, conflicts, unreadable files and `VW_PROVIDER_JOBS=postgresql` with polling on and off. |
+| CLI with rejected input | `--version` and SQLite-enabled `backup` load `CONFIG` and exit 12. Without SQLite, `backup` retains its unsupported-backup exit 1. `--help` exits 0 and `hash` follows its normal interactive path without reading `CONFIG` (`src/main.rs:122-201`, `src/util.rs:659-663`, `src/db/mod.rs:502-505`, `src/db/mod.rs:529-532`). |
+
+### Extraction ownership
+
+Develop in parallel after FND-05a and each package’s own prerequisites. **Use the order below only to break ties on shared-file conflicts.** A late package never blocks independent merges. Only JOB-02 and AVL-02 edit `src/main.rs` (JOB-02 first on conflict), limited to the listed changes (`src/main.rs:50-69`, `src/main.rs:90-96`). Any package adding documentation may add necessary exceptions to `.typos.toml`. Resolve allowlist conflicts by union.
 
 | Order | Owner and files | Shared edits |
 | --- | --- | --- |
@@ -37,12 +51,15 @@ This is a design contract. Source references describe [main at c130e031](https:/
 | 2 | DB-02 · `src/db/` | Keep `DbPool::from_config` and its startup caller. |
 | 3 | BUS-02 · `src/api/notifications.rs` and its submodules | Reuse the current socket maps and Rocket state. |
 | 4 | IAM-02 · `src/auth.rs`, `src/api/identity.rs` and `src/sso.rs` plus their submodules | Leave guards and hub wiring alone. |
-| 5 | JOB-02 · `src/jobs.rs` | Add `mod jobs;`, move `schedule_jobs` and its imports, qualify the existing call in place. |
-| 6 | AVL-02 · `src/availability.rs` | Add `#[cfg(test)] mod availability;` for the policy and table tests only. Cover bus loss, IdP loss with permitted native use and missing required MFA. AVL-03 enables production use and readiness, AVL-04 wires operation and worker fences. |
+| 5 | IAM-03 · same files as IAM-02, after IAM-02 | Extract the SQL state store. |
+| 6 | JOB-02 · `src/jobs.rs` | Add `mod jobs;`, move `schedule_jobs` and its imports, qualify the existing call in place. Keep `info!(target: "vaultwarden", "Job scheduler disabled.")` and the `job-scheduler` thread name. |
+| 7 | AVL-02 · `src/availability.rs` | Add `#[cfg(test)] mod availability;` for the policy and table tests only. Cover bus loss, IdP loss with permitted native use and missing required MFA. AVL-03 enables production use and readiness, AVL-04 wires operation and worker fences. |
 
-The six add **no** selector readers, capability types, dependencies, output, Rocket state or policy wiring. Leave `src/provider.rs`, `src/error.rs`, `Cargo.toml` and `build.rs` untouched. Each provider trait uses `fn capabilities(&self) -> &'static [crate::provider::Capability]` returning `&[]` at REL-00. DB-02 uses an inherent method on `DbConnType`. IAM-03 declares capabilities on the state store. IAM-02 proof carries none. Keep consumers concrete and tests generic. No common provider trait.
+These packages add **no** selector readers, capability types, dependencies, output, Rocket state or policy wiring. Leave `src/provider.rs`, `src/error.rs`, `Cargo.toml` and `build.rs` untouched. Each provider trait uses `fn capabilities(&self) -> &'static [crate::provider::Capability]` returning `&[]` at REL-00. DB-02 uses an inherent method on `DbConnType`. IAM-03 declares capabilities on the state store. IAM-02 proof carries none. Keep consumers concrete and tests generic. No common provider trait.
 
-CFG-05 alone extends the guard into runtime selection and startup wiring. Until integrated, new adapters run only in direct contract tests. A compiled adapter with incomplete guarantees still fails selection. To keep warnings fatal (`.github/workflows/build.yml:47-49`), scope any temporary `dead_code` allowance to the individual unused declaration and remove it at first production use. Never deploy pre-guard binaries with these inputs.
+Code moved to another module keeps its log target. Pass `target:` equal to the original module path on every moved `log` macro with an implicit target. Preserve existing explicit targets. New code on the default path logs nothing. Extended logging prints the target by default (`src/config.rs:813`, `src/main.rs:344-352`, `src/main.rs:653-663`).
+
+CFG-05 alone extends the guard into runtime selection and startup wiring. Until integrated, new adapters run only in direct contract tests. A compiled adapter with incomplete guarantees still fails selection. Apply the FND-05a lint rule to unused declarations. Never deploy pre-guard binaries with these inputs.
 
 ## Bootstrap inputs
 
@@ -180,14 +197,14 @@ Missing or incompatible required evidence blocks admission. Check compatibility 
 
 | Owner | Proof |
 | --- | --- |
-| FND-05a | Run `CARGO_BIN_EXE_vaultwarden` in isolated environments. Capture expected output from the pre-guard binary once. Pin line order per stream and exit status for startup success (SQLite, graceful shutdown) and failures. Normalize volatile values only. Compare omitted vs explicit defaults, dotenv, `_FILE`, service-link names, malformed JSON and CLI behavior. Assert unsupported requests, invalid values, conflicts and unreadable files fail before store access, jobs or public bind. Include `VW_PROVIDER_JOBS=postgresql` with polling on and off. |
+| FND-05a | Run the startup fixtures above, including the `JOB_POLL_INTERVAL_MS=0` transcript with the original log target. |
 | Each extraction | Write one generic suite per trait in the owning test module. Supply fresh fixtures per case. Use `#[test]` for pure decisions and `#[tokio::test]` for I/O. Run identical common cases for every enabled implementation and the bootstrap suite on each backend. Assert declarations, then exercise each promised guarantee. Keep local quirks in compatibility fixtures. |
 | CFG-05 | Extend FND-05a’s negative tests for missing features, incompatible combinations and versions, unavailable providers and blocked startup. Assert zero worker starts, public binds or readiness until admitted. |
 | Extensions | Run the common suite plus relevant concurrency and outage cases including stale claims, competing consumption, policy mismatch and lost, duplicate or reordered hints. Use FND-04 for cross-process faults. Never skip a requested provider because its service failed. |
 
-Run the [FND-03 baseline](https://github.com/andrewreid/vaultwarden/blob/d7fa92fda08f44e55f858b6ae4217f492dddd652/docs/ha/FND-03-standalone-baseline.md) with synthetic accounts. Run `VW_BASELINE_BIN=/absolute/path/to/vaultwarden tools/standalone-baseline/run.sh <backend>` for `sqlite`, `mariadb`, `mysql` and `postgresql`. The harness controls child inputs. Use `VW_BASELINE_URL=http://127.0.0.1:8000 tools/standalone-baseline/run.sh postgresql` for a configured disposable replica with matching domain and fixture settings. URL mode skips configuration, scheduling and restart tests.
+Run the [FND-03 baseline](FND-03-standalone-baseline.md) with synthetic accounts using the [runner](../../tools/standalone-baseline/run.sh). Run `VW_BASELINE_BIN=/absolute/path/to/vaultwarden tools/standalone-baseline/run.sh <backend>` for `sqlite`, `mariadb`, `mysql` and `postgresql`. The harness controls child inputs. Use `VW_BASELINE_URL=http://127.0.0.1:8000 tools/standalone-baseline/run.sh postgresql` for a configured disposable replica with matching domain and fixture settings. URL mode skips configuration, scheduling and restart tests.
 
-REL-00 requires unchanged `tools/standalone-baseline/expected/` and passing pinned standalone matrices, CFG-01 including S3 on/off, FND-05a and local boundary suites. Record revision, build features with optional support on and off, clients, results and pre-existing failures. Review intentional fixes separately.
+REL-00 requires unchanged [baseline expectations](../../tools/standalone-baseline/expected/) and passing pinned standalone matrices, CFG-01 including S3 on/off, FND-05a and local boundary suites. Record revision, build features with optional support on and off, clients, results and pre-existing failures. Review intentional fixes separately.
 
 ## Open decisions
 
@@ -198,7 +215,7 @@ REL-00 requires unchanged `tools/standalone-baseline/expected/` and passing pinn
 | DB-03 | Specify opt-in schema placement, migration serialization, supported predecessors and incompatible recovery. |
 | CFG-06 | Define explicit blank-database enrollment for the PostgreSQL config store. |
 | CFG-09 | Define revision preparation, strict activation and draining of stale replicas and workers. |
-| BUS-04 | Reconcile per-event acting-device exclusions with FND-03 delivery to the acting socket and client-side `ContextId` handling. Preserve captured behavior in BUS-02. |
+| BUS-04 | Reconcile per-event acting-device exclusions with [FND-03 delivery](FND-03-standalone-baseline.md) to the acting socket and client-side `ContextId` handling. Preserve captured behavior in BUS-02. |
 | IAM-05 | Prove portable sessions and decide whether rotating IdP refreshes require coordination. |
 | AVL-03 | Specify live evidence for authority, blocked commits and operation readiness. |
 | OBS-03 | Publish tested build overlaps and rollback procedures. |
