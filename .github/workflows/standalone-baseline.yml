@@ -96,10 +96,12 @@ jobs:
           tools/standalone-baseline/run.sh mariadb --test-name-pattern="statement-based binary logging"
           tools/standalone-baseline/run.sh mysql --test-name-pattern="statement-based binary logging"
 
-      - name: "SQLite with loopback S3"
+      - name: "Loopback S3"
         if: ${{ !cancelled() }}
         env:
           VW_BASELINE_FILE_STORAGE: s3
         run: |
           cargo build --locked --features sqlite,mysql,postgresql,s3
           tools/standalone-baseline/run.sh sqlite
+          VW_BASELINE_DEADLINE_SECONDS=60 tools/standalone-baseline/run.sh mariadb --test-name-pattern="organization purge releases member locks"
+          VW_BASELINE_DEADLINE_SECONDS=60 tools/standalone-baseline/run.sh mysql --test-name-pattern="organization purge releases member locks"

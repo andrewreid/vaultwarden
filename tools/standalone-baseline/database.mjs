@@ -1,5 +1,6 @@
 // Reads and changes the database of a server directly, for what no client can do: to give a row an earlier date.
 
+import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -28,7 +29,7 @@ export async function sql(server, statement) {
 }
 
 // Run a check on other connections while an isolated InnoDB session holds a row lock.
-export async function withInnoDbRowLock(statement, action) {
+export async function withInnoDbRowLock(statement, action, { commit = false } = {}) {
     if (!CLIENT) throw new Error("VW_BASELINE_SQL_CLIENT isn't set, see run.sh");
     const client = spawn(CLIENT[0], [...CLIENT.slice(1), "--unbuffered"], { stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
@@ -38,17 +39,21 @@ export async function withInnoDbRowLock(statement, action) {
     client.on("error", (error) => { stderr += error; });
     client.stdin.on("error", (error) => { stderr += error; });
     const closed = new Promise((resolve) => client.once("close", resolve));
+    let completed = false;
     try {
         client.stdin.write(`START TRANSACTION;\n${statement};\nSELECT 'lock acquired';\n`);
         await until("the InnoDB lock holder is ready", () => {
             if (stderr && (client.exitCode !== null || client.pid === undefined)) throw new Error(stderr);
             return stdout.includes("lock acquired\n");
         }, 5_000);
-        return await action();
+        const result = await action();
+        completed = true;
+        return result;
     } finally {
-        client.stdin.end("ROLLBACK;\n");
+        client.stdin.end(completed && commit ? "COMMIT;\n" : "ROLLBACK;\n");
         const timer = setTimeout(() => client.kill("SIGKILL"), 5_000);
-        await closed.finally(() => clearTimeout(timer));
+        const code = await closed.finally(() => clearTimeout(timer));
+        if (completed) assert.equal(code, 0, stderr);
     }
 }
 

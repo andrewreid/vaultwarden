@@ -9,7 +9,7 @@ response can leave the whole change committed.
 | Cipher create and edit | Cipher, attachment metadata, folder, favorite and archive writes. The acting user's metadata and the cipher's vault audience contribute to one revision batch. |
 | Share, import and collection assignment | Use the existing transaction for each share, each import and each collection-assignment request. Queue the users gaining or losing visibility, including direct and group grants and My Items owners. |
 | Move and partial edit | Folder links and the actor's revision commit together for the move batch. A partial edit also includes its favorite write. |
-| Trash, restore, archive and hard delete | Commit each item's changes and revisions together. Hard delete resolves recipients before removing collection links, locks the cipher before deleting its links, and commits before deleting bytes. Organization purge retains its earlier transaction and file ordering. |
+| Trash, restore, archive and hard delete | Commit each item's changes and revisions together. Hard delete resolves recipients before removing collection links, locks the cipher before deleting its links, and commits before deleting bytes. Organization purge commits its row changes and revisions before deleting attachment bytes. |
 | Folder create, edit and delete | Commit the folder row, any link deletions and its owner's revision together. |
 | Send save, reservation, counted access and delete | Each save or reservation includes the owner's revision. The access write still checks the maximum in the increment statement and revises only on success. Delete includes the Send and its OTP rows. |
 | Attachment reservation, metadata correction and direct delete | Commit the metadata mutation and revisions together. Byte storage and deletion retain their relative order. |
@@ -28,7 +28,9 @@ write. Personal writes scope to their owners and actors. Organization writes tha
 the current membership, the actor and explicit incoming users. That bounds both old and new audiences for ciphers,
 collections and groups. Collection access removal also locks existing direct grantees. Versioned access upgrades scope
 to the members being updated. Emergency access locks both ends of the grant. Nested writes queue their actual
-recipients, and a recipient outside the locked scope aborts the transaction so the client can retry with current data.
+recipients. After acquiring the locks, the outer transaction resolves the scope again. If it grew during the wait,
+the transaction rolls back and starts again, up to three attempts, before any data write. The revision guard still
+aborts a write that discovers an unplanned recipient after this validation.
 The prelock serializes writes that share a user. In alternating MariaDB probes, same-user folder creation fell from
 995 and 1,699 requests per second to 711 and 806. That throughput cost is accepted to avoid foreign-key lock upgrades
 on the revision row.
@@ -39,7 +41,9 @@ PostgreSQL already runs those paths at READ COMMITTED. My Items provisioning sti
 unique index. Counted Send access still uses one conditional increment. Attachment quota still uses a plain read.
 When the pool detects `binlog_format=STATEMENT` at startup, it retains the deployment's configured isolation and still
 takes the same ordered user locks. This preserves statement-based binary logging support. The startup warning explains
-that MariaDB with snapshot isolation may return error 1020 on concurrent changes. The client can retry that request.
+that MariaDB with snapshot isolation may return error 1020 on concurrent changes. The client can retry that request. Restart Vaultwarden after changing `binlog_format`. The pool samples the setting
+once at startup. Changing the global setting to STATEMENT while Vaultwarden runs can break writes until restart.
+DB-06 owns any per-connection detection.
 
 The revision is the later of the application time sampled at the flush and the stored value truncated to
 milliseconds plus one millisecond. The database compares under its write lock. The numeric wire format and stored
@@ -97,9 +101,25 @@ DB-05 owns account-key rotation and password changes as complete operations. DB-
 transaction boundaries of compound organization creation and multi-item actions that still commit in stages.
 Emergency access status transitions now try the conditional update once per transaction. Retrying just that
 statement after an InnoDB deadlock could run outside the transaction that was rolled back. A transient database
-failure returns an error for the client to retry. DB-06 owns general transaction retry policy.
+failure is logged by the recovery-timeout job, its only production caller, which continues and retries on its next run. DB-06 owns general transaction retry policy.
 DB-06 and BUS-04 own event, mail and notification ordering. FIL-03 owns byte and row consistency, including file Send
-upload completion, which changes only stored bytes, and the organization purge path that still deletes bytes inside
-its existing transaction. Standalone hard deletes release SQL locks before deleting bytes. A failed object removal
+upload completion, which changes only stored bytes. Standalone hard deletes and organization purges release SQL locks before deleting bytes. A failed object removal
 returns the storage error after SQL and revisions have committed, and can leave orphaned bytes for FIL-04 to reconcile.
 The pause fixture proves that an independent writer can create a folder and log in while the object request is held.
+
+
+## Organization locking costs and storage audit
+
+On MySQL and MariaDB all members' logins can wait during an organization import. The review measured a 1,000-item
+MariaDB import holding logins for 1.2–1.7 seconds, compared with about 0.2 seconds on the base. Membership size also
+increases the cost of each organization write. Review medians on MariaDB were 17 to 38 ms at 1,000 members, 38 to
+249 ms at 10,000 members, and 158 to 977 ms at 10,000 members with five writers. DB-06 owns reducing import lock time.
+
+The organization-prelock audit covers cipher save/share/collection reassignment/archive/delete/purge, organization
+import, collection save/delete/access replacement, group save/delete/access replacement, membership invitation,
+editing/removal, and versioned recovery upgrades. These transaction bodies and their nested model calls perform SQL.
+Cipher attachment metadata changes perform SQL only. Upload and attachment deletion perform byte operations after
+their model transaction returns. Organization purge now collects attachments in the SQL transaction and deletes
+them after COMMIT. Invitation mail and events remain after the invitation transaction returns. Events and
+notifications on shared cipher edits remain after the transaction returns. No file, remote service or mail call
+remains inside these organization-prelock transaction bodies.

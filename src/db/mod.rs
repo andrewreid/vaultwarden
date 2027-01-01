@@ -161,6 +161,9 @@ impl RevisionScope {
 }
 
 #[cfg(mysql)]
+const REVISION_SCOPE_CHANGED: &str = "The users affected by this change were not all locked. Please retry the request.";
+
+#[cfg(mysql)]
 #[derive(Clone, Copy)]
 enum MysqlTransactionMode {
     ReadCommitted,
@@ -480,30 +483,12 @@ impl DbConn {
             err!("Previous database transaction did not close")
         }
 
-        self.run(|conn| {
-            #[cfg(mysql)]
-            if matches!(self.mysql, Some(MysqlTransactionMode::ReadCommitted)) {
-                // MariaDB's snapshot checks can reject a write to a row changed since an earlier consistent read.
-                // Use a fresh snapshot for each statement of this write transaction.
-                conn.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?;
-            }
-            conn.batch_execute(begin_transaction_stmt(conn))
-        })
-        .await
-        .map_res("Error starting database transaction")?;
-        self.transaction_open.store(true, Ordering::Release);
-        self.revision_transaction().get_or_insert_default();
         let result = async {
-            #[cfg(mysql)]
-            if self.mysql.is_some() {
-                self.prelock_mysql_users(scope).await?;
-            }
-            #[cfg(not(mysql))]
-            drop(scope);
+            self.prepare_transaction(&scope).await?;
             operation().await
         }
         .await;
-        let revisions = self.revision_transaction().take().expect("transaction has a revision queue").pending;
+        let revisions = self.revision_transaction().take().unwrap_or_default().pending;
         let result = async {
             let value = result?;
             User::write_revisions(revisions, self).await?;
@@ -512,15 +497,70 @@ impl DbConn {
         .await;
         if result.is_ok() {
             let committed = self.run(|conn| conn.batch_execute("COMMIT")).await;
-            let closed = committed.is_ok() || self.run(|conn| conn.batch_execute("ROLLBACK")).await.is_ok();
-            if closed {
+            if committed.is_ok() {
                 self.transaction_open.store(false, Ordering::Release);
+            } else {
+                drop(self.rollback_transaction().await);
             }
             committed.map_res("Error committing database transaction")?;
-        } else if self.run(|conn| conn.batch_execute("ROLLBACK")).await.is_ok() {
-            self.transaction_open.store(false, Ordering::Release);
+        } else if self.transaction_open.load(Ordering::Acquire) {
+            drop(self.rollback_transaction().await);
         }
         result
+    }
+
+    async fn begin_transaction(&self) -> Result<(), Error> {
+        self.run(|conn| {
+            #[cfg(mysql)]
+            if matches!(self.mysql, Some(MysqlTransactionMode::ReadCommitted)) {
+                // MariaDB can reject a write to a row changed since an earlier consistent read.
+                conn.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?;
+            }
+            conn.batch_execute(begin_transaction_stmt(conn))
+        })
+        .await
+        .map_res("Error starting database transaction")?;
+        self.transaction_open.store(true, Ordering::Release);
+        self.revision_transaction().get_or_insert_default();
+        Ok(())
+    }
+
+    async fn rollback_transaction(&self) -> Result<(), Error> {
+        self.run(|conn| conn.batch_execute("ROLLBACK")).await.map_res("Error rolling back database transaction")?;
+        self.revision_transaction().take();
+        self.transaction_open.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    async fn prepare_transaction(&self, scope: &RevisionScope) -> Result<(), Error> {
+        #[cfg(mysql)]
+        if self.mysql.is_some() {
+            const ATTEMPTS: usize = 3;
+            let dynamic = !matches!(scope, RevisionScope::Users(_));
+            for _ in 0..ATTEMPTS {
+                // An autocommit read here leaves the transaction's first consistent snapshot for
+                // after the locking read, even at REPEATABLE READ with statement-based logging.
+                let planned = self.resolve_mysql_users(scope).await?;
+                self.begin_transaction().await?;
+                self.prelock_mysql_users(&planned).await?;
+                if !dynamic
+                    || self.resolve_mysql_users(scope).await?.iter().all(|user| Self::contains_user(&planned, user))
+                {
+                    return Ok(());
+                }
+                // Never extend the acquired lock order. No data has been written, so start afresh.
+                self.rollback_transaction().await?;
+            }
+            err!(REVISION_SCOPE_CHANGED)
+        }
+        #[cfg(not(mysql))]
+        let _ = scope;
+        self.begin_transaction().await
+    }
+
+    #[cfg(mysql)]
+    fn contains_user(sorted: &[UserId], user: &UserId) -> bool {
+        sorted.binary_search_by(|row| row.as_ref().cmp(user.as_ref())).is_ok()
     }
 
     pub(crate) fn in_transaction(&self) -> bool {
@@ -533,11 +573,12 @@ impl DbConn {
             Some(transaction) => {
                 #[cfg(mysql)]
                 if self.mysql.is_some()
-                    && transaction.prelocked.as_ref().is_none_or(|locked| {
-                        users.iter().any(|user| locked.binary_search_by(|row| row.as_ref().cmp(user.as_ref())).is_err())
-                    })
+                    && transaction
+                        .prelocked
+                        .as_ref()
+                        .is_none_or(|locked| users.iter().any(|user| !Self::contains_user(locked, user)))
                 {
-                    err!("The users affected by this change were not all locked. Please retry the request.")
+                    err!(REVISION_SCOPE_CHANGED)
                 }
                 transaction.pending.extend_from_slice(users);
                 Ok(true)
@@ -561,23 +602,21 @@ impl DbConn {
     }
 
     #[cfg(mysql)]
-    async fn prelock_mysql_users(&self, scope: RevisionScope) -> Result<(), Error> {
+    async fn resolve_mysql_users(&self, scope: &RevisionScope) -> Result<Vec<UserId>, Error> {
         use diesel::prelude::*;
         use schema::{ciphers, collections, users, users_collections, users_organizations};
 
-        if self.revision_transaction().as_ref().expect("transaction has a revision queue").prelocked.is_some() {
-            err!("The transaction already locked its user rows")
-        }
         let mut users = self
             .run(move |conn| {
                 let (org, mut extra) = match scope {
-                    RevisionScope::Users(users) => return Ok(users),
-                    RevisionScope::Organization(org, extra) => (Some(org), extra),
-                    RevisionScope::Collection(collection, mut extra) => {
+                    RevisionScope::Users(users) => return Ok(users.clone()),
+                    RevisionScope::Organization(org, extra) => (Some(org.clone()), extra.clone()),
+                    RevisionScope::Collection(collection, extra) => {
+                        let mut extra = extra.clone();
                         // Include existing direct grants, including stale ones from older data.
                         extra.extend(
                             users_collections::table
-                                .filter(users_collections::collection_uuid.eq(&collection))
+                                .filter(users_collections::collection_uuid.eq(collection))
                                 .select(users_collections::user_uuid)
                                 .load::<UserId>(conn)?,
                         );
@@ -589,7 +628,7 @@ impl DbConn {
                         (org, extra)
                     }
                     RevisionScope::Cipher(cipher, actor) => {
-                        let mut extra = vec![actor];
+                        let mut extra = vec![actor.clone()];
                         let ownership = ciphers::table
                             .find(cipher)
                             .select((ciphers::organization_uuid, ciphers::user_uuid))
@@ -625,6 +664,14 @@ impl DbConn {
             .await
             .map_res("Error resolving users affected by the change")?;
         User::sort_revision_users(&mut users);
+        Ok(users)
+    }
+
+    #[cfg(mysql)]
+    async fn prelock_mysql_users(&self, users: &[UserId]) -> Result<(), Error> {
+        if self.revision_transaction().as_ref().expect("transaction has a revision queue").prelocked.is_some() {
+            err!("The transaction already locked its user rows")
+        }
         let locked = self
             .run(|conn| {
                 use diesel::sql_types::Text;

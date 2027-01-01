@@ -598,21 +598,21 @@ impl Cipher {
     }
 
     pub async fn delete(&self, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
-        let (users, attachments) = conn
-            .transaction(RevisionScope::for_cipher(self, None), async || self.delete_rows(conn, false).await)
-            .await?;
+        let (users, attachments) =
+            conn.transaction(RevisionScope::for_cipher(self, None), async || self.delete_rows(conn).await).await?;
+        Self::delete_attachment_files(attachments).await?;
+        Ok(users)
+    }
+
+    async fn delete_attachment_files(attachments: Vec<Attachment>) -> EmptyResult {
         let mut result = Ok(());
         for attachment in attachments {
             result = result.and(attachment.delete_file().await);
         }
-        result.map(|()| users)
+        result
     }
 
-    async fn delete_rows(
-        &self,
-        conn: &DbConn,
-        delete_files_in_transaction: bool,
-    ) -> Result<(Vec<UserId>, Vec<Attachment>), crate::Error> {
+    async fn delete_rows(&self, conn: &DbConn) -> Result<(Vec<UserId>, Vec<Attachment>), crate::Error> {
         let users = self.revise_users(conn).await?;
         db_run! { conn:
             mysql, postgresql {
@@ -627,9 +627,6 @@ impl Cipher {
         let attachments = Attachment::find_by_cipher(&self.uuid, conn).await;
         for attachment in &attachments {
             attachment.delete_row(conn).await?;
-            if delete_files_in_transaction {
-                attachment.delete_file().await?;
-            }
         }
         Favorite::delete_all_by_cipher(&self.uuid, conn).await?;
         Archive::delete_all_by_cipher(&self.uuid, conn).await?;
@@ -653,26 +650,30 @@ impl Cipher {
     }
 
     /// Purges the organization vault like upstream's `Cipher_DeleteByOrganizationId`: the items stored in a
-    /// member's My Items collection are kept, they are only removed from the shared collections. In one transaction
-    /// like there; as there, the attachment files are removed along with their items.
+    /// member's My Items collection are kept, they are only removed from the shared collections. Commit the SQL
+    /// changes before deleting attachment files so slow object storage does not hold database locks.
     pub async fn purge_organization(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
-            let my_items = CollectionCipher::find_my_items_by_org(org_uuid, conn).await;
-            for cipher in Self::find_by_org(org_uuid, conn).await {
-                if !my_items.contains_key(&cipher.uuid) {
-                    cipher.delete_rows(conn, true).await?;
+        let attachments = conn
+            .transaction(RevisionScope::organization(org_uuid, &[]), async || {
+                let mut attachments = Vec::new();
+                let my_items = CollectionCipher::find_my_items_by_org(org_uuid, conn).await;
+                for cipher in Self::find_by_org(org_uuid, conn).await {
+                    if !my_items.contains_key(&cipher.uuid) {
+                        let (_, files) = cipher.delete_rows(conn).await?;
+                        attachments.extend(files);
+                    }
                 }
-            }
 
-            if !my_items.is_empty() {
-                CollectionCipher::delete_all_shared_by_organization(org_uuid, conn).await?;
-                let members = Membership::find_by_org(org_uuid, conn).await;
-                let users: Vec<_> = members.into_iter().map(|m| m.user_uuid).collect();
-                User::try_update_uuid_revisions(&users, conn).await?;
-            }
-            Ok(())
-        })
-        .await
+                if !my_items.is_empty() {
+                    CollectionCipher::delete_all_shared_by_organization(org_uuid, conn).await?;
+                    let members = Membership::find_by_org(org_uuid, conn).await;
+                    let users: Vec<_> = members.into_iter().map(|m| m.user_uuid).collect();
+                    User::try_update_uuid_revisions(&users, conn).await?;
+                }
+                Ok(attachments)
+            })
+            .await?;
+        Self::delete_attachment_files(attachments).await
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {

@@ -124,11 +124,7 @@ test("DB-04 InnoDB locks the smallest affected user before any larger user", inn
         await withInnoDbRowLock(lock(users[0].uuid), async () => {
             request = createShared(users.at(-1).device, org, collection, "wait for smallest user");
             const early = request.then(({ status }) => { throw new Error(`Organization cipher create completed early (${status})`); });
-            const waiting = until("the organization cipher create is waiting on its user locks", async () => {
-                const [count] = await sql(server, "SELECT COUNT(*) FROM information_schema.PROCESSLIST " +
-                    "WHERE ID <> CONNECTION_ID() AND REPLACE(INFO, CHAR(96), '') LIKE '%FROM users%FOR UPDATE%'");
-                return Number(count) > 0;
-            }, 5_000);
+            const waiting = waitForUserLock(server);
             await Promise.race([early, waiting]);
             // Each NOWAIT query has its own transaction. Any larger UUID held by the request fails.
             for (const { uuid } of users.slice(1)) {
@@ -138,6 +134,79 @@ test("DB-04 InnoDB locks the smallest affected user before any larger user", inn
     } finally {
         if (request) assert.equal((await request).status, 200);
     }
+});
+
+function waitForUserLock(server) {
+    return until("the organization write is waiting on its user locks", async () => {
+        const [count] = await sql(server, "SELECT COUNT(*) FROM information_schema.PROCESSLIST " +
+            "WHERE ID <> CONNECTION_ID() AND REPLACE(INFO, CHAR(96), '') LIKE '%FROM users%FOR UPDATE%'");
+        return Number(count) > 0;
+    }, 5_000);
+}
+
+const renameCollection = (owner, org, collection, name) =>
+    owner.call("PUT", `/api/organizations/${org}/collections/${collection}`, {
+        name: encrypted(name), externalId: null, groups: [], users: [],
+    });
+
+test("DB-04 InnoDB relocks when an invite changes a waiting writer's scope", innodb, async (t) => {
+    const server = await Server.start({ JOB_POLL_INTERVAL_MS: "0" });
+    t.after(() => server.stop());
+    const recorder = new Recorder(server);
+    const { owner, org, collection } = await organizationWithMembers(recorder, 1);
+    const newcomer = await signUp(recorder, "invite-race");
+    const ownerId = (await sync(owner)).profile.id;
+    const newcomerId = (await sync(newcomer)).profile.id;
+    for (const id of [org, collection, ownerId, newcomerId]) assert.match(id, /^[0-9a-f-]{36}$/);
+    const revision = () => newcomer.ok("GET", "/api/accounts/revision-date");
+    const before = await revision();
+    let request;
+    // Stage the same confirmed membership rows an invite and confirmation would leave. Publish them
+    // as the blocking transaction releases the owner's lock, after the edit has discovered its scope.
+    await withInnoDbRowLock(`SELECT uuid FROM users WHERE uuid = '${ownerId}' FOR UPDATE;
+        INSERT INTO users_organizations (uuid, user_uuid, org_uuid, access_all, akey, status, atype)
+        VALUES (UUID(), '${newcomerId}', '${org}', true, '', 2, 2)`, async () => {
+        request = renameCollection(owner, org, collection, "renamed after invite");
+        const early = request.then(({ status }) => { throw new Error(`Collection edit completed early (${status})`); });
+        await Promise.race([early, waitForUserLock(server)]);
+    }, { commit: true });
+    const response = await request;
+    t.diagnostic(`collection edit with a pending invite: HTTP ${response.status}`);
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.ok((await revision()) > before);
+});
+
+test("DB-04 InnoDB rolls back when a write queues an unplanned revision", innodb, async (t) => {
+    const server = await Server.start({ JOB_POLL_INTERVAL_MS: "0" });
+    t.after(() => server.stop());
+    const recorder = new Recorder(server);
+    const { owner, org, collection } = await organizationWithMembers(recorder, 1);
+    const outsider = await signUp(recorder, "unplanned-recipient");
+    const outsiderId = (await sync(outsider)).profile.id;
+    for (const id of [org, collection, outsiderId]) assert.match(id, /^[0-9a-f-]{36}$/);
+    const getName = async () => (await owner.ok("GET", `/api/organizations/${org}/collections`))
+        .data.find(({ id }) => id === collection).name;
+    const before = await getName();
+    let request;
+    // The edit can lock the existing users and verify its scope, but must then wait to write the
+    // collection. Publish a legacy direct grant at that point, too late for scope revalidation.
+    await withInnoDbRowLock(`SELECT uuid FROM collections WHERE uuid = '${collection}' FOR UPDATE;
+        INSERT INTO users_collections (user_uuid, collection_uuid, read_only, hide_passwords, manage)
+        VALUES ('${outsiderId}', '${collection}', false, false, false)`, async () => {
+        request = renameCollection(owner, org, collection, "must roll back");
+        const early = request.then(({ status }) => { throw new Error(`Collection edit completed early (${status})`); });
+        const writing = until("the collection write is waiting on its row", async () => {
+            const [count] = await sql(server, "SELECT COUNT(*) FROM information_schema.PROCESSLIST " +
+                "WHERE ID <> CONNECTION_ID() AND REPLACE(INFO, CHAR(96), '') LIKE 'INSERT INTO collections%ON DUPLICATE KEY UPDATE%'");
+            return Number(count) > 0;
+        }, 5_000);
+        await Promise.race([early, writing]);
+    }, { commit: true });
+    const response = await request;
+    assert.equal(response.status, 400, JSON.stringify(response.body));
+    assert.match(response.body.message, /users affected by this change were not all locked/);
+    assert.equal(await getName(), before);
+    assert.deepEqual(await sql(server, `SELECT user_uuid FROM users_collections WHERE user_uuid = '${outsiderId}'`), [outsiderId]);
 });
 
 test("DB-04 InnoDB supports statement-based binary logging", {
