@@ -62,9 +62,11 @@ test("BUS-01 stalled socket is evicted without delaying writes", {
     const drops = origin.log.slice(logStart).match(/Dropping 1 WS connection\(s\) of user/g) ?? [];
     assert.equal(drops.length, 1, "the server evicted the full subscriber exactly once");
     assert.equal(closed, false, "the blocked socket was still open at eviction");
+    if (error) throw error;
     socket.resume();
     await until("the evicted socket closes when its writer can drain", () => closed, 5_000);
-    if (error) throw error;
+    // The peer may close with unread client writes still pending after its send queue is removed.
+    if (error && error.code !== "EPIPE" && error.code !== "ECONNRESET") throw error;
 });
 
 test("BUS-01 anonymous slots are per address and released", {
