@@ -1,0 +1,30 @@
+{
+  "authenticated": {
+    "handshake": {
+      "headerByte": 130,
+      "hex": "7b7d1e"
+    },
+    "ping": {
+      "headerByte": 137,
+      "hex": "029106",
+      "decoded": [
+        6
+      ]
+    },
+    "closeFrames": []
+  },
+  "anonymous": {
+    "handshake": {
+      "headerByte": 130,
+      "hex": "7b7d1e"
+    },
+    "ping": {
+      "headerByte": 137,
+      "hex": "029106",
+      "decoded": [
+        6
+      ]
+    },
+    "closeFrames": []
+  }
+}
