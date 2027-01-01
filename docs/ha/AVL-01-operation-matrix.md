@@ -59,14 +59,16 @@ Use [profile copy rules](FND-02-service-objectives.md#profiles-and-fixed-assumpt
 
 The 74 rows give 370 HA cells and 74 standalone controls. Expanding 23 conditional rows into 58 branches gives 109 distinct operation cases, or 436 local HA decisions across N, D, I and R before injecting faults.
 
-Preserve the base ID `AVL01.<row>.<column>`. The columns are S (standalone), N, D, I, R and O. For rows marked `branch` use `AVL01.<row>.<branch>.<column>` for the exact case. The branch table lists each `row.branch`. A base ID on such a row names a family. Append a dot and sorted failed keys joined by `+` for a fault case, for example `AVL01.LOGIN.factor.D.B+F`. Row and branch IDs survive route renames. Single letters in **requirements** are evidence keys. Outcomes use words throughout.
+Preserve the base ID `AVL01.<row>.<column>`. The columns are S (standalone), N, D, I, R and O. For rows marked `branch` use `AVL01.<row>.<branch>.<column>` for the exact case. The branch table lists each `row.branch`. A base ID on such a row names a family. Append a dot and sorted failed keys joined by `+` for a fault case, for example `AVL01.LOGIN.factor.D.B+F`. Row and branch IDs survive route renames. Join an operation and the steps that it requires with `+` before the column, in the order in which they run, for example `AVL01.USERDEL+PROOF.verify.D.F`. Where the branch of a conditional row can't be determined, `unresolved` takes its place, for example `AVL01.LOGIN.unresolved.D`. Single letters in **requirements** are evidence keys. Outcomes use words throughout.
 
-1. **Standalone** bypasses policy entirely. `legacy` means unchanged dispatch even during outages. `absent` means no such operation. See [standalone](#standalone-control-and-gaps). All 74 O cells are external expectations (`unreachable`), outside the evaluator. Test them at the path or process boundary.
-2. **Read the column.** `allow` admits an attempt, `run` a due worker step, `report` private capability status including negative readiness. `temp_error` is the FND-01 retryable service error (proposed HTTP 503, no credential error, no cache). `unsupported` is terminal for this profile (proposed 400 on authenticated managed actions, no public test routes). `defer` suspends work until eligible again. `skip` drops an optional effect without replay. Queue no client mutations.
-3. **Resolve `check` in D.** Require all listed keys or the exact branch set below. W implies Q. `0` adds no requirement. Use either Q or V where marked. V is an alternative proof, so its absence alone with Q verified does not impair service. A, T, K and C gate admission globally, except private probes. Missing any required key means `temp_error` for requests, `defer` for jobs or `skip` for optional effects. Otherwise use N, subject to the socket rule. Use the literal outcome outside `check` except for the explicit `keep` override below. Reclassify immediately on global failure, even during D.
-4. **Sockets.** For either hub, `open` requires Q and H. With both, loss of B or W gives `degraded` (connect with a delivery gap). For `keep`, retain an existing connection in D, `degraded` if any of Q, H, B or W fails. Suppress delivery without current recipient checks, revalidate before resuming and signal gaps. Do not force reconnect for a transient pool failure. In I or R `temp_error` applies to new upgrades and `close` replaces it for `keep`. Close on confirmed revocation or expired authorization in any mode. Ordinary transport loss remains possible.
-5. **Choose by effect before dispatch.** Resolve branches from trusted state, never from a failed lookup. If a required selector cannot be determined, use the missing-key result. Combine requirements for nested steps. Test independent notices separately after commit. A key absent from the resolved set cannot veto the operation. Re-evaluate if evidence changes in flight. Stop further unsafe effects, return `temp_error` if possible, otherwise terminate the stream and record ambiguity.
-6. **Protocol checks remain mandatory.** Assume enabled features and eligible callers in the tables. Only verified rejection yields normal credential, permission, conflict or validation errors. A working challenge without an answer yields the ordinary prompt, no session. Missing evidence yields `temp_error` even on failure paths. Never synthesize a denial, login redirect, logout frame or successful empty response from an outage.
+The rules apply in this order. Their IDs are stable, the numbers only show the order.
+
+1. `rule.standalone` **Standalone** bypasses policy entirely. `legacy` means unchanged dispatch even during outages. `absent` means no such operation. See [standalone](#standalone-control-and-gaps). All 74 O cells are external expectations (`unreachable`), outside the evaluator. Test them at the path or process boundary.
+2. `rule.column` **Read the column.** `allow` admits an attempt, `run` a due worker step, `report` private capability status including negative readiness. `temp_error` is the FND-01 retryable service error (proposed HTTP 503, no credential error, no cache). `unsupported` is terminal for this profile (proposed 400 on authenticated managed actions, no public test routes). `defer` suspends work until eligible again. `skip` drops an optional effect without replay. Queue no client mutations.
+3. `rule.check` **Resolve `check` in D.** Require all listed keys or the exact branch set below. W implies Q. `0` adds no requirement. Use either Q or V where marked. V is an alternative proof, so its absence alone with Q verified does not impair service. A, T, K and C gate admission globally, except private probes. Missing any required key means `temp_error` for requests, `defer` for jobs or `skip` for optional effects. Otherwise use N, subject to the socket rule. Use the literal outcome outside `check` except for the explicit `keep` override below. Reclassify immediately on global failure, even during D.
+4. `rule.sockets` **Sockets.** For either hub, `open` requires Q and H. With both, loss of B or W gives `degraded` (connect with a delivery gap). For `keep`, retain an existing connection in D, `degraded` if any of Q, H, B or W fails. Suppress delivery without current recipient checks, revalidate before resuming and signal gaps. Do not force reconnect for a transient pool failure. In I or R `temp_error` applies to new upgrades and `close` replaces it for `keep`. Close on confirmed revocation or expired authorization in any mode. Ordinary transport loss remains possible.
+5. `rule.effect` **Choose by effect before dispatch.** Resolve branches from trusted state, never from a failed lookup. If a required selector cannot be determined, use the missing-key result. Combine requirements for nested steps. Test independent notices separately after commit. A key absent from the resolved set cannot veto the operation. Re-evaluate if evidence changes in flight. Stop further unsafe effects, return `temp_error` if possible, otherwise terminate the stream and record ambiguity.
+6. `rule.protocol` **Protocol checks remain mandatory.** Assume enabled features and eligible callers in the tables. Only verified rejection yields normal credential, permission, conflict or validation errors. A working challenge without an answer yields the ordinary prompt, no session. Missing evidence yields `temp_error` even on failure paths. Never synthesize a denial, login redirect, logout frame or successful empty response from an outage.
 
 The last column indexes [client evidence](#client-evidence). The [route index](#route-index) assigns handlers to rows.
 
@@ -209,6 +211,17 @@ For LOGIN, DEVICE and SSO use two facts at the selected step.
 | FACTOR.remove | Disable or delete with independently valid management token or password | W | temp_error |
 | RELAY.remote | Enabled push registration on a push device with nonempty token, or enabled clear with stored relay ID | W L | temp_error |
 | RELAY.local | All other accepted registration or clearing paths, including a configured no-op | W | temp_error |
+
+### Protected-proof compositions
+
+Some actions of these operations accept a password **or** a one-time code (`PasswordOrOtpData`, `src/api/mod.rs:57-82`). The operation alone doesn't list `F`, so name the proof in every decision. `rule.effect` then combines the requirements. Other actions of the same operations need no such proof, which has to be an explicit choice. If the proof can't be determined, use `PROOF.unresolved`, which yields `temp_error`. A failed step refuses the operation wherever it is in the order.
+
+| Operation | Protected actions | Password | One-time code | Without this proof |
+| --- | --- | --- | --- | --- |
+| ACCOUNT | Session reset, personal API key rotation | ACCOUNT + PROOF.password | ACCOUNT + PROOF.verify | Profile, device and other changes |
+| ORG.local | Enrollment in password reset, organization API key rotation | ORG.local + PROOF.password | ORG.local + PROOF.verify | Withdrawal from password reset, other organization changes |
+| ADEL | Organization deletion, personal or organization vault purge | ADEL + PROOF.password | ADEL + PROOF.verify | Deletion of an attachment or item |
+| USERDEL | Deletion of the own account | USERDEL + PROOF.password | USERDEL + PROOF.verify | Deletion by an admin or with a mailed link |
 
 ### Access, jobs and auxiliary branches
 
@@ -389,37 +402,42 @@ Use [N1–N5](FND-02-service-objectives.md#notification-convergence) for eligibl
 
 Generate a success fixture for each applicable branch, then fail each key independently and as unknown. Test boundaries on both sides and at equality, including work in flight. Use eligible jobs with valid claims unless testing claim failure. These are expected results, not drill observations. Each vector ID is prefixed by `AVL01.case.` and every cell by `AVL01.` (both omitted below). Each list has one expected outcome after `=`. Each cell is a separate fixture with the named fault and its own selector facts. Unlisted keys pass. Loss of Q implies loss of W. In D the replica was admitted. For cutoff vectors run both orders of the two deadlines and a tie.
 
-| Vector ID | Missing keys or transition | Expected cells |
-| --- | --- | --- |
-| bus | B | `EDIT.D SHARED.D SYNC.D LOCAL.D PUSH.D POLL.D ABYTES.D SBYTES.D = allow`, `BUS.D = skip`, `HUB.open.D ANON.open.D HUB.keep.D = degraded`, `JC.D = run` |
-| provider | P | `LOGIN.factor.D DEVICE.plain.D PASSKEY.normal.D PERSONAL.normal.D ORGKEY.D CHAL.passkey.D REFRESH.D SYNC.D CALLBACK.D = allow`, `START.D SSO.plain.D FEDERATED.D CHAL.sso.D = temp_error` |
-| factor | F | `LOGIN.factor.D DEVICE.factor.D SSO.factor.D PASSKEY.normal.D MFA.prove.D = temp_error`, `LOGIN.plain.D DEVICE.plain.D SSO.plain.D PERSONAL.normal.D = allow` |
-| mail | M | `LOGIN.mail.D LOGIN.both.D MFA.issue.D RECOVER.D EMERGENCY.mail.D INVITE.mail.D INVITE.cleanup.D = temp_error`, `MFA.prove.D RECIPIENT.check.D EMERGENCY.reject.D INVITE.local.D INVITE.mixed.D ACCOUNT.D = allow`, `JA.D JR.local.D = run`, `JM.D JR.mail.D = defer`, `NOTICE.request.D NOTICE.worker.D = skip` |
-| session-mail | M | `DEVICE.mail.D DEVICE.both.D PASSKEY.mail.D PERSONAL.mail.D SSO.mail.D SSO.both.D = temp_error`, `DEVICE.factor.D PERSONAL.normal.D SSO.factor.D = allow` |
-| account-mail | M | `REGISTER.mail.D MAIL.send.D = temp_error`, `REGISTER.local.D REGISTER.enroll.D MAIL.local.D PROOF.verify.D = allow` |
-| enrollment | F | `REGISTER.enroll.D PROOF.verify.D FACTOR.verify.D = temp_error`, `REGISTER.local.D PROOF.password.D FACTOR.remove.D = allow` |
-| removal | M | `ORG.local.D FACTOR.remove.D ADMIN.local.D USERDEL.D EMERGENCY.local.D = allow`, `ORG.mail.D FACTOR.issue.D ADMIN.mail.D RECIPIENT.issue.D = temp_error` |
-| relay | L | `RELAY.remote.D = temp_error`, `PUSH.D = skip`, `RELAY.local.D EDIT.D LOGIN.plain.D = allow` |
-| blocked | W only | `SYNC.D POLL.D ABYTES.D SBYTES.D ICON.fill.D = allow`, `HUB.open.D ANON.keep.D = degraded`, `AGRANT.D SGRANT.D LOGIN.plain.D CONTACT.D PROOF.password.D META.D REFRESH.D = temp_error`, `JP.D = defer`, `PUSH.D = skip` |
-| pool | Q with V | `ALIVE.D SYNC.D HUB.open.D ANON.open.D = temp_error`, `HUB.keep.D ANON.keep.D = degraded`, `LOCAL.D = skip`, `ABYTES.D SBYTES.D = allow` |
-| binding | Q and V | `ABYTES.D SBYTES.D = temp_error` |
-| mapping | B and V, Q verifies the exact grant version | `ABYTES.D SBYTES.D = allow` |
-| local-hub | H for both hubs | `HUB.open.D ANON.open.D = temp_error`, `HUB.keep.D ANON.keep.D = degraded`, `LOCAL.D = skip`, `EDIT.D = allow` |
-| scratch | U | `AUP.D SUP.D = temp_error`, `ARES.D SRES.D ABYTES.D SBYTES.D = allow` |
-| auxiliary | X for each tested path | `ICON.fill.D ICON.read.D ICON.redirect.D WEB.D BREACH.remote.D = temp_error`, `BREACH.manual.D SYNC.D = allow` |
-| attachment-copy | AW | `ARES.D AUP.D ADEL.D USERDEL.D INVITE.cleanup.D = temp_error`, `JT.D = defer`, `AGRANT.D ABYTES.D SRES.D SYNC.D INVITE.mail.D = allow` |
-| attachment-read | AR | `AGRANT.D ABYTES.D AUP.D = temp_error`, `ARES.D SBYTES.D = allow` |
-| send-copy | SW | `SRES.D SUP.D SDEL.D USERDEL.D = temp_error`, `JP.D = defer`, `SGRANT.D SBYTES.D ARES.D = allow` |
-| combined | B, SW and SR | `EDIT.D META.D AGRANT.D = allow`, `SGRANT.D SBYTES.D = temp_error`, `HUB.open.D = degraded`, `JP.D = defer` |
-| claim | J, including stale generation | `JP.D JT.D JM.D JA.D JR.mail.D JC.D = defer`, `NOTICE.worker.D = skip`, `EDIT.D = allow` |
-| peer | Peer lost, copies and other keys intact | `EDIT.D SYNC.D = allow`, `JC.D = run` |
-| before | Missed pull, just before cutoff under A3 | `SYNC.D LOGIN.plain.D EDIT.D = allow`, `JP.D = run` |
-| cutoff | At cutoff, C fails | `SYNC.R LOGIN.plain.R EDIT.R = temp_error`, `JP.R = defer`, `HUB.keep.R = close` |
-| after | After cutoff without re-entry, even on restart | `SYNC.R LOGIN.plain.R EDIT.R = temp_error`, `JP.R = defer`, `LIVE.R = allow` |
-| superseded | Before cutoff but A3 no longer assured | `SYNC.R = temp_error`, `JC.R = defer` |
-| identity | K fails while in D, immediately enter R | `SYNC.R ADMIN.local.R ALIVE.R = temp_error`, `ANON.keep.R = close`, `JP.R = defer`, `LIVE.R = allow`, `READY.R = report` |
-| isolation | A lost or T unbounded on a grant holder | `SYNC.I ABYTES.I ADMIN.local.I ALIVE.I = temp_error`, `HUB.keep.I ANON.keep.I = close`, `JP.I = defer`, `NOTICE.request.I = skip`, `LIVE.I = allow`, `READY.I = report` |
-| standby | Never granted, no positive fence | `ALIVE.R = temp_error`, `LIVE.R = allow`, `READY.R = report`, `JC.R = defer` |
+**Snapshots** are the situations to run, separated by commas. Each starts with the standing of the replica: `admitted`, `granted` but not admitted, `ungranted` or `fenced`. Each `-` names a missing key. `peer` is a lost peer and `pull` a missed policy pull. `before`, `at` and `after` place the time against the cutoff, followed by the deadline that sets it: `expiry`, `age` or both in a `tie`. `unassured` means that A3 no longer holds. In the last two cases C follows from the policy age.
+
+| Vector ID | Missing keys or transition | Snapshots | Expected cells |
+| --- | --- | --- | --- |
+| bus | B | `admitted -B` | `EDIT.D SHARED.D SYNC.D LOCAL.D PUSH.D POLL.D ABYTES.D SBYTES.D = allow`, `BUS.D = skip`, `HUB.open.D ANON.open.D HUB.keep.D = degraded`, `JC.D = run` |
+| provider | P | `admitted -P` | `LOGIN.factor.D DEVICE.plain.D PASSKEY.normal.D PERSONAL.normal.D ORGKEY.D CHAL.passkey.D REFRESH.D SYNC.D CALLBACK.D = allow`, `START.D SSO.plain.D FEDERATED.D CHAL.sso.D = temp_error` |
+| factor | F | `admitted -F` | `LOGIN.factor.D DEVICE.factor.D SSO.factor.D PASSKEY.normal.D MFA.prove.D = temp_error`, `LOGIN.plain.D DEVICE.plain.D SSO.plain.D PERSONAL.normal.D = allow` |
+| mail | M | `admitted -M` | `LOGIN.mail.D LOGIN.both.D MFA.issue.D RECOVER.D EMERGENCY.mail.D INVITE.mail.D INVITE.cleanup.D = temp_error`, `MFA.prove.D RECIPIENT.check.D EMERGENCY.reject.D INVITE.local.D INVITE.mixed.D ACCOUNT.D = allow`, `JA.D JR.local.D = run`, `JM.D JR.mail.D = defer`, `NOTICE.request.D NOTICE.worker.D = skip` |
+| session-mail | M | `admitted -M` | `DEVICE.mail.D DEVICE.both.D PASSKEY.mail.D PERSONAL.mail.D SSO.mail.D SSO.both.D = temp_error`, `DEVICE.factor.D PERSONAL.normal.D SSO.factor.D = allow` |
+| account-mail | M | `admitted -M` | `REGISTER.mail.D MAIL.send.D = temp_error`, `REGISTER.local.D REGISTER.enroll.D MAIL.local.D PROOF.verify.D = allow` |
+| enrollment | F | `admitted -F` | `REGISTER.enroll.D PROOF.verify.D FACTOR.verify.D = temp_error`, `REGISTER.local.D PROOF.password.D FACTOR.remove.D = allow` |
+| removal | M | `admitted -M` | `ORG.local.D FACTOR.remove.D ADMIN.local.D USERDEL.D EMERGENCY.local.D = allow`, `ORG.mail.D FACTOR.issue.D ADMIN.mail.D RECIPIENT.issue.D = temp_error` |
+| relay | L | `admitted -L` | `RELAY.remote.D = temp_error`, `PUSH.D = skip`, `RELAY.local.D EDIT.D LOGIN.plain.D = allow` |
+| blocked | W only | `admitted -W` | `SYNC.D POLL.D ABYTES.D SBYTES.D ICON.fill.D = allow`, `HUB.open.D ANON.keep.D = degraded`, `AGRANT.D SGRANT.D LOGIN.plain.D CONTACT.D PROOF.password.D META.D REFRESH.D = temp_error`, `JP.D = defer`, `PUSH.D = skip` |
+| pool | Q with V | `admitted -Q, admitted -Q -W` | `ALIVE.D SYNC.D HUB.open.D ANON.open.D = temp_error`, `HUB.keep.D ANON.keep.D = degraded`, `LOCAL.D = skip`, `ABYTES.D SBYTES.D = allow` |
+| binding | Q and V | `admitted -Q -V` | `ABYTES.D SBYTES.D = temp_error` |
+| mapping | B and V, Q verifies the exact grant version | `admitted -B -V` | `ABYTES.D SBYTES.D = allow` |
+| local-hub | H for both hubs | `admitted -H` | `HUB.open.D ANON.open.D = temp_error`, `HUB.keep.D ANON.keep.D = degraded`, `LOCAL.D = skip`, `EDIT.D = allow` |
+| scratch | U | `admitted -U` | `AUP.D SUP.D = temp_error`, `ARES.D SRES.D ABYTES.D SBYTES.D = allow` |
+| auxiliary | X for each tested path | `admitted -X` | `ICON.fill.D ICON.read.D ICON.redirect.D WEB.D BREACH.remote.D = temp_error`, `BREACH.manual.D SYNC.D = allow` |
+| attachment-copy | AW | `admitted -AW` | `ARES.D AUP.D ADEL.D USERDEL.D INVITE.cleanup.D = temp_error`, `JT.D = defer`, `AGRANT.D ABYTES.D SRES.D SYNC.D INVITE.mail.D = allow` |
+| attachment-read | AR | `admitted -AR` | `AGRANT.D ABYTES.D AUP.D = temp_error`, `ARES.D SBYTES.D = allow` |
+| send-copy | SW | `admitted -SW` | `SRES.D SUP.D SDEL.D USERDEL.D = temp_error`, `JP.D = defer`, `SGRANT.D SBYTES.D ARES.D = allow` |
+| combined | B, SW and SR | `admitted -B -SW -SR` | `EDIT.D META.D AGRANT.D = allow`, `SGRANT.D SBYTES.D = temp_error`, `HUB.open.D = degraded`, `JP.D = defer` |
+| claim | J, including stale generation | `admitted -J` | `JP.D JT.D JM.D JA.D JR.mail.D JC.D = defer`, `NOTICE.worker.D = skip`, `EDIT.D = allow` |
+| peer | Peer lost, copies and other keys intact | `admitted peer` | `EDIT.D SYNC.D = allow`, `JC.D = run` |
+| before | Missed pull, just before cutoff under A3 | `admitted pull before:expiry, admitted pull before:age, admitted pull before:tie` | `SYNC.D LOGIN.plain.D EDIT.D = allow`, `JP.D = run` |
+| cutoff | At cutoff, C fails | `admitted pull at:expiry, admitted pull at:age, admitted pull at:tie` | `SYNC.R LOGIN.plain.R EDIT.R = temp_error`, `JP.R = defer`, `HUB.keep.R = close` |
+| after | After cutoff without re-entry, even on restart | `admitted pull after:expiry, admitted pull after:age, admitted pull after:tie, granted pull after:expiry, granted pull after:age, granted pull after:tie, ungranted pull after:expiry, ungranted pull after:age, ungranted pull after:tie` | `SYNC.R LOGIN.plain.R EDIT.R = temp_error`, `JP.R = defer`, `LIVE.R = allow` |
+| superseded | Before cutoff but A3 no longer assured | `admitted before:tie unassured` | `SYNC.R = temp_error`, `JC.R = defer` |
+| identity | K fails while in D, immediately enter R | `admitted -K, admitted -K -B` | `SYNC.R ADMIN.local.R ALIVE.R = temp_error`, `ANON.keep.R = close`, `JP.R = defer`, `LIVE.R = allow`, `READY.R = report` |
+| isolation | A lost or T unbounded on a grant holder | `admitted -A, admitted -T, granted -A, granted -T, fenced, fenced -K -C, admitted -A -K -C, admitted -A -F -X` | `SYNC.I ABYTES.I ADMIN.local.I ALIVE.I = temp_error`, `HUB.keep.I ANON.keep.I = close`, `JP.I = defer`, `NOTICE.request.I = skip`, `LIVE.I = allow`, `READY.I = report` |
+| standby | Never granted, no positive fence | `ungranted -A, ungranted -A -T` | `ALIVE.R = temp_error`, `LIVE.R = allow`, `READY.R = report`, `JC.R = defer` |
+| unresolved | Peer lost, branch or proof unknown, all keys intact | `admitted peer` | `LOGIN.unresolved.D DEVICE.unresolved.D SSO.unresolved.D PASSKEY.unresolved.D PERSONAL.unresolved.D MFA.unresolved.D INVITE.unresolved.D USERDEL+PROOF.unresolved.D = temp_error`, `JR.unresolved.D = defer`, `NOTICE.unresolved.D = skip`, `USERDEL+PROOF.verify.D = allow` |
+| later-code | F, needed by a step | `admitted -F` | `ACCOUNT+PROOF.verify.D USERDEL+READ+PROOF.verify.D USERDEL+PROOF.verify+READ.D ADEL+PROOF.verify.D ORG.local+PROOF.verify.D = temp_error`, `ACCOUNT+PROOF.password.D USERDEL+READ+PROOF.password.D ADEL+PROOF.password.D ORG.local+PROOF.password.D = allow` |
+| later-mail | M, needed by a step | `admitted -M` | `SSO.factor+READ+MFA.issue.D SSO.factor+MFA.issue+READ.D = temp_error`, `SSO.factor+READ+MFA.prove.D USERDEL+READ+PROOF.verify.D = allow` |
 
 Also assert that a verified bad factor keeps its normal rejection, SSO-only restrictions survive provider loss, a rejected recovery cannot be approved by a stale scan, and a superseded worker cannot resume its old claim. For both hub types a verified revocation closes the socket even during degraded delivery.
 

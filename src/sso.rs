@@ -1,6 +1,6 @@
 use std::{sync::LazyLock, time::Duration};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use derive_more::{AsRef, Deref, Display, From, Into};
 use url::Url;
 
@@ -323,47 +323,29 @@ pub async fn exchange_code(
 }
 
 // User has passed 2FA flow we can delete auth info from database
-pub async fn redeem(
-    device: &Device,
+pub(crate) async fn redeem(
     user: &User,
-    client_id: Option<String>,
     sso_user: Option<SsoUser>,
     sso_auth: SsoAuth,
-    auth_user: OIDCAuthenticatedUser,
+    identifier: &OIDCIdentifier,
     conn: &DbConn,
-) -> ApiResult<AuthTokens> {
+) -> ApiResult<()> {
     sso_auth.delete(conn).await?;
 
     if sso_user.is_none() {
         let user_sso = SsoUser {
             user_uuid: user.uuid.clone(),
-            identifier: auth_user.identifier.clone(),
+            identifier: identifier.clone(),
         };
         user_sso.save(conn).await?;
     }
 
-    if CONFIG.sso_auth_only_not_session() {
-        Ok(AuthTokens::new(device, user, AuthMethod::Sso, client_id))
-    } else {
-        let now = Utc::now();
-
-        let (ap_nbf, ap_exp) =
-            match (decode_token_claims("access_token", &auth_user.access_token), auth_user.expires_in) {
-                (Ok(ap), _) => (ap.nbf(), ap.exp),
-                (Err(_), Some(exp)) => (now.timestamp(), (now + exp).timestamp()),
-                _ => err!("Non jwt access_token and empty expires_in"),
-            };
-
-        let access_claims =
-            auth::LoginJwtClaims::new(device, user, ap_nbf, ap_exp, AuthMethod::Sso.scope_vec(), client_id, now);
-
-        create_auth_tokens_impl(device, auth_user.refresh_token, access_claims, auth_user.access_token)
-    }
+    Ok(())
 }
 
 // We always return a refresh_token (with no refresh_token some secrets are not displayed in the web front).
 // If there is no SSO refresh_token, we keep the access_token to be able to call user_info to check for validity
-pub fn create_auth_tokens(
+pub(crate) fn create_auth_tokens(
     device: &Device,
     user: &User,
     client_id: Option<String>,
@@ -428,30 +410,31 @@ fn create_auth_tokens_impl(
     })
 }
 
-// This endpoint is called in two case
-//  - the session is close to expiration we will try to extend it
-//  - the user is going to make an action and we check that the session is still valid
-pub async fn exchange_refresh_token(
-    device: &Device,
-    user: &User,
-    client_id: Option<String>,
-    refresh_claims: auth::RefreshJwtClaims,
-) -> ApiResult<AuthTokens> {
-    let exp = refresh_claims.exp;
-    match refresh_claims.token {
+pub(crate) enum ProviderRefresh {
+    Exchanged {
+        refresh_token: String,
+        access_token: String,
+        expires_in: Option<Duration>,
+    },
+    CheckedAccess {
+        access_token: String,
+        checked_at: DateTime<Utc>,
+        expires_at: i64,
+    },
+}
+
+// Refresh uses the provider's refresh token when available, or checks the existing access token at userinfo.
+pub(crate) async fn verify_refresh(exp: i64, token: Option<TokenWrapper>) -> ApiResult<ProviderRefresh> {
+    match token {
         Some(TokenWrapper::Refresh(refresh_token)) => {
-            // Use new refresh_token if returned
             let (new_refresh_token, access_token, expires_in) =
                 Client::exchange_refresh_token(refresh_token.clone()).await?;
 
-            create_auth_tokens(
-                device,
-                user,
-                client_id,
-                new_refresh_token.or(Some(refresh_token)),
+            Ok(ProviderRefresh::Exchanged {
+                refresh_token: new_refresh_token.unwrap_or(refresh_token),
                 access_token,
                 expires_in,
-            )
+            })
         }
         Some(TokenWrapper::Access(access_token)) => {
             let now = Utc::now();
@@ -463,18 +446,41 @@ pub async fn exchange_refresh_token(
 
             Client::check_validity(access_token.clone()).await?;
 
-            let access_claims = auth::LoginJwtClaims::new(
-                device,
-                user,
-                now.timestamp(),
-                exp,
-                AuthMethod::Sso.scope_vec(),
-                client_id,
-                now,
-            );
-
-            create_auth_tokens_impl(device, None, access_claims, access_token)
+            Ok(ProviderRefresh::CheckedAccess {
+                access_token,
+                checked_at: now,
+                expires_at: exp,
+            })
         }
         None => err!("No token present while in SSO"),
+    }
+}
+
+impl ProviderRefresh {
+    pub(crate) fn issue(self, device: &Device, user: &User, client_id: Option<String>) -> ApiResult<AuthTokens> {
+        match self {
+            Self::Exchanged {
+                refresh_token,
+                access_token,
+                expires_in,
+            } => create_auth_tokens(device, user, client_id, Some(refresh_token), access_token, expires_in),
+            Self::CheckedAccess {
+                access_token,
+                checked_at,
+                expires_at,
+            } => {
+                let access_claims = auth::LoginJwtClaims::new(
+                    device,
+                    user,
+                    checked_at.timestamp(),
+                    expires_at,
+                    AuthMethod::Sso.scope_vec(),
+                    client_id,
+                    checked_at,
+                );
+
+                create_auth_tokens_impl(device, None, access_claims, access_token)
+            }
+        }
     }
 }

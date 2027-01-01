@@ -426,7 +426,7 @@ impl Event {
             err!("Unable to calculate the event retention date, check 'EVENTS_DAYS_RETAIN'")
         };
 
-        let Some(dt) = Utc::now().naive_utc().checked_sub_signed(days_to_retain) else {
+        let Some(dt) = crate::jobs::now().naive_utc().checked_sub_signed(days_to_retain) else {
             err!("Unable to calculate the event retention date, check 'EVENTS_DAYS_RETAIN'")
         };
         conn.run(move |conn| {
