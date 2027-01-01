@@ -509,7 +509,7 @@ impl DbConn {
                 self.prelock_mysql_users(scope).await?;
             }
             #[cfg(not(mysql))]
-            let _ = scope;
+            drop(scope);
             operation().await
         }
         .await;

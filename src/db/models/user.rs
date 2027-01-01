@@ -689,7 +689,7 @@ impl User {
                         .order(users::uuid)
                         .select(users::uuid)
                         .for_no_key_update()
-                        .load::<UserId>(conn)?;
+                        .load::<UserId>(conn).map_res("Error locking users affected by the change")?;
                 }
                 retry(|| {
                     diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
@@ -733,7 +733,10 @@ impl User {
 
     pub async fn update_all_revisions(conn: &DbConn) -> EmptyResult {
         conn.transaction(RevisionScope::All, async || {
-            let uuids = conn.run(|conn| users::table.select(users::uuid).load::<UserId>(conn)).await?;
+            let uuids = conn
+                .run(|conn| users::table.select(users::uuid).load::<UserId>(conn))
+                .await
+                .map_res("Error resolving users affected by the change")?;
             Self::try_update_uuid_revisions(&uuids, conn).await
         })
         .await
