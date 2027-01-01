@@ -352,6 +352,27 @@ mod admission {
         }
     }
 
+    /// The driver of the notification listener takes those that `Parts` leaves for it, and none of those about TLS.
+    #[cfg(postgresql)]
+    #[test]
+    fn parameters_of_the_listener() {
+        for name in PARAMETERS {
+            let (value, is_known) = match name {
+                "application_name" => ("vault%20warden", true),
+                "channel_binding" => ("require", true),
+                "target_session_attrs" => ("read-write", true),
+                "connect_timeout" | "keepalives" | "keepalives_idle" | "keepalives_interval" | "tcp_user_timeout" => {
+                    ("1", true)
+                }
+                "sslmode" => ("verify-full", false),
+                "sslcert" | "sslkey" | "sslrootcert" => ("%2Fsynthetic.pem", false),
+                _ => panic!("{name}"),
+            };
+            let url = format!("postgresql://user:marker@db/vault?{name}={value}");
+            assert_eq!(url.parse::<tokio_postgres::Config>().is_ok(), is_known, "{name}");
+        }
+    }
+
     /// What a driver other than libpq is configured from, so that it has nothing to parse.
     #[test]
     fn parts_of_a_url() {

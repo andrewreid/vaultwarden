@@ -32,7 +32,7 @@ const DEPLOYMENT_COMMENT: &str = "vaultwarden deployment ";
 pub(crate) const DEPLOYMENT_QUERY: &str = "SELECT pg_catalog.shobj_description(oid, 'pg_database') \
     FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()";
 
-#[cfg_attr(not(postgresql), allow(dead_code))]
+#[allow(dead_code, reason = "a build only has those of its databases")]
 #[derive(Debug)]
 pub(crate) enum DeploymentError {
     /// Only PostgreSQL databases can belong to a deployment.
