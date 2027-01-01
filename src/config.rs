@@ -1,7 +1,6 @@
 use std::{
     env::consts::EXE_SUFFIX,
     fmt,
-    io::Write,
     process::exit,
     sync::{LazyLock, Mutex, atomic::AtomicBool},
 };
@@ -300,10 +299,8 @@ macro_rules! make_config {
                 // dotenv replaces variables that aren't valid Unicode, but its own errors come first
                 let encoding = crate::provider::check_input_encoding();
                 load_dotenv();
-                if let Err(e) = encoding.and_then(|()| crate::provider::check_standalone_inputs()) {
-                    // Exit in the same way when nobody reads stderr, `eprintln!` would panic
-                    let _written = writeln!(std::io::stderr(), "Error loading config:\n  {e}\n");
-                    exit(12);
+                if let Err(refusal) = encoding.and_then(|()| crate::provider::resolve()) {
+                    crate::provider::refuse(refusal);
                 }
 
                 let mut builder = ConfigBuilder::default();
