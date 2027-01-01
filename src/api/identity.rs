@@ -186,17 +186,7 @@ async fn verify_refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -
     // let members = Membership::find_confirmed_by_user(&user.uuid, conn).await;
     match auth::verify_refresh(ip, &refresh_token, conn).await {
         Err(err) => refresh_failed(&err),
-        Ok(verified) => Ok(IdentityProof::device(
-            verified.user,
-            verified.device,
-            data.client_id,
-            ProofMethod::Refresh {
-                method: verified.method,
-                provider: verified.provider,
-            },
-            Some(verified.expires_at),
-            SecondFactorProof::default(),
-        )),
+        Ok(verified) => Ok(IdentityProof::refresh(verified, data.client_id)),
     }
 }
 
@@ -743,21 +733,50 @@ enum ProofMethod {
     Passkey(WebauthnCredential),
     Oidc(OIDCAuthenticatedUser),
     UserApiKey,
-    Refresh {
-        method: AuthMethod,
-        provider: Option<sso::ProviderRefresh>,
-    },
+    Refresh(auth::RefreshSession),
+}
+
+#[derive(Default)]
+enum SecondFactorAssurance {
+    #[default]
+    NotUsed,
+    Verified(#[allow(dead_code, reason = "pending policy integration")] TwoFactorType),
+    NotReevaluated,
 }
 
 #[derive(Default)]
 struct SecondFactorProof {
     #[allow(dead_code, reason = "pending policy integration")]
-    method: Option<TwoFactorType>,
+    assurance: SecondFactorAssurance,
     expires_at: Option<i64>,
     remember_token: Option<String>,
 }
 
+impl SecondFactorProof {
+    fn verified(method: TwoFactorType, expires_at: Option<i64>, remember_token: Option<String>) -> Self {
+        Self {
+            assurance: SecondFactorAssurance::Verified(method),
+            expires_at,
+            remember_token,
+        }
+    }
+}
+
 impl IdentityProof {
+    fn refresh(verified: auth::VerifiedRefresh, client_id: Option<String>) -> Self {
+        Self::device(
+            verified.user,
+            verified.device,
+            client_id,
+            ProofMethod::Refresh(verified.session),
+            Some(verified.expires_at),
+            SecondFactorProof {
+                assurance: SecondFactorAssurance::NotReevaluated,
+                ..SecondFactorProof::default()
+            },
+        )
+    }
+
     fn device(
         user: User,
         device: Device,
@@ -795,16 +814,13 @@ async fn issue_session(proof: IdentityProof, conn: &DbConn, ip: &ClientIp) -> Js
     };
     let (auth_tokens, sso_login, passkey) = match method {
         ProofMethod::UserApiKey => return issue_user_api_key(user, device, client_id, conn, ip).await,
-        ProofMethod::Refresh {
-            method,
-            provider,
-        } => {
-            let auth_tokens = match provider {
-                Some(provider) => match provider.issue(&device, &user, client_id) {
+        ProofMethod::Refresh(session) => {
+            let auth_tokens = match session {
+                auth::RefreshSession::Provider(provider) => match provider.issue(&device, &user, client_id) {
                     Ok(tokens) => tokens,
                     Err(err) => return refresh_failed(&err),
                 },
-                None => auth::AuthTokens::new(&device, &user, method, client_id),
+                auth::RefreshSession::Native(method) => auth::AuthTokens::new(&device, &user, method.into(), client_id),
             };
             // Save to update `device.updated_at` to track usage and toggle new status
             device.save(true, conn).await?;
@@ -1140,20 +1156,27 @@ async fn twofactor_auth(
 
     let selected_data = selected_data(selected_twofactor);
 
-    let method = TwoFactorType::from_i32(selected_id);
+    let Some(method) = TwoFactorType::from_i32(selected_id) else {
+        err!(
+            "Invalid two factor provider",
+            ErrorEvent {
+                event: EventType::UserFailedLogIn2fa
+            }
+        )
+    };
     let expires_at = match method {
-        Some(TwoFactorType::Authenticator) => {
+        TwoFactorType::Authenticator => {
             Some(authenticator::validate_totp_code_str(&user.uuid, twofactor_code, &selected_data?, ip, conn).await?)
         }
-        Some(TwoFactorType::Webauthn) => {
+        TwoFactorType::Webauthn => {
             webauthn::validate_webauthn_login(&user.uuid, twofactor_code, conn).await?;
             None
         }
-        Some(TwoFactorType::YubiKey) => {
+        TwoFactorType::YubiKey => {
             yubikey::validate_yubikey_login(twofactor_code, &selected_data?).await?;
             None
         }
-        Some(TwoFactorType::Duo) => Some(
+        TwoFactorType::Duo => Some(
             duo_oidc::validate_duo_login(
                 &user.email,
                 twofactor_code,
@@ -1163,10 +1186,10 @@ async fn twofactor_auth(
             )
             .await?,
         ),
-        Some(TwoFactorType::Email) => {
+        TwoFactorType::Email => {
             Some(email::validate_email_code_str(&user.uuid, twofactor_code, &selected_data?, &ip.ip, conn).await?)
         }
-        Some(TwoFactorType::Remember) => {
+        TwoFactorType::Remember => {
             let claims = device
                 .twofactor_remember
                 .as_ref()
@@ -1187,7 +1210,7 @@ async fn twofactor_auth(
             };
             Some(claims.exp)
         }
-        Some(TwoFactorType::RecoveryCode) => {
+        TwoFactorType::RecoveryCode => {
             // Like upstream, spaces and case don't matter
             let recovery_code = twofactor_code.replace(' ', "").trim().to_lowercase();
             if !user.check_valid_recovery_code(&recovery_code) {
@@ -1234,11 +1257,11 @@ async fn twofactor_auth(
     TwoFactorIncomplete::mark_complete(&user.uuid, &device.uuid, conn).await?;
 
     let remember = data.two_factor_remember.unwrap_or(0);
-    Ok(SecondFactorProof {
+    Ok(SecondFactorProof::verified(
         method,
         expires_at,
-        remember_token: (!CONFIG.disable_2fa_remember() && remember == 1).then(|| device.refresh_twofactor_remember()),
-    })
+        (!CONFIG.disable_2fa_remember() && remember == 1).then(|| device.refresh_twofactor_remember()),
+    ))
 }
 
 fn selected_data(tf: Option<TwoFactor>) -> ApiResult<String> {
@@ -1682,6 +1705,80 @@ async fn authorize(data: AuthorizeData, cookies: &CookieJar<'_>, secure: Secure,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(sqlite)]
+    fn proof_account() -> (User, Device) {
+        let user = User::new("proof@example.test", None);
+        let device = Device::new("proof-device".to_owned().into(), user.uuid.clone(), "proof".into(), 9);
+        (user, device)
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn proof_records_remembered_device() {
+        crate::db::test_db::run(async |_| {
+            let (user, device) = proof_account();
+            let IdentityProof::Device(proof) = IdentityProof::device(
+                user,
+                device,
+                None,
+                ProofMethod::Password,
+                None,
+                SecondFactorProof::verified(TwoFactorType::Remember, Some(100), None),
+            ) else {
+                panic!("expected a user proof")
+            };
+            assert!(matches!(proof.second_factor.assurance, SecondFactorAssurance::Verified(TwoFactorType::Remember)));
+        });
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn proof_uses_the_earliest_available_deadline() {
+        crate::db::test_db::run(async |_| {
+            for (primary, factor, expected) in [
+                (Some(200), Some(100), Some(100)),
+                (Some(100), Some(200), Some(100)),
+                (None, Some(100), Some(100)),
+                (Some(100), None, Some(100)),
+                (None, None, None),
+            ] {
+                let (user, device) = proof_account();
+                let IdentityProof::Device(proof) = IdentityProof::device(
+                    user,
+                    device,
+                    None,
+                    ProofMethod::DeviceApproval,
+                    primary,
+                    SecondFactorProof::verified(TwoFactorType::Remember, factor, None),
+                ) else {
+                    panic!("expected a user proof")
+                };
+                assert_eq!(proof.expires_at, expected);
+            }
+        });
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn refresh_proof_does_not_infer_a_second_factor() {
+        crate::db::test_db::run(async |_| {
+            let (user, device) = proof_account();
+            let IdentityProof::Device(proof) = IdentityProof::refresh(
+                auth::VerifiedRefresh {
+                    user,
+                    device,
+                    expires_at: 100,
+                    session: auth::RefreshSession::Native(auth::NativeRefreshMethod::Password),
+                },
+                None,
+            ) else {
+                panic!("expected a user proof")
+            };
+            assert!(matches!(proof.second_factor.assurance, SecondFactorAssurance::NotReevaluated));
+            assert!(matches!(SecondFactorProof::default().assurance, SecondFactorAssurance::NotUsed));
+        });
+    }
 
     #[test]
     fn test_client_version_error() {

@@ -1556,9 +1556,29 @@ impl AuthTokens {
 pub(crate) struct VerifiedRefresh {
     pub user: User,
     pub device: Device,
-    pub method: AuthMethod,
     pub expires_at: i64,
-    pub provider: Option<sso::ProviderRefresh>,
+    pub session: RefreshSession,
+}
+
+pub(crate) enum RefreshSession {
+    Native(NativeRefreshMethod),
+    Provider(sso::ProviderRefresh),
+}
+
+pub(crate) enum NativeRefreshMethod {
+    Password,
+    Webauthn,
+    SsoAuthOnly,
+}
+
+impl From<NativeRefreshMethod> for AuthMethod {
+    fn from(method: NativeRefreshMethod) -> Self {
+        match method {
+            NativeRefreshMethod::Password => Self::Password,
+            NativeRefreshMethod::Webauthn => Self::Webauthn,
+            NativeRefreshMethod::SsoAuthOnly => Self::Sso,
+        }
+    }
 }
 
 pub(crate) async fn verify_refresh(ip: &ClientIp, refresh_token: &str, conn: &DbConn) -> ApiResult<VerifiedRefresh> {
@@ -1582,25 +1602,27 @@ pub(crate) async fn verify_refresh(ip: &ClientIp, refresh_token: &str, conn: &Db
         err!("Impossible to find user")
     };
 
-    let provider = match refresh_claims.sub {
-        AuthMethod::Sso if CONFIG.sso_enabled() && CONFIG.sso_auth_only_not_session() => None,
+    let session = match refresh_claims.sub {
+        AuthMethod::Sso if CONFIG.sso_enabled() && CONFIG.sso_auth_only_not_session() => {
+            RefreshSession::Native(NativeRefreshMethod::SsoAuthOnly)
+        }
         AuthMethod::Sso if CONFIG.sso_enabled() => {
-            Some(sso::verify_refresh(refresh_claims.exp, refresh_claims.token).await?)
+            RefreshSession::Provider(sso::verify_refresh(refresh_claims.exp, refresh_claims.token).await?)
         }
         AuthMethod::Sso => err!("SSO is now disabled, Login again using email and master password"),
         AuthMethod::Password | AuthMethod::Webauthn if CONFIG.sso_enabled() && CONFIG.sso_only() => {
             err!("SSO is now required, Login again")
         }
-        AuthMethod::Password | AuthMethod::Webauthn => None,
+        AuthMethod::Password => RefreshSession::Native(NativeRefreshMethod::Password),
+        AuthMethod::Webauthn => RefreshSession::Native(NativeRefreshMethod::Webauthn),
         _ => err!("Invalid auth method, cannot refresh token"),
     };
 
     Ok(VerifiedRefresh {
         user,
         device,
-        method: refresh_claims.sub,
         expires_at: refresh_claims.exp,
-        provider,
+        session,
     })
 }
 
