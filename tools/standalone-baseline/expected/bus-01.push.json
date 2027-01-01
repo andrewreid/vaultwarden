@@ -1,0 +1,520 @@
+{
+  "identity": [
+    "origin",
+    "peer"
+  ],
+  "registrations": [
+    {
+      "process": "origin",
+      "body": {
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": "origin",
+        "pushToken": "synthetic alice Android",
+        "type": 0,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "deviceId": "<alice iOS push registration>",
+        "identifier": "<alice iOS>",
+        "installationId": "origin",
+        "pushToken": "synthetic alice iOS",
+        "type": 1,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "deviceId": "<bob Android push registration>",
+        "identifier": "<bob Android>",
+        "installationId": "origin",
+        "pushToken": "synthetic bob Android",
+        "type": 0,
+        "userId": "<bob>"
+      }
+    }
+  ],
+  "submissions": [
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "collectionIds": null,
+          "id": "<cipher>",
+          "organizationId": null,
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 0,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "collectionIds": null,
+          "id": "<cipher>",
+          "organizationId": null,
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 0,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "collectionIds": null,
+          "id": "<cipher>",
+          "organizationId": null,
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 1,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "collectionIds": null,
+          "id": "<cipher>",
+          "organizationId": null,
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 2,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "date": "<date>",
+          "reason": null,
+          "userId": "<alice>"
+        },
+        "type": 11,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<alice barrier>",
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 7,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<approval A>",
+          "userId": "<alice>"
+        },
+        "type": 16,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<approval B>",
+          "userId": "<alice>"
+        },
+        "type": 16,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<folder>",
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 3,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<folder>",
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 7,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<folder>",
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 8,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<Send>",
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 12,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<Send>",
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 13,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": "<alice Android>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<Send>",
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 14,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": null,
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "date": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 10,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": null,
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "date": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 4,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": null,
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "date": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 5,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice Android push registration>",
+        "identifier": null,
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "date": "<date>",
+          "userId": "<bob>"
+        },
+        "type": 6,
+        "userId": "<bob>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice web push ID>",
+        "identifier": "<alice web>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "collectionIds": null,
+          "id": "<cipher>",
+          "organizationId": null,
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 0,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice web push ID>",
+        "identifier": "<alice web>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<approval A>",
+          "userId": "<alice>"
+        },
+        "type": 15,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice web push ID>",
+        "identifier": "<alice web>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<approval B>",
+          "userId": "<alice>"
+        },
+        "type": 15,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice web push ID>",
+        "identifier": "<alice web>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<origin probe>",
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 7,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<bob web push ID>",
+        "identifier": "<bob web>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<bob barrier>",
+          "revisionDate": "<date>",
+          "userId": "<bob>"
+        },
+        "type": 7,
+        "userId": "<bob>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "00000000-0000-0000-0000-000000000000",
+        "identifier": "00000000-0000-0000-0000-000000000000",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<Send>",
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 13,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": null,
+        "identifier": null,
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "date": "<date>",
+          "reason": 0,
+          "userId": "<alice>"
+        },
+        "type": 11,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": null,
+        "identifier": null,
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "date": "<date>",
+          "reason": null,
+          "userId": "<bob>"
+        },
+        "type": 11,
+        "userId": "<bob>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": null,
+        "identifier": null,
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "date": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 10,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "peer",
+      "body": {
+        "clientType": null,
+        "deviceId": "<peer web push ID>",
+        "identifier": "<peer web>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<peer probe>",
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 7,
+        "userId": "<alice>"
+      }
+    }
+  ]
+}
