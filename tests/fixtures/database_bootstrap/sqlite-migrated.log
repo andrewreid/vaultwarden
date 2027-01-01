@@ -1,0 +1,15 @@
+[vaultwarden::db::query_logger][DEBUG] Establishing connection: sqlite://data/db.sqlite3
+[vaultwarden::db::query_logger][DEBUG] Connection established: sqlite://data/db.sqlite3
+[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: "PRAGMA foreign_keys = OFF", binds: [] }
+[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: "PRAGMA journal_mode=wal", binds: [] }
+[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: "CREATE TABLE IF NOT EXISTS __diesel_schema_migrations (\n       version VARCHAR(50) PRIMARY KEY NOT NULL,\n       run_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP\n);\n", binds: [] }
+[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: "SELECT `__diesel_schema_migrations`.`version` FROM `__diesel_schema_migrations` ORDER BY `__diesel_schema_migrations`.`version` DESC", binds: [] }
+[vaultwarden::db::query_logger][DEBUG] Establishing connection: sqlite://data/db.sqlite3
+[vaultwarden::db::query_logger][DEBUG] Connection established: sqlite://data/db.sqlite3
+[vaultwarden::db::query_logger][DEBUG] QUERY: "PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;"
+[vaultwarden][INFO] Job scheduler disabled.
+[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: "SELECT 1", binds: [] }
+[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: "SELECT `twofactor`.`uuid`, `twofactor`.`user_uuid`, `twofactor`.`atype`, `twofactor`.`enabled`, `twofactor`.`data`, `twofactor`.`last_used` FROM `twofactor` WHERE (`twofactor`.`atype` = ?)", binds: [4] }
+[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: "SELECT 1", binds: [] }
+[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: "SELECT `twofactor`.`uuid`, `twofactor`.`user_uuid`, `twofactor`.`atype`, `twofactor`.`enabled`, `twofactor`.`data`, `twofactor`.`last_used` FROM `twofactor` WHERE (`twofactor`.`atype` = ?)", binds: [7] }
+[start][INFO] Rocket has launched from http://127.0.0.1:<port>

@@ -65,6 +65,8 @@ These packages add **no** selector readers, capability types, dependencies, outp
 
 Code moved to another module keeps its log target. Pass `target:` equal to the original module path on every moved `log` macro with an implicit target. Preserve existing explicit targets. New code on the default path logs nothing. Extended logging prints the target by default (`src/config.rs:827`, `src/main.rs:345-353`, `src/main.rs:654-664`).
 
+**Exception, granted to JOB-02 by the campaign orchestrator.** JOB-02 also changes ten lines outside of its files: `Utc::now()` becomes `crate::jobs::now()` where a scheduled handler tells what is due. Seven are in `src/db/models` (`auth_request.rs`, `cipher.rs`, `event.rs`, `send.rs` twice, `sso_auth.rs`, `two_factor_duo_context.rs`), three in `src/api/core` (`emergency_access.rs` twice, `two_factor/mod.rs`). JOB-01 hands over tests of each handler at its limit, which need a controlled clock there. The server still reads the system clock at the same places. Reasons and conditions are in [JOB-02](JOB-02-job-store.md#exceptions).
+
 CFG-05 alone extends the guard into runtime selection and startup wiring. Until integrated, new adapters run only in direct contract tests. A compiled adapter with incomplete guarantees still fails selection. Apply the FND-05a lint rule to unused declarations. Never deploy pre-guard binaries with these inputs.
 
 ## Bootstrap inputs
