@@ -32,25 +32,24 @@ const DEPLOYMENT_COMMENT: &str = "vaultwarden deployment ";
 pub(crate) const DEPLOYMENT_QUERY: &str = "SELECT pg_catalog.shobj_description(oid, 'pg_database') \
     FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()";
 
-#[allow(dead_code, reason = "the driver's error is for the caller, and nothing reports it yet")]
+#[cfg_attr(not(postgresql), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) enum DeploymentError {
     /// Only PostgreSQL databases can belong to a deployment.
     Unsupported,
-    /// The database didn't answer the question.
-    Unavailable(diesel::result::Error),
+    /// The database didn't answer the question. What the driver said can name the host and the user, so it isn't kept.
+    Unavailable,
     /// The database has no deployment. This is never a reason to initialize it.
     Missing,
     /// The database belongs to another deployment.
     Mismatch,
 }
 
-/// Without what the driver said, as that can name the host and the user.
 impl std::fmt::Display for DeploymentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Unsupported => "only a PostgreSQL database can have a deployment identity",
-            Self::Unavailable(_) => "the deployment identity of the database can't be read",
+            Self::Unavailable => "the deployment identity of the database can't be read",
             Self::Missing => "the database has no deployment identity",
             Self::Mismatch => "the database belongs to another deployment",
         })
@@ -84,7 +83,7 @@ pub(crate) fn verify_deployment(conn: &mut DbConnInner, deployment_id: &str) -> 
 
             let comment = diesel::dsl::sql::<Nullable<Text>>(DEPLOYMENT_QUERY)
                 .get_result::<Option<String>>(conn)
-                .map_err(DeploymentError::Unavailable)?;
+                .map_err(|_| DeploymentError::Unavailable)?;
             classify_deployment(comment.as_deref(), deployment_id)
         }
         #[cfg(sqlite)]
@@ -126,7 +125,12 @@ pub(crate) mod admission {
     };
 
     use percent_encoding::percent_decode_str;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+    use rustls::{
+        RootCertStore,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+        sign::CertifiedKey,
+    };
 
     use super::{DbConnInner, DbConnType, connect};
 
@@ -277,9 +281,13 @@ pub(crate) mod admission {
         Ok(())
     }
 
-    /// A URL that leads to one PostgreSQL server, which has to prove who it is unless it is on this host. libpq and the
-    /// notification listener understand it in the same way, so both get it as it is.
-    pub(crate) struct WriterUrl(String);
+    /// A URL that leads to one PostgreSQL server, which has to prove who it is unless it is on this host.
+    ///
+    /// The URL itself isn't accessible. libpq gets `for_libpq`, and another driver has to be configured from `parts`.
+    pub(crate) struct WriterUrl {
+        url: String,
+        parts: Parts,
+    }
 
     /// It has the password.
     impl fmt::Debug for WriterUrl {
@@ -288,9 +296,65 @@ pub(crate) mod admission {
         }
     }
 
+    /// What the URL says, decoded.
+    pub(crate) struct Parts {
+        pub(crate) user: String,
+        /// Only missing if there is a client certificate
+        pub(crate) password: Option<String>,
+        pub(crate) host: Host,
+        pub(crate) port: u16,
+        pub(crate) database: String,
+        /// None is a connection without TLS, to this host
+        pub(crate) tls: Option<Tls>,
+        /// Those that aren't about TLS
+        pub(crate) parameters: Parameters,
+    }
+
+    pub(crate) enum Host {
+        /// The folder of a Unix socket
+        Socket(String),
+        /// A name or an IP address
+        Name(String),
+    }
+
+    /// Checks the certificate of the server, and that it is for the host.
+    pub(crate) struct Tls {
+        pub(crate) roots: Roots,
+        pub(crate) client: Option<ClientCertificate>,
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum Roots {
+        System,
+        /// The path of a PEM file
+        File(String),
+    }
+
+    /// The paths of two PEM files.
+    pub(crate) struct ClientCertificate {
+        pub(crate) certificate: String,
+        pub(crate) key: String,
+    }
+
+    pub(crate) type Parameters = BTreeMap<&'static str, String>;
+
     impl WriterUrl {
-        pub(crate) fn as_str(&self) -> &str {
-            &self.0
+        pub(crate) fn parts(&self) -> &Parts {
+            &self.parts
+        }
+
+        /// The URL for libpq, whose attempts to connect should take about `limit`.
+        ///
+        /// If it can, libpq prefers the encryption of Kerberos to TLS, and then checks no certificate. So that is turned off.
+        /// Neither parameter can be there twice, as `parse` refuses the first, and the second is only added if it is missing.
+        pub(crate) fn for_libpq(&self, limit: Duration) -> String {
+            let url = format!("{}&gssencmode=disable", self.url);
+            if self.parts.parameters.contains_key("connect_timeout") {
+                return url;
+            }
+            // In whole seconds, where zero is no limit
+            let seconds = limit.as_millis().div_ceil(1000).clamp(1, 2_147_483_647);
+            format!("{url}&connect_timeout={seconds}")
         }
 
         /// This reads the files that the URL names. It splits the URL as the drivers do, and refuses it where they differ.
@@ -313,31 +377,38 @@ pub(crate) mod admission {
                 ));
             }
             let (user, password) = credentials.split_once(':').unwrap_or((credentials, ""));
-            let part = |text, problem| decode(text).filter(|text| !text.is_empty()).ok_or(Url(problem));
-            part(user, "must have a user")?;
-            part(database, "must have a database")?;
-            if !password.is_empty() {
-                part(password, "has a password with an invalid percent-encoding")?;
-            }
-            let host = Host::parse(address)?;
+            let required = |text, problem| decode(text).filter(|text| !text.is_empty()).ok_or(Url(problem));
+            let user = required(user, "must have a user")?;
+            let database = required(database, "must have a database")?;
+            let password = if password.is_empty() {
+                None
+            } else {
+                Some(required(password, "has a password with an invalid percent-encoding")?)
+            };
+            let (host, port) = Host::parse(address)?;
 
-            let parameters = parameters(query)?;
-            let has_certificate = check_tls(&parameters, &host)?;
-            if password.is_empty() && !has_certificate {
+            let mut parameters = parameters(query)?;
+            let tls = Tls::take(&mut parameters, &host)?;
+            if password.is_none() && tls.as_ref().is_none_or(|tls| tls.client.is_none()) {
                 return Err(Url("must have a password or a client certificate"));
             }
-            Ok(Self(url.to_owned()))
+            Ok(Self {
+                url: url.to_owned(),
+                parts: Parts {
+                    user,
+                    password,
+                    host,
+                    port,
+                    database,
+                    tls,
+                    parameters,
+                },
+            })
         }
     }
 
-    enum Host {
-        Socket,
-        Loopback,
-        Remote,
-    }
-
     impl Host {
-        fn parse(address: &str) -> Result<Self, InputError> {
+        fn parse(address: &str) -> Result<(Self, u16), InputError> {
             const INVALID: InputError = Url("must have a host name, an IP address or the folder of a Unix socket");
 
             let (host, port) = if let Some(rest) = address.strip_prefix('[') {
@@ -357,24 +428,32 @@ pub(crate) mod admission {
             if host.contains(',') || address.contains(',') {
                 return Err(Url("must have exactly one host"));
             }
-            if port.is_some_and(|port| !is_number(port) || !port.parse::<u16>().is_ok_and(|port| port > 0)) {
-                return Err(Url("has an invalid port"));
-            }
+            let port = match port {
+                None => 5432,
+                Some(port) => Some(port)
+                    .filter(|port| is_number(port))
+                    .and_then(|port| port.parse().ok())
+                    .filter(|port| *port > 0)
+                    .ok_or(Url("has an invalid port"))?,
+            };
 
             if host.starts_with('/') {
-                return Ok(Self::Socket);
+                return Ok((Self::Socket(host), port));
             }
             // The name that the certificate has to be for
             ServerName::try_from(host.as_str()).map_err(|_| INVALID)?;
-            if host.eq_ignore_ascii_case("localhost") || host.parse().is_ok_and(|ip: IpAddr| ip.is_loopback()) {
-                Ok(Self::Loopback)
-            } else {
-                Ok(Self::Remote)
+            Ok((Self::Name(host), port))
+        }
+
+        fn is_local(&self) -> bool {
+            match self {
+                Self::Socket(_) => true,
+                Self::Name(name) => {
+                    name.eq_ignore_ascii_case("localhost") || name.parse().is_ok_and(|ip: IpAddr| ip.is_loopback())
+                }
             }
         }
     }
-
-    type Parameters = BTreeMap<&'static str, String>;
 
     fn parameters(query: &str) -> Result<Parameters, InputError> {
         let mut parameters = Parameters::new();
@@ -406,6 +485,8 @@ pub(crate) mod admission {
             "channel_binding" if !["disable", "prefer", "require"].contains(&value) => {
                 "must be disable, prefer or require"
             }
+            // libpq would wait without an end
+            "connect_timeout" if value.bytes().all(|b| b == b'0') => "must not be zero",
             "connect_timeout" | "keepalives" | "keepalives_idle" | "keepalives_interval" | "tcp_user_timeout"
                 if !is_number(value) || value.parse::<i32>().is_err() =>
             {
@@ -416,53 +497,78 @@ pub(crate) mod admission {
         Err(Parameter(name, problem))
     }
 
-    /// Returns whether there is a client certificate.
-    fn check_tls(parameters: &Parameters, host: &Host) -> Result<bool, InputError> {
-        const FILES: [&str; 3] = ["sslrootcert", "sslcert", "sslkey"];
+    impl Tls {
+        /// Removes what is about TLS from the parameters.
+        fn take(parameters: &mut Parameters, host: &Host) -> Result<Option<Self>, InputError> {
+            const FILES: [&str; 3] = ["sslrootcert", "sslcert", "sslkey"];
 
-        match (parameters.get("sslmode").map(String::as_str), host) {
-            // libpq never uses TLS on a Unix socket, whatever the mode is
-            (Some("verify-full"), Host::Socket) => {
-                return Err(Parameter("sslmode", "must be disable for a Unix socket"));
+            match (parameters.remove("sslmode").as_deref(), host) {
+                // libpq never uses TLS on a Unix socket, whatever the mode is
+                (Some("verify-full"), Host::Socket(_)) => {
+                    return Err(Parameter("sslmode", "must be disable for a Unix socket"));
+                }
+                (Some("verify-full"), Host::Name(_)) => {}
+                (Some("disable"), host) if host.is_local() => {
+                    // They would have no effect
+                    return match FILES.into_iter().find(|name| parameters.contains_key(name)) {
+                        Some(name) => Err(Parameter(name, "needs sslmode=verify-full")),
+                        None => Ok(None),
+                    };
+                }
+                _ => return Err(Parameter("sslmode", "must be verify-full")),
             }
-            (Some("verify-full"), _) => {}
-            (Some("disable"), Host::Socket | Host::Loopback) => {
-                // They would have no effect
-                return match FILES.into_iter().find(|name| parameters.contains_key(name)) {
-                    Some(name) => Err(Parameter(name, "needs sslmode=verify-full")),
-                    None => Ok(false),
-                };
-            }
-            _ => return Err(Parameter("sslmode", "must be verify-full")),
-        }
 
-        let [roots, certificate, key] = FILES.map(|name| parameters.get(name).map(String::as_str));
-        match roots {
-            None => return Err(Parameter("sslrootcert", "is required, as system or as the path of a PEM file")),
-            Some("system") => {}
-            Some(path) => check_certificates("sslrootcert", path)?,
-        }
-        match (certificate, key) {
-            (None, None) => Ok(false),
-            (Some(_), None) => Err(Parameter("sslkey", "is required with sslcert")),
-            (None, Some(_)) => Err(Parameter("sslcert", "is required with sslkey")),
-            (Some(certificate), Some(key)) => {
-                check_certificates("sslcert", certificate)?;
-                check_absolute("sslkey", key)?;
-                PrivateKeyDer::from_pem_file(key)
-                    .map_err(|_| Parameter("sslkey", "must be a readable PEM file with an unencrypted private key"))?;
-                Ok(true)
-            }
+            let [roots, certificate, key] = FILES.map(|name| parameters.remove(name));
+            let roots = match roots {
+                None => return Err(Parameter("sslrootcert", "is required, as system or as the path of a PEM file")),
+                Some(system) if system == "system" => Roots::System,
+                Some(path) => {
+                    certificates("sslrootcert", &path)?;
+                    Roots::File(path)
+                }
+            };
+            let client = match (certificate, key) {
+                (None, None) => None,
+                (Some(_), None) => return Err(Parameter("sslkey", "is required with sslcert")),
+                (None, Some(_)) => return Err(Parameter("sslcert", "is required with sslkey")),
+                (Some(certificate), Some(key)) => {
+                    check_client_certificate(&certificate, &key)?;
+                    Some(ClientCertificate {
+                        certificate,
+                        key,
+                    })
+                }
+            };
+            Ok(Some(Self {
+                roots,
+                client,
+            }))
         }
     }
 
-    fn check_certificates(name: &'static str, path: &str) -> Result<(), InputError> {
+    /// Reads a file in which every certificate has to be one.
+    fn certificates(name: &'static str, path: &str) -> Result<Vec<CertificateDer<'static>>, InputError> {
         check_absolute(name, path)?;
-        let certificates = CertificateDer::pem_file_iter(path).and_then(Iterator::collect::<Result<Vec<_>, _>>);
-        if certificates.is_ok_and(|certificates| !certificates.is_empty()) {
-            Ok(())
-        } else {
-            Err(Parameter(name, "must be a readable PEM file with a certificate"))
+        // Only to parse them, which the PEM parser doesn't
+        let mut store = RootCertStore::empty();
+        CertificateDer::pem_file_iter(path)
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .ok()
+            .filter(|found| !found.is_empty() && found.iter().all(|certificate| store.add(certificate.clone()).is_ok()))
+            .ok_or(Parameter(name, "must be a readable PEM file with valid certificates"))
+    }
+
+    fn check_client_certificate(certificate: &str, key: &str) -> Result<(), InputError> {
+        let provider = aws_lc_rs::default_provider();
+        let chain = certificates("sslcert", certificate)?;
+        check_absolute("sslkey", key)?;
+        let key = PrivateKeyDer::from_pem_file(key)
+            .ok()
+            .filter(|key| provider.key_provider.load_private_key(key.clone_key()).is_ok())
+            .ok_or(Parameter("sslkey", "must be a readable PEM file with a valid unencrypted private key"))?;
+        match CertifiedKey::from_der(chain, key, &provider) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(Parameter("sslkey", "must be the key of the first certificate of sslcert")),
         }
     }
 
@@ -496,14 +602,13 @@ pub(crate) mod admission {
     }
 
     /// Opens a single connection as `connect` does, but waits no longer than `limit` for it. A driver can't be interrupted,
-    /// so the thread that is still connecting then stays until the driver gives up, and closes what it got.
-    pub(crate) fn connect_within(
-        conn_type: DbConnType,
-        url: &str,
-        limit: Duration,
-    ) -> Result<DbConnInner, ConnectError> {
+    /// so the thread that is still connecting then stays until the driver gives up, and closes what it got. Without a
+    /// `connect_timeout` in the URL that is at about the same time.
+    pub(crate) fn connect_within(writer: &WriterUrl, limit: Duration) -> Result<DbConnInner, ConnectError> {
+        let url = writer.for_libpq(limit);
+        // This build may not have PostgreSQL
+        let conn_type = DbConnType::from_url(&url).map_err(|_| ConnectError::Failed)?;
         let (sender, receiver) = mpsc::sync_channel(1);
-        let url = url.to_owned();
         thread::Builder::new()
             .name("database-connect".to_owned())
             .spawn(move || drop(sender.send(connect(&conn_type, &url))))

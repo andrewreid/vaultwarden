@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use bootstrap::WriterUrl;
 use diesel::{
     RunQueryDsl,
     connection::SimpleConnection,
@@ -63,12 +64,36 @@ pub enum DbConnInner {
 /// Custom connection manager that implements manual connection establishment
 pub struct DbConnManager {
     database_url: String,
+    /// The pool logs the errors that it gets, and returns them. Those of a driver can name the host and the user.
+    hides_driver_errors: bool,
+}
+
+/// An error for the pool with a text of our own.
+fn pool_error(text: &impl ToString) -> diesel::r2d2::Error {
+    diesel::r2d2::Error::ConnectionError(diesel::ConnectionError::BadConnection(text.to_string()))
 }
 
 impl DbConnManager {
     pub fn new(database_url: &str) -> Self {
         Self {
             database_url: database_url.to_owned(),
+            hides_driver_errors: false,
+        }
+    }
+
+    /// For the database of a deployment. What the driver says about a connection doesn't leave this manager.
+    fn for_deployment(writer: &WriterUrl, limit: Duration) -> Self {
+        Self {
+            database_url: writer.for_libpq(limit),
+            hides_driver_errors: true,
+        }
+    }
+
+    fn checked<T>(&self, result: Result<T, diesel::r2d2::Error>, text: &'static str) -> Result<T, diesel::r2d2::Error> {
+        if self.hides_driver_errors {
+            result.map_err(|_| pool_error(&text))
+        } else {
+            result
         }
     }
 
@@ -87,12 +112,12 @@ impl diesel::r2d2::ManageConnection for DbConnManager {
     type Error = diesel::r2d2::Error;
 
     fn connect(&self) -> Result<Self::Connection, Self::Error> {
-        self.establish_connection()
+        self.checked(self.establish_connection(), "the database can't be reached or refused the connection")
     }
 
     fn is_valid(&self, conn: &mut Self::Connection) -> Result<(), Self::Error> {
         use diesel::r2d2::R2D2Connection;
-        conn.ping().map_err(diesel::r2d2::Error::QueryError)
+        self.checked(conn.ping().map_err(diesel::r2d2::Error::QueryError), "the connection to the database was lost")
     }
 
     fn has_broken(&self, conn: &mut Self::Connection) -> bool {
@@ -145,12 +170,12 @@ struct PoolConnOptions {
 
 impl CustomizeConnection<DbConnInner, diesel::r2d2::Error> for PoolConnOptions {
     fn on_acquire(&self, conn: &mut DbConnInner) -> Result<(), diesel::r2d2::Error> {
+        let Some(deployment_id) = &self.deployment_id else {
+            return self.options.on_acquire(conn);
+        };
         // First, as the statements of the options aren't meant for the database of another deployment
-        if let Some(deployment_id) = &self.deployment_id {
-            bootstrap::verify_deployment(conn, deployment_id)
-                .map_err(|e| diesel::r2d2::Error::QueryError(diesel::result::Error::QueryBuilderError(e.into())))?;
-        }
-        self.options.on_acquire(conn)
+        bootstrap::verify_deployment(conn, deployment_id).map_err(|e| pool_error(&e))?;
+        self.options.on_acquire(conn).map_err(|_| pool_error(&"DATABASE_CONN_INIT failed"))
     }
 }
 
@@ -224,14 +249,19 @@ impl DbPool {
     /// Opens the configured number of connections to a database that is already migrated. The URL alone decides which
     /// backend that is, and with it the initial statements and the active type.
     pub(crate) fn open(db_url: &str) -> Result<Self, Error> {
-        Self::open_deployment(db_url, None)
+        Self::open_with(DbConnManager::new(db_url), None)
     }
 
-    /// The same, and with a `deployment_id` each new connection is only used if its database belongs to that deployment.
-    pub(crate) fn open_deployment(db_url: &str, deployment_id: Option<String>) -> Result<Self, Error> {
-        let conn_type = DbConnType::from_url(db_url)?;
+    /// The same for an independent bootstrap. Each new connection is only used if its database belongs to the deployment.
+    #[allow(dead_code, reason = "pending provider integration")]
+    pub(crate) fn open_deployment(writer: &WriterUrl, deployment_id: &str) -> Result<Self, Error> {
+        let limit = Duration::from_secs(u64::from(CONFIG.database_timeout()));
+        Self::open_with(DbConnManager::for_deployment(writer, limit), Some(deployment_id.to_owned()))
+    }
+
+    fn open_with(manager: DbConnManager, deployment_id: Option<String>) -> Result<Self, Error> {
+        let conn_type = DbConnType::from_url(&manager.database_url)?;
         let max_conns = CONFIG.database_max_conns();
-        let manager = DbConnManager::new(db_url);
         let pool = Pool::builder()
             .max_size(max_conns)
             .min_idle(Some(CONFIG.database_min_conns()))
