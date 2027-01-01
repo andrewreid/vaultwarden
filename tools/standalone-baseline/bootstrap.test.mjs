@@ -20,7 +20,9 @@ const DATABASE_URL = process.env.VW_BASELINE_DATABASE_URL;
 const TEST_BIN = process.env.VW_BASELINE_TEST_BIN;
 const backend = DATABASE_URL?.startsWith("postgresql:") ? "postgresql" : "mysql";
 // The command line client of the database, as a user that can create databases. Set by run.sh.
-const ADMIN = process.env.VW_BASELINE_SQL_ADMIN?.split(" ");
+const ADMIN = process.env.VW_BASELINE_SQL_ADMIN_ARGS
+    ? JSON.parse(process.env.VW_BASELINE_SQL_ADMIN_ARGS)
+    : process.env.VW_BASELINE_SQL_ADMIN?.split(" ");
 const options = { skip: (EXTERNAL_URL || !DATABASE_URL) && "needs a server of its own on a database server" };
 
 const ENV = {

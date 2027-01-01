@@ -7,6 +7,7 @@ use std::{
 use super::{Config, ConfigFileStatus};
 
 mod admin;
+mod classification;
 mod manager;
 mod s3;
 mod store;
