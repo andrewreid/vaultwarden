@@ -273,6 +273,7 @@ export class Lab {
     db = new Postgres((event, details) => this.event(event, details));
     pushEnabled = process.platform === "linux";
     #replicas = new Map();
+    #replicaSettings;
     #replicaControls = new Set();
     #env = new Map();
     #services = [];
@@ -282,7 +283,8 @@ export class Lab {
     #offered = new Map();
     #lastPid = new Map();
 
-    constructor() {
+    constructor(replicaSettings = {}) {
+        this.#replicaSettings = replicaSettings;
         const evidenceParent = process.env.VW_FAULT_EVIDENCE_DIR;
         if (evidenceParent) mkdirSync(evidenceParent, { recursive: true });
         this.evidence = mkdtempSync(join(evidenceParent ? resolve(evidenceParent) : tmpdir(), "vw-fault-evidence-"));
@@ -359,7 +361,7 @@ export class Lab {
             if (this.#closing) return;
             const tmp = join(this.dir, `tmp-${replica}`);
             mkdirSync(tmp);
-            const settings = { ...env, TMP_FOLDER: tmp, DATABASE_URL: this.db.url(replica) };
+            const settings = { ...env, TMP_FOLDER: tmp, DATABASE_URL: this.db.url(replica), ...this.#replicaSettings };
             // The same storage as each replica mounts it, such as two NFS mounts of one export. See FIL-02.
             const mount = process.env[`VW_FAULT_FILES_${replica}`];
             if (mount && !this.s3) {
@@ -369,7 +371,7 @@ export class Lab {
                 mkdirSync(this.files[replica], { recursive: true });
                 this.mounted = true;
             }
-            if (replica === "B") settings.DOMAIN = this.server("A").url;
+            if (replica === "B") settings.DOMAIN ??= this.server("A").url;
             this.#env.set(replica, settings);
             let server;
             try {
