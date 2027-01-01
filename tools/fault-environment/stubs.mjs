@@ -1,9 +1,10 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { createServer as httpServer } from "node:http";
-import { createServer as httpsServer } from "node:https";
+import { createServer as httpServer, request as httpRequest } from "node:http";
+import { createServer as httpsServer, request as httpsRequest } from "node:https";
 import { connect, createServer as tcpServer } from "node:net";
 import { until } from "../standalone-baseline/lib.mjs";
+import { ObjectStore, sha256, signature, signedLifetime } from "./object-store.mjs";
 
 const LOOPBACK = "127.0.0.1";
 
@@ -154,69 +155,85 @@ const BUCKET = "fixture-bucket";
 const REGION = "us-west-2";
 const KEY = "fixture-key";
 const SECRET = "fixture-secret";
+const MIN_PART = 5 * 1024 * 1024;
 
-const digest = (data) => createHash("sha256").update(data).digest("hex");
-const hmac = (key, data) => createHmac("sha256", key).update(data).digest();
+const etag = (data) => createHash("md5").update(data).digest("hex");
 
 // Recomputes an AWS Signature Version 4 from the request as it arrived. Returns the S3 error code, if any.
-// https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html and sigv4-query-string-auth.html
 function signatureError(request, url, body, now) {
     const query = url.searchParams;
     const presigned = query.has("X-Amz-Signature");
     const header = /^AWS4-HMAC-SHA256 Credential=([^,]+), ?SignedHeaders=([^,]+), ?Signature=([\da-f]{64})$/
         .exec(request.headers.authorization ?? "");
     if (!presigned && !header) return "AccessDenied";
-    const [credential, signedHeaders, signature] = presigned
+    const [credential, signedHeaders, claimed] = presigned
         ? ["Credential", "SignedHeaders", "Signature"].map((name) => query.get(`X-Amz-${name}`)) : header.slice(1);
     const time = presigned ? query.get("X-Amz-Date") : request.headers["x-amz-date"];
-    const day = time?.slice(0, 8);
-    const scope = `${day}/${REGION}/s3/aws4_request`;
-    if (credential !== `${KEY}/${scope}`) return "InvalidAccessKeyId";
+    if (credential !== `${KEY}/${time?.slice(0, 8)}/${REGION}/s3/aws4_request`) return "InvalidAccessKeyId";
     const payload = presigned ? "UNSIGNED-PAYLOAD" : request.headers["x-amz-content-sha256"];
-    if (!["UNSIGNED-PAYLOAD", digest(body)].includes(payload)) return "XAmzContentSHA256Mismatch";
-
+    if (!["UNSIGNED-PAYLOAD", sha256(body)].includes(payload)) return "XAmzContentSHA256Mismatch";
     const [path, search = ""] = request.url.split("?");
-    // Whatever the client left unencoded, such as the slashes of a prefix, is encoded in what it signs.
-    const encode = (part) => encodeURIComponent(decodeURIComponent(part)).replace(/[!'()*]/g, (c) => `%${c.charCodeAt().toString(16).toUpperCase()}`);
-    const canonicalQuery = search.split("&").filter((pair) => pair && !pair.startsWith("X-Amz-Signature="))
-        .map((pair) => `${encode(pair.split("=")[0])}=${encode(pair.slice(pair.split("=")[0].length + 1))}`).sort().join("&");
-    const headers = signedHeaders.split(";").map((name) => `${name}:${request.headers[name]?.trim()}\n`).join("");
-    const canonical = [request.method, path, canonicalQuery, headers, signedHeaders, payload].join("\n");
-    const toSign = ["AWS4-HMAC-SHA256", time, scope, digest(canonical)].join("\n");
-    const key = [day, REGION, "s3", "aws4_request"].reduce(hmac, `AWS4${SECRET}`);
-    if (hmac(key, toSign).toString("hex") !== signature) return "SignatureDoesNotMatch";
-
-    const signedAt = Date.parse(time.replace(/^(....)(..)(..)T(..)(..)(..)Z$/, "$1-$2-$3T$4:$5:$6Z"));
-    if (presigned && now >= signedAt + Number(query.get("X-Amz-Expires")) * 1000) return "AccessDenied";
+    const expected = signature({ method: request.method, path, search, headers: request.headers, signedHeaders, payload, time, region: REGION, secret: SECRET });
+    if (expected !== claimed) return "SignatureDoesNotMatch";
+    if (presigned && now >= signedLifetime(url).expiresAt) return "AccessDenied";
 }
 
-// Conditional writes, LIST and multipart follow the S3 API. `drop` acknowledges writes without storing them and `keep`
-// acknowledges deletes without removing anything: a store that lies, to prove that the checks notice.
-export async function s3Stub() {
-    const stub = Object.assign(controls("drop", "keep"), { clockOffsetMs: 0, uploads: new Map() });
+// Passes a request on as it arrived, with the Host header that its signature covers, and its answer back.
+function forward(endpoint, request, body, response) {
+    const { protocol, hostname, port } = new URL(endpoint);
+    const relay = (protocol === "https:" ? httpsRequest : httpRequest)({ hostname, port, method: request.method, path: request.url,
+        headers: request.headers, setHost: false }, (answer) => {
+        response.writeHead(answer.statusCode, answer.headers);
+        answer.pipe(response);
+        answer.on("error", () => response.destroy());
+    });
+    relay.on("error", () => response.destroy());
+    relay.end(body);
+}
+
+// The S3 endpoint of the replicas. By itself it keeps objects in memory and follows the S3 API for signatures, conditional
+// writes, multipart uploads and LIST. With `upstream`, an `s3://` folder on a real server, it only injects faults, and that
+// server decides everything else.
+//
+// The modes `drop` (acknowledges writes without storing them), `keep` (acknowledges deletions without removing anything)
+// and `unconditional` (ignores If-None-Match) are stores that lie, to prove that the checks notice.
+export async function s3Stub(upstream) {
+    const real = upstream && new ObjectStore(upstream);
+    // `now` replaces the clock of the store. `conflicts` makes it refuse a conditional write with 409 when the object is
+    // deleted meanwhile, as AWS does. Other stores let such a write in.
+    const stub = Object.assign(controls("drop", "keep", "unconditional"), { now: undefined, conflicts: true });
     const objects = new Map();
+    const uploads = new Map();
+    const conditional = new Set();
+    const bucket = real?.bucket ?? BUCKET;
+    const root = real?.prefix ? `${real.prefix}/` : "";
     let held;
     let uploadIds = 0;
     const server = httpServer(async (request, response) => {
         const xml = (status, body = "", headers = {}) => response.writeHead(status, { "Content-Type": "application/xml",
             "Content-Length": Buffer.byteLength(body), ...headers }).end(request.method === "HEAD" ? undefined : body);
         const error = (status, code) => xml(status, `<Error><Code>${code}</Code><Message>Fixture</Message></Error>`);
+        let pending;
         try {
             const url = new URL(request.url, `http://${LOOPBACK}`);
             const query = url.searchParams;
-            const list = request.method === "GET" && query.get("list-type") === "2";
-            const key = list ? query.get("prefix") : url.pathname.slice(BUCKET.length + 2);
             const body = Buffer.concat(await Array.fromAsync(request));
-            const denied = `${url.pathname}/`.startsWith(`/${BUCKET}/`)
-                ? signatureError(request, url, body, Date.now() + stub.clockOffsetMs) : "AccessDenied";
+            const denied = !`${url.pathname}/`.startsWith(`/${bucket}/`) ? "AccessDenied"
+                : !real && signatureError(request, url, body, stub.now ?? Date.now());
             if (denied) return error(403, denied);
 
             const uploadId = query.get("uploadId");
-            const operation = list ? "LIST" : request.method === "POST" && query.has("uploads") ? "INITIATE"
-                : request.method === "POST" && uploadId ? "COMPLETE" : request.method === "PUT" && uploadId ? "PART"
-                : request.method === "DELETE" && uploadId ? "ABORT" : request.method;
+            const operation = {
+                GET: query.get("list-type") === "2" ? "LIST" : query.has("uploads") ? "UPLOADS" : "GET",
+                POST: query.has("uploads") ? "INITIATE" : uploadId && "COMPLETE",
+                PUT: uploadId ? "PART" : "PUT",
+                DELETE: uploadId ? "ABORT" : "DELETE",
+            }[request.method] ?? request.method;
+            const key = (["LIST", "UPLOADS"].includes(operation) ? query.get("prefix") : decodeURIComponent(url.pathname).slice(bucket.length + 2)).slice(root.length);
             const condition = request.headers["if-none-match"];
             const item = stub.record({ method: request.method, operation, key, condition });
+            pending = { key, conflict: false };
+            if (condition) conditional.add(pending);
             if (held?.operation === operation && key.startsWith(held.prefix)) {
                 const gate = held;
                 held = undefined;
@@ -226,68 +243,96 @@ export async function s3Stub() {
             const { mode } = item;
             if (mode === "hang") return;
             if (mode === "fail") return error(403, "AccessDenied");
+            if (mode === "drop" && operation === "PUT") return xml(200, "", { ETag: `"${etag(body)}"` });
+            if (mode === "drop" && operation === "COMPLETE") {
+                return xml(200, '<CompleteMultipartUploadResult><ETag>"dropped-1"</ETag></CompleteMultipartUploadResult>');
+            }
+            if (mode === "keep" && operation === "DELETE") return xml(204);
+            if (real) return forward(real.endpoint, request, body, response);
 
-            const write = (bytes, answer) => {
-                // Checked and applied in one step, as the store does for concurrent conditional writes.
-                if (condition === "*" && objects.has(key)) return error(412, "PreconditionFailed");
-                if (mode !== "drop") objects.set(key, bytes);
-                xml(200, answer, { ETag: '"fixture-etag"' });
+            // Checked and applied in one step, as the store does for concurrent conditional writes
+            const write = (bytes, tag, answer) => {
+                if (condition === "*" && mode !== "unconditional") {
+                    if (pending.conflict && stub.conflicts) return error(409, "ConditionalRequestConflict");
+                    if (objects.has(key)) return error(412, "PreconditionFailed");
+                }
+                objects.set(key, bytes);
+                xml(200, answer, { ETag: `"${tag}"` });
             };
-            const upload = stub.uploads.get(uploadId);
+            const upload = uploads.get(uploadId);
             if (uploadId && upload?.key !== key) return error(404, "NoSuchUpload");
             switch (operation) {
                 case "PUT":
-                    write(body);
+                    write(body, etag(body));
                     break;
                 case "INITIATE": {
                     const id = `fixture-upload-${++uploadIds}`;
-                    stub.uploads.set(id, { key, parts: new Map() });
+                    uploads.set(id, { key, parts: new Map() });
                     xml(200, `<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
                     break;
                 }
-                case "PART":
-                    upload.parts.set(Number(query.get("partNumber")), body);
-                    xml(200, "", { ETag: '"fixture-etag"' });
+                case "PART": {
+                    const part = { body, tag: etag(body) };
+                    upload.parts.set(Number(query.get("partNumber")), part);
+                    xml(200, "", { ETag: `"${part.tag}"` });
                     break;
-                case "COMPLETE":
-                    write(Buffer.concat(Array.from(body.toString().matchAll(/<PartNumber>(\d+)</g), ([, part]) => upload.parts.get(Number(part)))),
-                        '<CompleteMultipartUploadResult><ETag>"fixture-etag"</ETag></CompleteMultipartUploadResult>');
-                    if (response.statusCode === 200) stub.uploads.delete(uploadId);
+                }
+                case "COMPLETE": {
+                    const named = Array.from(body.toString().matchAll(/<Part>(.*?)<\/Part>/gs), ([, part]) => ({
+                        number: Number(/<PartNumber>(\d+)</.exec(part)?.[1]), tag: /<ETag>([^<]*)</.exec(part)?.[1].replaceAll(/"|&quot;/g, ""),
+                    }));
+                    if (named.some(({ number }, i) => i && number <= named[i - 1].number)) return error(400, "InvalidPartOrder");
+                    const parts = named.map(({ number }) => upload.parts.get(number));
+                    if (!parts.length || parts.some((part, i) => part?.tag !== named[i].tag)) return error(400, "InvalidPart");
+                    if (parts.slice(0, -1).some((part) => part.body.length < MIN_PART)) return error(400, "EntityTooSmall");
+                    const tag = `${etag(Buffer.concat(parts.map((part) => Buffer.from(part.tag, "hex"))))}-${parts.length}`;
+                    write(Buffer.concat(parts.map((part) => part.body)), tag,
+                        `<CompleteMultipartUploadResult><ETag>"${tag}"</ETag></CompleteMultipartUploadResult>`);
+                    if (response.statusCode === 200) uploads.delete(uploadId);
                     break;
+                }
                 case "ABORT":
-                    stub.uploads.delete(uploadId);
+                    uploads.delete(uploadId);
                     xml(204);
                     break;
                 case "GET":
                 case "HEAD": {
                     const object = objects.get(key);
                     if (!object) return error(404, "NoSuchKey");
-                    response.writeHead(200, { "Content-Length": object.length, ETag: '"fixture-etag"',
+                    response.writeHead(200, { "Content-Length": object.length, ETag: `"${etag(object)}"`,
                         "Last-Modified": "Mon, 01 Jan 2024 00:00:00 GMT" });
                     response.end(request.method === "HEAD" ? undefined : object);
                     break;
                 }
                 case "DELETE":
-                    if (mode !== "keep") objects.delete(key);
-                    response.writeHead(204).end();
+                    if (objects.delete(key)) for (const other of conditional) if (other.key === key) other.conflict = true;
+                    xml(204);
                     break;
                 case "LIST":
                     xml(200, `<ListBucketResult><IsTruncated>false</IsTruncated>${[...objects].filter(([name]) => name.startsWith(key))
                         .sort(([a], [b]) => a < b ? -1 : 1).map(([name, bytes]) => `<Contents><Key>${name}</Key><Size>${bytes.length}</Size>`
                             + "<LastModified>2024-01-01T00:00:00Z</LastModified></Contents>").join("")}</ListBucketResult>`);
                     break;
+                case "UPLOADS":
+                    xml(200, `<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>${[...uploads].filter(([, entry]) => entry.key.startsWith(key))
+                        .map(([id, entry]) => `<Upload><Key>${entry.key}</Key><UploadId>${id}</UploadId></Upload>`).join("")}</ListMultipartUploadsResult>`);
+                    break;
                 default:
-                    response.writeHead(405).end();
+                    xml(405);
             }
         } catch {
             response.destroy();
+        } finally {
+            conditional.delete(pending);
         }
     });
     const listener = await listen(server);
     const endpoint = `http://${LOOPBACK}:${listener.port}`;
-    const folder = (prefix) => `s3://${BUCKET}/${prefix}?` + new URLSearchParams({
-        endpoint, region: REGION, access_key_id: KEY, secret_access_key: SECRET,
-        enable_virtual_host_style: "false",
+    // The value of a folder setting. `direct` names the real server itself, without the faults in between.
+    const folder = (name, { direct } = {}) => `s3://${bucket}/${root}${name}?` + new URLSearchParams({
+        endpoint: direct ? real.endpoint : endpoint, region: real?.region ?? REGION, access_key_id: real?.accessKey ?? KEY,
+        secret_access_key: real?.secret ?? SECRET, enable_virtual_host_style: "false",
+        ...(real && { default_storage_class: real.storageClass }),
     });
     // Holds the next matching request after it arrived in full and before it takes effect. Release it to let it
     // continue, or release("discard") to lose it.
@@ -306,5 +351,14 @@ export async function s3Stub() {
             },
         };
     };
-    return Object.assign(stub, listener, { endpoint, folder, objects, hold });
+    // What is stored, asked from the store itself
+    const store = new ObjectStore(folder("", { direct: Boolean(real) }));
+    return Object.assign(stub, listener, { endpoint, folder, objects, hold, store, real: Boolean(real),
+        async close() {
+            try {
+                if (real) await store.clear("");
+            } finally {
+                await listener.close();
+            }
+        } });
 }

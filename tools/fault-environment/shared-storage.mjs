@@ -1,14 +1,16 @@
 // FIL-02: the file operations of FIL-01 with the work split over two replicas, on each kind of storage.
 // See docs/ha/FIL-02-shared-storage.md. Run with `tools/fault-environment/run.sh shared-storage`.
 import assert from "node:assert/strict";
-import { createHash, randomUUID, sign } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID, sign } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { test } from "node:test";
 import { PASSWORD_HASH, Recorder, encrypted, until } from "../standalone-baseline/lib.mjs";
 import { Lab } from "./lab.mjs";
 import { ReconciliationFailure, reconcile } from "./ledger.mjs";
+import { sha256, signedLifetime } from "./object-store.mjs";
+import { qualify } from "./qualify-object-store.mjs";
 
 const MIB = 1024 * 1024;
 const FILE_NAME = encrypted("file name");
@@ -19,7 +21,7 @@ const superseded = "acknowledged-superseded";
 const gone = "acknowledged-delete-absent";
 const lost = "acknowledged-and-LOST";
 const partial = "partial-effect";
-const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 const literal = (value) => `'${value.replaceAll("'", "''")}'`;
 const attachmentPath = (cipher, file = "") => `/api/ciphers/${cipher}/attachment${file && `/${file}`}`;
 const attachmentKey = ({ parent, file }) => `attachments/${parent}/${file}`;
@@ -48,11 +50,11 @@ class Enrollment extends Recorder {
         const where = path.endsWith("/register/finish") ? ["users", `email = ${literal(options.json.email)}`]
             : ["devices", `uuid = ${literal(options.form?.deviceIdentifier ?? "")}`];
         return this.lab.call(this.replica, method, path, options,
-            { ledger: this.ledger, effect: { kind: "rows", rows: [where], prefixes: [] } });
+            { ledger: this.ledger, effect: { kind: "rows", rows: [where] } });
     }
 }
 
-test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
+test("shared storage across two replicas", { timeout: 600_000 }, async (t) => {
     const lab = new Lab();
     let cleanedUp = false;
     process.once("exit", (code) => {
@@ -75,20 +77,23 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
     // Needs to stop a replica halfway through a write to a file, or to hold a request at the store.
     const localOnly = { skip: s3 && "local files only" };
     const s3Only = { skip: !s3 && "S3 only" };
+    const stubOnly = { skip: !(s3 && !s3.real) && "the S3 stub only" };
+    const realOnly = { skip: !s3?.real && "a real S3 server only", timeout: 400_000 };
 
-    // What is stored, seen from outside the replicas
+    // What is stored, seen from outside the replicas. For S3 that is what the store answers to a client of its own.
     const path = (key) => join(lab.files.A, key);
-    const stored = (key) => s3 ? s3.objects.get(key) : existsSync(path(key)) ? readFileSync(path(key)) : undefined;
-    const seed = (key, bytes) => {
-        if (s3) return s3.objects.set(key, Buffer.from(bytes));
+    const stored = async (key) => s3 ? s3.store.get(key) : existsSync(path(key)) ? readFileSync(path(key)) : undefined;
+    const seed = async (key, bytes) => {
+        if (s3) return s3.store.put(key, bytes);
         mkdirSync(dirname(path(key)), { recursive: true });
         writeFileSync(path(key), bytes);
     };
-    const unstore = (key) => s3 ? s3.objects.delete(key) : rmSync(path(key));
-    const keys = (prefix) => {
-        if (s3) return [...s3.objects.keys()].filter((key) => key.startsWith(prefix));
-        const folder = path(prefix.replace(/[^/]*$/, ""));
-        return existsSync(folder) ? readdirSync(folder).map((name) => prefix.replace(/[^/]*$/, name)).filter((key) => key.startsWith(prefix)) : [];
+    const unstore = async (key) => s3 ? s3.store.delete(key) : rmSync(path(key));
+    const keys = async (folder) => s3 ? s3.store.list(folder) : existsSync(path(folder)) ? readdirSync(path(folder)) : [];
+    const holds = async (key, bytes, message) => {
+        const found = await stored(key);
+        assert.ok(bytes === undefined ? found === undefined : found?.equals(Buffer.from(bytes)),
+            `${message}: ${key} has ${found ? `${found.length} bytes, sha256 ${sha256(found)}` : "no bytes"}`);
     };
     const count = async (rows) => (await lab.db.sql(
         `SELECT ${rows.map(([table, where]) => `(SELECT count(*) FROM ${table} WHERE ${where})`).join(", ")}`)).split("|").map(Number);
@@ -111,7 +116,7 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
         "/identity/connect/token", { form: { grant_type: "send_access", client_id: "send", scope: "api.send.access",
             send_id: Buffer.from(parent.replaceAll("-", ""), "hex").toString("base64url") } });
     async function grant(replica, target) {
-        if (target.type === "attachment") return read(replica, attachmentPath(target.parent, target.file));
+        if (target.type === "attachment") return read(replica, attachmentPath(target.parent, target.file), { token: target.token ?? owner.token });
         const token = await recipientToken(replica, target);
         if (token.status !== 200) return token;
         // Counts as one access. The counter has a drill of its own.
@@ -130,16 +135,40 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
         return { status: response.status, bytes: Buffer.from(await response.arrayBuffer()) };
     }
 
+    // Links to a stored file from both replicas, each of which works
+    async function workingLinks(target, content) {
+        const links = [];
+        for (const issuer of ["A", "B"]) links.push(ok(await grant(issuer, target)).url);
+        for (const link of links) {
+            for (const replica of ["A", "B"]) {
+                const { status, bytes } = await download(replica, link);
+                assert.ok(status === 200 && bytes.equals(Buffer.from(content)), "the link works before the deletion");
+            }
+        }
+        return links;
+    }
+    // Neither a new link, nor one from before the deletion, nor the storage gives the bytes of a deleted file.
+    async function assertGone(target, links) {
+        for (const replica of ["A", "B"]) {
+            for (const link of links) assert.equal((await download(replica, link)).status, 404, `an old link to ${target.key} finds nothing through ${replica}`);
+            assert.ok([400, 401, 404].includes((await grant(replica, target)).status), `no new link to ${target.key} through ${replica}`);
+        }
+        await holds(target.key, undefined, "after the deletion");
+        assert.deepEqual(await keys(dirname(target.key) + "/"), [], "nothing is listed after the deletion");
+    }
+
     async function probe(effect, _witness, replica) {
         if (effect.kind === "rows") {
-            const found = [...await count(effect.rows), ...effect.prefixes.map((prefix) => keys(prefix).length)];
+            const found = [...await count(effect.rows), ...await Promise.all([
+                ...(effect.folders ?? []).map(async (folder) => (await keys(folder)).length),
+                ...(effect.files ?? []).map(async (key) => await stored(key) ? 1 : 0)])];
             return found.every((n) => n > 0) ? "present" : found.some((n) => n > 0) ? "partial" : "absent";
         }
         assert.equal(effect.kind, "bytes");
         const granted = await grant(replica, effect);
         if (granted.status !== 200) {
             assert.ok([400, 404].includes(granted.status), `unexpected grant status ${granted.status}`);
-            return stored(effect.key) ? "partial" : "absent";
+            return await stored(effect.key) ? "partial" : "absent";
         }
         const { status, bytes } = await download(replica, granted.body.url);
         if (status === 404) return "absent";
@@ -149,32 +178,39 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
     }
 
     const completed = [];
-    async function verify({ name, ledger, expected }, stage, replicas = ["A", "B"]) {
+    const classify = ({ results }) => results.map(({ classification }) => classification);
+    async function verify({ name, ledger, expected, contents = [] }, stage, replicas = ["A", "B"]) {
         for (const replica of replicas) {
             const report = await reconcile(ledger.path, (effect, witness) => probe(effect, witness, replica));
             lab.event("reconciled", { name, stage, replica, ...report });
-            assert.deepEqual(report.results.map(({ classification }) => classification), expected, `${name} through ${replica}`);
+            assert.deepEqual(classify(report), expected, `${name} through ${replica}`);
+            for (const [target, bytes] of contents) {
+                const found = await download(replica, ok(await grant(replica, target)).url);
+                assert.ok(found.status === 200 && found.bytes.equals(bytes), `${name} has the bytes of the winner through ${replica}, ${stage}`);
+            }
         }
     }
-    async function record(name, ledger, expected) {
+    // `contents` are the exact bytes of files whose ledger allows more than one outcome, as of uploads that race.
+    async function record(name, ledger, expected, contents) {
         lab.seal(ledger);
-        const scenario = { name, ledger, expected };
+        const scenario = { name, ledger, expected, contents };
         await verify(scenario, "recorded");
         completed.push(scenario);
     }
-    async function failsReconciliation(event, details, ledger, classification, replica = "B") {
+    async function failsReconciliation(event, details, ledger, expected, replica = "B") {
         await assert.rejects(() => reconcile(ledger.path, (effect, witness) => probe(effect, witness, replica)), (error) => {
             assert.ok(error instanceof ReconciliationFailure, `${details.name}: ${error.message}`);
-            assert.ok(error.report.results.some((result) => result.classification === classification), `${details.name}: ${error.message}`);
+            assert.deepEqual(classify(error.report), expected, details.name);
             lab.event(event, { ...details, replica, ...error.report });
             return true;
         });
     }
     const control = (name, ...args) => failsReconciliation("negative-control-detected", { name }, ...args);
     // Behavior of today that loses or mixes acknowledged work. The package that fixes it has to change the expectation.
-    const hazard = (id, owner, ledger, classification, replica) => {
+    // The ledger shows that something is wrong. What exactly is stored is asserted next to each.
+    const hazard = (id, owner, ledger, expected, replica) => {
         lab.seal(ledger);
-        return failsReconciliation("hazard-observed", { name: id, owner }, ledger, classification, replica);
+        return failsReconciliation("hazard-observed", { name: id, owner }, ledger, expected, replica);
     };
 
     const bytesEffect = (target, ...contents) => ({ kind: "bytes", ...target, sha256: contents.map(sha256) });
@@ -182,12 +218,12 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
         const id = randomUUID();
         const cipher = { type: 2, name: encrypted(id), favorite: false, secureNote: { type: 0 } };
         const body = organization ? { cipher: { ...cipher, organizationId: organization.id }, collectionIds: organization.collections } : cipher;
-        const effect = { kind: "rows", rows: [["ciphers", `name = ${literal(encrypted(id))}`]], prefixes: [] };
+        const effect = { kind: "rows", rows: [["ciphers", `name = ${literal(encrypted(id))}`]] };
         return ok(await mutate(setup, replica, effect, "POST", organization ? "/api/ciphers/create" : "/api/ciphers", { json: body })).id;
     }
     async function reserveAttachment(ledger, replica, size, cipher) {
         const parent = cipher ?? await createCipher(replica);
-        const effect = { kind: "rows", object: parent, rows: [["attachments", `cipher_uuid = ${literal(parent)}`]], prefixes: [] };
+        const effect = { kind: "rows", object: parent, rows: [["attachments", `cipher_uuid = ${literal(parent)}`]] };
         const { attachmentId, url } = ok(await mutate(ledger, replica, effect, "POST", attachmentPath(parent, "v2"),
             { json: { key: KEY, fileName: FILE_NAME, fileSize: size } }));
         const target = { type: "attachment", object: parent, parent, file: attachmentId, url: `/api${url}` };
@@ -195,7 +231,7 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
     }
     async function reserveSend(ledger, replica, size, extra) {
         const name = encrypted(randomUUID());
-        const effect = { kind: "rows", object: name, rows: [["sends", `name = ${literal(name)}`]], prefixes: [] };
+        const effect = { kind: "rows", object: name, rows: [["sends", `name = ${literal(name)}`]] };
         const { sendResponse, url } = ok(await mutate(ledger, replica, effect, "POST", "/api/sends/file/v2", { json: {
             type: 1, authType: 2, key: KEY, name, file: { fileName: FILE_NAME }, fileLength: size, deletionDate: inOneWeek, disabled: false, ...extra,
         } }));
@@ -206,9 +242,10 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
     const upload = (ledger, replica, target, content, effect = bytesEffect(target, content)) =>
         mutate(ledger, replica, effect, "POST", target.url, multipart(content));
     const removal = ({ type, object, parent, file, key }) => ({ kind: "rows", object, deleted: true,
-        rows: [type === "send" ? ["sends", `uuid = ${literal(parent)}`] : ["attachments", `id = ${literal(file)}`]], prefixes: [key] });
+        rows: [type === "send" ? ["sends", `uuid = ${literal(parent)}`] : ["attachments", `id = ${literal(file)}`]], files: [key] });
     const remove = (ledger, replica, target, effect = removal(target)) => mutate(ledger, replica, effect, "DELETE",
         target.type === "send" ? `/api/sends/${target.parent}` : attachmentPath(target.parent, target.file));
+    const rowsOf = async (target) => (await count([removal(target).rows[0]]))[0];
     // Operations that race are separate histories: the ledger orders only what was issued one after the other.
     const racing = (effect) => ({ ...effect, object: undefined });
 
@@ -227,25 +264,35 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
         }
     }
 
-    // Starts an upload through A and stops A while the file at its final path is still incomplete.
-    async function stopMidWrite(target, start) {
-        const pending = start();
-        const file = path(target.key);
-        const size = () => statSync(file, { throwIfNoEntry: false })?.size ?? 0;
-        const deadline = Date.now() + 15_000;
-        while (size() === 0) {
-            assert.ok(Date.now() < deadline, "the write starts");
-            await new Promise(setImmediate);
+    // Starts an upload through A and stops A while the file at its final path is still incomplete. The signal can come after
+    // the last byte. That says nothing about the product, so such an attempt has to succeed and is repeated with a new file.
+    async function stopMidWrite(name, prepare) {
+        for (let attempt = 1; attempt <= 5; attempt++) {
+            const ledger = lab.ledger(attempt === 1 ? name : `${name}-attempt-${attempt}`);
+            const { target, start } = await prepare(ledger);
+            const pending = start();
+            const size = () => statSync(path(target.key), { throwIfNoEntry: false })?.size ?? 0;
+            const deadline = Date.now() + 15_000;
+            while (size() === 0) {
+                assert.ok(Date.now() < deadline, "the write starts");
+                await new Promise(setImmediate);
+            }
+            await lab.replicaFault("A", "pause");
+            const written = size();
+            if (written < LARGE) return { ledger, target, pending, written };
+            await lab.replicaFault("A", "resume");
+            ok(await pending);
+            assert.equal((await stored(target.key)).length, LARGE, "an upload that wasn't interrupted is complete");
+            lab.event("injection-missed", { name, attempt });
         }
-        await lab.replicaFault("A", "pause");
-        const written = size();
-        assert.ok(written > 0 && written < LARGE, `A was stopped during its write, at ${written} of ${LARGE} bytes`);
-        return { pending, written };
+        assert.fail(`INCONCLUSIVE: ${name} could not stop A during its write in 5 attempts`);
     }
     // Takes long enough to write to be stopped halfway, and is more than the socket buffers of a download hold
     const LARGE = 24 * MIB;
     const large = (letter) => Buffer.alloc(LARGE, letter);
-    const scratch = (replica) => readdirSync(join(lab.dir, `tmp-${replica}`));
+    // Where a replica buffers its uploads, with links resolved
+    const scratchFolder = (replica) => realpathSync(lab.settings(replica).TMP_FOLDER);
+    const scratch = (replica) => readdirSync(scratchFolder(replica));
 
     // Sends the first half of an upload. `finish` sends the rest and waits for the answer.
     async function beginUpload(replica, target, content) {
@@ -265,17 +312,73 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
         return { answer, finish: () => (request.end(body.subarray(body.length / 2)), answer) };
     }
 
+    // Links that name the server itself, without the fault proxy in between, until the server refuses them. This runs next to
+    // the other drills, as it only reads from the server.
+    let expiry;
+    await drill("links that name the real server itself", realOnly, async () => {
+        await lab.replicaFault("B", "restart", { ATTACHMENTS_FOLDER: s3.folder("attachments", { direct: true }), SENDS_FOLDER: s3.folder("sends", { direct: true }) });
+        const links = [];
+        for (const [type, seconds] of [["attachment", 60], ["send", 300]]) {
+            const target = await reserve[type](setup, "A", 6 * MIB);
+            const content = Buffer.alloc(6 * MIB, "d");
+            ok(await upload(setup, "B", target, content));
+            const { url } = ok(await grant("B", target));
+            assert.equal(new URL(url).origin, s3.store.endpoint, "the link names the server");
+            const response = await fetch(url);
+            assert.ok(response.status === 200 && Buffer.from(await response.arrayBuffer()).equals(content));
+            assert.equal(signedLifetime(url).seconds, seconds);
+            links.push({ type, seconds, url });
+        }
+        await lab.replicaFault("B", "restart");
+        expiry = Promise.all(links.map(async ({ type, seconds, url }) => {
+            const { signedAt, expiresAt } = signedLifetime(url);
+            const probe = async () => {
+                const at = (Date.now() - signedAt) / 1000;
+                const response = await fetch(url, { headers: { Range: "bytes=0-0" } });
+                const code = /<Code>(\w+)</.exec(await response.text())?.[1];
+                return { at, status: response.status, code };
+            };
+            await pause(expiresAt - 3_000 - Date.now());
+            let last;
+            let next = await probe();
+            while ([200, 206].includes(next.status)) {
+                assert.ok(next.at < seconds + 10, `a link of ${seconds} seconds still works after ${next.at}`);
+                last = next;
+                await pause(200);
+                next = await probe();
+            }
+            return { type, seconds, last, denied: next };
+        }));
+        expiry.catch(() => {});
+    });
+
     await drill("standard paths, local scratch space and the S3 feature", async () => {
+        const roots = [...new Set([lab.data, lab.files.A, lab.files.B].map((folder) => realpathSync(folder)))];
+        const folders = ["A", "B"].map(scratchFolder);
+        for (const folder of folders) {
+            for (const root of roots) {
+                const inside = relative(root, folder);
+                assert.ok(inside.startsWith("..") || isAbsolute(inside), `the scratch folder ${folder} is outside the shared ${root}`);
+            }
+        }
+        assert.notEqual(folders[0], folders[1], "each replica has its own");
+        if (lab.mounted) {
+            const device = (folder) => statSync(folder).dev;
+            const mounts = [lab.files.A, lab.files.B].map(device);
+            assert.notEqual(mounts[0], mounts[1], "VW_FAULT_FILES_A and _B are two mounts, each with its own cache");
+            for (const folder of folders) assert.ok(!mounts.includes(device(folder)), `${folder} is on another file system than the shared files`);
+        }
+
         const ledger = lab.ledger("scratch");
         const content = Buffer.alloc(2 * MIB, "s");
         const target = await reserveAttachment(ledger, "A", content.length);
         const transfer = await beginUpload("B", target, content);
         await until("B buffers the request in its own scratch folder", () => scratch("B").length === 1);
         assert.deepEqual(scratch("A"), [], "A has no part in it");
-        assert.equal(stored(target.key), undefined, "an incomplete request isn't in the storage");
+        await holds(target.key, undefined, "an incomplete request isn't in the storage");
         ok(await transfer.finish());
         await until("the scratch file is removed", () => scratch("B").length === 0);
-        assert.ok(stored(target.key)?.equals(content));
+        await holds(target.key, content, "after the upload");
         if (s3) {
             assert.ok(!existsSync(join(lab.data, "attachments")) && !existsSync(join(lab.data, "sends")), "nothing falls back to the disk");
         } else if (lab.files.A === lab.data) {
@@ -284,7 +387,7 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
             ok(await upload(setup, "B", send, "x"));
             assert.equal(readFileSync(join(lab.data, "sends", send.parent, send.file), "utf8"), "x", "DATA_FOLDER/sends/<send>/<file>");
         }
-        lab.event("scratch-local", { uploadedThrough: "B", otherReplicaScratch: 0 });
+        lab.event("scratch-local", { uploadedThrough: "B", otherReplicaScratch: 0, separateFileSystem: Boolean(lab.mounted) });
         // The transfer bypassed the ledger to control its timing. The same upload again records it.
         ok(await upload(ledger, "A", target, content));
         await record("scratch", ledger, [superseded, present]);
@@ -321,10 +424,7 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
                         continue;
                     }
                     ok(await remove(ledger, first, target));
-                    for (const replica of [first, second]) {
-                        assert.equal((await download(replica, early.url)).status, 404, "an old grant finds nothing");
-                        assert.ok([400, 404].includes((await grant(replica, target)).status), "no new grant");
-                    }
+                    await assertGone(target, [early.url]);
                     await record(name, ledger,
                         [superseded, superseded, ...again.map(() => "rejected-superseded"), gone]);
                 }
@@ -339,13 +439,11 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
         const wrong = await reserveSend(setup, "A", 10);
         ok(await mutate(ledger, "B", racing(removal(wrong)), "POST", wrong.url, multipart("short")), 400);
         // Rejected, and it did what it says: the reservation is gone for both replicas.
-        for (const target of [attachment, wrong]) {
-            for (const replica of ["A", "B"]) assert.notEqual((await grant(replica, target)).status, 200);
-        }
+        for (const target of [attachment, wrong]) await assertGone(target, []);
 
         const parent = await createCipher("A");
         const content = "legacy bytes";
-        const effect = { kind: "rows", object: parent, rows: [["attachments", `cipher_uuid = ${literal(parent)}`]], prefixes: [`attachments/${parent}/`] };
+        const effect = { kind: "rows", object: parent, rows: [["attachments", `cipher_uuid = ${literal(parent)}`]], folders: [`attachments/${parent}/`] };
         const { attachments: [{ id: file }] } = ok(await mutate(ledger, "B", effect, "POST", attachmentPath(parent), multipart(content, { key: KEY })));
         for (const replica of ["A", "B"]) {
             const { url } = ok(await grant(replica, { type: "attachment", parent, file }));
@@ -360,7 +458,7 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
         const disabled = await reserveSend(ledger, "B", 1);
         ok(await upload(setup, "A", { ...disabled, object: undefined }, "y"));
         const before = ok(await grant("B", disabled)).url;
-        ok(await mutate(ledger, "A", { kind: "rows", rows: [["sends", `uuid = ${literal(disabled.parent)} AND disabled`]], prefixes: [] },
+        ok(await mutate(ledger, "A", { kind: "rows", rows: [["sends", `uuid = ${literal(disabled.parent)} AND disabled`]] },
             "PUT", `/api/sends/${disabled.parent}`, { json: { type: 1, authType: 2, key: KEY, name: disabled.object, file: null, deletionDate: inOneWeek, disabled: true } }));
         assert.equal((await grant("B", disabled)).status, 404, "B refuses what A disabled");
         for (const link of [...links, before]) assert.equal((await download("B", link)).status, 200, "issued grants stay usable");
@@ -373,25 +471,30 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
 
     await drill("cascades on B remove the rows and bytes written through A", async () => {
         const ledger = lab.ledger("cascades");
-        const file = async (cipher) => {
+        const withFile = async (cipher) => {
             const target = await reserveAttachment(ledger, "A", 4, cipher);
             ok(await upload(ledger, "A", target, "file"));
             return target;
         };
-        const cascade = (object, rows, ...targets) => ({ kind: "rows", object, deleted: true, prefixes: targets.map(({ key }) => dirname(key) + "/"),
+        const cascade = (object, rows, ...targets) => ({ kind: "rows", object, deleted: true, files: targets.map(({ key }) => key),
+            folders: targets.map(({ key }) => dirname(key) + "/"),
             rows: [...rows, ...targets.map(({ type, parent }) => type === "send" ? ["sends", `uuid = ${literal(parent)}`]
                 : ["attachments", `cipher_uuid = ${literal(parent)}`])] });
-        const hard = await file();
+        const hard = await withFile();
+        const hardLinks = await workingLinks(hard, "file");
         ok(await mutate(ledger, "B", cascade(hard.parent, [["ciphers", `uuid = ${literal(hard.parent)}`]], hard), "DELETE", `/api/ciphers/${hard.parent}`));
+        await assertGone(hard, hardLinks);
 
         const name = encrypted("organization");
-        const org = ok(await mutate(setup, "A", { kind: "rows", rows: [["organizations", "name = 'Shared storage'"]], prefixes: [] },
+        const org = ok(await mutate(setup, "A", { kind: "rows", rows: [["organizations", "name = 'Shared storage'"]] },
             "POST", "/api/organizations", { json: { name: "Shared storage", billingEmail: owner.account.email, collectionName: name, key: KEY,
                 keys: { publicKey: "a2V5", encryptedPrivateKey: encrypted("org private key") }, planType: 0 } }));
         const { data: [collection] } = ok(await read("B", `/api/organizations/${org.id}/collections`));
-        const shared = await file(await createCipher("A", { id: org.id, collections: [collection.id] }));
+        const shared = await withFile(await createCipher("A", { id: org.id, collections: [collection.id] }));
+        const sharedLinks = await workingLinks(shared, "file");
         ok(await mutate(ledger, "B", cascade(shared.parent, [["ciphers", `uuid = ${literal(shared.parent)}`]], shared),
             "POST", `/api/ciphers/purge?organizationId=${org.id}`, { json: { masterPasswordHash: PASSWORD_HASH } }));
+        await assertGone(shared, sharedLinks);
         await record("cascades", ledger, [superseded, superseded, gone, superseded, superseded, gone]);
 
         // An account whose files were written through A, deleted through B
@@ -399,18 +502,21 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
         const leaving = await signUp("leaving", "A");
         const as = { token: leaving.token };
         const sendName = encrypted(randomUUID());
-        const created = ok(await mutate(setup, "A", { kind: "rows", rows: [["users", "true"]], prefixes: [] }, "POST", "/api/sends/file/v2", { ...as, json: {
+        const created = ok(await mutate(setup, "A", { kind: "rows", rows: [["users", "true"]] }, "POST", "/api/sends/file/v2", { ...as, json: {
             type: 1, authType: 2, key: KEY, name: sendName, file: { fileName: FILE_NAME }, fileLength: 1, deletionDate: inOneWeek, disabled: false } }));
-        const everyone = { kind: "rows", rows: [["users", "true"]], prefixes: [] };
+        const everyone = { kind: "rows", rows: [["users", "true"]] };
         ok(await mutate(setup, "A", everyone, "POST", `/api${created.url}`, { ...as, ...multipart("z") }));
         const cipher = ok(await mutate(setup, "A", everyone, "POST", "/api/ciphers",
             { ...as, json: { type: 2, name: encrypted("leaving"), favorite: false, secureNote: { type: 0 } } })).id;
-        ok(await mutate(setup, "A", everyone, "POST", attachmentPath(cipher), { ...as, ...multipart("z", { key: KEY }) }));
-        const prefixes = [`sends/${created.sendResponse.id}/`, `attachments/${cipher}/`];
-        for (const prefix of prefixes) assert.equal(keys(prefix).length, 1);
-        ok(await mutate(accounts, "B", { kind: "rows", deleted: true, prefixes, rows: [["users", `email = ${literal(leaving.account.email)}`],
+        const { attachments: [{ id: file }] } = ok(await mutate(setup, "A", everyone, "POST", attachmentPath(cipher), { ...as, ...multipart("z", { key: KEY }) }));
+        const files = [{ type: "send", parent: created.sendResponse.id, file: created.sendResponse.file.id }, { type: "attachment", parent: cipher, file, ...as }]
+            .map((target) => ({ ...target, key: (target.type === "send" ? sendKey : attachmentKey)(target) }));
+        const links = [];
+        for (const target of files) links.push(await workingLinks(target, "z"));
+        ok(await mutate(accounts, "B", { kind: "rows", deleted: true, files: files.map(({ key }) => key), folders: files.map(({ key }) => dirname(key) + "/"), rows: [["users", `email = ${literal(leaving.account.email)}`],
             ["sends", `uuid = ${literal(created.sendResponse.id)}`], ["attachments", `cipher_uuid = ${literal(cipher)}`]] },
         "DELETE", "/api/accounts", { ...as, json: { masterPasswordHash: PASSWORD_HASH } }));
+        for (const [i, target] of files.entries()) await assertGone(target, links[i]);
         await record("account-delete", accounts, [gone]);
     });
 
@@ -423,15 +529,15 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
                 ok(await upload(ledger, "B", target, "bytes"));
             } finally {
                 if (s3) lab.serviceFault("s3", "ok");
-                else unstore(target.key);
+                else await unstore(target.key);
             }
             lab.seal(ledger);
-            await control(`${type}-acknowledged-without-bytes`, ledger, lost);
-            seed(target.key, "by");
-            await control(`${type}-truncated`, ledger, partial);
-            seed(target.key, "other");
-            await control(`${type}-wrong-bytes`, ledger, partial);
-            seed(target.key, "bytes");
+            await control(`${type}-acknowledged-without-bytes`, ledger, [superseded, lost]);
+            await seed(target.key, "by");
+            await control(`${type}-truncated`, ledger, [superseded, partial]);
+            await seed(target.key, "other");
+            await control(`${type}-wrong-bytes`, ledger, [superseded, partial]);
+            await seed(target.key, "bytes");
             await verify({ name: `control-${type}`, ledger, expected: [superseded, present] }, "restored");
 
             const deletion = lab.ledger(`control-${type}-delete`);
@@ -440,17 +546,17 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
                 ok(await remove(deletion, "A", target));
             } finally {
                 if (s3) lab.serviceFault("s3", "ok");
-                else seed(target.key, "bytes");
+                else await seed(target.key, "bytes");
             }
             lab.seal(deletion);
-            await control(`${type}-bytes-kept-after-delete`, deletion, lost);
-            unstore(target.key);
+            await control(`${type}-bytes-kept-after-delete`, deletion, [lost]);
+            await unstore(target.key);
             await verify({ name: `control-${type}-delete`, ledger: deletion, expected: [gone] }, "restored");
             // A deleted attachment whose row comes back has to fail too
             if (type === "attachment") {
                 const values = [target.file, target.parent, FILE_NAME, KEY].map(literal);
                 await lab.db.sql(`INSERT INTO attachments (id, cipher_uuid, file_name, akey, file_size) VALUES (${values}, 5)`);
-                await control("attachment-row-kept-after-delete", deletion, lost);
+                await control("attachment-row-kept-after-delete", deletion, [lost]);
                 await lab.db.sql(`DELETE FROM attachments WHERE id = ${literal(target.file)}`);
             }
         }
@@ -468,14 +574,16 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
             await waiting("vw-A:3 vw-B:3");
         });
         const answers = await Promise.all(attempts);
+        const contentsOf = [];
         for (const target of sends) {
             const pair = answers.filter((attempt) => attempt.target === target);
             assert.deepEqual(pair.map(({ answer }) => answer.status).sort(), [200, 400], "one upload wins");
             const winner = pair.find(({ answer }) => answer.status === 200).replica;
-            assert.ok(stored(target.key).equals(contents[winner]), "the accepted upload is the one that is stored");
+            await holds(target.key, contents[winner], "the accepted upload is the one that is stored");
+            contentsOf.push([target, contents[winner]]);
         }
         await record("send-race", ledger, answers.sort((a, b) => a.answer.id - b.answer.id)
-            .map(({ answer }) => answer.status === 200 ? present : "rejected-but-present"));
+            .map(({ answer }) => answer.status === 200 ? present : "rejected-but-present"), contentsOf);
     });
 
     await drill("S3 conditional writes decide the race for a file Send", s3Only, async () => {
@@ -489,42 +597,77 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
             ok(await upload(ledger, "B", target, contents[1], racing(bytesEffect(target, contents[1]))));
             gate.release();
             ok(await late, 400);
-            assert.ok(stored(target.key).equals(contents[1]), "the accepted bytes were not replaced");
+            await holds(target.key, contents[1], "the accepted bytes were not replaced");
             // The bytes of A don't match, those of B do
             lab.seal(ledger);
             const { report } = await reconcile(ledger.path, (effect) => probe(effect, {}, "B")).catch((error) => error);
-            assert.deepEqual(report.results.map(({ classification }) => classification), [partial, present]);
+            assert.deepEqual(classify(report), [partial, present]);
+        }
+    });
+
+    await drill("a file Send is deleted while a conditional write for it is on its way", s3Only, async () => {
+        // AWS documents 409 for the write. Other stores let it in, as nothing is there anymore when it takes effect.
+        for (const conflicts of s3.real ? [undefined] : [true, false]) {
+            if (!s3.real) s3.conflicts = conflicts;
+            for (const [size, operation] of [[1024, "PUT"], [6 * MIB, "COMPLETE"]]) {
+                const name = `send-deleted-before-${operation}${s3.real ? "" : conflicts ? "-409" : "-200"}`;
+                const ledger = lab.ledger(name);
+                const [late, accepted] = ["a", "b"].map((letter) => Buffer.alloc(size, letter));
+                const target = await reserveSend(setup, "A", size);
+                const gate = s3.hold(operation, target.key);
+                const writing = upload(setup, "A", { ...target, object: undefined }, late);
+                await gate.arrived();
+                ok(await upload(setup, "B", { ...target, object: undefined }, accepted));
+                const links = await workingLinks(target, accepted);
+                ok(await remove(ledger, "B", target));
+                gate.release();
+                const { status } = await writing;
+                lab.event("conditional-write-after-delete", { operation, status, realStore: s3.real });
+                if (!s3.real) assert.equal(status, conflicts ? 400 : 200);
+                assert.equal(await rowsOf(target), 0, "the Send stays deleted");
+                if (status === 200) {
+                    await holds(target.key, late, "the late write is stored");
+                    await hazard(`H2-orphan-after-delete-${operation}`, "FIL-03", ledger, [lost]);
+                    await unstore(target.key);
+                } else {
+                    ok({ status }, 400);
+                    await assertGone(target, links);
+                    await record(name, ledger, [gone]);
+                }
+            }
         }
     });
 
     await drill("simultaneous uploads of one attachment", async () => {
-        const ledger = lab.ledger("attachment-race");
         if (s3) {
+            const ledger = lab.ledger("attachment-race");
             // Unconditional, but each write replaces the whole object
             const target = await reserveAttachment(setup, "A", 1024);
             const contents = [Buffer.alloc(1024, "a"), Buffer.alloc(1024, "b")];
-            const effect = racing(bytesEffect(target, ...contents));
+            // The write of A is the last one by construction, so after both it has to be there, whoever was acknowledged.
+            const effect = racing(bytesEffect(target, contents[0]));
             const gate = s3.hold("PUT", target.key);
             const late = upload(ledger, "A", target, contents[0], effect);
             assert.equal((await gate.arrived()).condition, undefined, "attachments have no condition");
             ok(await upload(ledger, "B", target, contents[1], effect));
             gate.release();
             ok(await late);
-            assert.ok(stored(target.key).equals(contents[0]), "the last write wins");
-            return record("attachment-race", ledger, [present, present]);
+            await holds(target.key, contents[0], "the last write wins");
+            return record("attachment-race", ledger, [present, present], [[target, contents[0]]]);
         }
-        const target = await reserveAttachment(setup, "A", LARGE);
-        const effect = racing(bytesEffect(target, large("a"), large("b")));
-        const { pending, written } = await stopMidWrite(target, () => upload(ledger, "A", target, large("a"), effect));
+        const effectOn = (target) => racing(bytesEffect(target, large("a"), large("b")));
+        const { ledger, target, pending, written } = await stopMidWrite("attachment-race", async (ledger) => {
+            const target = await reserveAttachment(setup, "A", LARGE);
+            return { target, start: () => upload(ledger, "A", target, large("a"), effectOn(target)) };
+        });
         try {
-            ok(await upload(ledger, "B", target, large("b"), effect));
+            ok(await upload(ledger, "B", target, large("b"), effectOn(target)));
         } finally {
             await lab.replicaFault("A", "resume");
         }
         ok(await pending);
-        const bytes = stored(target.key);
-        assert.deepEqual([bytes.length, bytes.indexOf("a"), String.fromCharCode(bytes[0])], [LARGE, written, "b"], "B's start and A's end");
-        await hazard("H1-spliced-attachment", "FIL-03", ledger, partial);
+        await holds(target.key, Buffer.concat([large("b").subarray(0, written), large("a").subarray(written)]), "B's start and A's end");
+        await hazard("H1-spliced-attachment", "FIL-03", ledger, [partial, partial]);
     });
 
     await drill("deleting on one replica during a download from the other", async () => {
@@ -561,55 +704,70 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
                 if (lab.files.A === lab.data) assert.ok(intact, "the download that had started completes");
                 else assert.ok(intact || broken, "a download that can't complete is cut off, which the client notices");
             }
-            assert.equal((await download("B", url)).status, 404);
+            await assertGone(target, [url]);
             await record(`delete-during-read-${type}`, ledger, [superseded, superseded, gone]);
         }
     });
 
     await drill("deleting on B during an upload on A", async () => {
         for (const type of ["attachment", "send"]) {
-            const ledger = lab.ledger(`delete-during-upload-${type}`);
+            const name = `delete-during-upload-${type}`;
             const content = s3 ? Buffer.alloc(1024, "a") : large("a");
-            const target = await reserve[type](setup, "A", content.length);
-            const start = () => upload(ledger, "A", target, content, racing(bytesEffect(target, content)));
-            const deletion = lab.ledger(`delete-during-upload-${type}-delete`);
-            const removing = () => remove(deletion, "B", target, racing(removal(target)));
+            const prepare = async (ledger) => {
+                const target = await reserve[type](setup, "A", content.length);
+                return { target, start: () => upload(ledger, "A", target, content, racing(bytesEffect(target, content))) };
+            };
+            const deletion = lab.ledger(`${name}-delete`);
+            const removing = (target) => remove(deletion, "B", target, racing(removal(target)));
             if (s3) {
+                const { target, start } = await prepare(lab.ledger(name));
                 const gate = s3.hold("PUT", target.key);
                 const pending = start();
                 await gate.arrived();
-                ok(await removing());
+                ok(await removing(target));
                 gate.release();
                 ok(await pending);
-                assert.ok(stored(target.key), "acknowledged by A after B had deleted it");
-                await hazard(`H2-orphan-after-delete-${type}`, "FIL-03", deletion, lost);
-                unstore(target.key);
+                assert.equal(await rowsOf(target), 0, "the row stays deleted");
+                await holds(target.key, content, "acknowledged by A after B had deleted it");
+                await hazard(`H2-orphan-after-delete-${type}`, "FIL-03", deletion, [lost]);
+                await unstore(target.key);
             } else {
-                const { pending } = await stopMidWrite(target, start);
+                const { target, pending } = await stopMidWrite(name, prepare);
                 try {
-                    ok(await removing());
+                    ok(await removing(target));
                 } finally {
                     await lab.replicaFault("A", "resume");
                 }
                 // A goes on writing to the file that B unlinked, so the deletion prevails.
                 lab.event("upload-into-deleted-file", { type, status: (await pending).status });
-                await record(`delete-during-upload-${type}-delete`, deletion, [gone]);
+                await assertGone(target, []);
+                await record(`${name}-delete`, deletion, [gone]);
             }
         }
 
         // A has read the row of the reservation, then B deletes it, and A saves the corrected size: the row is back.
         const ledger = lab.ledger("row-returns");
         const target = await reserveAttachment(setup, "A", 100);
-        let results;
-        await whileLocked(`SELECT 1 FROM attachments WHERE id = ${literal(target.file)} FOR UPDATE`, async (waiting) => {
-            const deleting = remove(ledger, "B", target, racing(removal(target)));
-            await waiting("vw-B:1");
-            const uploading = upload(ledger, "A", target, "size corrected", racing({ kind: "rows", rows: [["attachments", `id = ${literal(target.file)}`]], prefixes: [] }));
-            await waiting("vw-A:1 vw-B:1");
-            results = Promise.all([deleting, uploading]);
-        });
-        for (const answer of await results) ok(answer);
-        await hazard("H3-deleted-attachment-returns", "FIL-03, DB-06", ledger, lost);
+        const content = "size corrected";
+        let deleting;
+        let uploading;
+        try {
+            await whileLocked(`SELECT 1 FROM attachments WHERE id = ${literal(target.file)} FOR UPDATE`, async (waiting) => {
+                deleting = remove(ledger, "B", target, racing(removal(target)));
+                await waiting("vw-B:1");
+                uploading = upload(ledger, "A", target, content, racing(bytesEffect(target, content)));
+                await waiting("vw-A:1 vw-B:1");
+                // B finishes its deletion, bytes included, before A goes on to store them
+                await lab.replicaFault("A", "pause");
+            });
+            ok(await deleting);
+        } finally {
+            await lab.replicaFault("A", "resume");
+        }
+        ok(await uploading);
+        assert.deepEqual(await count([["attachments", `id = ${literal(target.file)} AND file_size = ${content.length}`]]), [1], "the row is back, with the size of A");
+        await holds(target.key, content, "the bytes are there as well");
+        await hazard("H3-deleted-attachment-returns", "FIL-03, DB-06", ledger, [lost, present]);
     });
 
     await drill("kill A while it receives an upload, retry on B", async () => {
@@ -622,7 +780,7 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
             await until("A buffers the request", () => scratch("A").length === before + 1);
             await lab.replicaFault("A", "kill");
             assert.equal((await answer).status, undefined, "no answer");
-            assert.equal(stored(target.key), undefined, "nothing reached the storage");
+            await holds(target.key, undefined, "nothing reached the storage");
             ok(await upload(ledger, "B", target, content));
             await lab.replicaFault("A", "restart");
             assert.equal(scratch("A").length, before + 1, "the scratch file of a killed process stays");
@@ -633,41 +791,50 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
 
     await drill("kill A while it stores an upload, retry on B", async () => {
         for (const type of ["attachment", "send"]) {
-            const ledger = lab.ledger(`kill-storing-${type}`);
             const content = s3 ? Buffer.alloc(6 * MIB, "k") : large("k");
-            const target = await reserve[type](ledger, "A", content.length);
             // The reservation and the partial bytes are compared on their own: the first is intact, the second isn't.
-            const effect = type === "send" && !s3 ? racing(bytesEffect(target, content)) : bytesEffect(target, content);
-            const start = () => upload(ledger, "A", target, content, effect);
+            const effectOn = (target) => type === "send" && !s3 ? racing(bytesEffect(target, content)) : bytesEffect(target, content);
+            const prepare = async (ledger) => {
+                const target = await reserve[type](ledger, "A", content.length);
+                return { target, start: () => upload(ledger, "A", target, content, effectOn(target)) };
+            };
             if (s3) {
+                const ledger = lab.ledger(`kill-storing-${type}`);
+                const { target, start } = await prepare(ledger);
                 const gate = s3.hold("PART", target.key);
                 const pending = start();
                 await gate.arrived();
                 await lab.replicaFault("A", "kill");
                 gate.release("discard");
                 assert.equal((await pending).outcome, "ambiguous-no-response");
-                assert.equal(stored(target.key), undefined, "an incomplete multipart upload isn't an object");
+                await holds(target.key, undefined, "an incomplete multipart upload isn't an object");
                 ok(await upload(ledger, "B", target, content));
-                const abandoned = [...s3.uploads.values()].filter(({ key }) => key === target.key).length;
+                const abandoned = (await s3.store.uploads(target.key)).length;
                 assert.equal(abandoned, 1, "nobody aborts the multipart upload of a killed process");
                 lab.event("hazard-observed", { name: "H4-abandoned-multipart-upload", owner: "FIL-04", type });
                 await lab.replicaFault("A", "restart");
                 await record(`kill-storing-${type}`, ledger, [superseded, "ambiguous-superseded", present]);
             } else {
-                const { pending, written } = await stopMidWrite(target, start);
+                const early = {};
+                const { ledger, target, pending, written } = await stopMidWrite(`kill-storing-${type}`, async (ledger) => {
+                    const prepared = await prepare(ledger);
+                    early.url = ok(await grant("B", prepared.target)).url;
+                    return prepared;
+                });
+                assert.equal((await download("B", early.url)).bytes.length, written, "a link from before the upload already reads the incomplete file");
                 await lab.replicaFault("A", "kill");
                 assert.equal((await pending).outcome, "ambiguous-no-response");
                 const { url } = ok(await grant("B", target));
                 const { status, bytes } = await download("B", url);
                 assert.deepEqual([status, bytes.length], [200, written], "B serves the truncated file as if it were complete");
-                const retry = await upload(ledger, "B", target, content, { ...effect, expectedRejection: type === "send" });
+                const retry = await upload(ledger, "B", target, content, { ...effectOn(target), expectedRejection: type === "send" });
                 await lab.replicaFault("A", "restart");
                 if (type === "attachment") {
                     ok(retry);
                     await record(`kill-storing-${type}`, ledger, [superseded, "ambiguous-superseded", present]);
                 } else {
                     assert.match(ok(retry, 400).message, /already been uploaded/);
-                    await hazard("H5-truncated-send-blocks-retry", "FIL-03", ledger, partial);
+                    await hazard("H5-truncated-send-blocks-retry", "FIL-03", ledger, [present, partial, partial]);
                 }
             }
         }
@@ -687,8 +854,8 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
             gate.release();
             await lab.replicaFault("A", "restart");
             if (type === "attachment") {
-                await until("the late write takes effect", () => stored(target.key).equals(old));
-                await hazard("H6-late-write-replaces-attachment", "FIL-03", ledger, partial);
+                await until("the late write takes effect", async () => (await stored(target.key)).equals(old));
+                await hazard("H6-late-write-replaces-attachment", "FIL-03", ledger, [superseded, "ambiguous-superseded", partial]);
             } else {
                 await record(`late-write-${type}`, ledger, [superseded, "ambiguous-superseded", present]);
             }
@@ -704,18 +871,22 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
                 const { url } = ok(await grant(issuer, target));
                 const status = async (link) => Promise.all(["A", "B"].map(async (replica) => (await download(replica, link)).status));
                 if (s3) {
-                    // The stub checks the signature and its lifetime as the S3 documentation describes them.
-                    const at = async (offset, link = url) => {
-                        s3.clockOffsetMs = offset * 1000;
-                        try {
-                            return (await download("B", link)).status;
-                        } finally {
-                            s3.clockOffsetMs = 0;
-                        }
-                    };
-                    assert.deepEqual([await at(0), await at(seconds - 5), await at(seconds + 1)], [200, 200, 403]);
-                    assert.equal(await at(0, url.replace(target.file, (target.file[0] === "0" ? "1" : "0") + target.file.slice(1))), 403, "signed for this object only");
-                    assert.equal(await at(0, url.replace(/X-Amz-Expires=\d+/, "X-Amz-Expires=9999")), 403, "the lifetime is signed");
+                    const { seconds: signed, expiresAt } = signedLifetime(url);
+                    assert.equal(signed, seconds, "X-Amz-Expires");
+                    const answer = async (link) => (await download("B", link)).status;
+                    assert.equal(await answer(url), 200);
+                    assert.equal(await answer(url.replace(target.file, (target.file[0] === "0" ? "1" : "0") + target.file.slice(1))), 403, "signed for this object only");
+                    assert.equal(await answer(url.replace(/X-Amz-Expires=\d+/, "X-Amz-Expires=9999")), 403, "the lifetime is signed");
+                    if (s3.real) continue;
+                    // To the millisecond of the time that is signed. A real server has a drill of its own.
+                    try {
+                        s3.now = expiresAt - 1;
+                        assert.equal(await answer(url), 200, `valid for ${seconds} seconds`);
+                        s3.now = expiresAt;
+                        assert.equal(await answer(url), 403, `expired after ${seconds} seconds`);
+                    } finally {
+                        s3.now = undefined;
+                    }
                     continue;
                 }
                 const link = new URL(url);
@@ -740,13 +911,14 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
         await record("links", ledger, [superseded, present, superseded, present]);
     });
 
-    await drill("both purge workers on the same due Send and trashed item", async () => {
+    await drill("the purge of a due Send and trashed item, with the workers of both replicas running", async () => {
         const ledger = lab.ledger("purge");
         const send = await reserveSend(ledger, "A", 4);
         ok(await upload(ledger, "A", send, "send"));
         const attachment = await reserveAttachment(ledger, "B", 4);
         ok(await upload(ledger, "B", attachment, "file"));
-        ok(await mutate(setup, "A", { kind: "rows", rows: [["users", "true"]], prefixes: [] }, "PUT", `/api/ciphers/${attachment.parent}/delete`));
+        ok(await mutate(setup, "A", { kind: "rows", rows: [["users", "true"]] }, "PUT", `/api/ciphers/${attachment.parent}/delete`));
+        const links = [await workingLinks(send, "send"), await workingLinks(attachment, "file")];
         lab.seal(ledger);
         await verify({ name: "purge", ledger, expected: [superseded, present, superseded, present] }, "before-due");
         const schedule = { SEND_PURGE_SCHEDULE: "* * * * * *", TRASH_PURGE_SCHEDULE: "* * * * * *", TRASH_AUTO_DELETE_DAYS: "1", JOB_POLL_INTERVAL_MS: "50" };
@@ -755,12 +927,15 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
             UPDATE ciphers SET deleted_at = '2000-01-01' WHERE uuid = ${literal(attachment.parent)}`);
         const rows = [["sends", `uuid = ${literal(send.parent)}`], ["ciphers", `uuid = ${literal(attachment.parent)}`], ["attachments", `id = ${literal(attachment.file)}`]];
         await until("the workers purge both", async () => (await count(rows)).every((n) => n === 0));
-        await until("no bytes are left", () => !stored(send.key) && !stored(attachment.key));
-        await Promise.all(["A", "B"].map((replica) => until(`${replica} purges`, () => lab.server(replica).log.includes("Purging trashed ciphers"))));
+        await until("no bytes are left", async () => !await stored(send.key) && !await stored(attachment.key));
+        // Shows that both end up in the same state and that both schedulers ran, not which of them did the work, or how often.
+        await Promise.all(["A", "B"].map((replica) => until(`the scheduler of ${replica} runs`, () => lab.server(replica).log.includes("Purging trashed ciphers"))));
+        await assertGone(send, links[0]);
+        await assertGone(attachment, links[1]);
         await Promise.all(["A", "B"].map((replica) => lab.replicaFault(replica, "restart")));
     });
 
-    await drill("the icon cache can be shared or not", localOnly, async () => {
+    await drill("an icon in the shared cache is served by both replicas, and without it neither fails", localOnly, async () => {
         const icon = Buffer.from("89504e470d0a1a0a0000", "hex");
         const file = join(lab.data, "icon_cache", "icons.example.com.png");
         mkdirSync(dirname(file), { recursive: true });
@@ -798,13 +973,13 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
             ok(await upload(ledger, "A", target, "only"));
             const { url } = ok(await grant("B", target));
             assert.equal((await download("B", url)).status, 404, "B grants access to a file it doesn't have");
-            await hazard(`unshared-${type}-written-on-A-lost-on-B`, "operator", ledger, lost, "B");
+            await hazard(`unshared-${type}-written-on-A-lost-on-B`, "operator", ledger, [superseded, lost], "B");
             await reconcile(ledger.path, (effect, witness) => probe(effect, witness, "A"));
 
             const reserved = lab.ledger(`unshared-${type}-split`);
             const split = await reserve[type](reserved, "A", 4);
             ok(await upload(reserved, "B", split, "only"));
-            await hazard(`unshared-${type}-reserved-on-A-uploaded-on-B`, "operator", reserved, lost, "A");
+            await hazard(`unshared-${type}-reserved-on-A-uploaded-on-B`, "operator", reserved, [superseded, lost], "A");
             if (type === "send") {
                 ok(await upload(setup, "A", { ...split, object: undefined }, "two!"));
                 assert.equal((await download("B", ok(await grant("B", split)).url)).bytes.toString(), "only");
@@ -813,11 +988,39 @@ test("shared storage across two replicas", { timeout: 300_000 }, async (t) => {
 
             const deletion = lab.ledger(`unshared-${type}-delete`);
             ok(await remove(deletion, "B", target));
-            assert.equal(stored(target.key)?.toString(), "only", "B reports the file as deleted, and A still has it");
-            await hazard(`unshared-${type}-delete`, "operator", deletion, lost);
-            unstore(target.key);
+            await holds(target.key, "only", "B reports the file as deleted, and A still has it");
+            await hazard(`unshared-${type}-delete`, "operator", deletion, [lost]);
+            await unstore(target.key);
         }
         await lab.replicaFault("B", "restart");
+    });
+
+    await drill("the qualification passes on the stub, and fails on a store that lies", stubOnly, async () => {
+        const failing = async (mode, only) => {
+            lab.serviceFault("s3", mode);
+            try {
+                const results = await qualify(s3.folder("qualification"), { only });
+                return results.filter(({ result }) => result === "FAIL").map(({ name }) => name).sort();
+            } finally {
+                lab.serviceFault("s3", "ok");
+                await s3.store.clear("qualification/");
+            }
+        };
+        assert.deepEqual(await failing("ok"), []);
+        const basic = ["conditional-put", "read-after-write"];
+        assert.deepEqual(await failing("drop", basic), basic);
+        assert.deepEqual(await failing("keep", basic), ["read-after-write"]);
+        const conditional = ["conditional-multipart-race", "conditional-put", "conditional-put-race"];
+        assert.deepEqual(await failing("unconditional", conditional), conditional);
+    });
+
+    await drill("the real server refuses expired links", realOnly, async () => {
+        for (const { type, seconds, last, denied } of await expiry) {
+            lab.event("link-expired", { type, seconds, lastAccepted: last, firstDenied: denied });
+            t.diagnostic(`${type}: X-Amz-Expires=${seconds}, last accepted ${last.at} s and refused ${denied.at} s after signing, with ${denied.status} ${denied.code}`);
+            assert.equal(denied.status, 403);
+            assert.ok(last.at > seconds - 2 && denied.at < seconds + 3, `${type} expires after ${seconds} seconds`);
+        }
     });
 
     await drill("acknowledged files are present and intact after both replicas restart", async () => {

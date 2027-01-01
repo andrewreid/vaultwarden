@@ -11,12 +11,13 @@ Run this command on Linux with Node.js 24, OpenSSL 3, Docker Compose and the Vau
 tools/fault-environment/run.sh
 ```
 
-The Docker daemon must be reachable on the same Linux host or VM so the dynamically published PostgreSQL
+The lab stays with the Docker context that is current when it starts. The Docker daemon must be reachable on the same Linux host or VM so the dynamically published PostgreSQL
 port is reachable on loopback. On macOS, build and run inside a Linux VM such as Colima. The Linux build trusts
 a root generated for this run via `SSL_CERT_FILE`, scoped to the two children. Host trust stores are untouched.
 
 - `run.sh shared-storage` runs the [FIL-02](FIL-02-shared-storage.md) suite instead of these drills. `VW_FAULT_FILES_A` and
-  `VW_FAULT_FILES_B` name two mounts of one file system for it, for example of an NFS export.
+  `VW_FAULT_FILES_B` name two mounts of one file system for it, for example of an NFS export. `real-store.sh` runs it
+  on a real S3 server.
 - `VW_BASELINE_BIN=/absolute/path/to/vaultwarden` reuses a previously built PostgreSQL binary.
 - `VW_FAULT_STORAGE=s3` uses the S3 stub. A supplied binary must include `s3`. The runner adds that feature to its own build in this mode.
 - `VW_FAULT_EVIDENCE_DIR=/path/to/output` keeps a uniquely named directory with the JSON Lines ledgers, timeline
