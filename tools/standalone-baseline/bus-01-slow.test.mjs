@@ -1,67 +1,50 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
-import http from "node:http";
-import https from "node:https";
 import { test } from "node:test";
 
 import { decodeMessage, matchesExpected, Recorder, sharedServer, signUp, until } from "./lib.mjs";
 
+import { clientFrame, handshakeFrame, openSocket } from "./bus-01-socket.mjs";
+
 const server = sharedServer();
 
-function handshakeFrame() {
-    const payload = Buffer.from('{"protocol":"messagepack","version":1}\x1e');
-    const mask = randomBytes(4);
-    const masked = payload.map((byte, index) => byte ^ mask[index % 4]);
-    return Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]);
-}
+async function silentSocket(t, url) {
+    const { status, socket, head } = await openSocket(t, url);
+    assert.equal(status, 101);
+    const state = { frames: [], started: performance.now() };
+    let pending = Buffer.alloc(0);
+    const read = (chunk) => {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 2) {
+            const [headerByte, length] = pending;
+            if (![0x82, 0x88, 0x89].includes(headerByte) || length > 125) {
+                state.error = new Error(`Unexpected WebSocket frame header ${headerByte}/${length}`);
+                socket.destroy();
+                return;
+            }
+            if (pending.length < length + 2) return;
+            state.frames.push({ headerByte, hex: pending.subarray(2, length + 2).toString("hex"), at: performance.now() });
+            pending = pending.subarray(length + 2);
+        }
+    };
+    socket.on("data", read);
+    socket.on("error", (error) => { state.error = error; });
+    socket.once("close", () => { state.closed = performance.now(); });
+    read(head);
+    socket.write(handshakeFrame());
 
-// Node's WebSocket automatically responds to pings. Use an HTTP upgrade and read small server frames directly,
-// leaving the socket open and never sending a Pong (or any application frame after the handshake).
-function silentSocket(t, url) {
-    const send = url.startsWith("https:") ? https.request : http.request;
-    return new Promise((resolve, reject) => {
-        const request = send(url, {
-            agent: false,
-            signal: AbortSignal.timeout(15_000),
-            headers: {
-                Connection: "Upgrade",
-                Upgrade: "websocket",
-                "Sec-WebSocket-Version": "13",
-                "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
-            },
-        });
-        request.on("response", (response) => {
-            response.destroy();
-            reject(new Error(`Expected WebSocket upgrade, got ${response.statusCode}`));
-        });
-        request.on("error", reject);
-        request.on("upgrade", (_response, socket, head) => {
-            t.after(() => socket.destroy());
-            const state = { frames: [], started: performance.now() };
-            let pending = Buffer.alloc(0);
-            const read = (chunk) => {
-                pending = Buffer.concat([pending, chunk]);
-                while (pending.length >= 2) {
-                    const [headerByte, length] = pending;
-                    if (![0x82, 0x88, 0x89].includes(headerByte) || length > 125) {
-                        state.error = new Error(`Unexpected server WebSocket frame: ${pending.toString("hex")}`);
-                        socket.destroy();
-                        return;
-                    }
-                    if (pending.length < length + 2) return;
-                    state.frames.push({ headerByte, hex: pending.subarray(2, length + 2).toString("hex"), at: performance.now() });
-                    pending = pending.subarray(length + 2);
-                }
-            };
-            socket.on("data", read);
-            socket.on("error", (error) => { state.error = error; });
-            socket.once("close", () => { state.closed = performance.now(); });
-            read(head);
-            socket.write(handshakeFrame());
-            resolve(state);
-        });
-        request.end();
-    });
+    // Phase the last inbound message between ticks. At tick 45 s the client has been
+    // silent for about 33 s. A 16 s timeout closes on tick 30 and a 44 s timeout on tick 60.
+    state.sendPong = async () => {
+        await until("12 seconds after the first control ping", () => {
+            if (state.error) throw state.error;
+            const firstPing = state.frames.find(({ headerByte }) => headerByte === 0x89);
+            return firstPing && performance.now() - firstPing.at >= 12_000;
+        }, 17_000);
+        const sent = performance.now();
+        socket.write(clientFrame(0x8a));
+        return sent;
+    };
+    return state;
 }
 
 test("BUS-01 slow: both hubs ping and close silent sockets", {
@@ -76,14 +59,15 @@ test("BUS-01 slow: both hubs ping and close silent sockets", {
         silentSocket(t, `${prefix}/anonymous-hub?token=${crypto.randomUUID()}`),
     ]);
     const result = await Promise.all(streams.map(async (stream) => {
+        const pongAt = await stream.sendPong();
         await until("server closes the silent WebSocket", () => {
             if (stream.error) throw stream.error;
             return stream.closed;
-        }, 50_000);
+        }, 52_000);
         const handshake = stream.frames.filter(({ headerByte }) => headerByte === 0x82);
         assert.equal(handshake.length, 1);
         const pings = stream.frames.filter(({ headerByte }) => headerByte === 0x89);
-        assert.ok([2, 3].includes(pings.length), `expected two or three pings, got ${pings.length}`);
+        assert.equal(pings.length, 3, "pings at ticks 0, 15 and 30 before closing at tick 45");
         assert.ok(pings[0].at - stream.started < 3_000, "the first control ping is immediate");
         for (const [index, ping] of pings.entries()) {
             assert.equal(ping.hex, pings[0].hex, "every ping carries the same payload");
@@ -91,8 +75,8 @@ test("BUS-01 slow: both hubs ping and close silent sockets", {
             const interval = ping.at - pings[index - 1].at;
             assert.ok(13_000 <= interval && interval <= 17_000, `expected 15s ping interval, got ${interval}ms`);
         }
-        const elapsed = stream.closed - handshake[0].at;
-        assert.ok(29_000 <= elapsed && elapsed <= 47_000, `expected closure after 30–45s of silence, got ${elapsed}ms`);
+        const elapsed = stream.closed - pongAt;
+        assert.ok(29_000 <= elapsed && elapsed <= 38_000, `expected closure 29–38s after the Pong, got ${elapsed}ms`);
         return {
             handshake: { headerByte: handshake[0].headerByte, hex: handshake[0].hex },
             ping: { headerByte: pings[0].headerByte, hex: pings[0].hex, decoded: decodeMessage(Buffer.from(pings[0].hex, "hex")) },

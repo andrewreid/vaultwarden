@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import {
-    decodeMessage, encrypted, EXTERNAL_URL, Hub, matchesExpected, PASSWORD_HASH, Recorder, Server, sharedServer, signUp,
+    decodeMessage, encrypted, EXTERNAL_URL, Hub, matchesExpected, PASSWORD_HASH, Recorder, Server, sharedServer, signUp, until,
 } from "./lib.mjs";
 import { startRelay } from "./bus-01-relay.mjs";
 
@@ -70,6 +70,7 @@ async function exercise(t, origin, push) {
     const web = await signUp(recorder, "alice");
     const member = await signUp(recorder, "bob");
     const outsider = await signUp(recorder, "outsider");
+    const restricted = await signUp(recorder, "restricted");
     const phone = recorder.device(web.account, "android");
     const tablet = recorder.device(web.account, "ios");
     const bobPhone = recorder.device(member.account, "android");
@@ -78,26 +79,28 @@ async function exercise(t, origin, push) {
     const orgUsers = [...alice, ...bob];
     const webActors = new Map([[web.id, alice[0]], [member.id, bob[0]]]);
 
+    async function registerPush(label, device, type) {
+        await device.ok("PUT", `/api/devices/identifier/${device.id}/token`, { pushToken: `synthetic ${label}` });
+        const registration = push.registrations.at(-1);
+        assert.equal(registration.body.identifier, device.id);
+        assert.equal(registration.body.type, Number(type));
+        remember(registration.body.deviceId, `${label} push registration`);
+    }
+
     for (const [label, device, type] of [
         [alice[0], web], [alice[1], phone, "0"], [alice[2], tablet, "1"],
-        [bob[0], member], [bob[1], bobPhone, "0"], ["outsider", outsider],
+        [bob[0], member], [bob[1], bobPhone, "0"], ["outsider", outsider], ["restricted", restricted],
     ]) {
         if (type) assert.equal((await device.login(PASSWORD_HASH, type)).status, 200, `${label} login`);
         remember(device.id, label);
-        if (push && type) {
-            const token = `synthetic ${label}`;
-            await device.ok("PUT", `/api/devices/identifier/${device.id}/token`, { pushToken: token });
-            const registration = push.registrations.at(-1);
-            assert.equal(registration.body.identifier, device.id);
-            assert.equal(registration.body.type, Number(type));
-            remember(registration.body.deviceId, `${label} push registration`);
-        }
+        if (push && type) await registerPush(label, device, type);
         watch(label, await device.hub(t), device);
     }
     const userId = async (device, label) => remember((await device.ok("GET", "/api/accounts/profile")).id, label);
     const aliceId = await userId(web, "alice");
     const bobId = await userId(member, "bob");
     await userId(outsider, "outsider account");
+    const restrictedId = await userId(restricted, "restricted account");
 
     async function delivered(label, recipients, type, { id, revision } = {}) {
         const frames = await Promise.all(recipients.map((key) => hubs.get(key).hub.nextFrame(`${key} receives ${label}`)));
@@ -122,6 +125,10 @@ async function exercise(t, origin, push) {
         const { id } = await device.ok("POST", "/api/folders", name(label));
         remember(id, label);
         await delivered(label, recipients, 7, { id });
+    }
+
+    async function checkUserRevision(device, update) {
+        assert.equal(Date.parse(update.Payload.Date), await device.ok("GET", "/api/accounts/revision-date"));
     }
 
     const folder = await phone.ok("POST", "/api/folders", name("folder"));
@@ -172,7 +179,7 @@ async function exercise(t, origin, push) {
     await phone.ok("DELETE", `/api/sends/${send.id}`);
     await delivered("Send delete", alice, 14, { id: send.id, revision: accessedSend.revisionDate });
     await phone.ok("PUT", "/api/settings/domains", { equivalentDomains: [["a.example", "b.example"]] });
-    await delivered("settings refresh", alice, 10);
+    await checkUserRevision(web, await delivered("settings refresh", alice, 10));
 
     const org = await phone.ok("POST", "/api/organizations", {
         name: "Synthetic notification organization", billingEmail: web.account.email,
@@ -185,19 +192,27 @@ async function exercise(t, origin, push) {
         cipher: note("organization note before invite", org.id), collectionIds: [collection.id],
     });
     remember(owned.id, "organization cipher before invite");
-    await delivered("organization cipher with one recipient", alice, 1, { id: owned.id });
-    await phone.ok("POST", `/api/organizations/${org.id}/users/invite`, {
-        emails: [member.account.email], type: 2, collections: [collection],
-    });
-    const { data: members } = await phone.ok("GET", `/api/organizations/${org.id}/users`);
-    const { id: membership } = members.find(({ email }) => email === member.account.email);
-    await phone.ok("POST", `/api/organizations/${org.id}/users/${membership}/confirm`, { key: encrypted("bob's org key") });
-    assert.equal((await delivered("organization keys after confirmation", bob, 6)).Payload.UserId, bobId);
+    const ownedEvent = await delivered("organization cipher with one recipient", alice, 1, { id: owned.id });
+    assert.ok(ownedEvent.Payload.RevisionDate > owned.revisionDate, "collection hint revision is newer than the cipher");
+    async function confirm(device, access, recipients, id, label) {
+        await phone.ok("POST", `/api/organizations/${org.id}/users/invite`, {
+            emails: [device.account.email], type: 2, collections: access,
+        });
+        const { data: members } = await phone.ok("GET", `/api/organizations/${org.id}/users`);
+        const { id: membership } = members.find(({ email }) => email === device.account.email);
+        await phone.ok("POST", `/api/organizations/${org.id}/users/${membership}/confirm`, { key: encrypted(label) });
+        const update = await delivered(label, recipients, 6);
+        assert.equal(update.Payload.UserId, id);
+        await checkUserRevision(device, update);
+    }
+    await confirm(member, [collection], bob, bobId, "organization keys after confirmation");
+    await confirm(restricted, [], ["restricted"], restrictedId, "organization keys without collection access");
     const shared = await phone.ok("POST", "/api/ciphers/create", {
         cipher: note("shared note", org.id), collectionIds: [collection.id],
     });
     remember(shared.id, "organization cipher");
-    await delivered("organization cipher create", orgUsers, 1, { id: shared.id });
+    const sharedEvent = await delivered("organization cipher create", orgUsers, 1, { id: shared.id });
+    assert.ok(sharedEvent.Payload.RevisionDate > shared.revisionDate, "collection hint revision is newer than the cipher");
     const sharedEdit = await phone.ok("PUT", `/api/ciphers/${shared.id}`, note("shared edit", org.id));
     await delivered("organization cipher update", orgUsers, 0, { id: shared.id, revision: sharedEdit.revisionDate });
     await phone.ok("DELETE", `/api/ciphers/${shared.id}`);
@@ -212,11 +227,15 @@ async function exercise(t, origin, push) {
         await delivered(`${label} created`, alice, 15, { id });
         return id;
     }
-    const anonymous = (id) => Hub.connect(t, `${origin.url}/notifications/anonymous-hub?token=${id}`);
+    const anonymous = (id, query) => Hub.connect(t, `${origin.url}/notifications/anonymous-hub?${query}=${id}`);
     const first = await request("approval A");
     const second = await request("approval B");
-    for (const [label, id] of [["A first subscriber", first], ["A second subscriber", first], ["B subscriber", second]]) {
-        watch(label, await anonymous(id));
+    const denied = await request("denied request");
+    for (const [label, id, query] of [
+        ["A first subscriber", first, "token"], ["A second subscriber", first, "Token"],
+        ["B subscriber", second, "requestId"], ["denied subscriber", denied, "token"],
+    ]) {
+        watch(label, await anonymous(id, query));
     }
     for (const [label, id, subscribers] of [
         ["approval A", first, ["A first subscriber", "A second subscriber"]],
@@ -232,6 +251,10 @@ async function exercise(t, origin, push) {
         assert.equal(status, 200);
         assert.equal(body.requestApproved, true);
     }
+    const denial = await phone.ok("PUT", `/api/auth-requests/${denied}`, {
+        deviceIdentifier: phone.id, key: encrypted("unused key"), requestApproved: false,
+    });
+    assert.equal(denial.requestApproved, false);
 
     // With a second standalone process on the same database, use a peer-origin write as a barrier and a positive
     // control. The peer sees the committed data but does not get the origin process's socket update or send its push.
@@ -242,7 +265,7 @@ async function exercise(t, origin, push) {
         webActors.set(peerDevice.id, "peer web");
         assert.equal((await peerDevice.login()).status, 200);
         const peerHub = await peerDevice.hub(t);
-        assert.equal(Buffer.from(peerHub.handshake).toString("hex"), HANDSHAKE);
+        watch("peer", peerHub, peerDevice);
         const fromOrigin = await web.ok("POST", "/api/folders", name("origin probe"));
         remember(fromOrigin.id, "origin probe");
         assert.equal((await peerDevice.ok("GET", `/api/folders/${fromOrigin.id}`)).id, fromOrigin.id);
@@ -257,6 +280,7 @@ async function exercise(t, origin, push) {
     }
 
     await marker(outsider, ["outsider"], "outsider barrier");
+    await marker(restricted, ["restricted"], "restricted member barrier");
     await marker(phone, alice, "alice barrier");
     await marker(member, bob, "bob barrier");
 
@@ -286,21 +310,44 @@ async function exercise(t, origin, push) {
         masterPasswordHash: PASSWORD_HASH,
     });
     await delivered("KDF logout", alice, 11);
-    await delivered("KDF settings refresh after logout", alice, 10);
+    await checkUserRevision(web, await delivered("KDF settings refresh after logout", alice, 10));
+    const newPasswordHash = Buffer.from("new synthetic password hash").toString("base64");
     await phone.ok("POST", "/api/accounts/password", {
         masterPasswordHash: PASSWORD_HASH,
-        newMasterPasswordHash: Buffer.from("new synthetic password hash").toString("base64"),
+        newMasterPasswordHash: newPasswordHash,
         key: encrypted("password key"),
     });
     assert.equal((await delivered("logout with actor", alice, 11)).Payload.UserId, aliceId);
+    assert.equal((await web.login(newPasswordHash)).status, 200);
+    await marker(web, alice, "alice barrier after password logout");
     await member.ok("POST", "/api/accounts/security-stamp", { masterPasswordHash: PASSWORD_HASH });
     assert.equal((await delivered("logout on all devices", bob, 11)).Payload.UserId, bobId);
     assert.equal((await bobPhone.call("GET", "/api/accounts/profile")).status, 401);
+    assert.equal((await member.login()).status, 200);
+    await marker(member, bob, "bob barrier after session revocation");
+    if (push) {
+        assert.equal((await bobPhone.login(PASSWORD_HASH, "0")).status, 200);
+        await registerPush("bob Android after revocation", bobPhone, "0");
+    }
+    await member.ok("DELETE", "/api/accounts", { masterPasswordHash: PASSWORD_HASH });
+    assert.equal((await delivered("account deletion logout", bob, 11)).Payload.UserId, bobId);
+
+    const ping = Buffer.from("029106", "hex");
+    await Promise.all([...hubs].map(async ([label, { hub }]) => {
+        hub.sendFrame(ping);
+        const reply = await hub.nextFrame(`${label} receives the keep-alive echo`, 2_000);
+        assert.deepEqual(reply, ping, `${label} receives the keep-alive echo before any extra update`);
+    }));
+    const quietUntil = performance.now() + 250;
+    await until("all sockets stay quiet after their final marker", () => {
+        for (const [label, { hub }] of hubs) assert.equal(hub.hasPendingFrame, false, `${label} got an extra frame`);
+        return performance.now() >= quietUntil;
+    }, 1_000);
 
     if (!push) {
         matchesExpected(t, "bus-01.wire", { handshake: { opcode: "binary", hex: HANDSHAKE }, steps });
     } else {
-        const receipts = await push.collect(28);
+        const receipts = await push.collect(31);
         // Even web logins get a distinct push UUID. They never register, so bind their IDs from the first
         // submission for each known actor. The snapshot requires reuse of the same ID for later submissions.
         for (const [id, label] of webActors) {

@@ -10,7 +10,7 @@ VW_BASELINE_BUS_SLOW=1 tools/standalone-baseline/run.sh sqlite --test-name-patte
 VW_BASELINE_URL=https://vault-test.example tools/standalone-baseline/run.sh sqlite --test-name-pattern=BUS-01
 ```
 
-The same commands accept `VW_BASELINE_BIN` and the other FND-03 database arguments. External mode requires a disposable server configured for the FND-03 client fixtures, including signups and enabled notification hubs. It runs the wire and recipient scenario and can opt into the silent-socket check. The push scenario starts two local processes on a common database and skips external mode. It uses OpenSSL to create a one-day loopback certificate and Linux's process-local `SSL_CERT_FILE` trust. The fixture leaves the host trust store alone. Run it in Linux on hosts where the application uses a system trust store.
+The same commands accept `VW_BASELINE_BIN` and the other FND-03 database arguments. External mode requires a disposable server configured for the FND-03 client fixtures, including signups and enabled notification hubs. It runs the wire and recipient scenario and can opt into the silent-socket check. The stalled-socket and address-bucket tests require a disposable loopback server controlled by the harness. The push scenario starts two local processes on a common database. It uses OpenSSL to create a one-day loopback certificate and Linux's process-local `SSL_CERT_FILE` trust. The fixture leaves the host trust store alone. Run it in Linux on hosts where the application uses a system trust store.
 
 ## Event inventory
 
@@ -24,11 +24,11 @@ Numbers and payloads come from [the notification encoders](../../src/api/notific
 | 3 `SyncFolderDelete` | Folder delete | One push. The frame uses the folder's last revision. |
 | 4 `SyncCiphers` | Bulk share, move, delete/restore and archive/unarchive | Bulk archive produces one account-level refresh and one push. |
 | 5 `SyncVault` | Personal import and personal/organization purge | Personal import produces one account-level refresh and one push. |
-| 6 `SyncOrgKeys` | Membership confirmation/removal and reset-password enrollment | Confirmation produces one user-level refresh and one push for the confirmed member. |
+| 6 `SyncOrgKeys` | Membership confirmation, member removal and member self-revocation | Confirmation produces one user-level refresh and one push for the confirmed member. |
 | 7 `SyncFolderCreate` | Folder create | One push on an eligible account. The outsider's barrier has no push. |
 | 8 `SyncFolderUpdate` | Folder edit | One push. |
 | 10 `SyncSettings` | Equivalent domains and KDF change | One push per settings refresh. |
-| 11 `LogOut` | Password/KDF/key rotation, security stamp, email change, account deletion, organization reset and admin actions | Actor-scoped password change, KDF change (`Reason: 0`), v1-to-v2 upgrade (`Reason: 1`) and all-session revocation. The upgrade account has no registered mobile device. Other sampled logouts each push once. |
+| 11 `LogOut` | Password/KDF/key rotation, security stamp, email change, account deletion, organization reset and admin actions | Actor-scoped password change, KDF change (`Reason: 0`), v1-to-v2 upgrade (`Reason: 1`) all-session revocation and account deletion. The upgrade account has no registered mobile device. Other sampled logouts each push once. |
 | 12 `SyncSendCreate` | Text Send creation and file Send upload completion | Text Send creation pushes once. |
 | 13 `SyncSendUpdate` | Send edits, authentication removal and Send access | Text Send edit and anonymous access each push once. |
 | 14 `SyncSendDelete` | Send deletion and mismatched file upload cleanup | Text Send deletion pushes once. |
@@ -41,14 +41,16 @@ Type 9 is commented out and uses type 2 for permanent deletion. Types 17–22 ar
 
 - Ordinary updates are binary WebSocket messages containing a SignalR variable-length size and a MessagePack invocation. The snapshot preserves the length prefix, field order, type tags, extension markers and constant values. The variable UUID and timestamp bodies have named placeholders. Test comparisons tie key IDs to actual API responses, check live timestamps and compare precise HTTP revision dates where available. Bytes are equal across recipients of one invocation.
 - The authenticated hub delivers to all local sockets for the target user ID, including the actor. The snapshot records the recipient list and the subset a client would keep after comparing its device ID to `ContextId`. Cipher and folder mutations, device requests/responses and tracked-actor logout include the actor UUID. Sends, account refreshes and all-session logout have null `ContextId`. Sender filtering belongs to the client for these WebSocket events.
-- An organization cipher reaches the owner and a confirmed user with collection access. The latter receives identical bytes on web and mobile. User-scoped events stay with their own account. Organization cipher creates carry collection IDs and a fresh timestamp. Ordinary edits and deletes use the cipher revision, with null collection IDs. Type 6 uses the user's ID and date even though an organization operation caused it.
-- The anonymous hub uses the request ID as the subscription key. Two concurrent subscribers for one ID each get the approval once in the captured sequence. A subscriber for a second pending request sees its own response when it is approved. The anonymous target really is `AuthRequestResponseRecieved`, with an outer `UserId` and no `ContextId`. The approved state is recoverable via the request ID and access code after delivery.
-- The local streams preserve the order of the sequential fixture actions. Folder barriers on each account expose unexpected fan-out and duplicate frames earlier in the stream. A KDF change emits logout before settings. The push calls that run in spawned tasks can arrive in another order. The relay fixture checks their multiset and count.
-- Push submits one account-level envelope even when two devices have registered. A web actor has a device identifier and a generated push UUID despite having no push registration. An organization keys refresh uses the confirming device's push ID even though the payload is for the confirmed member. Anonymous Send access submits the nil UUID as both actor fields. Ordinary logout omits `Reason` from MessagePack and includes a null `reason` in push JSON. The relay counts submissions. Device receipt and relay-side filtering are outside the fixture.
+- An organization cipher reaches the owner and the confirmed user with collection access. A confirmed member of the same organization without access to that collection receives their own keys refresh and no cipher event. The create frame carries collection IDs and a timestamp strictly newer than the API cipher revision. Ordinary edits and deletes use the cipher revision with null collection IDs. The organization keys, settings and KDF settings refresh dates match the affected account’s revision endpoint at its millisecond precision.
+- The anonymous hub uses the request ID as the subscription key. Two concurrent subscribers for one ID each get the approval once in the captured sequence. The fixture receives an approval on `?Token=` and on `?requestId=` subscriptions as well as the usual `?token=`. The query value selects the request. A denied request produces neither an authenticated nor an anonymous response frame. The anonymous target really is `AuthRequestResponseRecieved`, with an outer `UserId` and no `ContextId`. The approved state is recoverable via the request ID and access code after delivery.
+- The local streams preserve the order of the sequential fixture actions. Folder barriers, including writes after the password and security-stamp logouts, expose unexpected fan-out and duplicate frames. Each socket then echoes a binary SignalR Ping and is checked for extra queued frames during a short observation window. This covers anonymous approvals and the final account deletion logout too. A KDF change emits logout before settings. The push calls that run in spawned tasks can arrive in another order. The relay fixture checks their multiset and count.
+- Push submits one account-level envelope even when two devices have registered. A web actor has a device identifier and a generated push UUID despite having no push registration. An organization keys refresh uses the confirming device's push ID even though the payload is for the confirmed member. Anonymous Send access submits the nil UUID as both actor fields. Ordinary logout omits `Reason` from MessagePack and includes a null `reason` in push JSON. Account deletion removes the devices and still makes one logout submission using the eligibility check made before deletion. The relay counts submissions. Device receipt and relay-side filtering are outside the fixture.
 - In the two-process scenario, the peer can read the origin's committed folder through the shared SQL database. Its local socket next receives its own marker. The same relay records one submission on each process's own route for its own write. This establishes a standalone control for BUS-04, where peer WebSocket delivery should change and push ownership should stay at the committing origin.
-- The ping bytes `02 91 06` are carried by a WebSocket control Ping. Both hubs send one at startup and at 15-second intervals. A silent client that sends a handshake and never answers a Ping is disconnected without a WebSocket Close frame, within the 30–45 second target in FND-02. The slow fixture allows a small scheduling tolerance. The existing Rust test fills a local send queue and proves a healthy sender still receives the update when the full one is dropped.
+- Both hubs send WebSocket control Pings with payload `02 91 06` at startup and at 15-second intervals. Idle heartbeats arrive as control frames. Web clients receive the same bytes as binary application data when they send their own SignalR keep-alive, which the server echoes. The slow fixture sends one masked Pong at approximately tick 12 seconds. The server closes without a WebSocket Close frame at tick 45 after about 33 seconds without inbound frames. [NET-01 client and proxy requirements](https://github.com/andrewreid/vaultwarden/pull/7)
+- A raw authenticated socket stops reading while its binary echoes fill the TCP buffers. The healthy socket still gets all 130 folder events in order under a two-second deadline per write. The server reports one queue eviction and the evicted connection closes when the client resumes reading.
+- The anonymous hub allows 25 simultaneous connections per perceived client address across request IDs. The 26th gets HTTP 429. Another address can connect, and closing one socket releases one slot. The loopback test distinguishes addresses using the default trusted-proxy behavior.
 
-The source also has publish-before-success cases. Password change and security-stamp routes can call logout before returning the saved operation's result. Organization confirmation can send type 6 even if saving the membership or creating its collection failed. These are source findings. BUS-04 needs a separate failure-injection case to establish the rollback contract. [Account writers](../../src/api/core/accounts.rs) · [Organization writers](../../src/api/core/organizations.rs)
+The source also has publish-before-success cases. Password change, email change and security-stamp routes can call logout before returning the saved operation's result. Organization confirmation can send type 6 even if saving the membership or creating its collection failed. These are source findings. BUS-04 needs a separate failure-injection case to establish the rollback contract. [Account writers](../../src/api/core/accounts.rs) · [Organization writers](../../src/api/core/organizations.rs)
 
 ## Acceptance evidence
 
@@ -56,14 +58,16 @@ The source also has publish-before-success cases. Password change and security-s
 |---|---|
 | Exact envelopes, handshakes and emitted update types | [Wire snapshot](../../tools/standalone-baseline/expected/bus-01.wire.json) |
 | Device exclusions, account/organization recipient isolation and anonymous request IDs | [Recipient assertions](../../tools/standalone-baseline/bus-01.test.mjs) and the two recipient lists on each wire entry |
-| Stalled and silent connections | [Existing full queue unit test](../../src/api/notifications.rs#L741) and [silent socket snapshot](../../tools/standalone-baseline/expected/bus-01.silent.json) |
+| Stalled and silent connections, anonymous capacity | [Loopback behavior](../../tools/standalone-baseline/bus-01-local.test.mjs) and [silent socket snapshot](../../tools/standalone-baseline/expected/bus-01.silent.json) |
 | Push counts and origin ownership | [Relay snapshot](../../tools/standalone-baseline/expected/bus-01.push.json) and [loopback stub](../../tools/standalone-baseline/bus-01-relay.mjs) |
 
-The suite samples producers for each emitted type. It does not cover every API route, forced partial write, OS-level write timeout under a backpressure flood, real mobile clients, push registration deletion, peer forwarding, failover, broker deduplication or replay. Server-side queue eviction is exercised deterministically by the existing Rust test rather than by trying to saturate platform-dependent TCP buffers.
+Routes that use the covered notification encoders without their own BUS-01 scenario include cipher share, collection update, attachment reserve/delete, move and archive/unarchive (0–1), bulk share/move/delete/restore and unarchive (4), personal and organization purge (5), member removal and self-revocation (6), email change, organization reset and administrative logout (11), and file Send completion, remove-password and mismatched file cleanup (12–14).
+
+BUS-02 should separately pin push with `ENABLE_WEBSOCKET=false`, where push remains independent of the local socket subscriber. Failed saves and rollbacks, the socket write-timeout path, peer forwarding and deduplication, failover, `/push/delete` on device removal, and real mobile receipt remain outside the fixture.
 
 ## Mutation proof
 
-Five isolated changes ran against the SQLite fixtures. One temporary build selected a single mutation at a time. The snapshots were held fixed.
+The first pass ran five isolated changes against the SQLite fixtures. The snapshots were held fixed.
 
 | Change in `src/api/notifications.rs` | Failing check |
 |---|---|
@@ -73,16 +77,34 @@ Five isolated changes ran against the SQLite fixtures. One temporary build selec
 | Omit the push for folder deletion | Relay assertion receives 27 submissions and times out waiting for 28. |
 | Encode `OrgId` instead of `OrganizationId` | Wire snapshot detects the changed payload key and bytes. |
 
+The review follow-up reran 11 mutations in one temporary build, with one active at a time. All were rejected by the intended fixture.
+
+| Mutation | Reason the fixture failed |
+|---|---|
+| Keep the full subscriber in the queue map | The required eviction log was absent. |
+| Wait for capacity in a full subscriber queue | A folder write exceeded its two-second deadline. |
+| Change the client timeout to 16 seconds | The connection closed one tick early after the phased Pong. |
+| Change the client timeout to 44 seconds | The connection closed one tick late after the phased Pong. |
+| Send the anonymous response twice | The second approval arrived before the expected echo. |
+| Send plain logout twice | The second logout arrived before the post-logout folder event. |
+| Deliver an organization cipher to members without collection access | The restricted member saw a cipher frame before their own folder event. |
+| Use the cipher revision as the organization creation hint | The frame's revision was not newer than the cipher's API revision. |
+| Emit an approval response for a denied request | The account received an auth response before its folder event. |
+| Omit the account deletion push | The relay received 30 of 31 submissions. |
+| Suppress the SignalR keep-alive echo | The socket timed out waiting for its echo. |
+
 ## Validation
 
 A Linux arm64 development build in Colima used Rust 1.100.1 and `--locked --features sqlite,mysql,postgresql`.
 
 | Run | Result |
 |---|---|
-| SQLite standalone, slow socket fixture enabled | 18 passed |
-| MariaDB 12.3.3, MySQL 9.7.4 and PostgreSQL 18.7 standalone | 17 passed on each, slow fixture skipped |
-| SQLite over external HTTP via `VW_BASELINE_URL`, slow socket fixture enabled | 13 passed, 5 local-server fixtures skipped |
+| SQLite standalone, slow socket fixture enabled | 20 passed |
+| MariaDB 12.3.3, MySQL 9.7.4 and PostgreSQL 18.7 standalone | 19 passed on each, slow fixture skipped |
+| SQLite over external HTTP via `VW_BASELINE_URL`, slow socket fixture enabled | 13 passed, 7 local-server fixtures skipped |
 | Existing Rust stalled-queue test | 1 passed |
 | `cargo fmt --all -- --check`, ShellCheck, typos and diff whitespace checks | Passed |
 
-The relay recorded three mobile registrations and 28 submissions, split between 27 from the origin and one from the peer's own write.
+The two added local probes took about 1.2–1.8 seconds per backend. The SQLite slow test still has a 45-second server tick as its upper target, and the phased Pong makes it consistently reach that tick. This adds up to 15 seconds where the original test ended at tick 30.
+
+The relay recorded four mobile registrations and 31 submissions, split between 30 from the origin and one from the peer's own write.

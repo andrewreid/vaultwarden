@@ -513,6 +513,31 @@
         ]
       ]
     },
+    "organization keys without collection access": {
+      "sockets": [
+        "restricted"
+      ],
+      "clientsAfterContextFilter": [
+        "restricted"
+      ],
+      "hex": "6b950180c0ae526563656976654d6573736167659183a9436f6e746578744964c0a45479706506a75061796c6f616482a6557365724964d924<restricted account>a444617465d7ff<timestamp64>",
+      "decoded": [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": null,
+            "Payload": {
+              "Date": "<date>",
+              "UserId": "<restricted account>"
+            },
+            "Type": 6
+          }
+        ]
+      ]
+    },
     "organization cipher create": {
       "sockets": [
         "alice web",
@@ -676,6 +701,34 @@
         ]
       ]
     },
+    "denied request created": {
+      "sockets": [
+        "alice web",
+        "alice Android",
+        "alice iOS"
+      ],
+      "clientsAfterContextFilter": [
+        "alice Android",
+        "alice iOS"
+      ],
+      "hex": "aa01950180c0ae526563656976654d6573736167659183a9436f6e746578744964d924<alice web>a4547970650fa75061796c6f616482a24964d924<denied request>a6557365724964d924<alice>",
+      "decoded": [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<alice web>",
+            "Payload": {
+              "Id": "<denied request>",
+              "UserId": "<alice>"
+            },
+            "Type": 15
+          }
+        ]
+      ]
+    },
     "approval A authenticated response": {
       "sockets": [
         "alice web",
@@ -802,6 +855,30 @@
               "Id": "<outsider barrier>",
               "RevisionDate": "<date>",
               "UserId": "<outsider account>"
+            },
+            "Type": 7
+          }
+        ]
+      ]
+    },
+    "restricted member barrier": {
+      "sockets": [
+        "restricted"
+      ],
+      "clientsAfterContextFilter": [],
+      "hex": "c101950180c0ae526563656976654d6573736167659183a9436f6e746578744964d924<restricted>a45479706507a75061796c6f616483a24964d924<restricted member barrier>a6557365724964d924<restricted account>ac5265766973696f6e44617465d7ff<timestamp64>",
+      "decoded": [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<restricted>",
+            "Payload": {
+              "Id": "<restricted member barrier>",
+              "RevisionDate": "<date>",
+              "UserId": "<restricted account>"
             },
             "Type": 7
           }
@@ -975,7 +1052,90 @@
         ]
       ]
     },
+    "alice barrier after password logout": {
+      "sockets": [
+        "alice web",
+        "alice Android",
+        "alice iOS"
+      ],
+      "clientsAfterContextFilter": [
+        "alice Android",
+        "alice iOS"
+      ],
+      "hex": "c101950180c0ae526563656976654d6573736167659183a9436f6e746578744964d924<alice web>a45479706507a75061796c6f616483a24964d924<alice barrier after password logout>a6557365724964d924<alice>ac5265766973696f6e44617465d7ff<timestamp64>",
+      "decoded": [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<alice web>",
+            "Payload": {
+              "Id": "<alice barrier after password logout>",
+              "RevisionDate": "<date>",
+              "UserId": "<alice>"
+            },
+            "Type": 7
+          }
+        ]
+      ]
+    },
     "logout on all devices": {
+      "sockets": [
+        "bob web",
+        "bob Android"
+      ],
+      "clientsAfterContextFilter": [
+        "bob web",
+        "bob Android"
+      ],
+      "hex": "6b950180c0ae526563656976654d6573736167659183a9436f6e746578744964c0a4547970650ba75061796c6f616482a6557365724964d924<bob>a444617465d7ff<timestamp64>",
+      "decoded": [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": null,
+            "Payload": {
+              "Date": "<date>",
+              "UserId": "<bob>"
+            },
+            "Type": 11
+          }
+        ]
+      ]
+    },
+    "bob barrier after session revocation": {
+      "sockets": [
+        "bob web",
+        "bob Android"
+      ],
+      "clientsAfterContextFilter": [
+        "bob Android"
+      ],
+      "hex": "c101950180c0ae526563656976654d6573736167659183a9436f6e746578744964d924<bob web>a45479706507a75061796c6f616483a24964d924<bob barrier after session revocation>a6557365724964d924<bob>ac5265766973696f6e44617465d7ff<timestamp64>",
+      "decoded": [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<bob web>",
+            "Payload": {
+              "Id": "<bob barrier after session revocation>",
+              "RevisionDate": "<date>",
+              "UserId": "<bob>"
+            },
+            "Type": 7
+          }
+        ]
+      ]
+    },
+    "account deletion logout": {
       "sockets": [
         "bob web",
         "bob Android"

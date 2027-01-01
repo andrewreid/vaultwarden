@@ -196,7 +196,7 @@ export class Recorder {
         this.inOneWeek = new Date(this.started + 7 * 24 * 3600 * 1000);
     }
 
-    async call(name, method, path, { token, headers, json, form, multipart } = {}) {
+    async call(name, method, path, { token, headers, json, form, multipart, signal } = {}) {
         const response = await fetch(path.startsWith("http") ? path : this.server.url + path, {
             method,
             headers: {
@@ -208,7 +208,7 @@ export class Recorder {
                 ...headers,
             },
             body: json !== undefined ? JSON.stringify(json) : form ? new URLSearchParams(form) : multipart,
-            signal: AbortSignal.timeout(TIMEOUT_MS),
+            signal: signal ?? AbortSignal.timeout(TIMEOUT_MS),
         });
         const text = await response.text();
         let body = text;
@@ -318,11 +318,13 @@ export async function signUp(recorder, name) {
 // A SignalR client for either notification hub.
 export class Hub {
     #messages = [];
+    #socket;
 
     // It is closed at the end of the test `t`, whether that passes or not.
     static async connect(t, url) {
         const hub = new Hub();
         const socket = new WebSocket(url.replace(/^http/, "ws"));
+        hub.#socket = socket;
         t.after(() => socket.close());
         socket.binaryType = "arraybuffer";
         socket.onmessage = ({ data }) => hub.#messages.push(data);
@@ -336,15 +338,23 @@ export class Hub {
         return hub;
     }
 
-    async nextFrame(description = "the hub sends a message") {
-        const frame = await until(description, () => this.#messages.shift());
+    sendFrame(frame) {
+        this.#socket.send(frame);
+    }
+
+    get hasPendingFrame() {
+        return this.#messages.length !== 0;
+    }
+
+    async nextFrame(description = "the hub sends a message", timeout) {
+        const frame = await until(description, () => this.#messages.shift(), timeout);
         if (!(frame instanceof ArrayBuffer)) throw new Error("Expected a binary WebSocket frame");
         return Buffer.from(frame);
     }
 
     // The next message, decoded.
-    async next() {
-        return decodeMessage(await this.nextFrame());
+    async next(timeout) {
+        return decodeMessage(await this.nextFrame(undefined, timeout));
     }
 
     // Every message up to and including the first that satisfies `last`. Messages to one connection keep their order,

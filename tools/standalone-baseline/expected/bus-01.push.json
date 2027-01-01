@@ -36,6 +36,17 @@
         "type": 0,
         "userId": "<bob>"
       }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "deviceId": "<bob Android after revocation push registration>",
+        "identifier": "<bob Android>",
+        "installationId": "origin",
+        "pushToken": "synthetic bob Android after revocation",
+        "type": 0,
+        "userId": "<bob>"
+      }
     }
   ],
   "submissions": [
@@ -375,6 +386,23 @@
         "installationId": null,
         "organizationId": null,
         "payload": {
+          "id": "<alice barrier after password logout>",
+          "revisionDate": "<date>",
+          "userId": "<alice>"
+        },
+        "type": 7,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice web push ID>",
+        "identifier": "<alice web>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
           "id": "<approval A>",
           "userId": "<alice>"
         },
@@ -392,6 +420,22 @@
         "organizationId": null,
         "payload": {
           "id": "<approval B>",
+          "userId": "<alice>"
+        },
+        "type": 15,
+        "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": "<alice web push ID>",
+        "identifier": "<alice web>",
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "id": "<denied request>",
           "userId": "<alice>"
         },
         "type": 15,
@@ -464,6 +508,23 @@
         },
         "type": 11,
         "userId": "<alice>"
+      }
+    },
+    {
+      "process": "origin",
+      "body": {
+        "clientType": null,
+        "deviceId": null,
+        "identifier": null,
+        "installationId": null,
+        "organizationId": null,
+        "payload": {
+          "date": "<date>",
+          "reason": null,
+          "userId": "<bob>"
+        },
+        "type": 11,
+        "userId": "<bob>"
       }
     },
     {

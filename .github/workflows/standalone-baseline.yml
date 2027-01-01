@@ -59,7 +59,9 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           VW_BASELINE_BUS_SLOW: "1"
-        run: tools/standalone-baseline/run.sh sqlite
+        run: |
+          test "${VW_BASELINE_BUS_SLOW:-}" = 1
+          tools/standalone-baseline/run.sh sqlite
 
       - name: "MariaDB"
         if: ${{ !cancelled() }}
