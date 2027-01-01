@@ -49,19 +49,19 @@ A caller can't leave out what it doesn't know. This is checked when it is compil
 ```rust
 Operation::login(factor: Fact, device_mail: Fact)  // also device, sso, passkey(mail), personal(mail)
 Operation::UserDel(Proof)                          // also Account, OrgLocal and ADel
-Operation::Unresolved(Row)                         // any other row whose branch is unknown
+Operation::Unresolved(Unresolved::Invite)          // any other row whose branch is unknown
 
 enum Fact { Required, NotRequired, Unresolved }    // From<Result<bool, E>>, where an error is Unresolved
 enum Proof { NotRequired, Password, OneTimeCode, Unresolved }
 ```
 
-- **Logins.** `LoginPlain` and the other branches of LOGIN, DEVICE, SSO, PASSKEY and PERSONAL hold a `Resolved`, which
-  only this module can create. So the only way to a login without a factor is to state that none is required. One
-  unresolved fact makes the whole login unresolved.
+- **Logins.** The branches of LOGIN, DEVICE, SSO, PASSKEY and PERSONAL have no names outside of the module.
+  `Operation::Login` holds the selected one, which nobody else can see, create or exchange. So the only way to a login
+  without a factor is to state that none is required. One unresolved fact makes the whole login unresolved.
 - **Protected actions.** ACCOUNT, ORG.local, ADEL and USERDEL have actions that accept a password or a one-time code. There
   is no such operation without a `Proof`. Its requirements are those of PROOF.password or PROOF.verify, so a code needs
   `F`. `NotRequired` is for their other actions, such as the change of a profile or the deletion of a user by an admin.
-- **Unresolved** is refused whatever the evidence is: `temp_error`, or `defer` for JR and `skip` for NOTICE. The hubs don't
+- **`Unresolved`** is refused whatever the evidence is: `temp_error`, or `defer` for JR and `skip` for NOTICE. The hubs don't
   have it, as a connection is known to be new or established.
 
 ### The decision, in order
@@ -107,8 +107,16 @@ For this, AVL-01 got IDs for its rules, a column with the snapshots of each vect
 
 ## Tests
 
+Cargo doesn't run `compile_fail` examples of a binary. [`tests/availability_api.rs`](../../tests/availability_api.rs)
+calls `rustc` instead, on the module itself with a few lines next to it. Naming a login branch, moving or replacing
+what the facts selected, creating it, omitting a proof and making up evidence each have to fail with their own error,
+and the intended calls have to compile.
+
 | Test | Covers |
 |---|---|
+| `callers_cannot_skip_facts_or_proofs` | The above |
+| `snapshots_mean_what_they_say` | The standing, keys, mode and flags of each of the 47 snapshots that the vectors use, written out |
+| `snapshots_surround_the_cutoff` | The exact times and deadlines of those around the cutoff |
 | `each_loss_has_its_exact_outcome` | 109 operations in 4 standings, without any one, two or three of the 20 keys, needed or not. The expected word is computed from the document |
 | `combined_losses` | Two and more keys at once, with outcomes written out |
 | `rows_without_a_vector` | The 15 rows that no vector names, among them IMPORT, ROTATE, COMPOUND, REQUEST, VIEW and TEXT, with outcomes written out |
@@ -154,8 +162,9 @@ Each was made on its own. Without a change all tests pass.
 | The policy is still valid at the cutoff, or if verified in the future | `a_policy_age_needs_a_consistent_clock` |
 | A feature stands for `Q` | `an_unused_feature_neither_impairs_nor_permits` |
 | Standalone collects evidence | `standalone_consults_no_policy` |
+| A login branch, or what holds it, is visible outside of the module | `callers_cannot_skip_facts_or_proofs` |
 | A vector has no snapshot | `every_vector_has_its_outcomes` |
-| A vector loses another key as well, in its text or only when it is run | `vectors_match_the_document`, `every_vector_has_its_outcomes` |
+| A vector loses another key as well, in its text or only when the snapshot is read | `vectors_match_the_document`, `snapshots_mean_what_they_say` |
 | In the document: a requirement, selector, cell or loss, a removed row or an added branch | `operations_match_the_document` |
 | In the document: a vector's outcome or snapshot, or a cell outside of the quotes | `vectors_match_the_document` |
 | In the document: two rules swapped, or a table with another header | `the_document_has_the_known_structure` |
@@ -179,11 +188,16 @@ No contradiction was found. These are readings, none of which changes an outcome
 ## For the next packages
 
 - **AVL-03** removes `#[cfg(test)]`, puts a scoped `allow(dead_code)` on what is still unused, and supplies `Evidence`. It
-  has to latch `Fenced`, and to leave out what it can't verify.
+  has to leave out what it can't verify, and to latch isolation: `Fenced` stays across restored connectivity until the
+  explicit release. An unknown grant history isn't a confirmed `Ungranted`, so keep the two apart.
 - **CFG-05** constructs `Availability` from the selector. `Standalone` is its default.
 - **AVL-04** enforces the decisions, at admission and again at use, and only then declares `PerOperation`. It states the
   facts and proofs and passes the steps. A notice is never a step, as it would then block what it is about: evaluate
   NOTICE after the commit.
+- **AVL-04** also tests how each handler is classified where it names a branch directly, such as those of REGISTER and
+  INVITE, with `Unresolved` for a failed lookup. It pins protected enrollment in password reset to
+  `OrgLocal` with the proof that was given, never `NotRequired`.
+- **IAM-04** verifies the responses on the wire for failed lookups and unavailable MFA.
 - **AVL-05** and **CFG-09** supply `PolicyAge`. All of its times have to be of one trusted clock that a restart doesn't reset.
 - **Not decisions of this policy**, though AVL-01 asks for tests of them: that a wrong factor keeps its normal rejection and
   SSO-only restrictions survive (IAM-04), that a confirmed revocation closes a socket in any mode (IAM-05, AVL-04), that a
@@ -208,10 +222,11 @@ On macOS 27.3 (arm64) with Rust 1.100.1 and a `dev` build of `sqlite,mysql,postg
 
 | Suite | Passed | Failed | Skipped |
 |---|---|---|---|
-| `cargo test`, unit tests, 24 of them for the policy | 144 | 0 | 0 |
+| `cargo test`, unit tests, 26 of them for the policy | 179 | 0 | 1 |
+| `cargo test`, what callers can't compile | 1 | 0 | 0 |
 | `cargo test`, startup fixtures of FND-05a | 23 | 0 | 0 |
+| `cargo test`, bootstrap fixtures of DB-02 | 13 | 0 | 0 |
 | Standalone baseline on SQLite | 72 | 0 | 4 |
 
-The skipped fixtures are opt-in, need Linux or need another database. The baseline
-ran before CFG-02 and BUS-02 were merged into this change, whose server is otherwise that of `main`. CI runs it on every
-database.
+The skipped tests are opt-in, need Linux or need another database. The baseline
+ran on the first version of this change. Its server is that of `main`, and CI runs the baseline on every database.

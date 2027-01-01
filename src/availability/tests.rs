@@ -78,12 +78,18 @@ fn only(key: Key) -> Keys {
     Keys::of(&[key])
 }
 
+/// The 109 operations with their selectors.
+fn table_under_test() -> impl Iterator<Item = (Operation, Option<&'static str>)> {
+    let logins = LoginBranch::ALL.iter().map(|(branch, selector)| (Operation::Login(Login(*branch)), *selector));
+    logins.chain(Operation::ALL.iter().copied())
+}
+
 fn operations() -> impl Iterator<Item = Operation> {
-    TABLE.iter().map(|(operation, _)| *operation)
+    table_under_test().map(|(operation, _)| operation)
 }
 
 fn operation(id: &str) -> Operation {
-    let unresolved = Row::ALL.iter().map(|row| Operation::Unresolved(*row));
+    let unresolved = Unresolved::ALL.iter().map(|(row, _)| Operation::Unresolved(*row));
     operations().chain(unresolved).find(|op| op.id() == id).unwrap_or_else(|| panic!("unknown operation {id}"))
 }
 
@@ -269,9 +275,19 @@ fn documented() -> Vec<Documented> {
 /// The documented operations next to those under test.
 fn compared() -> Vec<(Documented, Operation)> {
     let documented = documented();
-    let ids: Vec<_> = documented.iter().map(|doc| doc.id.as_str()).collect();
-    assert_eq!(ids, operations().map(Operation::id).collect::<Vec<_>>());
-    documented.into_iter().zip(operations()).collect()
+    let mut implemented: Vec<_> = operations().map(Operation::id).collect();
+    let mut ids: Vec<_> = documented.iter().map(|doc| doc.id.as_str()).collect();
+    implemented.sort_unstable();
+    ids.sort_unstable();
+    assert_eq!(ids, implemented);
+
+    documented
+        .into_iter()
+        .map(|doc| {
+            let operation = operation(&doc.id);
+            (doc, operation)
+        })
+        .collect()
 }
 
 // The document and the tables
@@ -322,12 +338,16 @@ fn keys_and_modes_match_the_document() {
 
 #[test]
 fn operations_match_the_document() {
-    for ((doc, op), (_, selector)) in compared().iter().zip(TABLE) {
+    for (doc, op) in &compared() {
         let id = op.id();
         let case = op.case();
-        let name = format!("{op:?}");
-        assert_eq!(name.split('(').next().unwrap().to_uppercase(), id.replace('.', "").to_uppercase());
-        assert_eq!(doc.selector, *selector, "selector of {id}");
+        let (_, selector) = table_under_test().find(|(other, _)| other == op).unwrap();
+        let name = format!("{op:?}").to_uppercase();
+        assert!(
+            name.split(['(', ')']).any(|part| part == id.replace('.', "").to_uppercase()),
+            "{name} has the ID {id}"
+        );
+        assert_eq!(doc.selector, selector, "selector of {id}");
         assert_eq!((case.all, case.any), (doc.all, doc.any), "requirements of {id}");
 
         // The cells for N, D, I and R, and the loss of a key
@@ -376,8 +396,8 @@ fn operations_match_the_document() {
     let rows = table(OPERATIONS);
     let conditional = rows.iter().filter(|row| row[2] == "branch").count();
     let branches = table(BRANCHES).len();
-    assert_eq!((rows.len(), conditional, branches, TABLE.len()), (74, 23, 58, 109));
-    assert_eq!(rows.len() - conditional + branches, TABLE.len());
+    assert_eq!((rows.len(), conditional, branches, operations().count()), (74, 23, 58, 109));
+    assert_eq!(rows.len() - conditional + branches, operations().count());
     assert!(MATRIX.contains("The 74 rows give 370 HA cells and 74 standalone controls. Expanding 23 conditional rows into 58 branches gives 109 distinct operation cases, or 436 local HA decisions across N, D, I and R before injecting faults."));
 }
 
@@ -404,9 +424,10 @@ fn compositions_match_the_document() {
         .filter(|row| row[2] == "branch" && !["HUB", "ANON"].contains(&row[0]))
         .map(|row| (format!("{}.unresolved", row[0]), row[6]))
         .collect();
-    let implemented = Row::ALL
+    let implemented = Unresolved::ALL
         .iter()
-        .map(|row| (row.case().id.to_owned(), decide(row.case().id, &lost("").with_lost_peer())))
+        .map(|(row, _)| Operation::Unresolved(*row).id())
+        .map(|id| (id.to_owned(), decide(id, &lost("").with_lost_peer())))
         .collect();
     assert_eq!(rows, implemented);
 }
@@ -769,7 +790,7 @@ fn policy_age(time: &str, assured: bool) -> (PolicyAge, Duration) {
     (age, now)
 }
 
-/// Builds the evidence that a snapshot describes, and checks that it is what the snapshot says.
+/// Builds the evidence that a snapshot describes. `snapshots_mean_what_they_say` has the evidence of each.
 fn snapshot(text: &str) -> Evidence {
     let (standing, facts) = text.split_once(' ').unwrap_or((text, ""));
     let standing = match standing {
@@ -780,14 +801,14 @@ fn snapshot(text: &str) -> Evidence {
         _ => panic!("unknown standing in {text:?}"),
     };
     let facts: Vec<_> = facts.split_whitespace().collect();
-    let mut missing: BTreeSet<_> = facts.iter().filter_map(|fact| fact.strip_prefix('-')).collect();
+    let missing: Vec<_> = facts.iter().filter_map(|fact| fact.strip_prefix('-')).collect();
     let (pull, peer) = (facts.contains(&"pull"), facts.contains(&"peer"));
     let time = facts.iter().find(|fact| fact.contains(':'));
     let assured = !facts.contains(&"unassured");
     let words = [pull, peer, time.is_some(), !assured].into_iter().filter(|word| *word).count();
-    assert_eq!(missing.len() + words, facts.len(), "unknown or repeated fact in {text:?}");
+    assert_eq!(missing.len() + words, facts.len(), "unknown fact in {text:?}");
 
-    let mut evidence = without(standing, keys(&Vec::from_iter(missing.iter().copied()).join(" ")));
+    let mut evidence = without(standing, keys(&missing.join(" ")));
     if peer {
         evidence = evidence.with_lost_peer();
     }
@@ -799,27 +820,7 @@ fn snapshot(text: &str) -> Evidence {
             evidence.with_policy_age(&age, now)
         };
     }
-
-    // What follows from the facts
-    if missing.contains("Q") {
-        missing.insert("W");
-    }
-    if time.is_some_and(|time| !time.starts_with("before") || !assured) {
-        missing.insert("C");
-    }
-    let mut expected = names(Keys::ALL);
-    expected.retain(|key| !missing.contains(key.as_str()));
-    assert_eq!(names(evidence.held), expected, "{text:?}");
-    assert_eq!(
-        (evidence.standing, evidence.missed_pull, evidence.lost_peer, evidence.unused),
-        (standing, pull, peer, Keys::default()),
-        "{text:?}"
-    );
     evidence
-}
-
-fn names(keys: Keys) -> BTreeSet<String> {
-    Key::ALL.into_iter().filter(|key| keys.contains(only(*key))).map(|key| format!("{key:?}")).collect()
 }
 
 /// The calls that a cell such as `USERDEL+READ+PROOF.verify` stands for. A proof belongs to the operation if that has the
@@ -869,6 +870,98 @@ fn run_vector(policy: &impl AvailabilityPolicy, vector: &Vector) -> (usize, usiz
 
 fn run_named(id: &str) {
     run_vector(&Verified, VECTORS.iter().find(|vector| vector.id == id).unwrap());
+}
+
+/// The evidence of every snapshot, written out, so that a mistake in `snapshot` can't confirm itself.
+#[test]
+fn snapshots_mean_what_they_say() {
+    type Meaning = (&'static str, Standing, &'static [Key], Mode, bool, bool);
+    const MEANINGS: &[Meaning] = &[
+        // Snapshot, standing, every key that isn't held, mode, missed pull, lost peer
+        ("admitted -B", Standing::Admitted, &[Key::B], Mode::Degraded, false, false),
+        ("admitted -P", Standing::Admitted, &[Key::P], Mode::Degraded, false, false),
+        ("admitted -F", Standing::Admitted, &[Key::F], Mode::Degraded, false, false),
+        ("admitted -M", Standing::Admitted, &[Key::M], Mode::Degraded, false, false),
+        ("admitted -L", Standing::Admitted, &[Key::L], Mode::Degraded, false, false),
+        ("admitted -W", Standing::Admitted, &[Key::W], Mode::Degraded, false, false),
+        ("admitted -H", Standing::Admitted, &[Key::H], Mode::Degraded, false, false),
+        ("admitted -U", Standing::Admitted, &[Key::U], Mode::Degraded, false, false),
+        ("admitted -X", Standing::Admitted, &[Key::X], Mode::Degraded, false, false),
+        ("admitted -AW", Standing::Admitted, &[Key::AW], Mode::Degraded, false, false),
+        ("admitted -AR", Standing::Admitted, &[Key::AR], Mode::Degraded, false, false),
+        ("admitted -SW", Standing::Admitted, &[Key::SW], Mode::Degraded, false, false),
+        ("admitted -J", Standing::Admitted, &[Key::J], Mode::Degraded, false, false),
+        ("admitted -Q", Standing::Admitted, &[Key::Q, Key::W], Mode::Degraded, false, false),
+        ("admitted -Q -W", Standing::Admitted, &[Key::Q, Key::W], Mode::Degraded, false, false),
+        ("admitted -Q -V", Standing::Admitted, &[Key::Q, Key::W, Key::V], Mode::Degraded, false, false),
+        ("admitted -B -V", Standing::Admitted, &[Key::B, Key::V], Mode::Degraded, false, false),
+        ("admitted -B -SW -SR", Standing::Admitted, &[Key::B, Key::SW, Key::SR], Mode::Degraded, false, false),
+        ("admitted peer", Standing::Admitted, &[], Mode::Degraded, false, true),
+        ("admitted pull before:expiry", Standing::Admitted, &[], Mode::Degraded, true, false),
+        ("admitted pull before:age", Standing::Admitted, &[], Mode::Degraded, true, false),
+        ("admitted pull before:tie", Standing::Admitted, &[], Mode::Degraded, true, false),
+        ("admitted pull at:expiry", Standing::Admitted, &[Key::C], Mode::Recovering, true, false),
+        ("admitted pull at:age", Standing::Admitted, &[Key::C], Mode::Recovering, true, false),
+        ("admitted pull at:tie", Standing::Admitted, &[Key::C], Mode::Recovering, true, false),
+        ("admitted pull after:expiry", Standing::Admitted, &[Key::C], Mode::Recovering, true, false),
+        ("admitted pull after:age", Standing::Admitted, &[Key::C], Mode::Recovering, true, false),
+        ("admitted pull after:tie", Standing::Admitted, &[Key::C], Mode::Recovering, true, false),
+        ("granted pull after:expiry", Standing::Granted, &[Key::C], Mode::Recovering, true, false),
+        ("granted pull after:age", Standing::Granted, &[Key::C], Mode::Recovering, true, false),
+        ("granted pull after:tie", Standing::Granted, &[Key::C], Mode::Recovering, true, false),
+        ("ungranted pull after:expiry", Standing::Ungranted, &[Key::C], Mode::Recovering, true, false),
+        ("ungranted pull after:age", Standing::Ungranted, &[Key::C], Mode::Recovering, true, false),
+        ("ungranted pull after:tie", Standing::Ungranted, &[Key::C], Mode::Recovering, true, false),
+        ("admitted before:tie unassured", Standing::Admitted, &[Key::C], Mode::Recovering, false, false),
+        ("admitted -K", Standing::Admitted, &[Key::K], Mode::Recovering, false, false),
+        ("admitted -K -B", Standing::Admitted, &[Key::K, Key::B], Mode::Recovering, false, false),
+        ("admitted -A", Standing::Admitted, &[Key::A], Mode::Isolated, false, false),
+        ("admitted -T", Standing::Admitted, &[Key::T], Mode::Isolated, false, false),
+        ("granted -A", Standing::Granted, &[Key::A], Mode::Isolated, false, false),
+        ("granted -T", Standing::Granted, &[Key::T], Mode::Isolated, false, false),
+        ("fenced", Standing::Fenced, &[], Mode::Isolated, false, false),
+        ("fenced -K -C", Standing::Fenced, &[Key::K, Key::C], Mode::Isolated, false, false),
+        ("admitted -A -K -C", Standing::Admitted, &[Key::A, Key::K, Key::C], Mode::Isolated, false, false),
+        ("admitted -A -F -X", Standing::Admitted, &[Key::A, Key::F, Key::X], Mode::Isolated, false, false),
+        ("ungranted -A", Standing::Ungranted, &[Key::A], Mode::Recovering, false, false),
+        ("ungranted -A -T", Standing::Ungranted, &[Key::A, Key::T], Mode::Recovering, false, false),
+    ];
+
+    let used: BTreeSet<_> = VECTORS.iter().flat_map(|vector| vector.snapshots.split(", ")).collect();
+    assert_eq!(used, MEANINGS.iter().map(|meaning| meaning.0).collect());
+
+    for (text, standing, missing, mode, missed_pull, lost_peer) in MEANINGS {
+        let evidence = snapshot(text);
+        for key in Key::ALL {
+            assert_eq!(evidence.held.contains(only(key)), !missing.contains(&key), "{key:?} in {text:?}");
+        }
+        assert_eq!(evidence.unused, Keys::default(), "{text:?}");
+        assert_eq!(evidence.standing, *standing, "{text:?}");
+        assert_eq!(evidence.mode(), *mode, "{text:?}");
+        assert_eq!((evidence.missed_pull, evidence.lost_peer), (*missed_pull, *lost_peer), "{text:?}");
+    }
+}
+
+/// The times of the snapshots around the cutoff, which is at 10 minutes.
+#[test]
+fn snapshots_surround_the_cutoff() {
+    let cutoff = Duration::from_secs(600);
+    for (deadline, expires, last_verified) in [("expiry", 600, 421), ("age", 601, 420), ("tie", 600, 420)] {
+        for (position, now, current) in [
+            ("before", Duration::new(599, 999_999_999), true),
+            ("at", cutoff, false),
+            ("after", Duration::new(600, 1), false),
+        ] {
+            let time = format!("{position}:{deadline}");
+            let (age, at) = policy_age(&time, true);
+            assert_eq!(at, now, "{time}");
+            assert_eq!(age.expires, Duration::from_secs(expires), "{time}");
+            assert_eq!(age.last_verified, Duration::from_secs(last_verified), "{time}");
+            assert_eq!(age.max_age, Duration::from_secs(180), "{time}");
+            assert_eq!(age.is_current(at), current, "{time}");
+            assert!(!policy_age(&time, false).0.is_current(at), "{time} unassured");
+        }
+    }
 }
 
 #[test]
@@ -1060,13 +1153,13 @@ fn facts_select_the_login_branch() {
 
 #[test]
 fn an_unknown_branch_is_always_refused() {
-    for row in Row::ALL {
+    for (row, _) in Unresolved::ALL {
         for standing in STANDINGS {
             for loss in losses(1) {
                 let outcome = Verified.evaluate(Operation::Unresolved(*row), &[], &without(standing, loss));
                 let expected = match row {
-                    Row::Jr => Outcome::Defer,
-                    Row::Notice => Outcome::Skip,
+                    Unresolved::Jr => Outcome::Defer,
+                    Unresolved::Notice => Outcome::Skip,
                     _ => Outcome::TempError,
                 };
                 assert_eq!(outcome, expected, "{row:?} {standing:?} without {loss:?}");
@@ -1126,7 +1219,7 @@ fn a_later_step_that_fails_refuses_the_operation() {
         (sso, Operation::MfaIssue, "M"),
         (sso, Operation::MfaProve, "F"),
         (user_deletion, Operation::ProofVerify, "F"),
-        (user_deletion, Operation::Unresolved(Row::Proof), ""),
+        (user_deletion, Operation::Unresolved(Unresolved::Proof), ""),
         (Operation::Shared, Operation::ARes, "AW"),
     ] {
         for steps in [[Operation::Read, failing], [failing, Operation::Read]] {
@@ -1166,7 +1259,7 @@ fn identity_provider_outage_preserves_native_use() {
         .filter(|op| Verified.evaluate(*op, &[], &lost("P")) != Verified.evaluate(*op, &[], &lost("")))
         .map(Operation::id)
         .collect();
-    assert_eq!(affected, ["CHAL.sso", "START", "SSO.plain", "SSO.factor", "SSO.mail", "SSO.both", "FEDERATED"]);
+    assert_eq!(affected, ["SSO.plain", "SSO.factor", "SSO.mail", "SSO.both", "CHAL.sso", "START", "FEDERATED"]);
 
     // The outage doesn't replace a factor either
     assert_eq!(decide("LOGIN.factor", &lost("P F")), "temp_error");

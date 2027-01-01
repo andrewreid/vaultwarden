@@ -179,10 +179,16 @@ impl<E> From<Result<bool, E>> for Fact {
     }
 }
 
-/// Shows that a branch was selected by facts. Only this module can create it, so that no caller names a login
-/// without a factor by itself, see `Operation::login` and those after it.
+/// The branch of a login that its facts selected. Only the functions of `Operation` that take these facts can create
+/// it, and nothing outside of this module can see or exchange the branch in it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Resolved(());
+pub(crate) struct Login(LoginBranch);
+
+impl Login {
+    const fn case(self) -> Case {
+        self.0.case()
+    }
+}
 
 /// How the user proves that they may do one of the actions that accept a password or a one-time code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -200,7 +206,7 @@ impl Proof {
             Self::NotRequired => None,
             Self::Password => Some(Operation::ProofPassword),
             Self::OneTimeCode => Some(Operation::ProofVerify),
-            Self::Unresolved => Some(Operation::Unresolved(Row::Proof)),
+            Self::Unresolved => Some(Operation::Unresolved(Unresolved::Proof)),
         }
     }
 }
@@ -213,20 +219,29 @@ struct Case {
     any: Keys,
 }
 
-macro_rules! operations {
-    ($(
-        $name:ident $(($choice:ident))? = $id:literal $class:ident [$($all:ident)*] $(any [$($any:ident)*])?
-        $(when $selector:literal)?;
-    )*) => {
-        /// A row of AVL-01, or a branch of a row that has them. The caller selects the branch from trusted state.
+macro_rules! table {
+    (
+        $(#[$meta:meta])*
+        $visibility:vis enum $table:ident $(+ $other:ident)* {$(
+            $name:ident $(($choice:ident))? = $id:literal $class:ident [$($all:ident)*] $(any [$($any:ident)*])?
+            $(when $selector:literal)?;
+        )*}
+    ) => {
+        $(#[$meta])*
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub(crate) enum Operation {
+        $visibility enum $table {
             $($(#[doc = $selector])? $name $(($choice))?,)*
-            /// The row is known, but its branch can't be determined. This is always refused.
-            Unresolved(Row),
+            $($other($other),)*
         }
 
-        impl Operation {
+        impl $table {
+            /// Every row with its selector, without a proof where it has a choice.
+            #[cfg(test)]
+            const ALL: &[(Self, Option<&str>)] = &[$((
+                Self::$name $(($choice::NotRequired))?,
+                selector(&[$($selector)?]),
+            ),)*];
+
             const fn case(self) -> Case {
                 match self {
                     $(Self::$name { .. } => Case {
@@ -235,17 +250,10 @@ macro_rules! operations {
                         all: Keys::of(&[$(Key::$all,)*]),
                         any: Keys::of(&[$($(Key::$any,)*)?]),
                     },)*
-                    Self::Unresolved(row) => row.case(),
+                    $(Self::$other(other) => other.case(),)*
                 }
             }
         }
-
-        /// Every operation with its selector, without a proof where it has a choice.
-        #[cfg(test)]
-        const TABLE: &[(Operation, Option<&str>)] = &[$((
-            Operation::$name $(($choice::TABLE))?,
-            selector(&[$($selector)?]),
-        ),)*];
     };
 }
 
@@ -257,244 +265,221 @@ const fn selector(selector: &[&'static str]) -> Option<&'static str> {
     }
 }
 
-#[cfg(test)]
-impl Resolved {
-    const TABLE: Self = Self(());
+// The tables are in the order of AVL-01, to compare them side by side.
+
+table! {
+    /// The branches of LOGIN, DEVICE, PASSKEY, PERSONAL and SSO.
+    enum LoginBranch {
+        LoginPlain = "LOGIN.plain" Request [W]
+            when "Neither factor nor mail";
+        LoginFactor = "LOGIN.factor" Request [W F]
+            when "Factor only";
+        LoginMail = "LOGIN.mail" Request [W M]
+            when "Mail only";
+        LoginBoth = "LOGIN.both" Request [W F M]
+            when "Factor and mail";
+        DevicePlain = "DEVICE.plain" Request [W]
+            when "Neither factor nor mail";
+        DeviceFactor = "DEVICE.factor" Request [W F]
+            when "Factor only";
+        DeviceMail = "DEVICE.mail" Request [W M]
+            when "Mail only";
+        DeviceBoth = "DEVICE.both" Request [W F M]
+            when "Factor and mail";
+        PasskeyNormal = "PASSKEY.normal" Request [W F]
+            when "No required device mail";
+        PasskeyMail = "PASSKEY.mail" Request [W F M]
+            when "Required device mail";
+        PersonalNormal = "PERSONAL.normal" Request [W]
+            when "No required device mail";
+        PersonalMail = "PERSONAL.mail" Request [W M]
+            when "Required device mail";
+        SsoPlain = "SSO.plain" Request [W P]
+            when "Neither factor nor mail";
+        SsoFactor = "SSO.factor" Request [W P F]
+            when "Factor only";
+        SsoMail = "SSO.mail" Request [W P M]
+            when "Mail only";
+        SsoBoth = "SSO.both" Request [W P F M]
+            when "Factor and mail";
+    }
 }
 
-#[cfg(test)]
-impl Proof {
-    const TABLE: Self = Self::NotRequired;
+table! {
+    /// The rows with branches, to refuse one of which the branch is unknown.
+    /// The hubs aren't here, as a connection is known to be new or established.
+    pub(crate) enum Unresolved {
+        Chal = "CHAL.unresolved" Request [];
+        Login = "LOGIN.unresolved" Request [];
+        Device = "DEVICE.unresolved" Request [];
+        Passkey = "PASSKEY.unresolved" Request [];
+        Personal = "PERSONAL.unresolved" Request [];
+        Sso = "SSO.unresolved" Request [];
+        Mfa = "MFA.unresolved" Request [];
+        Register = "REGISTER.unresolved" Request [];
+        Mail = "MAIL.unresolved" Request [];
+        Proof = "PROOF.unresolved" Request [];
+        Factor = "FACTOR.unresolved" Request [];
+        Relay = "RELAY.unresolved" Request [];
+        Org = "ORG.unresolved" Request [];
+        Invite = "INVITE.unresolved" Request [];
+        Emergency = "EMERGENCY.unresolved" Request [];
+        Admin = "ADMIN.unresolved" Request [];
+        Recipient = "RECIPIENT.unresolved" Request [];
+        Notice = "NOTICE.unresolved" Effect [];
+        Jr = "JR.unresolved" Job [];
+        Icon = "ICON.unresolved" Request [];
+        Breach = "BREACH.unresolved" Request [];
+    }
 }
 
-// In the order of AVL-01, to compare them side by side.
-operations! {
-    // Identity and accounts
-    Pre = "PRE" Request [Q];
-    ChalPasskey = "CHAL.passkey" Request [W F]
-        when "Passkey assertion options";
-    ChalSso = "CHAL.sso" Request [W P]
-        when "SSO prevalidation";
-    LoginPlain(Resolved) = "LOGIN.plain" Request [W]
-        when "Neither factor nor mail";
-    LoginFactor(Resolved) = "LOGIN.factor" Request [W F]
-        when "Factor only";
-    LoginMail(Resolved) = "LOGIN.mail" Request [W M]
-        when "Mail only";
-    LoginBoth(Resolved) = "LOGIN.both" Request [W F M]
-        when "Factor and mail";
-    DevicePlain(Resolved) = "DEVICE.plain" Request [W]
-        when "Neither factor nor mail";
-    DeviceFactor(Resolved) = "DEVICE.factor" Request [W F]
-        when "Factor only";
-    DeviceMail(Resolved) = "DEVICE.mail" Request [W M]
-        when "Mail only";
-    DeviceBoth(Resolved) = "DEVICE.both" Request [W F M]
-        when "Factor and mail";
-    PasskeyNormal(Resolved) = "PASSKEY.normal" Request [W F]
-        when "No required device mail";
-    PasskeyMail(Resolved) = "PASSKEY.mail" Request [W F M]
-        when "Required device mail";
-    PersonalNormal(Resolved) = "PERSONAL.normal" Request [W]
-        when "No required device mail";
-    PersonalMail(Resolved) = "PERSONAL.mail" Request [W M]
-        when "Required device mail";
-    OrgKey = "ORGKEY" Request [W];
-    Start = "START" Request [W P];
-    Callback = "CALLBACK" Request [W];
-    SsoPlain(Resolved) = "SSO.plain" Request [W P]
-        when "Neither factor nor mail";
-    SsoFactor(Resolved) = "SSO.factor" Request [W P F]
-        when "Factor only";
-    SsoMail(Resolved) = "SSO.mail" Request [W P M]
-        when "Mail only";
-    SsoBoth(Resolved) = "SSO.both" Request [W P F M]
-        when "Factor and mail";
-    MfaIssue = "MFA.issue" Request [W F M]
-        when "Send email login code";
-    MfaProve = "MFA.prove" Request [W F]
-        when "All other prompts or checks, including a previously issued email code";
-    Refresh = "REFRESH" Request [W];
-    Federated = "FEDERATED" Request [W P];
-    Request = "REQUEST" Request [W];
-    Poll = "POLL" Request [Q];
-    RegisterMail = "REGISTER.mail" Request [W M]
-        when "Mail-enabled verification request with signup verification, or mail-enabled initial password or JIT completion";
-    RegisterEnroll = "REGISTER.enroll" Request [W F]
-        when "Registration finish with mandatory factor activation";
-    RegisterLocal = "REGISTER.local" Request [W]
-        when "All other registration paths, including finish with only optional welcome mail";
-    MailSend = "MAIL.send" Request [W M]
-        when "Mail-enabled address change token, verification, deletion link, hint or protected OTP request";
-    MailLocal = "MAIL.local" Request [W]
-        when "Intentionally local address token or displayed hint with mail disabled";
-    ProofVerify = "PROOF.verify" Request [W F]
-        when "Protected OTP validation or passkey options with either proof method";
-    ProofPassword = "PROOF.password" Request [W]
-        when "Other protected lookups with password, including standalone password check";
-    FactorIssue = "FACTOR.issue" Request [W F M]
-        when "Send enrollment email code";
-    FactorVerify = "FACTOR.verify" Request [W F]
-        when "All other challenge generation, activation, credential creation or update, or credential deletion with protected OTP";
-    FactorRemove = "FACTOR.remove" Request [W]
-        when "Disable or delete with independently valid management token or password";
-    Account(Proof) = "ACCOUNT" Request [W];
-    Rotate = "ROTATE" Request [W];
-    RelayRemote = "RELAY.remote" Request [W L]
-        when "Enabled push registration on a push device with nonempty token, or enabled clear with stored relay ID";
-    RelayLocal = "RELAY.local" Request [W]
-        when "All other accepted registration or clearing paths, including a configured no-op";
+table! {
+    /// A row of AVL-01, or a branch of a row that has them. The caller selects the branch from trusted state.
+    /// `Unresolved` is for a row whose branch can't be determined, and always refused.
+    pub(crate) enum Operation + Login + Unresolved {
+        // Identity and accounts
+        Pre = "PRE" Request [Q];
+        ChalPasskey = "CHAL.passkey" Request [W F]
+            when "Passkey assertion options";
+        ChalSso = "CHAL.sso" Request [W P]
+            when "SSO prevalidation";
+        OrgKey = "ORGKEY" Request [W];
+        Start = "START" Request [W P];
+        Callback = "CALLBACK" Request [W];
+        MfaIssue = "MFA.issue" Request [W F M]
+            when "Send email login code";
+        MfaProve = "MFA.prove" Request [W F]
+            when "All other prompts or checks, including a previously issued email code";
+        Refresh = "REFRESH" Request [W];
+        Federated = "FEDERATED" Request [W P];
+        Request = "REQUEST" Request [W];
+        Poll = "POLL" Request [Q];
+        RegisterMail = "REGISTER.mail" Request [W M]
+            when "Mail-enabled verification request with signup verification, or mail-enabled initial password or JIT completion";
+        RegisterEnroll = "REGISTER.enroll" Request [W F]
+            when "Registration finish with mandatory factor activation";
+        RegisterLocal = "REGISTER.local" Request [W]
+            when "All other registration paths, including finish with only optional welcome mail";
+        MailSend = "MAIL.send" Request [W M]
+            when "Mail-enabled address change token, verification, deletion link, hint or protected OTP request";
+        MailLocal = "MAIL.local" Request [W]
+            when "Intentionally local address token or displayed hint with mail disabled";
+        ProofVerify = "PROOF.verify" Request [W F]
+            when "Protected OTP validation or passkey options with either proof method";
+        ProofPassword = "PROOF.password" Request [W]
+            when "Other protected lookups with password, including standalone password check";
+        FactorIssue = "FACTOR.issue" Request [W F M]
+            when "Send enrollment email code";
+        FactorVerify = "FACTOR.verify" Request [W F]
+            when "All other challenge generation, activation, credential creation or update, or credential deletion with protected OTP";
+        FactorRemove = "FACTOR.remove" Request [W]
+            when "Disable or delete with independently valid management token or password";
+        Account(Proof) = "ACCOUNT" Request [W];
+        Rotate = "ROTATE" Request [W];
+        RelayRemote = "RELAY.remote" Request [W L]
+            when "Enabled push registration on a push device with nonempty token, or enabled clear with stored relay ID";
+        RelayLocal = "RELAY.local" Request [W]
+            when "All other accepted registration or clearing paths, including a configured no-op";
 
-    // Data and administration
-    Sync = "SYNC" Request [Q];
-    Read = "READ" Request [Q];
-    Edit = "EDIT" Request [W];
-    Compound = "COMPOUND" Request [W];
-    Shared = "SHARED" Request [W];
-    Import = "IMPORT" Request [W];
-    OrgMail = "ORG.mail" Request [W M]
-        when "Mail enabled and reinvite, accept or confirm, including bulk variants";
-    OrgLocal(Proof) = "ORG.local" Request [W]
-        when "Every other ORG action, including revoke, leave, demote, remove and policy enforcement";
-    InviteMixed = "INVITE.mixed" Request [W]
-        when "Directory import combines access removal with mailed invitations, under the post-commit rule below";
-    InviteCleanup = "INVITE.cleanup" Request [W M AW SW]
-        when "Mailed invitation with possible new-user deletion on failure";
-    InviteMail = "INVITE.mail" Request [W M]
-        when "Mailed invitation with account cascade excluded through commit";
-    InviteLocal = "INVITE.local" Request [W]
-        when "No mailed invitations, including directory revocation or overwrite alone";
-    Recover = "RECOVER" Request [W M];
-    Contact = "CONTACT" Request [W];
-    View = "VIEW" Request [Q];
-    EmergencyReject = "EMERGENCY.reject" Request [W]
-        when "Reject initiated or approved recovery, with or without mail";
-    EmergencyMail = "EMERGENCY.mail" Request [W M]
-        when "Mail enabled and invite, reinvite, accept, confirm, initiate or approve";
-    EmergencyLocal = "EMERGENCY.local" Request [W]
-        when "Edit, remove, takeover password change, or any remaining non-mail transition except rejection";
-    Events = "EVENTS" Request [W];
-    AdminRead = "ADMINREAD" Request [Q];
-    AdminMail = "ADMIN.mail" Request [W M]
-        when "Mail-enabled invite, resend or SMTP test";
-    AdminLocal = "ADMIN.local" Request [W]
-        when "All other ADMIN actions, including disable, deauthorize, remove factor or unlink";
-    Config = "CONFIG" Managed [];
-    Backup = "BACKUP" Managed [];
-    Test = "TEST" Excluded [];
+        // Data and administration
+        Sync = "SYNC" Request [Q];
+        Read = "READ" Request [Q];
+        Edit = "EDIT" Request [W];
+        Compound = "COMPOUND" Request [W];
+        Shared = "SHARED" Request [W];
+        Import = "IMPORT" Request [W];
+        OrgMail = "ORG.mail" Request [W M]
+            when "Mail enabled and reinvite, accept or confirm, including bulk variants";
+        OrgLocal(Proof) = "ORG.local" Request [W]
+            when "Every other ORG action, including revoke, leave, demote, remove and policy enforcement";
+        InviteMixed = "INVITE.mixed" Request [W]
+            when "Directory import combines access removal with mailed invitations, under the post-commit rule below";
+        InviteCleanup = "INVITE.cleanup" Request [W M AW SW]
+            when "Mailed invitation with possible new-user deletion on failure";
+        InviteMail = "INVITE.mail" Request [W M]
+            when "Mailed invitation with account cascade excluded through commit";
+        InviteLocal = "INVITE.local" Request [W]
+            when "No mailed invitations, including directory revocation or overwrite alone";
+        Recover = "RECOVER" Request [W M];
+        Contact = "CONTACT" Request [W];
+        View = "VIEW" Request [Q];
+        EmergencyReject = "EMERGENCY.reject" Request [W]
+            when "Reject initiated or approved recovery, with or without mail";
+        EmergencyMail = "EMERGENCY.mail" Request [W M]
+            when "Mail enabled and invite, reinvite, accept, confirm, initiate or approve";
+        EmergencyLocal = "EMERGENCY.local" Request [W]
+            when "Edit, remove, takeover password change, or any remaining non-mail transition except rejection";
+        Events = "EVENTS" Request [W];
+        AdminRead = "ADMINREAD" Request [Q];
+        AdminMail = "ADMIN.mail" Request [W M]
+            when "Mail-enabled invite, resend or SMTP test";
+        AdminLocal = "ADMIN.local" Request [W]
+            when "All other ADMIN actions, including disable, deauthorize, remove factor or unlink";
+        Config = "CONFIG" Managed [];
+        Backup = "BACKUP" Managed [];
+        Test = "TEST" Excluded [];
 
-    // Files and Sends
-    Send = "SEND" Request [W];
-    RecipientIssue = "RECIPIENT.issue" Request [W M]
-        when "Send recipient needs a fresh email code issued";
-    RecipientCheck = "RECIPIENT.check" Request [W]
-        when "Other Send token paths, including password, checking an existing code or waiting within resend suppression";
-    Text = "TEXT" Request [W];
-    Meta = "META" Request [W];
-    ARes = "ARES" Request [W AW];
-    SRes = "SRES" Request [W SW];
-    AUp = "AUP" Request [W AW AR U];
-    SUp = "SUP" Request [W SW SR U];
-    AGrant = "AGRANT" Request [W AR];
-    SGrant = "SGRANT" Request [W SR];
-    ABytes = "ABYTES" Request [AR] any [Q V];
-    SBytes = "SBYTES" Request [SR] any [Q V];
-    ADel(Proof) = "ADEL" Request [W AW];
-    SDel = "SDEL" Request [W SW];
-    UserDel(Proof) = "USERDEL" Request [W AW SW];
+        // Files and Sends
+        Send = "SEND" Request [W];
+        RecipientIssue = "RECIPIENT.issue" Request [W M]
+            when "Send recipient needs a fresh email code issued";
+        RecipientCheck = "RECIPIENT.check" Request [W]
+            when "Other Send token paths, including password, checking an existing code or waiting within resend suppression";
+        Text = "TEXT" Request [W];
+        Meta = "META" Request [W];
+        ARes = "ARES" Request [W AW];
+        SRes = "SRES" Request [W SW];
+        AUp = "AUP" Request [W AW AR U];
+        SUp = "SUP" Request [W SW SR U];
+        AGrant = "AGRANT" Request [W AR];
+        SGrant = "SGRANT" Request [W SR];
+        ABytes = "ABYTES" Request [AR] any [Q V];
+        SBytes = "SBYTES" Request [SR] any [Q V];
+        ADel(Proof) = "ADEL" Request [W AW];
+        SDel = "SDEL" Request [W SW];
+        UserDel(Proof) = "USERDEL" Request [W AW SW];
 
-    // Delivery, jobs and service endpoints
-    HubOpen = "HUB.open" Upgrade [Q H]
-        when "New authenticated upgrade";
-    HubKeep = "HUB.keep" Socket []
-        when "Existing authenticated transport";
-    AnonOpen = "ANON.open" Upgrade [Q H]
-        when "New anonymous upgrade";
-    AnonKeep = "ANON.keep" Socket []
-        when "Existing anonymous transport";
-    Local = "LOCAL" Effect [W H];
-    Bus = "BUS" Effect [W B];
-    Push = "PUSH" Effect [W L];
-    NoticeRequest = "NOTICE.request" Effect [W M]
-        when "Optional notice from a request";
-    NoticeWorker = "NOTICE.worker" Effect [W J M]
-        when "Optional notice from a worker with current claim";
-    Jp = "JP" Job [W J SW];
-    Jt = "JT" Job [W J AW];
-    Jm = "JM" Job [W J M];
-    Ja = "JA" Job [W J];
-    JrMail = "JR.mail" Job [W J M]
-        when "Reminder job with mail enabled";
-    JrLocal = "JR.local" Job [W J]
-        when "Reminder date handling with mail intentionally disabled";
-    Jc = "JC" Job [W J];
-    Alive = "ALIVE" Request [Q];
-    Live = "LIVE" Liveness [];
-    Ready = "READY" Readiness [];
-    Info = "INFO" Request [];
-    Web = "WEB" Request [X];
-    IconRedirect = "ICON.redirect" Request [X]
-        when "External handler, X checks redirect configuration";
-    IconRead = "ICON.read" Request [X]
-        when "Internal hit or definitive local miss without cache changes, X checks cache read";
-    IconFill = "ICON.fill" Request [X]
-        when "Any internal fetch, fill or removal, X checks the selected fetch and cache operations";
-    BreachRemote = "BREACH.remote" Request [Q X]
-        when "HIBP API key configured";
-    BreachManual = "BREACH.manual" Request [Q]
-        when "No HIBP key configured";
-}
-
-/// The rows with branches, to refuse one of which the branch is unknown.
-/// The hubs aren't here, as a connection is known to be new or established.
-macro_rules! rows {
-    ($($name:ident = $id:literal $class:ident;)*) => {
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub(crate) enum Row {
-            $($name,)*
-        }
-
-        impl Row {
-            #[cfg(test)]
-            const ALL: &[Self] = &[$(Self::$name,)*];
-
-            const fn case(self) -> Case {
-                let (id, class) = match self {
-                    $(Self::$name => ($id, Class::$class),)*
-                };
-                Case {
-                    id,
-                    class,
-                    all: Keys::of(&[]),
-                    any: Keys::of(&[]),
-                }
-            }
-        }
-    };
-}
-
-rows! {
-    Chal = "CHAL.unresolved" Request;
-    Login = "LOGIN.unresolved" Request;
-    Device = "DEVICE.unresolved" Request;
-    Passkey = "PASSKEY.unresolved" Request;
-    Personal = "PERSONAL.unresolved" Request;
-    Sso = "SSO.unresolved" Request;
-    Mfa = "MFA.unresolved" Request;
-    Register = "REGISTER.unresolved" Request;
-    Mail = "MAIL.unresolved" Request;
-    Proof = "PROOF.unresolved" Request;
-    Factor = "FACTOR.unresolved" Request;
-    Relay = "RELAY.unresolved" Request;
-    Org = "ORG.unresolved" Request;
-    Invite = "INVITE.unresolved" Request;
-    Emergency = "EMERGENCY.unresolved" Request;
-    Admin = "ADMIN.unresolved" Request;
-    Recipient = "RECIPIENT.unresolved" Request;
-    Notice = "NOTICE.unresolved" Effect;
-    Jr = "JR.unresolved" Job;
-    Icon = "ICON.unresolved" Request;
-    Breach = "BREACH.unresolved" Request;
+        // Delivery, jobs and service endpoints
+        HubOpen = "HUB.open" Upgrade [Q H]
+            when "New authenticated upgrade";
+        HubKeep = "HUB.keep" Socket []
+            when "Existing authenticated transport";
+        AnonOpen = "ANON.open" Upgrade [Q H]
+            when "New anonymous upgrade";
+        AnonKeep = "ANON.keep" Socket []
+            when "Existing anonymous transport";
+        Local = "LOCAL" Effect [W H];
+        Bus = "BUS" Effect [W B];
+        Push = "PUSH" Effect [W L];
+        NoticeRequest = "NOTICE.request" Effect [W M]
+            when "Optional notice from a request";
+        NoticeWorker = "NOTICE.worker" Effect [W J M]
+            when "Optional notice from a worker with current claim";
+        Jp = "JP" Job [W J SW];
+        Jt = "JT" Job [W J AW];
+        Jm = "JM" Job [W J M];
+        Ja = "JA" Job [W J];
+        JrMail = "JR.mail" Job [W J M]
+            when "Reminder job with mail enabled";
+        JrLocal = "JR.local" Job [W J]
+            when "Reminder date handling with mail intentionally disabled";
+        Jc = "JC" Job [W J];
+        Alive = "ALIVE" Request [Q];
+        Live = "LIVE" Liveness [];
+        Ready = "READY" Readiness [];
+        Info = "INFO" Request [];
+        Web = "WEB" Request [X];
+        IconRedirect = "ICON.redirect" Request [X]
+            when "External handler, X checks redirect configuration";
+        IconRead = "ICON.read" Request [X]
+            when "Internal hit or definitive local miss without cache changes, X checks cache read";
+        IconFill = "ICON.fill" Request [X]
+            when "Any internal fetch, fill or removal, X checks the selected fetch and cache operations";
+        BreachRemote = "BREACH.remote" Request [Q X]
+            when "HIBP API key configured";
+        BreachManual = "BREACH.manual" Request [Q]
+            when "No HIBP key configured";
+    }
 }
 
 impl Operation {
@@ -505,63 +490,57 @@ impl Operation {
 
     /// A password login. `device_mail` is the mail that a session for a new device can require.
     pub(crate) const fn login(factor: Fact, device_mail: Fact) -> Self {
-        const BRANCHES: [Operation; 4] = [
-            Operation::LoginPlain(Resolved(())),
-            Operation::LoginFactor(Resolved(())),
-            Operation::LoginMail(Resolved(())),
-            Operation::LoginBoth(Resolved(())),
-        ];
-        Self::select(Row::Login, factor, device_mail, BRANCHES)
+        const BRANCHES: [LoginBranch; 4] =
+            [LoginBranch::LoginPlain, LoginBranch::LoginFactor, LoginBranch::LoginMail, LoginBranch::LoginBoth];
+        Self::select(Unresolved::Login, factor, device_mail, BRANCHES)
     }
 
     /// A login that another device approved.
     pub(crate) const fn device(factor: Fact, device_mail: Fact) -> Self {
-        const BRANCHES: [Operation; 4] = [
-            Operation::DevicePlain(Resolved(())),
-            Operation::DeviceFactor(Resolved(())),
-            Operation::DeviceMail(Resolved(())),
-            Operation::DeviceBoth(Resolved(())),
-        ];
-        Self::select(Row::Device, factor, device_mail, BRANCHES)
+        const BRANCHES: [LoginBranch; 4] =
+            [LoginBranch::DevicePlain, LoginBranch::DeviceFactor, LoginBranch::DeviceMail, LoginBranch::DeviceBoth];
+        Self::select(Unresolved::Device, factor, device_mail, BRANCHES)
     }
 
     /// An SSO login. `mail` also covers a changed address at the provider.
     pub(crate) const fn sso(factor: Fact, mail: Fact) -> Self {
-        const BRANCHES: [Operation; 4] = [
-            Operation::SsoPlain(Resolved(())),
-            Operation::SsoFactor(Resolved(())),
-            Operation::SsoMail(Resolved(())),
-            Operation::SsoBoth(Resolved(())),
-        ];
-        Self::select(Row::Sso, factor, mail, BRANCHES)
+        const BRANCHES: [LoginBranch; 4] =
+            [LoginBranch::SsoPlain, LoginBranch::SsoFactor, LoginBranch::SsoMail, LoginBranch::SsoBoth];
+        Self::select(Unresolved::Sso, factor, mail, BRANCHES)
     }
 
     /// A passkey login, which always needs the factor state.
     pub(crate) const fn passkey(device_mail: Fact) -> Self {
         match device_mail {
-            Fact::NotRequired => Self::PasskeyNormal(Resolved(())),
-            Fact::Required => Self::PasskeyMail(Resolved(())),
-            Fact::Unresolved => Self::Unresolved(Row::Passkey),
+            Fact::NotRequired => Self::Login(Login(LoginBranch::PasskeyNormal)),
+            Fact::Required => Self::Login(Login(LoginBranch::PasskeyMail)),
+            Fact::Unresolved => Self::Unresolved(Unresolved::Passkey),
         }
     }
 
     /// A login with a personal API key, which has no factor.
     pub(crate) const fn personal(device_mail: Fact) -> Self {
         match device_mail {
-            Fact::NotRequired => Self::PersonalNormal(Resolved(())),
-            Fact::Required => Self::PersonalMail(Resolved(())),
-            Fact::Unresolved => Self::Unresolved(Row::Personal),
+            Fact::NotRequired => Self::Login(Login(LoginBranch::PersonalNormal)),
+            Fact::Required => Self::Login(Login(LoginBranch::PersonalMail)),
+            Fact::Unresolved => Self::Unresolved(Unresolved::Personal),
         }
     }
 
-    const fn select(row: Row, factor: Fact, mail: Fact, [plain, with_factor, with_mail, with_both]: [Self; 4]) -> Self {
-        match (factor, mail) {
-            (Fact::Unresolved, _) | (_, Fact::Unresolved) => Self::Unresolved(row),
+    const fn select(
+        row: Unresolved,
+        factor: Fact,
+        mail: Fact,
+        [plain, with_factor, with_mail, with_both]: [LoginBranch; 4],
+    ) -> Self {
+        let branch = match (factor, mail) {
+            (Fact::Unresolved, _) | (_, Fact::Unresolved) => return Self::Unresolved(row),
             (Fact::NotRequired, Fact::NotRequired) => plain,
             (Fact::Required, Fact::NotRequired) => with_factor,
             (Fact::NotRequired, Fact::Required) => with_mail,
             (Fact::Required, Fact::Required) => with_both,
-        }
+        };
+        Self::Login(Login(branch))
     }
 
     /// Whether these keys are all that the operation and its proof need.
