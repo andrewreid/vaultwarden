@@ -1,0 +1,68 @@
+[
+  {
+    "step": "refresh",
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
+  },
+  {
+    "step": "the refresh replaced what the token refers to",
+    "value": false
+  },
+  {
+    "step": "the original token again",
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
+  },
+  {
+    "step": "without a token",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "refresh_token cannot be blank",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "refresh_token cannot be blank",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "refresh_token cannot be blank"
+        ]
+      }
+    }
+  },
+  {
+    "step": "a malformed token",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  },
+  {
+    "step": "an access token",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  },
+  {
+    "step": "a token with the signature of another key",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  },
+  {
+    "step": "another login replaced what the token refers to",
+    "value": false
+  },
+  {
+    "step": "the original token after another login",
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
+  }
+]
