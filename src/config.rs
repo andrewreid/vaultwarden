@@ -22,19 +22,18 @@ use crate::{
     },
 };
 
+mod store;
 #[cfg(test)]
 mod tests;
 
-static CONFIG_FILE: LazyLock<String> = LazyLock::new(|| {
+pub use store::ConfigFileStatus;
+use store::{ConfigStore, JsonFileConfigStore};
+
+static CONFIG_STORE: LazyLock<JsonFileConfigStore> = LazyLock::new(|| {
     let data_folder = get_env("DATA_FOLDER").unwrap_or_else(|| String::from("data"));
-    get_env("CONFIG_FILE").unwrap_or_else(|| storage::join_path(&data_folder, "config.json"))
+    let path = get_env("CONFIG_FILE").unwrap_or_else(|| storage::join_path(&data_folder, "config.json"));
+    JsonFileConfigStore::new(path)
 });
-
-static CONFIG_FILE_PARENT_DIR: LazyLock<String> =
-    LazyLock::new(|| storage::parent(&CONFIG_FILE).unwrap_or_else(|| "data".to_owned()));
-
-static CONFIG_FILENAME: LazyLock<String> =
-    LazyLock::new(|| storage::file_name(&CONFIG_FILE).unwrap_or_else(|| "config.json".to_owned()));
 
 pub static SKIP_CONFIG_VALIDATION: AtomicBool = AtomicBool::new(false);
 
@@ -282,24 +281,6 @@ macro_rules! make_config {
                 )+)+
 
                 builder
-            }
-
-            async fn from_file() -> Result<Option<Self>, Error> {
-                // The Fs operator would create the folder if it doesn't exist, which we never want
-                if !CONFIG_FILE_PARENT_DIR.starts_with("s3://") && !std::path::Path::new(&*CONFIG_FILE_PARENT_DIR).is_dir() {
-                    return Ok(None);
-                }
-                let operator = storage::operator_for_path(&CONFIG_FILE_PARENT_DIR)?;
-                let config_bytes = match operator.read(&CONFIG_FILENAME).await {
-                    Ok(bytes) => bytes,
-                    // No config file is fine, should not return any error
-                    Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(None),
-                    // Any other error might be an issue and should be passed back to the caller
-                    Err(e) => return Err(e.into()),
-                };
-                let builder = serde_json::from_slice(&config_bytes.to_vec())?;
-                println!("[INFO] Using saved config from `{}` for configuration.\n", *CONFIG_FILE);
-                Ok(Some(builder))
             }
 
             fn clear_non_editable(&mut self) {
@@ -1625,20 +1606,12 @@ pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
     "pm-35928-premium-user-health-reports",  // Browser(2026.10.0-)
 ];
 
-#[derive(Clone, Copy, Serialize)]
-pub enum ConfigFileStatus {
-    NotFound,
-    Loaded,
-    Error,
-}
-
 impl Config {
     pub async fn load() -> Result<Self, Error> {
         // Loading from env and file
         let env = ConfigBuilder::from_env();
-        let (usr, config_file_status) = match ConfigBuilder::from_file().await {
-            Ok(Some(usr)) => (usr, ConfigFileStatus::Loaded),
-            Ok(None) => (ConfigBuilder::default(), ConfigFileStatus::NotFound),
+        let (usr, config_file_status) = match CONFIG_STORE.load().await {
+            Ok(loaded) => loaded,
             Err(e) => {
                 println!(
                     "[ERROR] Failed to load configuration from `{}`\n\
@@ -1648,7 +1621,7 @@ impl Config {
                     # This file is not used until those errors are resolved.                            #\n\
                     #####################################################################################\n\
                 {e:?}\n",
-                    *CONFIG_FILE
+                    CONFIG_STORE.path()
                 );
                 (ConfigBuilder::default(), ConfigFileStatus::Error)
             }
@@ -1718,9 +1691,8 @@ impl Config {
             writer._config_file_status = ConfigFileStatus::Loaded;
         }
 
-        //Save to file
-        let operator = storage::operator_for_path(&CONFIG_FILE_PARENT_DIR)?;
-        operator.write(&CONFIG_FILENAME, config_str).await?;
+        // Save to file
+        CONFIG_STORE.save(config_str).await?;
 
         // Invalidate CSS Cache because several config items might have impact on the rendered CSS
         crate::api::invalidate_css_cache();
@@ -1791,8 +1763,7 @@ impl Config {
     }
 
     pub async fn delete_user_config(&self) -> Result<(), Error> {
-        let operator = storage::operator_for_path(&CONFIG_FILE_PARENT_DIR)?;
-        operator.delete(&CONFIG_FILENAME).await?;
+        CONFIG_STORE.delete().await?;
 
         // Empty user config
         let usr = ConfigBuilder::default();
