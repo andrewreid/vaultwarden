@@ -2,11 +2,11 @@
 
 [Foundations](https://github.com/andrewreid/vaultwarden/wiki/HA-Foundations#fnd-05-define-provider-selection-and-compatibility-rules) · [Architecture](https://github.com/andrewreid/vaultwarden/wiki/High-Availability-Architecture#provider-boundaries) · [FND-01 fences](FND-01-failure-contracts.md#fences-and-recovery) · [Release gates](https://github.com/andrewreid/vaultwarden/wiki/HA-Release-Gates)
 
-This is a design contract. Source references describe [main at 1cd8a853](https://github.com/andrewreid/vaultwarden/tree/1cd8a8538993cdf198e5a66876066aae511140a2). New selectors, capabilities and admission checks below are requirements for later packages. No release gate is claimed.
+This is a design contract. Source references describe [main at c130e031](https://github.com/andrewreid/vaultwarden/tree/c130e031e2e730a2a438b8faf0f28a8ff7b423c5). New selectors, capabilities and admission checks below are requirements for later packages. No release gate is claimed.
 
 ## Boundaries and defaults
 
-**With no new inputs, preserve standalone behavior bit for bit.** Every default below uses the existing installation. None adds a service, key, file, flag, table, migration, manifest edit or client change. Extract the local implementation first. CFG-05 owns runtime selection. Compiling an extension never selects it.
+**With no new inputs, preserve standalone behavior bit for bit.** Every default below uses the existing installation. No new service, key, runtime file, flag, table, migration, deployment manifest change, client change or stdout/stderr/log line. Extract the local implementation first. CFG-05 owns runtime selection. Compiling an extension never selects it.
 
 | Boundary and owner | Bootstrap selector and default | First extension |
 | --- | --- | --- |
@@ -14,17 +14,44 @@ This is a design contract. Source references describe [main at 1cd8a853](https:/
 | DB-02 · database bootstrap | Existing `DATABASE_URL` chooses the Diesel backend. Keep SQLite path defaults, MySQL/MariaDB and PostgreSQL pools and migrations. | Minimal independent connection to verify deployment before shared policy, then serialized migrations on the PostgreSQL writer (DB-03). |
 | BUS-02 · `NotificationBus` | `VW_PROVIDER_BUS=local` · current authenticated and anonymous socket maps, messages, actor context and push behavior. | BUS-03 `postgresql` · dedicated writer session for `LISTEN/NOTIFY` per replica, local sockets retained. |
 | JOB-02 · scheduler and `JobStore` | `VW_PROVIDER_JOBS=local` · existing process scheduler, schedules, opt-out and handlers. No distributed exclusion. | JOB-03/04 `postgresql` · persistent runs, renewable claims and fenced completion. |
-| IAM-02 · proof and session issuance, IAM-03 · `AuthenticationStateStore` | `VW_PROVIDER_AUTH_STATE=sql` · existing native, MFA, passkey and configured OIDC flows with existing SQL state. Native-only needs no IdP. | Qualify the same `sql` provider for cross-replica challenges, sessions and revocation. Site-local transient state remains unqualified. |
+| IAM-02 · proof and session issuance, IAM-03 · `AuthenticationStateStore` | SQL only, no selector · existing native, MFA, passkey and configured OIDC flows with existing SQL state. Native-only needs no IdP. | Qualify the same `sql` provider for cross-replica challenges, sessions and revocation. Site-local transient state remains unqualified. |
 | AVL-02 · `AvailabilityPolicy` | `VW_PROVIDER_AVAILABILITY=standalone` · preserve current guard, handler and worker decisions. | `verified` · operation-specific decisions using current dependency evidence, including isolation and re-entry (AVL-03/04). |
+
+## REL-00 parallel work rules
+
+**Merge one prerequisite PR first.** FND-05a is the configuration lead’s implementation follow-up to this document. It precedes all six extractions, BUS-03 and JOB-03. It has no dependency on CFG-02 through CFG-05.
+
+| FND-05a owns | Exact scope |
+| --- | --- |
+| `src/main.rs` | Add only `mod provider;`. |
+| `src/provider.rs` | Define `pub(crate) enum Capability { Durable, Shared, Conditional, Fenced, Broadcast, Writer, Managed, PerOperation }` deriving `Clone, Copy, Debug, Eq, PartialEq`. Define `pub(crate) static INSTANCE_ID: LazyLock<uuid::Uuid>` initialized once with `uuid::Uuid::new_v4`. Use it for bus origin and job owner, fresh per process, with no setting or identity file (`Cargo.toml:137`). |
+| `src/config.rs` | Extract the existing dotenv block (`src/config.rs:229-263`) into `fn load_dotenv()`. In `ConfigBuilder::from_env` call it once, then `crate::provider::check_standalone_inputs()` before builder population or reading saved config. Preserve the lazy load and legacy errors. |
+| `src/provider.rs` guard | `pub(crate) fn check_standalone_inputs() -> Result<(), String>` accepts only absent inputs or the four provider defaults above and `standalone` for both profile and mode. Reject any supplied deployment ID, site ID or policy revision and every unsupported value, even with worker opt-out. Return only field name and safe reason. Config prints the error with `eprintln!` and exits 12. |
+| `tests/provider_startup.rs` | Own the binary transcript and input rejection fixtures [below](#contract-fixtures-and-rel-00). No new dependencies. |
+
+**Merge the six in this order** after their other campaign prerequisites. Develop in parallel from FND-05a. Each owns its module, submodules and tests. Only the listed edits to `src/main.rs` are allowed (`src/main.rs:50-69`, `src/main.rs:90-96`, `src/main.rs:585-587`).
+
+| Order | Owner and files | Shared edits |
+| --- | --- | --- |
+| 1 | CFG-02 · `src/config.rs` and `src/config/` | Leave dotenv and the guard intact. |
+| 2 | DB-02 · `src/db/` | Keep `DbPool::from_config` and its startup caller. |
+| 3 | BUS-02 · `src/api/notifications.rs` and its submodules | Reuse the current socket maps and Rocket state. |
+| 4 | IAM-02 · `src/auth.rs`, `src/api/identity.rs` and `src/sso.rs` plus their submodules | Leave guards and hub wiring alone. |
+| 5 | JOB-02 · `src/jobs.rs` | Add `mod jobs;`, move `schedule_jobs` and its imports, qualify the existing call in place. |
+| 6 | AVL-02 · `src/availability.rs` | Add `#[cfg(test)] mod availability;` for the policy and table tests only. Cover bus loss, IdP loss with permitted native use and missing required MFA. AVL-03 enables production use and readiness, AVL-04 wires operation and worker fences. |
+
+The six add **no** selector readers, capability types, dependencies, output, Rocket state or policy wiring. Leave `src/provider.rs`, `src/error.rs`, `Cargo.toml` and `build.rs` untouched. Each provider trait uses `fn capabilities(&self) -> &'static [crate::provider::Capability]` returning `&[]` at REL-00. DB-02 uses an inherent method on `DbConnType`. IAM-03 declares capabilities on the state store. IAM-02 proof carries none. Keep consumers concrete and tests generic. No common provider trait.
+
+CFG-05 alone extends the guard into runtime selection and startup wiring. Until integrated, new adapters run only in direct contract tests. A compiled adapter with incomplete guarantees still fails selection. To keep warnings fatal (`.github/workflows/build.yml:47-49`), scope any temporary `dead_code` allowance to the individual unused declaration and remove it at first production use. Never deploy pre-guard binaries with these inputs.
 
 ## Bootstrap inputs
 
-Read once per server startup, before selecting or opening a store. Keep selectors out of saved JSON, shared revisions, admin forms, saves, resets and the default diagnostics payload. Restart to change selection. CFG-05 splits the existing dotenv step from builder population so startup can choose the path without loading config twice.
+Read once at startup before opening a store. Exclude these inputs from saved JSON, shared revisions, admin edits and default diagnostics. Restart to change selection.
 
 | Input | Rule |
 | --- | --- |
-| Environment | Resolve `ENV_FILE` (default `.env`) first. Load it once with `dotenvy::from_path`, retaining process values. Then read each key or its `_FILE` companion, including `VW_PROVIDER_JOBS_FILE`. Preserve direct strings, trim file contents, reject both forms together or unreadable files. Preserve missing default vs explicit dotenv errors (`src/config.rs:229-270`, `src/util.rs:466-496`, `src/config/tests.rs:285-328`). |
-| Selection | Reserve `VW_PROVIDER_*` and `VW_HA_*` for these inputs. Reject unknown names in those namespaces and empty or non-Unicode inputs. Match selectors, profile and mode exactly against the listed lowercase values. Never use typed parse failure as absence. Omission selects each default independently. |
+| Environment | Resolve `ENV_FILE` (default `.env`) first. Load with `dotenvy::from_path` retaining process values. For each new key accept either a direct string or trimmed contents from its `_FILE` companion. Reject conflicts, unreadable files, empty or non-Unicode inputs. Check presence with `var_os` before parsing. Never treat an invalid value as absent (`src/util.rs:466-496`, `src/config/tests.rs:285-328`). |
+| Selection | Read only `VW_PROVIDER_CONFIG=json`, `VW_PROVIDER_BUS=local`, `VW_PROVIDER_JOBS=local`, `VW_PROVIDER_AVAILABILITY=standalone` and the five `VW_HA_` keys below, including companions. Omission equals the explicit default. Match selector values exactly. Ignore unrelated names including `VW_HA_POSTGRES_SERVICE_HOST`. Validate the resulting combination against the profile even when selectors are omitted. A misspelled jobs key leaves `local`, which fails every HA profile. |
 | Deployment | `VW_HA_PROFILE` defaults to `standalone`. HA values are `one-site`, `active-passive`, `active-active`. `VW_HA_CONFIG_MODE` defaults to `standalone` (writable JSON). `managed` requires JSON. `distributed` requires PostgreSQL config and REL-04 qualification. A profile states requirements and never fills missing selectors. Reject conflicting mode/store pairs and unused HA identity or revision inputs. |
 | Authority | Use independent bootstrap for HA, managed policy, verified availability or any PostgreSQL **extension**. Require `VW_HA_DEPLOYMENT_ID`, `VW_HA_SITE_ID`, explicit `DATABASE_URL` and endpoint trust and credentials from bootstrap environment or mounted secrets. Reject policy attempts to replace bootstrap bindings. All PostgreSQL extensions use the same verified PostgreSQL database as the application. Site routes may differ. |
 | Policy | For managed mode require `VW_HA_POLICY_REVISION` identifying the expected immutable release and a readable, valid JSON release at the existing `CONFIG_FILE` location. Check deployment, revision, effective global fingerprint, secret versions and exact signing PEM identity against trusted release inputs. Disable admin save **and** reset in the application before any memory or storage change. |
@@ -32,45 +59,56 @@ Read once per server startup, before selecting or opening a store. Keep selector
 
 Keep legacy location and precedence when no independent bootstrap is needed. Resolve `CONFIG_FILE` from the environment or `DATA_FOLDER/config.json` after dotenv. Saved values override environment before defaults, including hand-written non-editable fields such as `database_url` (`src/config.rs:27-36`, `src/config.rs:315-359`, `src/config.rs:559-576`). Never open the default SQLite database just to read JSON.
 
-**Implicit standalone JSON** retains optional absence and the existing error status plus environment/default behavior on parse or storage error, including S3 without support. Effective validation can still fail. An explicit `VW_PROVIDER_CONFIG=json` requires a working adapter and treats read/parse errors as fatal. An absent optional standalone file remains valid. Managed or distributed policy must load its required release. Never switch stores (`src/config.rs:273-289`, `src/config.rs:1622-1672`, `src/config/tests.rs:231-265`, `src/config/tests/s3.rs:1-37`).
+**Standalone JSON**, implicit or explicit, retains optional absence and the existing error status plus environment/default behavior on parse or storage error, including S3 without support. Effective validation can still fail. Managed or distributed policy must load its required release. Never switch stores (`src/config.rs:273-289`, `src/config.rs:1622-1672`, `src/config/tests.rs:231-265`, `src/config/tests/s3.rs:1-37`).
 
 ### Build and selection errors
 
 Keep the empty Cargo defaults and required backend feature. `sqlite` implies `sqlite_system`. The build maps database features and `s3` to cfg flags. URL dispatch rejects disabled backends (`Cargo.toml:22-48`, `build.rs:3-17`, `src/db/mod.rs:278-322`, `src/storage.rs:62-67`). Keep local adapters available on every supported build.
 
-Gate optional PostgreSQL adapters and their dependencies separately with Cargo features `postgresql-config`, `postgresql-bus`, `postgresql-jobs`, each implying `postgresql`. Keep selector parsing unconditional. Reject a known but absent adapter with the boundary, provider and required feature, e.g. `JobStore postgresql requires feature postgresql-jobs`. Report connection failures as `JobStore postgresql unavailable`. Include the failing phase and a safe reason. Never log raw inputs, credentials, connection strings or payloads in new diagnostics.
+Use the existing `postgresql` feature and `#[cfg(postgresql)]` for all three PostgreSQL adapters. Include them in PostgreSQL images when implemented. Keep parsing unconditional in every build. No per-adapter features. A build without PostgreSQL reports `JobStore postgresql requires feature postgresql` for that request. A connection failure reports `JobStore postgresql unavailable`. Include the phase and safe reason only.
 
-**Fail before admission** means reject static selection errors before opening stores. Complete all required provider checks before the first scheduler start or public listener. On failure close provisional resources. Never call `schedule_jobs`, start claims, dispatch subscriptions, call `launch_rocket` or advertise readiness. No fallback, even with worker opt-out. A missing distributed store must never start independent schedulers.
+**Fail before admission.** Reject invalid new inputs and unsupported selections before opening stores. Until all checks pass, no `schedule_jobs`, claims, subscription dispatch, `launch_rocket` or public readiness. Never substitute another provider, even with worker opt-out. A missing job store must never start independent schedulers. Close provisional resources on exit.
 
-| Startup failure | Exit |
+| Independent startup outcome | Action |
 | --- | --- |
-| New selection, configuration or compatibility error | 12 |
-| Selected provider unavailable after bounded startup retries, or independent migration failed | 1 |
-| Unchanged standalone path | Preserve existing behavior, including dotenv exit 255 and unlimited database retries at zero (`src/config.rs:40-57`, `src/main.rs:535-543`, `src/util.rs:827-850`). |
+| Invalid selection or required input, missing implementation, deployment or version mismatch, insufficient declared capabilities | Exit 12. |
+| Required provider unreachable or migration failed | Retry transient connection failures only, then exit 1. Permanent connection or migration failure exits 1 immediately. |
+| Reachable but passive, writer or required copies unverified, another migrator holds the lock | Stay alive and unadmitted. Recheck before proceeding. AVL-03 owns private liveness and readiness. Until available, wait without binding a listener. |
+
+For independent bootstrap read `DB_CONNECTION_RETRIES` and `DATABASE_TIMEOUT` as positive integers from environment or file before shared policy. Use the first as total attempts per dependency and the second as seconds per connection attempt. Reuse the defaults in `src/config.rs:828-832` and spacing in `src/util.rs:846`. Reject zero here. Return errors to startup and use redacted `eprintln!` before logger activation. Do not rely on `retry_db`’s `warn!` before logger activation (`src/util.rs:827-850`, `src/main.rs:377-379`).
+
+Default startup retains existing stdout, config exit 12, dotenv exit 255, pool exit 1 and unlimited database retries at zero (`src/config.rs:40-57`, `src/config.rs:236-262`, `src/main.rs:535-543`, `src/util.rs:827-850`).
 
 ## Capabilities and combinations
 
-Each adapter declares a **closed set** of guarantees in addition to its boundary's baseline behavior. Require the listed subset **per boundary**, plus live evidence for the selected binding. An empty set (—) promises only the baseline. A feature flag, successful ping or another provider's guarantees cannot satisfy a missing capability.
+Declarations are static per implementation, independent of topology and health. Return a static slice in enum order. A profile requires a subset per boundary. An empty set (—) requires only baseline behavior. Check declarations first, then live evidence for the actual binding. Neither check can replace the other.
 
-| Capability | Meaning |
+| Capability | Adapter guarantee |
 | --- | --- |
-| D · durable | Acknowledged state survives restart and satisfies the profile's required copies. |
-| S · shared | All admitted replicas use one authoritative state for the covered operations. |
-| C · conditional | Atomic precondition and change, including expected revision, one-time consumption or unique claim. |
-| F · fenced | Reject stale owner, generation or expired lease in the transaction that commits the work. |
-| B · broadcast | Independent cross-process subscriptions for both hubs. Hints can be lost, duplicated or reordered. |
-| W · writer | Verify the current authoritative history for reads and writes and distinguish commit readiness. Infrastructure elects and fences the writer. |
-| M · managed | One verified immutable global release with application-enforced admin write prohibition. Supplied by managed configuration around JSON. |
-| P · per-operation | Enforce FND-01 for each request, socket and worker using fresh evidence, denying on uncertainty. |
+| D · Durable | Persist acknowledged changes across restart. |
+| S · Shared | Coordinate through one authoritative state across replicas. |
+| C · Conditional | Atomically check and change a revision, consume once or claim a unique run. |
+| F · Fenced | Reject stale owners, generations and expired leases in the committing transaction. |
+| B · Broadcast | Independent cross-process subscriptions for both hubs. Hints may be lost, duplicated or reordered. |
+| W · Writer | Check authoritative history for reads and writes separately from commit readiness. |
+| M · Managed | Verify an immutable global release and block admin writes in the application. |
+| P · PerOperation | Enforce FND-01 per request, socket and worker, denying on uncertainty. |
 
-| Deployment | Config | Database | Bus | Jobs | Auth state | Availability |
+| Profile minimum | Config | Database | Bus | Jobs | Auth state | Availability |
 | --- | --- | --- | --- | --- | --- | --- |
-| Standalone defaults | — | — | — | — | — | — |
-| One site | M | D S W | B | D S C F | D S C | P |
-| Active-passive, serving side | M | D S W | B | D S C F | D S C | P |
-| Active-active, each site | M | D S W | B | D S C F | D S C | P |
+| Standalone | — | — | — | — | — | — |
+| One site, active-passive serving side, active-active each site | M | D S W | B | D S C F | D S C | P |
 
-For each selected extension, add its HA column to the profile minimum even on one process. The adapter must declare and prove that set. Every PostgreSQL extension also requires D S W from the database. Local adapters declare —. The SQL auth adapter may claim D S C only with qualified shared replay protection. JSON alone cannot claim M, S or C. After REL-04 and repeated topology drills, distributed config replaces M with D S C plus coordinated activation.
+Each selected extension must also meet its HA column on a single process. PostgreSQL extensions require D S W from the database. Managed configuration supplies M around JSON. After REL-04 and repeated topology drills, distributed config replaces M with D S C and coordinated activation. IAM-03 starts with `&[]`. Once IAM-05 proves shared replay protection, the qualified SQL implementation declares D S C in every profile. A standalone binding never gains HA eligibility from that declaration alone.
+
+**Live evidence varies by topology.** AVL-03 checks the following at admission and AVL-04 enforces the [FND-01 fences](FND-01-failure-contracts.md#fences-and-recovery) at use.
+
+| Evidence owner | Required evidence beyond declarations |
+| --- | --- |
+| DB-07 | Current writer, fenced old sessions and required durable copies for the [FND-02 profile](FND-02-service-objectives.md#profiles-and-fixed-assumptions). Infrastructure owns election and fencing. |
+| FIL-02 | For attachments and Sends separately verify namespace, working credentials, cross-replica visibility and required copies. Fence Reserve, Upload, Grant, Bytes, Delete and Purge by effect. FIL-04 checks object versions. FIL-05 proves recovery, fencing of old credentials and signed URL behavior. |
+| CFG-05 | Deployment, active release, secret versions and effective global policy match. NET-02 verifies signing identity. |
+| BUS-03 and JOB-04 | Verify the dedicated subscription and job authority on the intended writer. Recheck live ownership in every durable batch. |
 
 | Combination | Decision |
 | --- | --- |
@@ -82,12 +120,12 @@ For each selected extension, add its HA column to the profile minimum even on on
 
 ## Startup order
 
-Preserve the standalone column for the default path. Purely local selections retain that order with selector validation at the dotenv step and the provider check before scheduling. Both paths use the same environment loader.
+Default startup adds only the silent input guard after dotenv. Preserve CLI exits before server bootstrap. `--version` and SQLite `backup` can already touch lazy `CONFIG` (`src/main.rs:130-135`, `src/util.rs:659-663`, `src/main.rs:187-197`, `src/db/mod.rs:503-505`). The independent sequence below applies only when argument handling returns.
 
 | Step | Current standalone order and invariant | Independent bootstrap order |
 | --- | --- | --- |
-| 1 | Install rustls provider, handle CLI early exits, print banner (`src/main.rs:73-79`, `src/main.rs:122-201`). | Same preamble. Read bootstrap inputs, validate selections, features and proposed rollout before side effects. |
-| 2 | `init_logging` reads `CONFIG.log_level()`. Lazy config loads and validates before logger activation (`src/main.rs:228-232`, `src/main.rs:358-379`, `src/config.rs:40-57`). | Use redacted bootstrap logging to stderr. No access to lazy `CONFIG` here or from the minimal connection. |
+| 1 | Install rustls provider, handle CLI early exits, print banner (`src/main.rs:73-79`, `src/main.rs:122-201`). | After the banner CFG-05 runs the shared dotenv step once. Validate inputs, features, declarations and proposed rollout. Pass the inputs onward without reloading. |
+| 2 | `init_logging` reads `CONFIG.log_level()`. Lazy config loads and validates before logger activation (`src/main.rs:228-232`, `src/main.rs:358-379`, `src/config.rs:40-57`). | Report bootstrap errors to stderr. Independent startup cannot touch lazy `CONFIG` before activation. |
 | 3 | Check data folder, initialize or generate keys, check web vault, create temp directory in order (`src/main.rs:81-88`, `src/auth.rs:76-115`). | DB-02 opens a minimal connection from bootstrap inputs. Verify endpoint, deployment, active role, writer authority, required durability and upgrade compatibility **before migration**. DB-03 serializes schema and credential migration, U2F before passkey. Others wait unready and recheck. |
 | 4 | Retry `DbPool::from_config`, dispatch URL, run backend migrations, build pool and set active type (`src/main.rs:535-543`, `src/db/mod.rs:197-247`). | Load only the selected store. Assemble, validate and activate the intended snapshot. Finish configured logging, data, key, web and temp checks. HA requires pre-provisioned identical PEM bytes and forbids per-node generation. Build the application pool against the verified binding without rerunning migrations. |
 | 5 | Keep `schedule_jobs` **before** both credential conversions, including opt-out, empty schedules, registration order and spawned tasks (`src/main.rs:90-93`, `src/main.rs:653-762`). | Construct remaining providers without dispatch. Probe selected stores and establish subscription readiness. Check versions, capabilities, authority, policy, identity and storage together. Determine worker eligibility from active role, nonzero polling and current schedules. No claims yet. |
@@ -97,14 +135,16 @@ Moving conversions ahead of the standalone scheduler is a separate behavior chan
 
 ### After admission
 
-Follow the [FND-01 matrix](FND-01-failure-contracts.md#failure-matrix) for HA. Runtime degradation never changes selection. Keep liveness separate from readiness.
+Follow the [FND-01 matrix](FND-01-failure-contracts.md#failure-matrix) for HA. Runtime degradation never changes selection or triggers fleet restarts. Keep liveness separate from readiness.
+
+Apply [FND-02 policy rules](FND-02-service-objectives.md#policy-and-configuration-age) with their [mode limits](FND-02-service-objectives.md#applicability). In distributed mode pull on startup, periodically and on reconnect regardless of hints (A2). Fence every column on expiry (A1). Restart cannot reset age (A4). Managed releases follow A5. In **both modes**, verify the current revision or release before every re-entry, even after a short interruption (A7). Only then allow fresh claims.
 
 | Lost evidence | Required response |
 | --- | --- |
 | Bus alone | Continue durable writes, local hints and eligible origin push. Signal gaps, resubscribe, resync and check approvals separately. Subscribers suppress echoes and never republish or push. |
 | Job store alone | Suspend Purge and Jobs, including batches and external submissions. Require fresh claims after recovery. Never switch to local scheduling. |
 | Writer authority or isolation | Withdraw service, close stranded sockets and stop workers. Reverify authority, policy, keys and storage before re-entry. With verified authority but blocked commits allow only independently verified Read and existing Bytes, with degraded WS as in FND-01. |
-| Files, identity dependency or stale policy | Apply all relevant fences by effect. Fence unsafe file operations and purges. Preserve permitted native use during IdP loss, never skip a factor. Deny work that needs fresh policy. |
+| Files, identity dependency or stale policy | Apply all relevant fences by effect. Fence unsafe file operations and purges. Preserve permitted native use during IdP loss, never skip a factor. Expired distributed policy fences all work. |
 
 ## Version negotiation
 
@@ -112,8 +152,8 @@ Negotiate by explicit comparison at startup and re-entry. Use the trusted deploy
 
 | Version | Acceptance test |
 | --- | --- |
-| Boundary contract | Each boundary starts at integer version 1. Require exact agreement between caller, adapter and any pinned fleet contract. Bump for incompatible semantics. Capabilities are checked separately. |
-| Stored and wire formats | Keep standalone JSON unversioned and existing Diesel migration history intact. For shared state check actual schema and credential migration level, provider record formats and bus envelope version against the build's supported read/write sets. Allow only a documented migration from a recognized predecessor, then recheck. Never reinterpret unknown state as empty. A policy revision identifies content, independently of its format. |
+| Boundary contract | Rust checks the in-process contract at build time. REL-00 versions only the BUS-02 envelope (`const ENVELOPE_VERSION: u16 = 1;` in `api::notifications`). CFG-05 adds `pub(crate) const <BOUNDARY>_CONTRACT_VERSION: u16 = 1;` in `src/provider.rs` for `CONFIG`, `DATABASE`, `BUS`, `JOBS`, `AUTH_STATE` and `AVAILABILITY`. Match the release pin exactly. Bump for incompatible semantics. |
+| Stored and wire formats | Keep standalone JSON unversioned. DB-03 owns separate opt-in migration sets for extension tables. Never run those in the default PostgreSQL migration path. For shared state check actual schema and credential migration level, provider record formats and bus envelope version against the build's supported read/write sets. Allow only a documented migration from a recognized predecessor, then recheck. Never reinterpret unknown state as empty. A policy revision identifies content, independently of its format. |
 | Fleet overlap | The trusted release lists allowed builds and pins deployment, provider choices, contract versions, schema, record and envelope write versions, policy and signing identity. Each replica and worker verifies that its build is listed, matches the pin and can read everything still in use. Emit only pinned formats. List different builds together only for an OBS-03 tested overlap including rollback. Otherwise drain and fence the old cohort before cutover. |
 
 Missing or incompatible required evidence blocks admission. Check compatibility with remaining readers **before** changing shared formats. Fence a running incompatible replica and its workers before activation. Treat an unsupported incoming hint as a gap, never deliver it as a known event. Roll back only to a compatible build on the same authority. Incompatible schema recovery follows DB-03. Never overlap legacy and coordinated runners in either direction.
@@ -122,10 +162,10 @@ Missing or incompatible required evidence blocks admission. Check compatibility 
 
 | Concern | Convention |
 | --- | --- |
-| Ownership | Define narrow crate-private traits beside their consumers in `config`, `api::notifications`, `jobs`, `auth` and `availability`. Keep DB bootstrap as explicit functions in `db`. Keep concrete driver types inside adapters. |
-| Construction | Each extraction constructs its concrete local adapter directly from existing inputs. CFG-05 adds one startup match per selector, using a closed enum when multiple implementations ship. Pass selected instances through existing owners and Rocket state. No plugin registry, dynamic loading or per-request selection. |
-| Execution | Sync for pure decisions, declarations and snapshot getters. Async for I/O and subscription lifecycle. Keep shared handles `Send + Sync` and spawned futures `Send`. Use existing blocking isolation for Diesel (`src/db/mod.rs:33-47`). Never hold a config lock across await. Use the caller's transaction for atomic checks and writes. |
-| Errors | Return `Result<T, BoundaryError>` with a small boundary-local enum. Distinguish unavailable, incompatible, rejected and conflict where applicable. Preserve ambiguous commit outcomes for reconciliation. Map to `crate::Error` at the existing edge. Preserve standalone responses during extraction. HA maps dependency failures to retryable service errors, reserving credential rejection for verified failure (IAM-04). |
+| Ownership | Narrow crate-private traits beside consumers in `config`, `api::notifications`, `jobs`, `auth` and `availability`. Explicit bootstrap functions in `db`. Keep driver types inside adapters. |
+| Construction | Construct the local concrete type directly from existing inputs. CFG-05 adds one startup match per selector and closed enums for multiple implementations. No `dyn`, registry, dynamic loading or per-request selection. |
+| Execution | Sync decisions, declarations and snapshot getters. I/O trait methods return `impl Future<Output = Result<T, E>> + Send`. Shared handles are `Send + Sync`. No `async-trait`. Use Diesel blocking isolation (`src/db/mod.rs:33-47`), the caller’s transaction for atomic writes and no config locks across await. |
+| Errors | Use boundary-local enums for unavailable, incompatible, rejected, conflict and ambiguous outcomes as applicable. Preserve original `crate::Error` values and response mapping at legacy edges. For new plain errors use `Error::new` (`Simple`), no new variants (`src/error.rs:72-112`, `src/error.rs:134-141`). IAM-04 maps HA outages to retryable errors and reserves credential rejection for verified failures. |
 
 | Package | Contract to preserve or expose |
 | --- | --- |
@@ -138,10 +178,16 @@ Missing or incompatible required evidence blocks admission. Check compatibility 
 
 ## Contract fixtures and REL-00
 
-1. In each owner's test module write one generic suite over the trait with a fresh fixture factory per case. Use ordinary `#[test]` for pure decisions and `#[tokio::test]` for I/O. Instantiate the same suite for the default and every enabled adapter, including each DB backend for bootstrap. Only setup and cleanup vary. Isolate process-global environment tests as in `src/config/tests.rs:22-74`.
-2. Assert the declared set independently. Run common behavior unconditionally and additional suites for each promised capability. Exercise stale claims, competing consumption, policy mismatch, lost/duplicate/reordered hints and independent outages. Keep local quirks in compatibility fixtures. Test disabled features, unknown selectors, unreachable stores and incompatible versions with **zero** worker starts, public binds or readiness. Never skip a requested provider because its service failed.
-3. Run the [FND-03 baseline](https://github.com/andrewreid/vaultwarden/pull/4) with synthetic accounts. For each of `sqlite`, `mariadb`, `mysql`, `postgresql`, run `VW_BASELINE_BIN=/absolute/path/to/vaultwarden tools/standalone-baseline/run.sh <backend>` with the matching build. The harness controls the child environment and does not forward caller selectors. Use `VW_BASELINE_URL=http://127.0.0.1:8000 tools/standalone-baseline/run.sh postgresql` for an already configured disposable replica with matching domain and fixture settings. URL mode skips process-owned configuration, scheduling and restart checks. It cannot replace binary runs.
-4. REL-00 requires unchanged `tools/standalone-baseline/expected/` and passing pinned standalone matrices, CFG-01 including S3 on/off, and the boundary fixtures. Record revision, feature sets including optional providers off, client versions, results and pre-existing failures. No snapshot regeneration to pass extraction. Review intentional fixes separately. Use FND-04 for cross-process failure evidence.
+| Owner | Proof |
+| --- | --- |
+| FND-05a | Run `CARGO_BIN_EXE_vaultwarden` in isolated environments. Capture expected output from the pre-guard binary once. Pin line order per stream and exit status for startup success (SQLite, graceful shutdown) and failures. Normalize volatile values only. Compare omitted vs explicit defaults, dotenv, `_FILE`, service-link names, malformed JSON and CLI behavior. Assert unsupported requests, invalid values, conflicts and unreadable files fail before store access, jobs or public bind. Include `VW_PROVIDER_JOBS=postgresql` with polling on and off. |
+| Each extraction | Write one generic suite per trait in the owning test module. Supply fresh fixtures per case. Use `#[test]` for pure decisions and `#[tokio::test]` for I/O. Run identical common cases for every enabled implementation and the bootstrap suite on each backend. Assert declarations, then exercise each promised guarantee. Keep local quirks in compatibility fixtures. |
+| CFG-05 | Extend FND-05a’s negative tests for missing features, incompatible combinations and versions, unavailable providers and blocked startup. Assert zero worker starts, public binds or readiness until admitted. |
+| Extensions | Run the common suite plus relevant concurrency and outage cases including stale claims, competing consumption, policy mismatch and lost, duplicate or reordered hints. Use FND-04 for cross-process faults. Never skip a requested provider because its service failed. |
+
+Run the [FND-03 baseline](https://github.com/andrewreid/vaultwarden/blob/d7fa92fda08f44e55f858b6ae4217f492dddd652/docs/ha/FND-03-standalone-baseline.md) with synthetic accounts. Run `VW_BASELINE_BIN=/absolute/path/to/vaultwarden tools/standalone-baseline/run.sh <backend>` for `sqlite`, `mariadb`, `mysql` and `postgresql`. The harness controls child inputs. Use `VW_BASELINE_URL=http://127.0.0.1:8000 tools/standalone-baseline/run.sh postgresql` for a configured disposable replica with matching domain and fixture settings. URL mode skips configuration, scheduling and restart tests.
+
+REL-00 requires unchanged `tools/standalone-baseline/expected/` and passing pinned standalone matrices, CFG-01 including S3 on/off, FND-05a and local boundary suites. Record revision, build features with optional support on and off, clients, results and pre-existing failures. Review intentional fixes separately.
 
 ## Open decisions
 
@@ -149,7 +195,7 @@ Missing or incompatible required evidence blocks admission. Check compatibility 
 | --- | --- |
 | CFG-05 | Specify trusted release metadata encoding and deployment, policy and key comparison inputs. |
 | DB-02 | Specify the independent database identity proof used before migration. |
-| DB-03 | Define migration serialization, supported predecessors and incompatible recovery. |
+| DB-03 | Specify opt-in schema placement, migration serialization, supported predecessors and incompatible recovery. |
 | CFG-06 | Define explicit blank-database enrollment for the PostgreSQL config store. |
 | CFG-09 | Define revision preparation, strict activation and draining of stale replicas and workers. |
 | BUS-04 | Reconcile per-event acting-device exclusions with FND-03 delivery to the acting socket and client-side `ContextId` handling. Preserve captured behavior in BUS-02. |
@@ -166,4 +212,4 @@ Missing or incompatible required evidence blocks admission. Check compatibility 
 | Bootstrap order | [Bootstrap inputs](#bootstrap-inputs) and [Startup order](#startup-order) |
 | Version negotiation | [Version negotiation](#version-negotiation) |
 | Missing requested provider fails before admission | [Build and selection errors](#build-and-selection-errors) and [After admission](#after-admission) |
-| Contract fixtures run across providers | [Rust contracts](#rust-contracts) and [Contract fixtures and REL-00](#contract-fixtures-and-rel-00) |
+| Contract fixtures run across providers | [Parallel work rules](#rel-00-parallel-work-rules), [Rust contracts](#rust-contracts) and [Contract fixtures and REL-00](#contract-fixtures-and-rel-00) |
