@@ -281,6 +281,7 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
             });
             assert.match(stdout, /^# tests 1$/m);
             assert.match(stdout, /^# pass 1$/m);
+            assert.match(stdout, /^ok 1 - server information$/m, "the selected fixture itself passed");
         }
         lab.event("baseline-fixture", { name: "server information", replicas: ["A", "B"] });
 
