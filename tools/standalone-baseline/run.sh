@@ -12,6 +12,7 @@
 #
 # Environment:
 # - VW_BASELINE_BIN: the binary to test. By default it is built with the features `sqlite,mysql,postgresql`.
+# - VW_BASELINE_FILE_STORAGE=s3: run only FIL-01, with a loopback object store and an S3-enabled binary.
 # - VW_BASELINE_URL: test the server that runs there instead. Nothing is built or started, and the fixtures that need to
 #   start the server are skipped. Its DOMAIN has to be this URL, and its rate limits raised as in lib.mjs.
 # - VW_BASELINE_DEADLINE_SECONDS: how long the test run may take before it is killed and fails. By default 900.
@@ -41,12 +42,19 @@ scratch="$(mktemp -d "${TMPDIR:-/tmp}/vw-baseline-run-XXXXXX")"
 remove_scratch() { rm -rf "${scratch}" || echo "Cleanup failed: could not remove ${scratch}" >&2; }
 trap remove_scratch EXIT
 
+features=sqlite,mysql,postgresql
+fixtures=("${HERE}"/*.test.mjs)
+if [[ "${VW_BASELINE_FILE_STORAGE:-}" == s3 ]]; then
+  features+=,s3
+  fixtures=("${HERE}/file-operations.test.mjs")
+fi
+
 if [[ -z "${VW_BASELINE_URL:-}" ]]; then
   if [[ -z "${VW_BASELINE_BIN:-}" ]]; then
     # A relative folder is meant from where this is called, not from where cargo runs
     target_dir="${CARGO_TARGET_DIR:-${VW_DIR}/target}"
     [[ "${target_dir}" == /* ]] || target_dir="${PWD}/${target_dir}"
-    (cd "${VW_DIR}" && cargo build --locked --target-dir "${target_dir}" --features sqlite,mysql,postgresql)
+    (cd "${VW_DIR}" && cargo build --locked --target-dir "${target_dir}" --features "${features}")
     export VW_BASELINE_BIN="${target_dir}/debug/vaultwarden"
   fi
 
@@ -83,7 +91,7 @@ set -m
 (
   set +e +m
   export TMPDIR="${scratch}"
-  node --test --test-concurrency=1 --test-timeout=120000 --test-force-exit "$@" "${HERE}"/*.test.mjs
+  node --test --test-concurrency=1 --test-timeout=120000 --test-force-exit "$@" "${fixtures[@]}"
   echo "$?" >&3
   while kill -0 "$$"; do sleep 1; done
 ) </dev/null &
