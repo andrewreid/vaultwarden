@@ -11,14 +11,14 @@ This revision replaces assumptions with the results of [DB-01](DB-01-consistency
 | Changed text | Change | Evidence |
 | --- | --- | --- |
 | Constants: round trips per sync | 21 / 25 / 23 assumed, now 23 / 27 / 25 measured, 26 for an owner in S-large | DB-01, [Results](DB-01-consistency-boundaries.md#results) |
-| Constants: client detection and reconnect | Assumptions replaced by source findings. There is **one** reconnect attempt, 120 to 300 s after the close. Idle disconnect added. | NET-01, [Client timing evidence](NET-01-client-proxy-requirements.md#client-timing-evidence) |
+| Constants: client detection and reconnect | Assumptions replaced by source findings. The 30 s is a timeout setting, not a detection bound. There is **one** reconnect attempt, 120 to 300 s after the close. Idle disconnect added. | NET-01, [Client timing evidence](NET-01-client-proxy-requirements.md#client-timing-evidence) |
 | Withdrawal and restore | Cold-connection counts added as an input for DB-07. No deadline changes. | DB-01, [Method](DB-01-consistency-boundaries.md#method) |
 | N3 | Target unchanged. Source evidence and its gaps described per client class. Server side and client side separated. Options added under C11. | NET-01, [Findings against FND-02](NET-01-client-proxy-requirements.md#findings-against-fnd-02) |
 | N3, idle devices | **Proposed scope change under C11:** a device that closed its socket for inactivity would be judged from its next trigger. Not applied. N1 and N2 are not affected. | NET-01, [Client timing evidence](NET-01-client-proxy-requirements.md#client-timing-evidence) |
 | N4 | Target unchanged. New handoff: BUS-05, with NET-03 and LAB-01, must show what recovers a pending approval in web, extension and desktop clients. | NET-01, [Client timing evidence](NET-01-client-proxy-requirements.md#client-timing-evidence) |
 | Latency budgets | Assumed ceilings replaced by measured counts. Every dependent row is marked met or not met. Options added for rows that are not met. | DB-01, [Results](DB-01-consistency-boundaries.md#results) and [For the owner of FND-02](DB-01-consistency-boundaries.md#for-the-owner-of-fnd-02) |
 | Remote import | Floor corrected from 40 s to 200.360 s. Batching is no longer named as enough for the remote column, as the fixed exchanges alone exceed it. | DB-01, [Results](DB-01-consistency-boundaries.md#results) and [For the owner of FND-02](DB-01-consistency-boundaries.md#for-the-owner-of-fnd-02), item 5 |
-| Consistency checks | Strict-rule and remote-column rows now list where they fail. WS restore against the reconnect attempt added. | Both, as above |
+| Consistency checks | Strict-rule and remote-column rows now list where they fail. WS restore against the reconnect attempt added. Node restore against client detection removed. | Both, as above |
 | C1, asynchronous SQL | The gain is stated per commit that waits, not per write | DB-01, [Results](DB-01-consistency-boundaries.md#results) |
 | C4 | The 120 s alternative is marked as not achievable with stock web, extension and desktop clients. Default unchanged. | NET-01, [Findings against FND-02](NET-01-client-proxy-requirements.md#findings-against-fnd-02) |
 | C9 | Measured overruns, compound edits and the recommendation added, with writer-near forwarding as the initial deployment for remote writes | DB-01, [For the owner of FND-02](DB-01-consistency-boundaries.md#for-the-owner-of-fnd-02) |
@@ -49,7 +49,7 @@ Terms, loss rows, columns (Read … Jobs) and cell values (S, D, X, U) are those
 | Pool acquisition wait, baseline default | 30 s, acquisition only | `DATABASE_TIMEOUT` (`src/config.rs:829`, `src/db/mod.rs:231`) |
 | Inter-site round trip used for budgets | 40 ms, in-site ≤ 1 ms | Architecture example |
 | Sequential SQL round trips per sync | With groups enabled: 23 for S-personal, 27 for S-org, 25 for a member in S-large and 26 for an owner. Two of each are pool checks of a connection. | **Measured, DB-01** ([scope](#latency-budgets)) |
-| Web, extension and desktop client detects a dead server within | 30 s | NET-01, from client source: SignalR default, not overridden |
+| SignalR server timeout setting for web, extension and desktop | 30 s | Source default. Measure detection in the pinned running clients. |
 | Web, extension and desktop client reconnect | One attempt, 120 to 300 s after the close. If it fails, nothing further is scheduled on that path. | NET-01, from client source. Running clients are unverified (NET-03, LAB-01). |
 | Web and desktop idle disconnect | After 10 min without activity. Activity starts a new connection. | NET-01, from client source |
 
@@ -188,27 +188,27 @@ FND-01 promises no push delivery, and pushes for organization ciphers are skippe
 
 **Idle devices.** Web and desktop clients close their socket on purpose after 10 min without activity. Activity starts a new connection, which requests a sync. If that start fails, the client schedules the same single attempt. C11 proposes to judge such a device from its next trigger and not as a socket drop. This page proposes no change to N1 or N2. N2 already covers only sockets that stayed connected.
 
-**Restore deadlines against the single attempt.** The attempt is timed from the client's close. The rows start at a fault, at an operator action or at a declared rebuild. The comparison is illustrative and assumes that the row's clock and the socket loss coincide. Then the attempt comes 120 to 330 s after the loss (0 to 30 s detection, 120 to 300 s delay).
+**Restore deadlines against the single attempt.** The attempt is timed from the client's close. The rows start at a fault, at an operator action or at a declared rebuild. The comparison is illustrative and assumes that the row's clock and the socket loss coincide. If detection occurs within 30 s and the scheduled timer fires within its source delay, the illustrative attempt window is 120 to 330 s after the loss.
 
-| Rows | Clock starts | WS restore ≤ | Against the attempt |
+| Rows | Clock starts | WS restore ≤ | Deadline against the illustrative window |
 | --- | --- | --- | --- |
-| P1, P2 and P3 Node | Fault | 10 s | Restore is scheduled first |
-| P1 Writer, P2 Writer | Fault | 60 s | Restore is scheduled first |
-| P2 Active site, planned | Operator start | 60 s | Restore is scheduled first |
-| P3 Site, authority and required copies remain | Fault | 60 s, or 120 s if the lost site held the writer | Restore is scheduled first at 60 s. At 120 s there is no scheduling margin. |
+| P1, P2 and P3 Node | Fault | 10 s | Before the window |
+| P1 Writer, P2 Writer | Fault | 60 s | Before the window |
+| P2 Active site, planned | Operator start | 60 s | Before the window |
+| P3 Site, authority and required copies remain | Fault | 60 s, or 120 s if the lost site held the writer | Before the window at 60 s. At 120 s there is no scheduling margin. |
 | P3 Writer | Fault | 120 s | No scheduling margin |
-| P2 Active site, forced | Fault | 15 min | The attempt can be used up during recovery |
+| P2 Active site, forced | Fault | 15 min | After the window. The attempt can be used up if the ingress recovers late. |
 | P3 Site, authority lost | Fault | 30 min | As above |
 | P1 Site | Rebuild declared, later than the loss | 4 h | As above |
 
-A deadline that comes first is necessary and not sufficient. Ingress admission, the upgrade and the sync still have to succeed.
+The deadlines do not decide the outcome, as an ingress can recover before its deadline. The ingress must actually admit the client when it attempts to connect. Measure the upgrade and subsequent sync separately.
 
 Options for N3 (C11):
 
 | Option | Consequence |
 | --- | --- |
 | **A. Scope the bound by trigger (recommended)** | Uses only triggers that exist in the pinned clients. Retains C2's 15 min and 30 min forced-failover objectives. Clients whose attempt is exhausted during recovery need a later trigger. The support claim must say that they can stay stale without a time limit until then. |
-| B. Keep 420 s for every client, with today's clients | Requires a demonstrated recovery mechanism for every supported cohort and fault, including P1 rebuild. None is known. The authenticated hub's timer cannot recover CLI, Android or iOS, which have none. For socket clients NET-02 must show that every admitted replica accepts the same token at the same `DOMAIN`, and NET-03 and NET-04 that admission, upgrade and sync succeed by the earliest attempt. Earlier promotion (C2 alternative) is one dependency where applicable. It does not establish the rest, and it does not help a P1 rebuild. |
+| B. Keep 420 s for every client, with today's clients | Requires a demonstrated recovery mechanism for every supported cohort and fault, including P1 rebuild. None is known. The authenticated hub's timer cannot recover CLI, Android or iOS, which have none. NET-02 must show that every admitted replica accepts the same token at the same `DOMAIN`. For socket clients, NET-03 and NET-04 must show that an admitted surviving ingress is ready when the earliest scheduled attempt starts, that the attempt upgrades successfully, and that the subsequent sync reaches R within the current 420 s N3 window. Earlier promotion (C2 alternative) is one dependency where applicable. It does not establish the rest, and it does not help a P1 rebuild. |
 | C. Keep 420 s for every client, with changed clients | Needs a retry or a periodic sync in each cohort. Client changes are out of scope. |
 
 Option A would replace N3 with these parts:
@@ -382,7 +382,7 @@ So one transaction per operation would solve the estimated **waits**. It does no
 | Reserve, attachment, in a transaction (estimate) | Met | 250 + 600 + 40 = 890 / 1 240 | n/a |
 | Grant, file Send | 150 + 120 + 40 = 310, p99 stays at 600 | Met | n/a |
 
-**Compound edit is in scope** of the "Single cipher edit" row and fails both percentiles at both sites. One row has one budget, so a raise has to use the compound figures.
+**Compound edit is in scope** of the "Single cipher edit" row and fails both percentiles at both sites. One row has one budget, so a raise has to use the compound figures. Applying that cap to the whole row would give a plain edit 160 ms more writer allowance and 240 ms more remote allowance at each percentile than the plain-edit calculation with the current writer-site budget.
 
 | Row | Overrun (ms) | (i) Raise the budget | (ii) Keep it, conditional on a reduction | (iii) Narrow the scope | Recommended, PROPOSED |
 | --- | --- | --- | --- | --- | --- |
@@ -450,7 +450,6 @@ A drill runs under the steady workload with mutations in progress and a ledger o
 | Takeover after authority change | 120 = 60 + 60, 180 = 120 + 60 | Restore plus poll and margin. Earlier claims are void, so remaining lease time is irrelevant. |
 | Authority expiry < earliest promotion | D − 2 s < D + 2 s, or confirmed fencing | Admission, claims and storage credentials share one deadline, so no side trusts itself after another writer can exist. LAB-02 records D, the allowance and the mechanism. |
 | Fast failure < restore | 5 < 60 | Requests fail and retry instead of queueing through a failover. |
-| Node restore < client detection | 10 < 30 | A reconnecting client finds an admitted survivor. |
 | WS restore ≤ earliest reconnect attempt | 10, 60 and 120 ≤ 120, with no margin at 120. **Fails** for 15 min, 30 min and 4 h. | Illustrative: assumes that the row's clock and the socket loss coincide. Says nothing about the upgrade or the sync. See [N3 by client class](#n3-by-client-class). |
 | Gap recovery ≥ resubscribe | 60 ≥ 30 | Hints can only follow resubscription. |
 | Socket-drop convergence ≥ its parts | 420 ≥ 30 + 300 + 60 | Detection, client delay, sync. Assumes that the single attempt and its sync succeed. |
@@ -495,7 +494,7 @@ This page resolves the FND-01 open decision assigned to FND-02.
 | FIL-05 | Required object copies per profile, completed-upload definition, expected state at the recovery point, 15 min asynchronous window, old signed URLs and presigned download latency |
 | LAB-02, DB-07, FIL-05, OBS-01 | Prove the clock-error allowance and the fence across open SQL sessions, uploads in flight and running workers. Retain the old writer's evidence so that a commit absent from the promoted history is observable. |
 | OBS-01 | The [measurement definitions](#measurement-definitions) are the objectives to map. Thresholds: lag 5 s, authority check lapse 15 s, withdrawal 30 s, policy age 120 s, lease 60 s. |
-| BUS-05, CFG-08 | N1 to N5, counted at the client. Convergence within 60 s without hints or replay. BUS-05 is accountable for the recovery of a pending approval in web, extension and desktop clients (N4). |
+| BUS-05, CFG-08 | Measure N1–N5 at the client under each row's target and clock. BUS-05 is accountable for recovery of pending approvals in web, extension and desktop clients under N4. |
 | JOB-04 to JOB-06 | J0 to J5. Claims void after an authority change. Stop rule for external submissions. Worker eligibility follows API restore. |
 | AVL-03 to AVL-05 | Zero-escape rule, withdrawal deadlines, 5 s retryable errors, A1, A4, A7. Any stale-tolerant class needs owner approval. |
 | CFG-09 | A3: drain before activation, zero admissions under superseded restrictions |
