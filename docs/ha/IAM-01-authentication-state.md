@@ -7,7 +7,7 @@ Nothing here changes the server. Where the behaviour looks wrong it is pinned an
 
 | | |
 |---|---|
-| Server source | `8c567d959512e6bd6aa7a90a06a1bba93afd5e40`. Up to `3a3c3e97`, `main` only adds unit tests to `src/`. Line numbers refer to it |
+| Server source | `8c567d959512e6bd6aa7a90a06a1bba93afd5e40`. Up to `1b54d2de`, `main` only adds unit tests and a check of the configuration at startup to `src/`, in files that aren't cited here. Line numbers refer to it |
 | Web vault | `v2026.11.5`, as `docker/DockerSettings.yaml` pins, in the Firefox of the Playwright image |
 | Identity provider | Keycloak 26.8.2, from the Playwright setup |
 | Recorded | 2027-01-01 |
@@ -89,15 +89,15 @@ A password has no replay protection of its own. A client that gets a push token 
 
 | Login | Function (`identity.rs`) | Second factor | Device row | Refresh token, its `sub` | Access token's `scope` |
 |---|---|---|---|---|---|
-| Password | `password_login`, then `authenticated_response` (`:706`) | Asked for | Written | Yes, `password` | `api offline_access` |
-| Approval by a device | The same. The access code takes the place of the password | Asked for | Written | Yes, **also `password`** (`:517`) | The same |
-| Passkey | Then `authenticated_response` | **Skipped** | Written | Yes, `webauthn` | The same |
-| SSO | Then `authenticated_response` | Asked for, if the account exists | Written | Yes, `sso`, with the provider's token unless [sessions are native](#refresh) | The same |
+| Password | `password_login`, then `authenticated_response` (`:706`) | Asked for | Written | Yes, `password` [S] | `api offline_access` |
+| Approval by a device | The same. The access code takes the place of the password | Asked for | Written | Yes, **also `password`** (`:517`) [S] | The same |
+| Passkey | Then `authenticated_response` | **Skipped** | Written | Yes, `webauthn` [S] | The same |
+| SSO | Then `authenticated_response` | Asked for, if the account exists | Written | Yes, `sso`, with the provider's token [P], unless [sessions are native](#refresh) [S] | The same |
 | Personal API key | `user_api_key_login` (`:794`), **with an answer of its own** | **Skipped** | Written (`:855`) | **None** [F] | `api` |
 | Organization API key | `organization_api_key_login` (`:886`), **a token of another type** | Not applicable | **None. This login writes nothing** [S] | None | `api.organization` |
 
-So how somebody logged in is only told by `sub` in the *refresh* token, and not for approvals. The access token always has
-`amr: ["Application"]` (`auth.rs:293`), and its `scope` only sets the personal API key apart. The organization's token
+So how somebody logged in is only told by `sub` in the *refresh* token, and not for approvals [S]. The access token always
+has `amr: ["Application"]` (`auth.rs:293`), and its `scope` only sets the personal API key apart [S]. The organization's token
 lasts one hour [S]. **The personal API key stays valid after all sessions are ended**, while the token that it gave
 before doesn't [F]. It is `users.api_key`, authoritative.
 
@@ -145,13 +145,15 @@ answer from being used again [S]. This is the model for IAM-03: portable, atomic
 
 ## SSO
 
-`sso.rs`, `sso_client.rs`, `identity.rs:202-402` and `:1355-1505`. Every step is in `sso_auth`, keyed by `state`.
+`sso.rs`, `sso_client.rs`, `identity.rs:202-402` and `:1355-1505`. What the server keeps between the steps is
+in `sso_auth`, keyed by `state`. **The browser holds a part as well**: the cookie `VW_SSO_BINDING`, a random value of which
+`sso_auth` only has the SHA-256 hash [S], and the client its `state` and PKCE verifier.
 
 | # | Step | Writes | Class | Protection | Restart / other process |
 |---|---|---|---|---|---|
-| 1 | `GET /connect/authorize` (`identity.rs:1471`) | `sso_auth`: state, nonce, the client's PKCE challenge, redirect, hash of a browser cookie | Transient | Only `S256`. Cookie `VW_SSO_BINDING`, 10 minutes | Yes [P] / yes [S] |
-| 2 | `GET /connect/oidc-signin` (`:1369`). **A GET that writes** | `sso_auth.code_response` or the error | Transient | The cookie must match [P]. Nothing keeps it from being called again before step 4 | Yes [P] / yes [S] |
-| 3 | `grant_type=authorization_code` (`sso.rs:248`) | `sso_auth.auth_response`: who it is, **with the provider's tokens in plain text** | Transient, secret | The provider redeems its code once and checks PKCE, the server checks the nonce. A second call, after the second factor, reuses this row and checks PKCE again | Yes / yes [S] |
+| 1 | `GET /connect/authorize` (`identity.rs:1471`) | `sso_auth`: state, nonce, the client's PKCE challenge, redirect, hash of the cookie. **In the browser**: the cookie, only for `/identity/connect/`, `HttpOnly` [S] | Transient | Only `S256`. The challenge goes on to the provider only with `SSO_PKCE`, on by default [S]. The cookie lasts 10 minutes [S] | Yes [P] / yes [S] |
+| 2 | `GET /connect/oidc-signin` (`:1369`). **A GET that writes** | `sso_auth.code_response` or the error. **In the browser**: clears the cookie (`:1422`) [S] | Transient | The cookie must match the hash [P]. It is cleared once it did, so the same browser can't repeat the callback [S]. **The update in SQL is separate and has no condition**: it doesn't look whether there is an answer already. Two at once, or a copy of the cookie, can replace it until step 5 deletes the row [S] | Yes [P] / yes [S] |
+| 3 | `grant_type=authorization_code` (`sso.rs:248`) | `sso_auth.auth_response`: who it is, **with the provider's tokens in plain text** [S] | Transient, secret | The server checks the PKCE verifier against its own row, and the nonce. The provider redeems its code once, and checks PKCE as well if `SSO_PKCE` is on. A second call, after the second factor, reuses this row, and the server checks the verifier again [S] | Yes / yes [S] |
 | 4 | Link or create the account (`identity.rs:231-355`) | `users`, `devices`, later `sso_users` | Authoritative | `sso_users.identifier` | |
 | 5 | Redeem (`sso.rs:326`) | Deletes `sso_auth`, then saves `sso_users` | Deleting: consumes transient state. Link: authoritative | Later calls find nothing [P]. **The number of deleted rows isn't checked**, so two at once can both get past it [S]. What they share by then is the answer of the provider, which was exchanged once. For an account that isn't linked yet, the second insert into `sso_users` fails on its keys. Not one transaction | Yes / yes [S] |
 | | Abandoned flows | `sso_auth` rows | Transient | Ignored after 10 minutes, deleted daily | |
@@ -160,7 +162,8 @@ answer from being used again [S]. This is the model for IAM-03: portable, atomic
 
 - `CLIENT_CACHE` (`sso_client.rs:30`): provider metadata and keys. Operational, off by default.
 - `REFRESH_CACHE` (`sso_client.rs:36`): the provider's answer to a refresh token, for 30 seconds, **errors included**.
-  Operational in intent, but it is what keeps simultaneous refreshes from using a rotating token twice. It is not shared.
+  Operational in intent, but it is what keeps simultaneous refreshes from using a rotating token twice. It is not shared
+  [S].
 
 ## Trusted devices
 
@@ -206,19 +209,27 @@ address (`IP_HEADER`).
 | 5 | SSO only: renew with the provider (`sso.rs:434`) | `REFRESH_CACHE` | The same, and the provider's own state | Authoritative at the provider |
 | 6 | Save the device again (`identity.rs:186`) | | As step 3 | As step 3 |
 
-- **Nothing rotates.** The new refresh token is another signature around the same `devices.refresh_token`. The old one
-  works until it expires, also after another login on that device [F]. There is no reuse detection to make portable.
+- **The device's own token doesn't rotate.** The new refresh token is another signature around the same
+  `devices.refresh_token`. In a native session the old one works until it expires, also after another login on that
+  device [F]. The server has no reuse detection to make portable.
+- **The provider's token may.** It is wrapped in the refresh token of an SSO session, next to the device's own. If the
+  provider replaces it, only the new refresh token has the new one, and the old one works only for as long as the provider
+  or `REFRESH_CACHE` still goes along with it [S].
 - `users.enabled`, the security stamp and the client id aren't checked. Revocation works because it deletes the devices or
   replaces their tokens.
 
 Who decides on the session, after steps 1 to 4:
 
-| Session | Step 5 | Access token lasts | On two processes |
-|---|---|---|---|
-| Native: password, approval, passkey | Nothing else is asked. With `SSO_ONLY` it ends: `invalid_grant` [S] | 2 h | Yes [F] |
-| SSO with `SSO_AUTH_ONLY_NOT_SESSION` (`auth.rs:1583`) | The same: a native session without the provider [S] | 2 h | Yes [S] |
-| SSO, the provider gave a refresh token (`sso.rs:442`) | Exchanges it, by `REFRESH_CACHE` [P] | As the provider's | Two at once both reach the provider [S] |
-| SSO, the provider gave none (`sso.rs:456`) | Asks the provider's **userinfo** with the access token, without a cache. The session isn't extended, and ends 5 minutes before that token does [S] | Until the provider's token ends | Yes [S] |
+| Session | Step 5 | Access token lasts | Refresh token lasts | On two processes |
+|---|---|---|---|---|
+| Native: password, approval, passkey | Nothing else is asked. With `SSO_ONLY` it ends: `invalid_grant` [S] | 2 h | 30 days, mobile 90 | Yes [F] |
+| SSO with `SSO_AUTH_ONLY_NOT_SESSION` (`auth.rs:1583`) | The same: a native session without the provider [S] | 2 h [S] | 30 days, mobile 90 [S] | Yes [S] |
+| SSO, the provider gave a refresh token (`sso.rs:442`) | Exchanges it, by `REFRESH_CACHE` [P] | As the provider's access token [S] | As the provider's refresh token, if that is a JWT of the configured issuer with an expiry. **Any other, such as an opaque one: 30 days from each refresh**, also on mobile, whatever the provider's own limit is (`sso.rs:399-405`) [S] | Two at once both reach the provider [S] |
+| SSO, the provider gave none (`sso.rs:456`) | Asks the provider's **userinfo** with the access token, without a cache. **Refused with less than 5 minutes left** [S] | As the provider's access token. A refresh gives a new one with **the same end** [S] | The same end, but of no use in the last 5 minutes [S] | Yes [S] |
+
+In the last case the refresh stops before the access token does. An access token that was already issued keeps its expiry,
+and works until then if the guard accepts it: those last 5 minutes only end the *refresh* [S]. A client that renews in
+them, as the [clients](#other-clients-from-source-only) do, gets `invalid_grant` and logs out by itself [S].
 
 With SSO turned off, every SSO session gets `invalid_grant` [S].
 
@@ -233,8 +244,8 @@ What a refresh answers depends on where it stops. These are the stages in [DB-01
 | The first save fails, after ten tries | 400 `invalid_grant` [F] | Nothing |
 | The account isn't found, **or can't be read** | 400 `invalid_grant` [F] | **The device is saved**, with a new `updated_at` [F] |
 | The provider can't be reached, or answers 408, 429, 5xx or `invalid_client` | 503 [P for a provider that is down, S for the rest] | The device is saved |
-| The provider refuses the session | 400 `invalid_grant` [P], up to 30 s late for a token that was just used [P] | The device is saved |
-| The second save fails, after ten tries (`identity.rs:186`) | 400 `Error saving device`, **without `invalid_grant`** [F, DB-01] | The device is saved. **The provider may have rotated its token**, and the client doesn't get the new one. Then only the cache helps, for 30 s on this process [S] |
+| The provider refuses the session | 400 `invalid_grant` [P]. For a token that was just used, the cache hides it [P], for up to 30 s [S] | The device is saved |
+| The second save fails, after ten tries (`identity.rs:186`) | 400 **without `invalid_grant`** [F, DB-01], with the message `Error saving device` [S] | The device is saved. **The provider may have rotated its token, and the client doesn't get the new one** [S]. If it tries again on this process within 30 s, it gets it from the cache. After that the provider may refuse the old one [S] |
 | None | 200 [F] | The device is saved twice |
 
 ## Logout and revocation
@@ -250,15 +261,15 @@ What an action does to the *other* devices of the account differs by what it is 
 | Action | Access tokens | Refresh tokens | Remember tokens | Trust | Logout message |
 |---|---|---|---|---|---|
 | End all sessions (`accounts.rs:1986`) | 401 | Gone | Gone | **Gone**, with the device | Yes |
-| Change the password (`:1039`) | 401, except four routes for 2 minutes | Replaced, **also of the acting device** | Cleared | **Kept** | All but the acting device |
-| Change the email (`:2076`) | 401 | Replaced | Cleared | **Kept** | Yes |
+| Change the password (`:1039`) | 401 [F], except on four routes (`:1079-1084`): the list of passkeys [F], and contacts, public keys and key rotation [S]. For 2 minutes [S] | Replaced, **also of the acting device** | Cleared | **Kept** | All but the acting device |
+| Change the email (`:2076`). Checking the code from the mail, and marking the address as verified, are [S] | 401 | Replaced | Cleared | **Kept** | Yes |
 | Change the KDF (`:1199`) | Kept | Kept | Kept | Kept | Yes, with a reason for which the web clients stay logged in |
 | Key rotation with a new password (`:1880`) | 401 [F, DB-01] | Replaced [F, DB-01] | Cleared [S] | **Kept**, wrapped anew [P, F by DB-01] | All but the acting device [P] |
 | Key rotation without one (`:1887`) | The old stamp is accepted for 2 hours [S] | Replaced [S] | Cleared [S] | Kept, wrapped anew [S] | All but the acting device [S] |
 | Key rotation that upgrades to v2 keys | Kept [S] | Kept [S] | Kept [S] | Kept, wrapped anew [S] | The same, with a reason [F, BUS-01] |
 | Recovery by an organization: **second factor only** (`organizations.rs:3811`) | **Kept** | **Kept** | Cleared [S], with the factors | Kept | **Yes, though the tokens still work** |
 | Recovery by an organization: password (`:3807`) | 401 | Replaced | Cleared | Kept | Yes |
-| Emergency takeover (`emergency_access.rs:747`) | 401 | Replaced | Cleared [S], with the factors | Kept | **None** |
+| Emergency takeover (`emergency_access.rs:747`). Checking the address of the contact by mail is [S] | 401 | Replaced | Cleared [S], with the factors | Kept | **None** |
 | Recovery code (`identity.rs:1020`), admin removes the factors (`admin.rs:548`) | Kept [F, S] | Kept [S] | Cleared [S] | Kept [S] | None [S] |
 | Admin: deauthorize (`admin.rs:503`) | 401 | Gone | Gone | Gone | Yes, **before the rest** |
 | Admin: disable (`:524`) | 401 | Gone, also once enabled again | Gone [S] | Gone [S] | Yes [S] |
@@ -288,8 +299,8 @@ All are RS256, signed with the one `rsa_key.pem`, with 30 seconds of leeway (`au
 
 | Token | `iss` suffix | Carries | Lifetime | Checked against |
 |---|---|---|---|---|
-| Access | `login` | account, device, `sstamp`, name, email, premium, `client_id`, scope, and an `amr` that is always `Application` | 2 h. SSO with the provider's session: as the provider's | API: signature, `devices`, `users`, stamp (`auth.rs:674-735`). Not `enabled`. **Hub: signature only** |
-| Refresh | `login` | `sub`: the kind of login, `password` also for an approval. `devices.refresh_token`. SSO with the provider's session: also the provider's refresh or access token, readable by the client | 30 days, mobile 90. SSO with the provider's session: as the provider's | `devices`, `users`, and for SSO with the provider's session the provider |
+| Access | `login` | account, device, `sstamp`, name, email, premium, `client_id`, scope, and an `amr` that is always `Application` | 2 h. SSO with the provider's session: until the provider's access token expires, also when it can't be refreshed any more [S] | API: signature, `devices`, `users`, stamp (`auth.rs:674-735`). Not `enabled`. **Hub: signature only** |
+| Refresh | `login` | `sub`: the kind of login, `password` also for an approval [S]. `devices.refresh_token`. SSO with the provider's session: also the provider's refresh token [P], or its access token [S], readable by the client | 30 days, mobile 90. SSO with the provider's session [S]: the expiry of the provider's refresh token if it is a JWT with one, **30 days if it is opaque**. Without one, that of the access token, and refused in its last 5 minutes. See [refresh](#refresh) | `devices`, `users`, and for SSO with the provider's session the provider |
 | Organization API key | `api.organization` | organization, key id, scope | 1 h | `organization_api_key` |
 | Remember device | `2faremember` | device, account | 30 days | Equal to `devices.twofactor_remember` |
 | Second factor setup | `api.2fa` | account, factor, its data, whether enabled | 5 min | Account and current factor. Can be used again meanwhile |
@@ -319,7 +330,7 @@ that can't be taken from the pool gives 503 (`db/mod.rs:550`), and in the guard 
 | `auth.rs:705` | Pool, in the request guard | 401 [F] |
 | `auth.rs:709`, `:713` | `devices` or `users` lookup | 401 [F] |
 | `auth.rs:1571`, `:1576`, `:1578`, by `identity.rs:163` | Lookup or **first save** during a refresh: see its [stages](#refresh) | `invalid_grant` [F] |
-| `identity.rs:186` | The second save of a refresh | 400 `Error saving device` [F, DB-01]. The provider may already have rotated its token |
+| `identity.rs:186` | The second save of a refresh | 400 without `invalid_grant` [F, DB-01], `Error saving device` [S]. The provider may already have rotated its token [S] |
 | `identity.rs:420`, `email.rs` (`send_email_login`) | `users` lookup | `Username or password is incorrect. Try again` [F] |
 | `identity.rs:431` | `auth_requests` lookup | `Auth request not found. Try again.` [F] |
 | `identity.rs:807`, `:893` | API key lookup | `Invalid client_id` [F] |
@@ -402,7 +413,7 @@ Afterwards there is nothing to unlock offline.
 
 All of them renew an access token that has less than five minutes left. With native sessions, a client that is used
 refreshes at least every two hours, so an outage of the refresh reaches every active client within that time. With SSO it
-is the lifetime of the provider's token.
+is the lifetime of the provider's access token.
 
 **What an answer does to a client depends on the request**, and not on the status alone. This agrees with the
 [HTTP policy in NET-01](NET-01-client-proxy-requirements.md#client-timing-evidence), which has the same paths at other tags:
@@ -441,8 +452,8 @@ None of these is fixed here. Each is pinned where it says so.
    login and a login with an approval **are** conditional updates, and show how. For **IAM-03**.
 6. **One WebAuthn challenge per account** [F]: two logins at the same time break each other. For **IAM-03**.
 7. **An outage of `users` in prelogin is answered with made-up KDF settings** [F]. For **IAM-04**.
-8. **The refresh cache for SSO is per process** and also hides the end of a session at the provider for up to 30 seconds
-   [P]. With rotating tokens, two processes can trigger the provider's reuse detection [S]. Sessions without the
+8. **The refresh cache for SSO is per process** and also hides the end of a session at the provider [P], for up to 30
+   seconds [S]. With rotating tokens, two processes can trigger the provider's reuse detection [S]. Sessions without the
    provider's refresh token don't use it. For **IAM-05**.
 9. **The two-step login policy isn't enforced when its query fails** [S]. For **IAM-04**: no factor or policy may be skipped.
 10. **The acting device is logged out by its own password change** at its next refresh, although it is left out of the
@@ -450,8 +461,8 @@ None of these is fixed here. Each is pinned where it says so.
 11. **Rate limits multiply** by the number of processes and reset on restart [F]. For **IAM-05** or NET.
 12. **A device row is created before the second factor** [S], so a password alone is enough to add one. It also makes the
     device known, which is what asking for an approval requires.
-13. **The provider's tokens** are in plain text in `sso_auth`, and readable in the client's refresh token [P]. For **IAM-03**,
-    when the state moves.
+13. **The provider's tokens** are in plain text in `sso_auth` [S]. Its refresh token is also readable in the refresh token
+    that the client gets [P]. For **IAM-03**, when the state moves.
 14. **The personal API key survives** ending all sessions [F]. Rotating it is a separate action.
 15. **An SSO login can overwrite an account, on MySQL and MariaDB** [S, confirmed in review, not run]. The result is a
     committed loss of data. Whether it also gives anybody access wasn't established.
@@ -472,7 +483,7 @@ None of these is fixed here. Each is pinned where it says so.
 16. **Actions that end sessions don't end the same things** [F]. A new password or email keeps the trust of every device.
     When an organization only removes the second factor, the devices are told to log out while their tokens still work. An
     emergency takeover ends the sessions without telling anybody. For **IAM-05**.
-17. **A login can't be told by its access token**: `amr` is a constant, and an approval counts as a password. For **IAM-02**.
+17. **A login can't be told by its access token**: `amr` is a constant, and an approval counts as a password [S]. For **IAM-02**.
 
 ### For the packages that follow
 
@@ -480,8 +491,11 @@ None of these is fixed here. Each is pinned where it says so.
   the personal one has a device. Keep three things apart: the *proof* (with an approval as one of its own), the `sub` of
   the refresh token, which decides how the session is renewed, and the access token, which has neither. Passkeys and
   the personal API key skip the second factor. See [who issues what](#who-issues-what).
-- **IAM-03**: everything a login needs between its steps is already in SQL or in a signed token. No flow needs the process
-  that started it, except for the hub [F for approval, passkey, TOTP and remember, P for SSO over a restart].
+- **IAM-03**: everything a login needs between its steps is already in SQL, in a signed token, or with the client. The last
+  is how SSO ties a login to its browser: an opaque cookie there, and its hash in `sso_auth`. So the cookie has to reach
+  whichever process handles the callback, under the same `DOMAIN` [S], and recording the callback's answer still needs a
+  condition in SQL. No flow needs the process that started it, except for the hub [F for approval, passkey, TOTP and
+  remember, P for SSO over a restart].
 - **IAM-04**: the two lists above and the [stages of a refresh](#refresh) are the work list. At each stage, what was already
   written matters as much as the answer. `database-failures.json` and `pool-exhausted.json` will change with it, and the
   lines of DB-01's `NOW` that name it.
@@ -489,9 +503,9 @@ None of these is fixed here. Each is pinned where it says so.
 - **AVL-01**: every refresh **writes**, and every login but that of an organization's API key. Without writes, an access
   token that is still valid keeps reading [F], as long as the guard can read the device and the account, and the session
   isn't ended. That is for at most two hours with native sessions and with `SSO_AUTH_ONLY_NOT_SESSION`. Otherwise it is
-  the provider's lifetime. To stay logged in, a client must get neither `invalid_grant` nor, by client, 401 or 403. The web
-  vault has no offline copy: after a lock or a reload it needs a server that can answer a refresh and a sync, and a
-  refresh writes.
+  until the provider's access token expires, whether or not it can still be refreshed [S]. To stay logged in, a client must
+  get neither `invalid_grant` nor, by client, 401 or 403. The web vault has no offline copy: after a lock or a reload it
+  needs a server that can answer a refresh and a sync, and a refresh writes.
 
 ## Strength
 
@@ -526,7 +540,8 @@ binary passes.
 - **Failing statements and an exhausted pool** stand for an outage. A lost connection and a failover are for IAM-04 and DB-07.
 - **Finding 15** wasn't reproduced.
 - **Mail**: verification of the address, new-device mail and the warning about incomplete logins are traced only.
-- **Change of the email** is a fixture without mail, so its code isn't checked there.
+- **Change of the email and emergency takeover** are fixtures without mail. The code sent to a new address, whether that
+  address counts as verified, and the invitation of a contact by mail are traced only.
 - **Key rotation**: `sso_trusted.spec.ts` rotates with a new password and logs in again on trusted devices, and DB-01's
   fixture checks the old tokens of that same rotation. Without a new password, and as an upgrade, it is traced only.
 - **Recovery by an organization and emergency takeover**: `organization.smtp.spec.ts` and `emergency.spec.ts` run them in the
