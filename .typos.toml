@@ -30,3 +30,5 @@ extend-ignore-re = [
 [default.extend-identifiers]
 # HA campaign Foundations package IDs (FND-01, etc.)
 FND = "FND"
+# Recovery time objective, used in the HA campaign documents
+RTO = "RTO"
