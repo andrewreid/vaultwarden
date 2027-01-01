@@ -1,4 +1,6 @@
 mod query_logger;
+#[cfg(test)]
+mod tests;
 
 use std::{
     collections::HashSet,
