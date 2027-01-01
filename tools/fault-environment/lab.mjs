@@ -15,12 +15,11 @@ import { databaseEndpoint, pushStub, s3Stub, smtpStub } from "./stubs.mjs";
 const exec = promisify(execFile);
 const { POSTGRES_USER, POSTGRES_DB, POSTGRES_PASSWORD } = readSettings();
 
+// The state letter in a Linux /proc/<pid>/stat line. The parenthesized command name may itself contain spaces or parentheses.
+const procState = (stat) => stat[stat.lastIndexOf(")") + 2];
+
 async function processStopped(pid) {
-    if (process.platform === "linux") {
-        const stat = await readFile(`/proc/${pid}/stat`, "utf8");
-        // The parenthesized command name may itself contain spaces or parentheses.
-        return stat[stat.lastIndexOf(")") + 2] === "T";
-    }
+    if (process.platform === "linux") return procState(await readFile(`/proc/${pid}/stat`, "utf8")) === "T";
     const { stdout } = await exec("ps", ["-o", "state=", "-p", String(pid)], { timeout: 500 });
     return stdout.includes("T");
 }
@@ -29,6 +28,9 @@ async function processStopped(pid) {
 class Postgres {
     project = `vw-fault-${process.pid}-${randomBytes(4).toString("hex")}`;
     #paused = false;
+    #heldBackend;
+    // A shutdown or crash has begun and restart() has not completed.
+    #down = false;
     #endpoint;
     #controls = new Set();
     #startup = new AbortController();
@@ -104,6 +106,7 @@ class Postgres {
     }
 
     stop() {
+        this.#down = true;
         // Existing sessions remain connected until PostgreSQL stops. Refuse new sessions until it is back.
         this.#endpoint.forwardTo(undefined);
         return this.#control("stop", async () => {
@@ -115,6 +118,7 @@ class Postgres {
     }
 
     crash() {
+        this.#down = true;
         this.#endpoint.forwardTo(undefined);
         return this.#control("crash", async () => {
             await this.runtime.kill();
@@ -129,6 +133,7 @@ class Postgres {
         await this.#control("restart", async () => {
             await this.runtime.restart();
             await this.#connectEndpoint();
+            this.#down = false;
             return { postmasterStarted: await this.sql("SELECT pg_postmaster_start_time()") };
         });
     }
@@ -152,23 +157,70 @@ class Postgres {
         return this.#control("resume", () => this.#setPaused(false));
     }
 
-    // A backend stopped with STOP keeps its locks, through a shutdown too, until CONT.
-    signalBackend(pid, signal) {
-        assert.ok(Number.isSafeInteger(pid) && pid > 1 && ["STOP", "CONT"].includes(signal));
-        return this.#control(`backend-${signal}`, async () => {
-            await this.runtime.exec([], ["sh", "-c", `kill -${signal} ${pid}`], 8_000);
+    // The state letter of a server process in the container, or undefined once it is gone.
+    async #backendState(pid) {
+        assert.ok(Number.isSafeInteger(pid) && pid > 1);
+        const stat = await this.runtime.exec([], ["sh", "-c", `cat /proc/${pid}/stat 2>/dev/null || true`], 8_000);
+        return stat ? procState(stat) : undefined;
+    }
+
+    // Stops one backend, which then keeps its locks, through a shutdown too. Returns once the process is stopped.
+    holdBackend(pid) {
+        assert.equal(this.#heldBackend, undefined);
+        return this.#control("hold-backend", async () => {
+            this.#heldBackend = pid;
+            await this.runtime.exec([], ["sh", "-c", `kill -STOP ${pid}`], 8_000);
+            await until(`backend ${pid} is stopped`, async () => await this.#backendState(pid) === "T", 5_000);
             return { pid };
+        });
+    }
+
+    releaseBackend() {
+        const pid = this.#heldBackend;
+        assert.ok(pid, "No backend is held");
+        return this.#control("release-backend", async () => {
+            await this.runtime.exec([], ["sh", "-c", `kill -CONT ${pid}`], 8_000);
+            this.#heldBackend = undefined;
+            return { pid };
+        });
+    }
+
+    // A backend that has exited, reaped or not, holds no lock and runs no statement. This works during a shutdown,
+    // when PostgreSQL no longer accepts a session that could ask.
+    backendsExited(pids) {
+        return this.#control("backends-exited", async () => {
+            await until(`backends ${pids.join(", ")} have exited`, async () => (await Promise.all(pids.map((pid) =>
+                this.#backendState(pid)))).every((state) => [undefined, "Z", "X"].includes(state)), 5_000);
+            return { pids };
         });
     }
 
     // The first half of stop(): the same fast shutdown signal, sent from inside. The container still accepts commands
     // while backends remain, which Apple container refuses once its own stop has begun. Finish with stop().
     beginStop() {
+        this.#down = true;
         this.#endpoint.forwardTo(undefined);
         return this.#control("begin-stop", async () => {
             await this.runtime.exec([], ["sh", "-c", 'kill -INT "$(head -n 1 "$PGDATA/postmaster.pid")"'], 8_000);
             return {};
         });
+    }
+
+    // After a drill that failed part way: no stopped backend, and PostgreSQL running.
+    async recover() {
+        if (this.#heldBackend) {
+            // A container that is already gone took the process with it.
+            await this.releaseBackend().catch((error) => { if (!this.#down) throw error; });
+            this.#heldBackend = undefined;
+        }
+        if (this.#down) {
+            // The shutdown may already be complete. Wait for the exit, whatever its code, before the next start.
+            await this.#control("stop", async () => {
+                await this.runtime.stop();
+                return { exitCode: await this.runtime.exitCode() };
+            });
+            await this.restart();
+        }
     }
 
     async terminateSessions() {
