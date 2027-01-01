@@ -1,6 +1,10 @@
 //! What the schedules mean and what a store has to do, with a clock that only moves when a test moves it.
 //! See docs/ha/JOB-02-job-store.md.
 
+// The clock override is in here, so this keeps it out of every build that isn't a test
+#[cfg(not(test))]
+compile_error!("the tests of the jobs, and with them the clock override, can't be part of a server");
+
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -24,8 +28,8 @@ use super::*;
 use crate::Error;
 
 tokio::task_local! {
-    /// The time that a handler sees
-    pub(super) static HANDLER_NOW: DateTime<Utc>;
+    /// The clock that a handler sees, for as long as its task runs in this scope
+    pub(super) static HANDLER_CLOCK: TestClock;
 }
 
 /// Only for a test that fails: nothing here takes time
@@ -41,8 +45,10 @@ fn every_second(job: Job) -> (Job, Schedule) {
 
 /// Reports each sleep, which then lasts until the test ends it
 #[derive(Clone)]
-struct TestClock {
+pub(super) struct TestClock {
     now: Arc<Mutex<DateTime<Utc>>>,
+    /// How far it moves each time that it is read
+    step: Duration,
     sleeps: UnboundedSender<Duration>,
     wake: Arc<Semaphore>,
 }
@@ -52,6 +58,7 @@ impl TestClock {
         let (sleeps, receiver) = unbounded_channel();
         let clock = Self {
             now: Arc::new(Mutex::new(at(now))),
+            step: Duration::ZERO,
             sleeps,
             wake: Arc::new(Semaphore::new(0)),
         };
@@ -69,7 +76,10 @@ impl TestClock {
 
 impl Clock for TestClock {
     fn now(&self) -> DateTime<Utc> {
-        *self.now.lock().unwrap()
+        let mut now = self.now.lock().unwrap();
+        let read = *now;
+        *now += self.step;
+        read
     }
 
     async fn sleep(&self, duration: Duration) {
@@ -81,6 +91,8 @@ impl Clock for TestClock {
 #[derive(Debug, Eq, PartialEq)]
 enum Event {
     Claimed(Run),
+    /// The handler was called, which doesn't do anything yet
+    Called(Job),
     Handled(Job),
     Completed(Run),
     Failed(Run),
@@ -89,6 +101,7 @@ enum Event {
 /// Answers a claim as it is told to, and reports what it is asked for. All else is up to the local store.
 #[derive(Clone)]
 struct TestStore {
+    capabilities: &'static [Capability],
     events: UnboundedSender<Event>,
     refusal: Option<Result<Option<()>, JobStoreError>>,
 }
@@ -97,6 +110,7 @@ impl TestStore {
     fn new() -> (Self, UnboundedReceiver<Event>) {
         let (events, receiver) = unbounded_channel();
         let store = Self {
+            capabilities: LocalJobStore.capabilities(),
             events,
             refusal: None,
         };
@@ -106,7 +120,7 @@ impl TestStore {
 
 impl JobStore for TestStore {
     fn capabilities(&self) -> &'static [Capability] {
-        LocalJobStore.capabilities()
+        self.capabilities
     }
 
     async fn claim(&self, run: Run) -> Result<Option<Claim>, JobStoreError> {
@@ -156,13 +170,7 @@ async fn occurrences(schedule: &str, ticks: &[&str]) -> Vec<Vec<DateTime<Utc>>> 
         for run in scheduler.tick() {
             run.await.unwrap();
         }
-        let mut claimed = Vec::new();
-        while let Ok(event) = events.try_recv() {
-            if let Event::Claimed(run) = event {
-                claimed.push(run.occurrence);
-            }
-        }
-        all.push(claimed);
+        all.push(claimed(&mut events).into_iter().map(|run| run.occurrence).collect());
     }
     all
 }
@@ -208,23 +216,74 @@ async fn a_clock_that_goes_back_repeats_what_it_passes_again() {
     assert_eq!(occurrences("0 5 * * * *", &ticks).await, expected);
 }
 
+/// Once the last time in a schedule is over, there is no next one to go by. The clock still counts from the last tick.
 #[tokio::test]
-async fn jobs_start_in_their_order() {
-    let (clock, _sleeps) = TestClock::new("2026-06-15T00:00:00Z");
-    let order = Arc::new(Mutex::new(Vec::new()));
-    let handler = {
-        let order = Arc::clone(&order);
-        move |job| {
-            order.lock().unwrap().push(job);
-            async { Ok(()) }
+async fn a_schedule_that_is_over_resumes_if_the_clock_goes_back_before_its_end() {
+    let ticks = [
+        "2027-03-01T00:00:00Z",
+        "2027-06-01T00:00:00Z",
+        // Back to before the only time that it has
+        "2025-12-31T23:59:30Z",
+        "2026-01-01T00:00:10Z",
+        "2026-01-01T00:00:40Z",
+    ];
+    let due = at("2026-01-01T00:00:00Z");
+    assert_eq!(occurrences("0 0 0 1 1 * 2026", &ticks).await, [vec![], vec![], vec![], vec![due], vec![]]);
+}
+
+/// Takes what was claimed until now
+fn claimed(events: &mut UnboundedReceiver<Event>) -> Vec<Run> {
+    let mut runs = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Event::Claimed(run) = event {
+            runs.push(run);
         }
-    };
+    }
+    runs
+}
+
+/// A tick takes time, so it can begin before a second ends and go on after it. Each job reads the clock itself, and
+/// counts from its own last reading.
+#[tokio::test]
+async fn each_job_has_its_own_reading_and_its_own_last_tick() {
+    let (mut clock, _sleeps) = TestClock::new("2026-06-15T10:00:00.800Z");
+    clock.step = Duration::from_millis(600);
+    let (store, mut events) = TestStore::new();
+    let jobs = vec![every_second(Job::PurgeSends), every_second(Job::EventCleanup)];
+    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_| Ok(()));
+
+    // Read at 0.8 s and 1.4 s. The second job doesn't take the first one's reading for its own last tick.
+    assert!(scheduler.tick().is_empty());
+    // Read at 2.0 s and 2.6 s
+    for run in scheduler.tick() {
+        run.await.unwrap();
+    }
+    let expected = [run_of(Job::PurgeSends, "2026-06-15T10:00:01Z"), run_of(Job::EventCleanup, "2026-06-15T10:00:02Z")];
+    assert_eq!(claimed(&mut events), expected);
+
+    // Read at 2.7 s, which is too early for the first job, and at 3.3 s
+    clock.set("2026-06-15T10:00:02.700Z");
+    for run in scheduler.tick() {
+        run.await.unwrap();
+    }
+    assert_eq!(claimed(&mut events), [run_of(Job::EventCleanup, "2026-06-15T10:00:03Z")]);
+}
+
+/// This is the order in which the runs are handed to the runtime. This test has a runtime with one thread, which takes
+/// them in that order. The server has several, where it says nothing about which handler is first to do something.
+#[tokio::test]
+async fn jobs_are_dispatched_in_their_order() {
+    let (clock, _sleeps) = TestClock::new("2026-06-15T00:00:00Z");
+    let (store, mut events) = TestStore::new();
     let jobs = Job::ALL.map(every_second).into();
-    let mut scheduler = Scheduler::new(clock.clone(), LocalJobStore, jobs, handler);
+    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_| Ok(()));
     assert!(scheduler.tick().is_empty());
     clock.advance(Duration::from_secs(1));
-    assert_eq!(scheduler.tick().len(), Job::ALL.len());
-    assert_eq!(*order.lock().unwrap(), Job::ALL);
+    for run in scheduler.tick() {
+        run.await.unwrap();
+    }
+    let order: Vec<_> = claimed(&mut events).into_iter().map(|run| run.job).collect();
+    assert_eq!(order, Job::ALL);
 }
 
 /// Has one run, whose handler ends as `outcome` does, and returns what happened in order
@@ -238,6 +297,7 @@ async fn events_of(
     let events_of_handler = store.events.clone();
     let handler = move |job| {
         let (events, outcome) = (events_of_handler.clone(), outcome.clone());
+        events.send(Event::Called(job)).unwrap();
         async move {
             // Not done yet when it is polled first
             tokio::task::yield_now().await;
@@ -262,16 +322,16 @@ async fn events_of(
 #[tokio::test]
 async fn a_run_is_claimed_first_and_ended_once() {
     let run = || run_of(Job::EventCleanup, "2026-06-15T00:00:01Z");
-    let handled = || Event::Handled(Job::EventCleanup);
+    let job = Job::EventCleanup;
 
     let completed = events_of(None, || Ok(())).await;
-    assert_eq!(completed, [Event::Claimed(run()), handled(), Event::Completed(run())]);
+    assert_eq!(completed, [Event::Claimed(run()), Event::Called(job), Event::Handled(job), Event::Completed(run())]);
 
     let failed = events_of(None, || Err(Error::new("synthetic", ""))).await;
-    assert_eq!(failed, [Event::Claimed(run()), handled(), Event::Failed(run())]);
+    assert_eq!(failed, [Event::Claimed(run()), Event::Called(job), Event::Handled(job), Event::Failed(run())]);
 
     let panicked = events_of(None, || panic!("synthetic")).await;
-    assert_eq!(panicked, [Event::Claimed(run()), handled(), Event::Failed(run())]);
+    assert_eq!(panicked, [Event::Claimed(run()), Event::Called(job), Event::Handled(job), Event::Failed(run())]);
 }
 
 #[tokio::test]
@@ -287,22 +347,67 @@ async fn nothing_runs_without_a_claim() {
 /// Nothing that a scheduler is made of is left once it is disabled, so there is nothing that could start a run later.
 /// That holds for any time, unlike what can be seen by waiting.
 #[test]
-fn a_poll_interval_of_zero_leaves_nothing_behind() {
-    let (clock, mut sleeps) = TestClock::new("2026-06-15T00:00:00Z");
-    let (store, mut events) = TestStore::new();
-    let (held, mut handler) = unbounded_channel::<()>();
-    let scheduler = Scheduler::new(clock, store, Job::ALL.map(every_second).into(), move |_| {
-        let held = held.clone();
-        async move {
+fn a_poll_interval_of_zero_builds_and_keeps_nothing() {
+    let (held, mut kept) = unbounded_channel::<()>();
+    start(
+        || 0,
+        move || -> Scheduler<SystemClock, LocalJobStore, fn(Job) -> std::future::Ready<EmptyResult>> {
             held.send(()).unwrap();
-            Ok(())
-        }
-    });
-    start(scheduler, || 0);
-    // All senders are gone, and none has sent anything
-    assert_eq!(sleeps.try_recv(), Err(TryRecvError::Disconnected));
-    assert_eq!(events.try_recv(), Err(TryRecvError::Disconnected));
-    assert_eq!(handler.try_recv(), Err(TryRecvError::Disconnected));
+            unreachable!()
+        },
+    );
+    assert_eq!(kept.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+/// Stands in for the pool that `schedule_jobs` gets. No job can run without it, so what the server keeps of it tells
+/// whether any still can. Reports when a run asks for the pool.
+#[derive(Clone)]
+struct PoolProbe {
+    asked: UnboundedSender<()>,
+    pool: Option<DbPool>,
+}
+
+impl From<PoolProbe> for DbPool {
+    fn from(probe: PoolProbe) -> Self {
+        probe.asked.send(()).unwrap();
+        probe.pool.expect("this test has no pool")
+    }
+}
+
+/// The same for what `main` calls, with the configuration, clock, store and handlers of the server
+#[test]
+fn schedule_jobs_keeps_nothing_when_it_is_disabled() {
+    with_config(
+        |_| vec![("JOB_POLL_INTERVAL_MS", "0".to_owned()), ("SEND_PURGE_SCHEDULE", "* * * * * *".to_owned())],
+        |_| {
+            let (asked, mut kept) = unbounded_channel();
+            schedule_jobs(PoolProbe {
+                asked,
+                pool: None,
+            });
+            assert_eq!(kept.try_recv(), Err(TryRecvError::Disconnected));
+        },
+    );
+}
+
+/// Shows that the probe above notices a scheduler that runs
+#[cfg(sqlite)]
+#[test]
+fn schedule_jobs_keeps_the_pool_and_runs_when_it_is_enabled() {
+    with_config(
+        |_| vec![("JOB_POLL_INTERVAL_MS", "50".to_owned()), ("SEND_PURGE_SCHEDULE", "* * * * * *".to_owned())],
+        |_| {
+            let (asked, mut kept) = unbounded_channel();
+            schedule_jobs(PoolProbe {
+                asked,
+                pool: Some(DbPool::from_config().unwrap()),
+            });
+            assert_ne!(kept.try_recv(), Err(TryRecvError::Disconnected));
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let run = runtime.block_on(async { timeout(PATIENCE, kept.recv()).await });
+            assert_eq!(run, Ok(Some(())));
+        },
+    );
 }
 
 #[tokio::test]
@@ -313,7 +418,6 @@ async fn the_scheduler_ticks_first_then_sleeps_and_never_waits_for_a_run() {
     let handler = {
         let (events, release) = (store.events.clone(), Arc::clone(&release));
         move |job| {
-            assert_eq!(thread::current().name(), Some("job-scheduler"));
             let (events, release) = (events.clone(), Arc::clone(&release));
             async move {
                 events.send(Event::Handled(job)).unwrap();
@@ -324,8 +428,15 @@ async fn the_scheduler_ticks_first_then_sleeps_and_never_waits_for_a_run() {
     };
     let interval = Arc::new(AtomicU32::new(1_000));
     let configured = Arc::clone(&interval);
-    let scheduler = Scheduler::new(clock.clone(), store, vec![every_second(Job::PurgeSends)], handler);
-    start(scheduler, move || configured.load(Ordering::Relaxed));
+    let scheduler_clock = clock.clone();
+    start(
+        move || configured.load(Ordering::Relaxed),
+        move || {
+            // If this fails, the clock is gone and the test ends at the first sleep
+            assert_eq!(thread::current().name(), Some("job-scheduler"));
+            Scheduler::new(scheduler_clock, store, vec![every_second(Job::PurgeSends)], handler)
+        },
+    );
 
     let mut next_sleep = async || timeout(PATIENCE, sleeps.recv()).await.expect("the scheduler is held up").unwrap();
     let mut next_event = async || timeout(PATIENCE, events.recv()).await.expect("nothing happens").unwrap();
@@ -354,8 +465,12 @@ async fn the_scheduler_ticks_first_then_sleeps_and_never_waits_for_a_run() {
     }
 }
 
-/// What every store has to do. A store that is added has to pass this as well, whatever else it guarantees.
-async fn follows_the_contract<S: JobStore>(store: S) {
+/// Takes claims through their life, one way and the other. **This is a smoke test and doesn't show that a store works.**
+/// A store may discard all that it is told, as the local one does, and nothing that it promises is broken by that. What a
+/// store declares beyond this is what can be tested, so one that declares something needs tests of its own for that.
+async fn lifecycle_smoke_test<S: JobStore>(store: S) {
+    assert_eq!(store.capabilities(), [], "this test says nothing about what these promise, see JOB-03");
+
     let run = run_of(Job::PurgeSends, "2026-06-15T10:05:00Z");
     let claim = store.claim(run.clone()).await.unwrap().expect("nobody else has it");
     assert_eq!(claim.run, run);
@@ -382,7 +497,7 @@ async fn follows_the_contract<S: JobStore>(store: S) {
     for claim in others {
         store.complete(claim).await.unwrap();
     }
-    // What is completed isn't done again
+    // Nothing was lost or failed, so there is nothing to recover
     assert_eq!(store.recover(Job::PurgeSends).await, Ok(None));
     assert_eq!(store.recover(Job::PurgeTrashedCiphers).await, Ok(None));
 
@@ -393,8 +508,38 @@ async fn follows_the_contract<S: JobStore>(store: S) {
 }
 
 #[tokio::test]
-async fn local_store_follows_the_contract() {
-    follows_the_contract(LocalJobStore).await;
+async fn local_store_passes_the_smoke_test() {
+    lifecycle_smoke_test(LocalJobStore).await;
+}
+
+/// It grants everything and discards the rest, so it must not get away with a promise of more
+#[tokio::test]
+#[should_panic(expected = "this test says nothing about what these promise")]
+async fn smoke_test_is_not_enough_for_a_store_that_promises_more() {
+    let (mut store, _events) = TestStore::new();
+    store.capabilities = &[Capability::Fenced];
+    lifecycle_smoke_test(store).await;
+}
+
+/// Each run has its own clock, also if they take turns. Everything else has the one of the system.
+#[tokio::test]
+async fn the_clock_override_stays_in_its_task() {
+    let run = async |time: &'static str| {
+        let (clock, _sleeps) = TestClock::new(time);
+        let twice = async {
+            let first = now();
+            tokio::task::yield_now().await;
+            [first, now()]
+        };
+        assert_eq!(HANDLER_CLOCK.scope(clock, twice).await, [at(time); 2]);
+    };
+    let outside = async {
+        let before = Utc::now();
+        tokio::task::yield_now().await;
+        let seen = now();
+        assert!(before <= seen && seen <= Utc::now());
+    };
+    tokio::join!(run("2026-06-15T10:00:00Z"), run("2020-01-01T00:00:00Z"), outside);
 }
 
 #[tokio::test]
@@ -554,7 +699,11 @@ fn default_schedules_over_a_day() {
 mod limits {
     use std::os::unix::fs::PermissionsExt;
 
-    use diesel::{connection::SimpleConnection, prelude::*, sql_types::Text};
+    use diesel::{
+        connection::{Instrumentation, InstrumentationEvent, SimpleConnection, set_default_instrumentation},
+        prelude::*,
+        sql_types::Text,
+    };
 
     use super::*;
     use crate::db::{DbConn, models::User};
@@ -713,9 +862,13 @@ mod limits {
     /// Runs the job once, at `NOW`
     async fn run_job(job: Job, pool: &DbPool) {
         let (clock, _sleeps) = TestClock::new(NOW);
+        run_job_by(&clock, job, pool).await;
+    }
+
+    async fn run_job_by(clock: &TestClock, job: Job, pool: &DbPool) {
         let handler = {
             let (clock, pool) = (clock.clone(), pool.clone());
-            move |job: Job| HANDLER_NOW.scope(clock.now(), job.run(pool.clone()))
+            move |job: Job| HANDLER_CLOCK.scope(clock.clone(), job.run(pool.clone()))
         };
         *clock.now.lock().unwrap() -= TimeDelta::seconds(1);
         let mut scheduler = Scheduler::new(clock.clone(), LocalJobStore, vec![every_second(job)], handler);
@@ -726,6 +879,27 @@ mod limits {
         for run in runs {
             run.await.unwrap();
         }
+    }
+
+    /// Moves this clock on by an hour while the requests for emergency access are read, once
+    static SLOW_QUERY: Mutex<Option<TestClock>> = Mutex::new(None);
+
+    fn slow_query() -> Option<Box<dyn Instrumentation>> {
+        Some(Box::new(|event: InstrumentationEvent<'_>| {
+            if let InstrumentationEvent::FinishQuery {
+                query,
+                ..
+            } = event
+            {
+                let query = query.to_string();
+                if query.starts_with("SELECT") && query.contains("FROM `emergency_access`") {
+                    let slowed = SLOW_QUERY.lock().unwrap().take();
+                    if let Some(clock) = slowed {
+                        clock.advance(Duration::from_secs(3600));
+                    }
+                }
+            }
+        }))
     }
 
     const ROWS: [&str; 3] = ["before", "at", "after"];
@@ -767,6 +941,48 @@ mod limits {
             gone
         };
         assert_eq!(handled, due_rows(case.due), "{:?} by {}", case.job, case.date);
+    }
+
+    /// Both emergency jobs read the clock once the requests are read, and go by that for all of them
+    #[test]
+    fn emergency_jobs_read_the_clock_after_their_query() {
+        with_config(
+            |_| vec![],
+            |_| {
+                let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+                runtime.block_on(async {
+                    set_default_instrumentation(slow_query).unwrap();
+                    let pool = DbPool::from_config().unwrap();
+                    let conn = pool.get().await.unwrap();
+                    let mut user = User::new("jobs@example.com", None);
+                    user.save(&conn).await.unwrap();
+
+                    // Each is due an hour from now, which is when the query has ended
+                    for (job, requested, handled) in [
+                        (Job::EmergencyNotificationReminder, "2026-06-09 13:00:00", "last_notification_at = '2026-06-15 13:00:00'"),
+                        (Job::EmergencyRequestTimeout, "2026-06-08 13:00:00", "status = 4"),
+                    ] {
+                        let prepare = format!(
+                            "DELETE FROM emergency_access; INSERT INTO emergency_access (uuid, grantor_uuid, grantee_uuid,
+                            atype, status, wait_time_days, recovery_initiated_at, updated_at, created_at) VALUES ('request',
+                            '{0}', '{0}', 0, 3, 7, '{requested}', '2026-06-01 00:00:00', '2026-06-01 00:00:00');",
+                            user.uuid
+                        );
+                        let handled = format!("SELECT uuid AS id FROM emergency_access WHERE {handled}");
+                        execute_sql(&conn, prepare).await;
+
+                        run_job(job, &pool).await;
+                        assert_eq!(ids(&conn, handled.clone()).await, [""; 0], "{job:?} is early");
+
+                        let (clock, _sleeps) = TestClock::new(NOW);
+                        *SLOW_QUERY.lock().unwrap() = Some(clock.clone());
+                        run_job_by(&clock, job, &pool).await;
+                        assert_eq!(clock.now(), at("2026-06-15T13:00:00Z"), "the query was slow");
+                        assert_eq!(ids(&conn, handled).await, ["request"], "{job:?}");
+                    }
+                });
+            },
+        );
     }
 
     #[test]

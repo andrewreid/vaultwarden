@@ -21,10 +21,16 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// Starts the scheduler, unless `JOB_POLL_INTERVAL_MS` is 0.
-pub fn schedule_jobs(pool: DbPool) {
-    let scheduler = Scheduler::new(SystemClock, LocalJobStore, Job::scheduled(), move |job: Job| job.run(pool.clone()));
-    start(scheduler, || CONFIG.job_poll_interval_ms());
+/// Starts the scheduler, unless `JOB_POLL_INTERVAL_MS` is 0. Takes a `DbPool`, or what a test passes for one to see
+/// whether it is kept.
+pub fn schedule_jobs(pool: impl Into<DbPool> + Clone + Send + 'static) {
+    start(
+        || CONFIG.job_poll_interval_ms(),
+        || {
+            let handler = move |job: Job| job.run(pool.clone().into());
+            Scheduler::new(SystemClock, LocalJobStore, Job::scheduled(), handler)
+        },
+    );
 }
 
 /// A scheduled job. Each has a schedule of its own, and runs independently of the others.
@@ -135,16 +141,19 @@ impl Clock for SystemClock {
     }
 }
 
-/// The time by which a handler tells what is due. In tests it is the one that the run was given, if any.
+/// The time by which a handler tells what is due
+#[cfg(not(test))]
 pub(crate) fn now() -> DateTime<Utc> {
-    #[cfg(test)]
-    if let Ok(now) = tests::HANDLER_NOW.try_with(Clone::clone) {
-        return now;
-    }
-    SystemClock.now()
+    Utc::now()
 }
 
-/// Identifies a run. A store that is shared between processes has at most one run for each value.
+/// In tests, a run can be given a clock. All else has the system's.
+#[cfg(test)]
+pub(crate) fn now() -> DateTime<Utc> {
+    tests::HANDLER_CLOCK.try_with(Clock::now).unwrap_or_else(|_| Utc::now())
+}
+
+/// Identifies a run. A store that declares `Fenced` has at most one run for each value.
 #[allow(dead_code, reason = "pending provider integration")]
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Run {
@@ -155,7 +164,7 @@ pub(crate) struct Run {
     partition: Option<String>,
 }
 
-/// The right to do a run. It is given back with `complete` or `fail`.
+/// The right to do a run. Exactly one of `complete` and `fail` ends it.
 #[allow(dead_code, reason = "pending provider integration")]
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Claim {
@@ -175,30 +184,30 @@ pub(crate) enum JobStoreError {
     Ambiguous,
 }
 
-/// Decides which process does a run, and keeps what came of it. When a run is due is up to the scheduler.
+/// Is asked for each run before it starts, and told how it ended. When a run is due is up to the scheduler.
 ///
-/// This is the contract for all stores. What a store guarantees beyond it is what `capabilities` lists: without
-/// `Fenced`, claims neither expire nor exclude each other. See docs/ha/JOB-02-job-store.md.
+/// The methods describe what every store does, which is about one claim at a time. What several claims mean to each
+/// other is up to the capabilities: **only a store that declares `Fenced` keeps a run from being granted again**, while
+/// it is held or after it is completed, and only its claims expire. See docs/ha/JOB-02-job-store.md.
 pub(crate) trait JobStore: Clone + Send + Sync + 'static {
     #[allow(dead_code, reason = "pending provider integration")]
     fn capabilities(&self) -> &'static [Capability];
 
-    /// Asks for a run that is due. It may only start once this has returned a claim. `None` means that it isn't for
-    /// this process, as another one has it or it was done before.
+    /// Asks for a run that is due. Only a claim allows it to start. With `None` it isn't for this process.
     fn claim(&self, run: Run) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send;
 
-    /// Extends a claim. If this fails, the claim still lasts until the time that it had before, except for `Stale`.
+    /// Extends a claim that hasn't ended. If this fails, it still lasts until the time that it had, except for `Stale`.
     #[allow(dead_code, reason = "pending provider integration")]
     fn renew(&self, claim: &Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send;
 
-    /// Ends a run that did its work, which isn't to be done again.
+    /// Ends the claim of a run that did its work
     fn complete(&self, claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send;
 
-    /// Ends a run that returned an error or panicked. The store decides whether it is tried again.
+    /// Ends the claim of a run that returned an error or panicked. The store decides whether it is tried again.
     fn fail(&self, claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send;
 
-    /// Takes over a run of this job that has to be done again: its claim expired, or it failed and is to be retried.
-    /// Returns one at a time, as its claim starts to expire right away, and `None` if there is none.
+    /// Claims a run of this job that the store wants to be done again, or returns `None`. One at a time, as a claim that
+    /// expires starts to do so right away.
     #[allow(dead_code, reason = "pending provider integration")]
     fn recover(&self, job: Job) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send;
 }
@@ -263,7 +272,7 @@ impl<C, S, H, F> Scheduler<C, S, H>
 where
     C: Clock,
     S: JobStore,
-    H: Fn(Job) -> F + Send + 'static,
+    H: Fn(Job) -> F + Clone + Send + 'static,
     F: Future<Output = EmptyResult> + Send + 'static,
 {
     fn new(clock: C, store: S, jobs: Vec<(Job, Schedule)>, handler: H) -> Self {
@@ -294,20 +303,24 @@ where
                     occurrence,
                     partition: None,
                 };
-                started.push(tokio::spawn(execute(self.store.clone(), run, (self.handler)(scheduled.job))));
+                started.push(tokio::spawn(execute(self.store.clone(), run, self.handler.clone())));
             }
         }
         started
     }
 }
 
-/// Claims a run, and ends the claim however the handler ends. Without a claim the handler doesn't start.
-async fn execute(store: impl JobStore, run: Run, handler: impl Future<Output = EmptyResult> + Send) {
+/// Claims a run, and ends the claim however the handler ends. Without a claim the handler isn't even called.
+async fn execute<F>(store: impl JobStore, run: Run, handler: impl FnOnce(Job) -> F + Send)
+where
+    F: Future<Output = EmptyResult> + Send,
+{
+    let job = run.job;
     let Ok(Some(claim)) = store.claim(run).await else {
         return;
     };
     // The panic hook has logged a panic by the time that it is caught
-    let result = AssertUnwindSafe(handler).catch_unwind().await;
+    let result = AssertUnwindSafe(async { handler(job).await }).catch_unwind().await;
     // The local store accepts both. One that doesn't recovers the run once the claim has expired.
     let _recorded = match result {
         Ok(Ok(())) => store.complete(claim).await,
@@ -315,11 +328,14 @@ async fn execute(store: impl JobStore, run: Run, handler: impl Future<Output = E
     };
 }
 
-fn start<C, S, H, F>(mut scheduler: Scheduler<C, S, H>, poll_interval_ms: impl Fn() -> u32 + Send + 'static)
-where
+/// The scheduler is only built if it is turned on, and by its own thread.
+fn start<C, S, H, F>(
+    poll_interval_ms: impl Fn() -> u32 + Send + 'static,
+    build: impl FnOnce() -> Scheduler<C, S, H> + Send + 'static,
+) where
     C: Clock,
     S: JobStore,
-    H: Fn(Job) -> F + Send + 'static,
+    H: Fn(Job) -> F + Clone + Send + 'static,
     F: Future<Output = EmptyResult> + Send + 'static,
 {
     if poll_interval_ms() == 0 {
@@ -333,6 +349,8 @@ where
         .name("job-scheduler".to_owned())
         .spawn(move || {
             let _runtime_guard = runtime.enter();
+
+            let mut scheduler = build();
 
             // Periodically check for jobs to run. We probably won't need any
             // jobs that run more often than once a minute, so a default poll
