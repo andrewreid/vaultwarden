@@ -27,10 +27,17 @@ A missing relation is an internal error on PostgreSQL and the MySQL family when 
 
 The MySQL diagnostic text is documented in the [client error reference](https://dev.mysql.com/doc/mysql-errors/8.4/en/client-error-reference.html) and [server error reference](https://dev.mysql.com/doc/mysql-errors/8.4/en/server-error-reference.html).
 
+A checked-out PostgreSQL connection can outlive its server session. With Diesel 2.4.1, libpq 19.0 and PostgreSQL 18.7, terminating that session produced `DatabaseError(ClosedConnection, ...)` with SQLSTATE `57P01` on the first statement. Subsequent statements and `batch_execute` on the same connection produced `DatabaseError(UnableToSendCommand, ...)`, no SQLSTATE, and exactly `no connection to the server\n`. Starting a transaction on that broken connection produced `BrokenTransactionManager`. The same sequence occurred after terminating an idle pooled session and checking it out without a health check.
+
+`ClosedConnection` and `BrokenTransactionManager` already return 503. The no-SQLSTATE `UnableToSendCommand` case now returns 503 only for that exact libpq diagnostic, outside the MySQL family. The error kind alone is insufficient: Diesel also uses it for protocol failures such as too many bind parameters. Those errors, other diagnostic text, and existing constraint, syntax, data and serialization classifications keep their responses. SQLite and MySQL/MariaDB behavior is unchanged.
+
+The regression in `tools/fault-environment/iam04.test.mjs` holds required new-device SMTP delivery after SQL checkout, stops and restarts PostgreSQL, then releases delivery. The final device save retries on the same dead connection and must return the complete 503 response without tokens and leave the device row unchanged from the SMTP barrier. The same valid login and sync succeed after recovery. Before this follow-up, that scenario returned 500. Run it with `VW_BASELINE_BIN=/absolute/path/to/vaultwarden node --test tools/fault-environment/iam04.test.mjs` using a PostgreSQL build.
+
 Device identifiers are opaque. Login permits empty identifiers and follows the column limits of 36 characters on MySQL and MariaDB, 40 on PostgreSQL, and no length limit on SQLite. The approval table has a 36-character column on PostgreSQL. Both unauthenticated routes reject NUL before account lookup.
 
 The compatibility differences from standalone `main` include the following.
 
+- A PostgreSQL statement on an already-dead connection with the exact libpq diagnostic above returns 503 instead of 500, including standalone deployments.
 - A NUL in a login device identifier gets 400 on SQLite, MariaDB, and MySQL. Previously those logins could succeed. PostgreSQL already rejected this input.
 - Values refused by the database, such as a NUL in a PostgreSQL device name, a MySQL-family approval key longer than its column allows, or a value unrepresentable in a `latin1` column, get 500 where the previous response was 400.
 - An oversized MariaDB field above `max_allowed_packet` yields 503 when it causes the connection to be lost.
@@ -138,6 +145,8 @@ Each disposable mutant built successfully and the corresponding fixture failed.
 | Treat provider refresh 5xx as rejection | OIDC dependency error and recovery |
 | Omit the retry hint | SQLite guard and grant matrix |
 | Turn verified refresh rejection into 503 | SQLite refresh tokens |
+
+For the dead-connection follow-up, ten additional classifier mutants compiled and were killed by the classifier unit tests, with zero survivors: disabling the rule; removing either the MySQL exclusion or the no-SQLSTATE requirement; using substring, prefix or suffix matching; trimming the diagnostic; inverting the diagnostic comparison; accepting every send failure; and dropping the diagnostic's newline. The disposable harness compiled the classifier and its unchanged unit tests directly from `src/error.rs`, linked against the same Diesel and Rocket build artifacts.
 
 ## Statement-level regression checks
 

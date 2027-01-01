@@ -254,6 +254,9 @@ fn storage_error_status(
     use diesel::result::DatabaseErrorKind as Kind;
     let retryable = match kind {
         Kind::ClosedConnection | Kind::SerializationFailure | Kind::ReadOnlyTransaction => true,
+        // libpq has no SQLSTATE once the connection is gone. Diesel also uses
+        // UnableToSendCommand for protocol/input errors, so do not retry the kind alone.
+        Kind::UnableToSendCommand => !mysql && sqlstate.is_none() && message == "no connection to the server\n",
         Kind::Unknown => match sqlstate {
             Some(code)
                 if matches!(code.class().as_str(), "08" | "40" | "53" | "57" | "58")
@@ -298,6 +301,52 @@ mod storage_error_tests {
                 Status::InternalServerError,
                 "{code}"
             );
+        }
+    }
+
+    #[test]
+    fn recognizes_dead_postgres_connection() {
+        assert_eq!(
+            storage_error_status(Kind::UnableToSendCommand, None, false, "no connection to the server\n"),
+            Status::ServiceUnavailable
+        );
+        // These shapes were already retryable before the dead-connection fix.
+        assert_eq!(
+            storage_error_status(Kind::ClosedConnection, Some("57P01".parse().unwrap()), false, ""),
+            Status::ServiceUnavailable
+        );
+    }
+
+    #[test]
+    fn does_not_confuse_protocol_or_input_errors_with_a_dead_connection() {
+        for message in [
+            "",
+            "number of parameters must be between 0 and 65535\n",
+            "another command is already in progress\n",
+            "SQLite functions cannot take more than 127 parameters",
+            "no connection to the server",
+            "no connection to the server\ninvalid command",
+            "invalid input: no connection to the server\n",
+            "No connection to the server\n",
+        ] {
+            assert_eq!(
+                storage_error_status(Kind::UnableToSendCommand, None, false, message),
+                Status::InternalServerError,
+                "{message:?}"
+            );
+        }
+        let message = "no connection to the server\n";
+        // The libpq diagnostic must not affect any MySQL-family or server-supplied error.
+        assert_eq!(storage_error_status(Kind::UnableToSendCommand, None, true, message), Status::InternalServerError);
+        for state in ["08006", "22001", "42601", "HY000"] {
+            assert_eq!(
+                storage_error_status(Kind::UnableToSendCommand, Some(state.parse().unwrap()), false, message),
+                Status::InternalServerError,
+                "{state}"
+            );
+        }
+        for kind in [Kind::UniqueViolation, Kind::ForeignKeyViolation, Kind::NotNullViolation, Kind::CheckViolation] {
+            assert_eq!(storage_error_status(kind, None, false, message), Status::InternalServerError, "{kind:?}");
         }
     }
 
