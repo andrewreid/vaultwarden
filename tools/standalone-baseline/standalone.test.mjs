@@ -10,8 +10,16 @@ import { EXTERNAL_URL, Recorder, Server, encrypted, matchesExpected, normalize, 
 const options = { skip: EXTERNAL_URL && "needs to start the server itself" };
 
 // How the diagnostics mask an address: see `privacy_mask` in src/config.rs
-const masked = (value) =>
-    value.replace(/[^,]/g, (char, i) => ((char === ":" && i < 11) || (char === "/" && i < 13) ? char : "*"));
+const masked = (value) => {
+    let colon = false;
+    return Array.from(value, (char, i) => {
+        if (char === ":" && i < 11) {
+            colon = true;
+            return char;
+        }
+        return char === "," || (char === "/" && i < 13 && colon) ? char : "*";
+    }).join("");
+};
 
 const expiredSend = {
     type: 0,

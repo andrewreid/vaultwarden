@@ -12,10 +12,11 @@
 #
 # Environment:
 # - VW_BASELINE_BIN: the binary to test. By default it is built with the features `sqlite,mysql,postgresql`.
+# - VW_BASELINE_FILE_STORAGE=s3: run only FIL-01, with a loopback object store and an S3-enabled binary.
 # - VW_BASELINE_URL: test the server that runs there instead. Nothing is built or started, and the fixtures that need to
 #   start the server are skipped. Its DOMAIN has to be this URL, and its rate limits raised as in lib.mjs.
 #
-# Needs: Node.js >= 24, perl and, for the databases, docker with the compose plugin.
+# Needs: Node.js >= 24 and, for the databases, docker with the compose plugin.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -31,22 +32,19 @@ case "${backend}" in
 esac
 shift
 
-# For the data folders of the servers
-scratch="$(mktemp -d)"
-cleanup() {
-  # If the tests were ended early, this ends the servers that they left
-  [[ -z "${tests:-}" ]] || kill -KILL -- "-${tests}" 2>/dev/null || true
-  [[ -z "${project:-}" ]] || compose down --volumes
-  rm -rf "${scratch}"
-}
-trap cleanup EXIT
+features=sqlite,mysql,postgresql
+fixtures=("${HERE}"/*.test.mjs)
+if [[ "${VW_BASELINE_FILE_STORAGE:-}" == s3 ]]; then
+  features+=,s3
+  fixtures=("${HERE}/file-operations.test.mjs")
+fi
 
 if [[ -z "${VW_BASELINE_URL:-}" ]]; then
   if [[ -z "${VW_BASELINE_BIN:-}" ]]; then
     # A relative folder is meant from where this is called, not from where cargo runs
     target_dir="${CARGO_TARGET_DIR:-${VW_DIR}/target}"
     [[ "${target_dir}" == /* ]] || target_dir="${PWD}/${target_dir}"
-    (cd "${VW_DIR}" && cargo build --locked --target-dir "${target_dir}" --features sqlite,mysql,postgresql)
+    (cd "${VW_DIR}" && cargo build --locked --target-dir "${target_dir}" --features "${features}")
     export VW_BASELINE_BIN="${target_dir}/debug/vaultwarden"
   fi
 
@@ -60,6 +58,7 @@ if [[ -z "${VW_BASELINE_URL:-}" ]]; then
     }
     setting() { sed -nE "s/^${prefix}_($1)=//p" "${PLAYWRIGHT}/test.env"; }
 
+    trap 'compose down --volumes' EXIT
     compose up --detach --wait "${service}"
     address="$(compose port "${service}" "${port}")"
     VW_BASELINE_DATABASE_URL="${scheme}://$(setting USER):$(setting PASSWORD)@${address}/$(setting "DB|DATABASE")"
@@ -77,10 +76,4 @@ if [[ -z "${VW_BASELINE_URL:-}" ]]; then
 fi
 
 # One file at a time, as they share the database. A test that hangs fails, and nothing that it leaves open holds up the end.
-# The alarm ends Node.js itself if it still runs after 15 minutes. `set -m` gives it a process group of its own.
-set -m
-TMPDIR="${scratch}" perl -e 'alarm shift; exec @ARGV or die $!' 900 \
-  node --test --test-concurrency=1 --test-timeout=120000 --test-force-exit "$@" "${HERE}"/*.test.mjs &
-tests=$!
-set +m
-wait "${tests}"
+node --test --test-concurrency=1 --test-timeout=120000 --test-force-exit "$@" "${fixtures[@]}"

@@ -172,11 +172,10 @@ and new.
 | MySQL 9.7.4 | 30 passed |
 | PostgreSQL 18.7 | 30 passed |
 
-The counts include subtests. The fixtures add about 45 seconds per database.
+The counts include subtests. With the fixtures of FIL-01 merged, 42 passed on SQLite and 40 on PostgreSQL. The others are
+skipped there by FIL-01. The fixtures add about 45 seconds per database.
 
-`run.sh` now ends the tests after 15 minutes, with the servers they started, and removes its databases and folders however
-it ends. This also covers Node.js itself: the test runner of 24.15.0 was seen to keep a processor busy for over half an
-hour after its tests had ended, with `--test-force-exit`. What leads to that isn't known.
+A test that is ended early, by its own timeout or by a signal, now also removes the data folders of its servers.
 
 This package also fixes a leak in the FND-03 test "jobs that run". It failed as soon as one of its servers did, and the
 run could end before the others had removed their data folders. It now waits for all of them. With one job on the wrong
