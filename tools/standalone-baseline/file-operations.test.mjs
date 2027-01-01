@@ -514,13 +514,18 @@ test("FIL-01 cipher, organization and user deletion cascades", managed, async (t
     const start = store?.requests.length;
 
     const hardDelete = () => owner.call("DELETE", cipherPath(id));
+    const revision = () => owner.ok("GET", "/api/accounts/revision-date");
+    const before = await revision();
     const hardResult = await observe(owner, hub, () => store ? store.whilePaused("DELETE", hardKey, hardDelete, async () => {
-        assert.equal(files(await owner.ok("GET", cipherPath(id))).length, 0, "cipher remains, attachment is gone");
+        // The attachment DELETE ran inside the cipher transaction. A separate request still sees its committed row.
+        assert.equal(files(await owner.ok("GET", cipherPath(id)))[0]?.id, hard.attachmentId);
+        assert.equal(await revision(), before);
         assert.equal(await bytes(hardKey), CONTENT);
-        assert.deepEqual(await messages(owner, hub), []);
+        assert.deepEqual((await hub.throughKeepAlive()).filter(event), []);
     }) : hardDelete(), [TYPE.hardDelete]);
     expectStatus(hardResult, 200);
     assert.notEqual((await owner.call("GET", cipherPath(id))).status, 200);
+    assert.ok((await revision()) > before);
     assert.equal(await bytes(hardKey), null);
 
     const purgeResult = await observe(owner, hub, () => store ? store.whilePaused("DELETE", orgKey, purge, async () => {
@@ -536,10 +541,11 @@ test("FIL-01 cipher, organization and user deletion cascades", managed, async (t
     const userResult = store ? await store.whilePaused("DELETE", userAttachmentKey, deleteUser, async () => {
         expectStatus(await account.call("GET", "/api/accounts/profile"), 200);
         expectStatus(await account.call("GET", sendPath(accountSend.id)), 404);
-        expectStatus(await getAttachment(account, accountCipher.id, accountFile), 400);
+        // The earlier Send delete committed. The current cipher's rows are still visible until its own commit.
+        expectStatus(await getAttachment(account, accountCipher.id, accountFile), 200);
         assert.equal(await bytes(userSendKey), null);
         assert.equal(await bytes(userAttachmentKey), CONTENT);
-        assert.deepEqual(await messages(account, accountHub), []);
+        assert.deepEqual((await accountHub.throughKeepAlive()).filter(event), []);
     }) : await deleteUser();
     expectStatus(userResult, 200);
     const logout = await accountHub.through((frame) => event(frame)?.Type === TYPE.logout);

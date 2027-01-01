@@ -58,6 +58,7 @@ Rust tests cover ordering, deduplication, clock skew, millisecond rollover and c
 DB-05 owns account-key rotation and password changes as complete operations. DB-06 owns conflict handling and the
 transaction boundaries of compound organization creation and multi-item actions that still commit in stages.
 DB-06 and BUS-04 own event, mail and notification ordering. FIL-03 owns byte and row consistency, including file Send
-upload completion, which changes only stored bytes. During hard delete, a later SQL failure can roll attachment rows
-back after bytes have been deleted. A standalone hard delete that hits a storage error still commits the SQL deletions
-already performed, now with their revision. Organization purge rolls those SQL changes back as before.
+upload completion, which changes only stored bytes. While a hard delete is waiting on storage, other connections see
+the last committed cipher and attachment rows. A later SQL failure can roll attachment rows back after bytes have
+been deleted. A standalone hard delete that hits a storage error still commits the SQL deletions already performed,
+now with their revision. Organization purge rolls those SQL changes back as before.

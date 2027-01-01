@@ -326,11 +326,13 @@ export async function signUp(recorder, name) {
 // A SignalR client for either notification hub.
 export class Hub {
     #messages = [];
+    #socket;
 
     // It is closed at the end of the test `t`, whether that passes or not.
     static async connect(t, url) {
         const hub = new Hub();
         const socket = new WebSocket(url.replace(/^http/, "ws"));
+        hub.#socket = socket;
         t.after(() => socket.close());
         socket.binaryType = "arraybuffer";
         socket.onmessage = ({ data }) => hub.#messages.push(Buffer.from(data));
@@ -356,6 +358,12 @@ export class Hub {
         do messages.push(await this.next());
         while (!last(messages.at(-1)));
         return messages;
+    }
+
+    // Collect messages received before the SignalR keep-alive echo, without an HTTP write.
+    async throughKeepAlive() {
+        this.#socket.send(Uint8Array.of(2, 0x91, 6));
+        return (await this.through((message) => message[0] === 6)).slice(0, -1);
     }
 }
 
