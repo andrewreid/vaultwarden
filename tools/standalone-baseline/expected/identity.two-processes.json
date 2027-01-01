@@ -31,8 +31,8 @@
     "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type"
   },
   {
-    "step": "messages about the approval to who asked",
-    "value": 0
+    "step": "the approval reached who asked",
+    "value": false
   },
   {
     "step": "a passkey challenge",

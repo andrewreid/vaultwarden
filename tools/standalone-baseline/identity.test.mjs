@@ -852,7 +852,7 @@ test("a login that continues on another process", ownServer, (t) =>
                     const marker = await Hub.connect(t, `${a.url}/notifications/anonymous-hub?token=${local}`);
                     await answerRequest(alice, local, true);
                     await marker.next();
-                    steps.note("messages about the approval to who asked", anonymous.pending);
+                    steps.note("the approval reached who asked", anonymous.hasPendingFrame);
 
                     const authenticator = await createPasskey(alice, env.DOMAIN);
                     const { body: options } = await passkeyOptions(recorder);

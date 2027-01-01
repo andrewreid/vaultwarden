@@ -7,7 +7,7 @@ Nothing here changes the server. Where the behaviour looks wrong it is pinned an
 
 | | |
 |---|---|
-| Server source | `8c567d959512e6bd6aa7a90a06a1bba93afd5e40`. `src/` is unchanged on `main` up to `1b8a09e5`. Line numbers refer to it |
+| Server source | `8c567d959512e6bd6aa7a90a06a1bba93afd5e40`. Up to `3a3c3e97`, `main` only adds unit tests to `src/`. Line numbers refer to it |
 | Web vault | `v2026.11.5`, as `docker/DockerSettings.yaml` pins, in the Firefox of the Playwright image |
 | Identity provider | Keycloak 26.8.2, from the Playwright setup |
 | Recorded | 2027-01-01 |
@@ -36,6 +36,8 @@ docker compose --profile playwright --env-file test.env run Playwright test --pr
 - The expectations are the same on all four databases. Three fixtures need SQLite, as they interfere with its statements.
 - The effects of a key rotation on tokens, and a refresh that can't store its device, are fixtures of
   [DB-01](DB-01-consistency-boundaries.md) (`consistency.test.mjs`, PostgreSQL). They are marked **[F, DB-01]**.
+- What the hubs and the push relay get for a logout or an approval, byte for byte, is in
+  [BUS-01](BUS-01-notification-behavior.md), and only referred to here, as **[F, BUS-01]**.
 - Playwright: `auth_state.spec.ts` for the web vault, `sso_state.spec.ts` for the provider.
 
 ## Classes of state
@@ -55,9 +57,9 @@ State that is only in the memory of a process:
 | State | Class | What a second process, or a restart, does to it |
 |---|---|---|
 | `LIMITER_LOGIN`, `LIMITER_UNAUTHENTICATED`, `LIMITER_ADMIN` (`ratelimit.rs:14-35`), by IP or IPv6 /64. They cover the token endpoint, requests without a login such as prelogin and approvals, and the admin's login | Operational | A separate budget each. Full again after a restart [F for the first, S for the others] |
-| `WS_USERS`, `WS_ANONYMOUS_SUBSCRIPTIONS` (`notifications.rs:31-37`) | Operational | Connections only hear of changes that their own process handled [F] |
+| `WS_USERS`, `WS_ANONYMOUS_SUBSCRIPTIONS` (`notifications.rs:31-37`) | Operational | Connections only hear of changes that their own process handled [F; F, BUS-01] |
 | `REFRESH_CACHE`, `CLIENT_CACHE` (`sso_client.rs:30-36`) | Operational, see [SSO](#sso) | Not shared [S] |
-| The access token for the push relay (`push.rs:37`) | Operational: a credential that can be requested again | Each process requests its own. The relay has to accept several [S] |
+| The access token for the push relay (`push.rs:37`) | Operational: a credential that can be requested again | Each process requests its own [F, BUS-01]. That the relay accepts several for one installation is assumed [S] |
 | `WEBAUTHN` (`webauthn.rs:41`) and the passkey login's verifiers | Configuration only. Challenges are in SQL or in a signed token | The same everywhere, with the same `DOMAIN` [F] |
 
 ## Password login
@@ -181,8 +183,8 @@ trust**. Only what deletes the device ends the trust with it [F]: see the [table
 | # | Step | State | Class | Protection | Restart / other process |
 |---|---|---|---|---|---|
 | 1 | Ask, `POST /auth-requests` (`accounts.rs:2656`) | New `auth_requests` row, `UserRequestedDeviceApproval` event | Transient. Audit | The device must be known, with the same type | Yes / yes |
-| 2 | Wait on the anonymous hub (`notifications.rs:173`) | `WS_ANONYMOUS_SUBSCRIPTIONS`, in memory | Operational: only a hint | The id of the request is the only credential. 25 connections per IP | **Lost / not notified** [F] |
-| 3 | Approve, `PUT /auth-requests/<id>` (`:2720`) | `approved`, `enc_key`, `response_date`, `response_device_id`, as a whole row. Denying deletes the row | Transient, but **grants access**, so replay-sensitive | Refused once answered [F]. **Read, check, save: not atomic** | Yes / yes [F] |
+| 2 | Wait on the anonymous hub (`notifications.rs:173`) | `WS_ANONYMOUS_SUBSCRIPTIONS`, in memory | Operational: only a hint | The id of the request is the only credential. The number of connections per address is limited [F, [BUS-01](BUS-01-notification-behavior.md)] | **Lost / not notified** [F] |
+| 3 | Approve, `PUT /auth-requests/<id>` (`:2720`) | `approved`, `enc_key`, `response_date`, `response_device_id`, as a whole row. Denying deletes the row, and sends no message [F, BUS-01] | Transient, but **grants access**, so replay-sensitive | Refused once answered [F]. **Read, check, save: not atomic** | Yes / yes [F] |
 | 4 | Fetch, `GET /auth-requests/<id>/response` (`:2780`) | None | | Access code, IP and device type. **No expiry, and not used up** [F] | Yes / yes [F] |
 | 5 | Log in with the access code (`identity.rs:430-458`) | | | Within 5 minutes, same IP, approved. Not bound to the device that asked [F] | Yes / yes [F] |
 | 6 | Use it up, after the second factor (`:505`, `auth_request.rs:198`) | `authentication_date` | Authoritative while it lasts: consumption | **One conditional update** [F] | Yes / yes |
@@ -253,7 +255,7 @@ What an action does to the *other* devices of the account differs by what it is 
 | Change the KDF (`:1199`) | Kept | Kept | Kept | Kept | Yes, with a reason for which the web clients stay logged in |
 | Key rotation with a new password (`:1880`) | 401 [F, DB-01] | Replaced [F, DB-01] | Cleared [S] | **Kept**, wrapped anew [P, F by DB-01] | All but the acting device [P] |
 | Key rotation without one (`:1887`) | The old stamp is accepted for 2 hours [S] | Replaced [S] | Cleared [S] | Kept, wrapped anew [S] | All but the acting device [S] |
-| Key rotation that upgrades to v2 keys | Kept [S] | Kept [S] | Kept [S] | Kept, wrapped anew [S] | The same, with a reason [S] |
+| Key rotation that upgrades to v2 keys | Kept [S] | Kept [S] | Kept [S] | Kept, wrapped anew [S] | The same, with a reason [F, BUS-01] |
 | Recovery by an organization: **second factor only** (`organizations.rs:3811`) | **Kept** | **Kept** | Cleared [S], with the factors | Kept | **Yes, though the tokens still work** |
 | Recovery by an organization: password (`:3807`) | 401 | Replaced | Cleared | Kept | Yes |
 | Emergency takeover (`emergency_access.rs:747`) | 401 | Replaced | Cleared [S], with the factors | Kept | **None** |
@@ -264,12 +266,15 @@ What an action does to the *other* devices of the account differs by what it is 
 | Untrust, lost trust (`accounts.rs:2484`, `:2509`) | Kept | Kept | Kept [S] | Cleared | None [S] |
 
 Everything in this table without a mark is [F]. All of these writes are authoritative, and none of the actions is one
-transaction: DB-01 has what an interrupted one leaves. The message is operational, and goes two ways:
+transaction: DB-01 has what an interrupted one leaves. The message is operational. [BUS-01](BUS-01-notification-behavior.md#event-inventory)
+has its envelope, who receives it, and what is submitted to the push relay. For sessions it matters that:
 
-- **WebSocket**: to the connections that *this* process has, at once [F]. None is sent later or to another process [F].
-- **Push relay**, only with push enabled and if a device of the account has a push token: one request in the background,
-  without a second attempt (`push.rs:195-230`). An error is only logged. It isn't bound to a process [S]. Deauthorizing
-  also unregisters the devices at the relay after that, and disabling doesn't [S].
+- **WebSocket**: it goes to the connections that *this* process has, at once. None is sent later or to another process [F].
+- **Push relay**: whichever process handles the action submits it, once [F, BUS-01], in the background and without a second
+  attempt (`push.rs:195-230`). An error is only logged [S]. Deauthorizing also unregisters the devices at the relay
+  after that, and disabling doesn't [S].
+- **It doesn't prove that the sessions ended.** Ending all sessions, disabling and deauthorizing send it before the devices
+  are deleted. Those first two, and a new password or email, also send it when saving the account failed [S].
 
 **Connections outlive all of it.** The hub checks the signature and expiry when a client connects
 (`notifications.rs:137`), and never again. A device that was logged out still receives messages on its open connection, and
@@ -527,5 +532,6 @@ binary passes.
 - **Recovery by an organization and emergency takeover**: `organization.smtp.spec.ts` and `emergency.spec.ts` run them in the
   web vault. What the old tokens are still good for is in the fixtures here, and that remember tokens are cleared
   along with the second factor is traced only.
-- **The admin's removal of factors**, and everything about the **push relay**, is traced only.
+- **The admin's removal of factors** is traced only. So is the **push relay**, except for what BUS-01 runs against a
+  stand-in.
 - **Clients** other than the web vault weren't run.
