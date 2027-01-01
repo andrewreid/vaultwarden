@@ -75,6 +75,29 @@ fn assert_child_output(output: &Output, code: i32, message: &str) {
 }
 
 #[test]
+fn startup_prints_the_configured_saved_config_path() {
+    const PATH: &str = "data/nested/preferences.json";
+    const NOTICE: &str = "[INFO] Using saved config from `data/nested/preferences.json` for configuration.";
+
+    with_fixture(
+        |root, command| {
+            fs::create_dir(root.join("data/nested")).unwrap();
+            fs::write(root.join(PATH), r#"{"signups_allowed":false}"#).unwrap();
+            command.env("CONFIG_FILE", PATH);
+
+            let output = command.output().unwrap();
+            assert_child_output(&output, 0, "1 passed; 0 failed");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.lines().any(|line| line == NOTICE), "{stdout}");
+        },
+        async || {
+            assert!(matches!(super::CONFIG.get_config_file_status(), ConfigFileStatus::Loaded));
+            assert!(!super::CONFIG.signups_allowed());
+        },
+    );
+}
+
+#[test]
 fn default_path_and_values() {
     run_isolated(
         |_, _| {},

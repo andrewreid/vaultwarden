@@ -23,11 +23,20 @@ pub(crate) trait ConfigStore: Send + Sync {
 | Preserved behavior | Evidence |
 | --- | --- |
 | Dotenv, `DATA_FOLDER`, `CONFIG_FILE`, `_FILE`, bare relative paths, and saved overrides before defaults | [CFG-01 input tests](../../src/config/tests.rs), [S3 configuration tests](../../src/config/tests/s3.rs) |
-| Missing directories stay absent on load. Invalid JSON and storage errors keep their original error mapping and startup fallback. | `json_file_config_store_contract`, `config_file_parse_errors_fall_back_to_env_and_defaults`, [S3 configuration tests](../../src/config/tests/s3.rs), [startup fixtures](../../tests/provider_startup.rs) |
+| The JSON adapter and an in-memory test double share the capability, load, save, overwrite and repeated-delete checks. | [Shared `ConfigStore` contract suite](../../src/config/tests/store.rs) |
+| Missing directories stay absent on load. Invalid JSON and storage errors keep their original error mapping and startup fallback. | `json_file_load_handles_missing_valid_and_malformed_files`, `json_file_storage_errors_keep_the_opendal_source`, `config_file_parse_errors_fall_back_to_env_and_defaults`, [S3 configuration tests](../../src/config/tests/s3.rs) |
 | Pretty JSON bytes, editable fields, validation before activation, reset to the original environment snapshot, and latched diagnostics | `admin_save_and_reset_keep_the_existing_json_format`, `admin_save_drops_non_editable_values_from_hand_written_config`, `admin_save_replaces_malformed_file_and_recovers_status` |
 | Local writes truncate in place with the existing permissions and no backup file. | `local_save_overwrites_in_place_with_existing_permissions` |
 | Save activates memory before the write. Reset deletes first. A failed write leaves the new live settings in effect and a failed delete leaves live settings as they were. | `failed_save_changes_live_config_without_persisting`, [S3 configuration tests](../../src/config/tests/s3.rs) |
 | Successful save and reset refresh rendered web CSS. | `successful_save_refreshes_cached_web_css`, `successful_reset_refreshes_cached_web_css` |
-| Startup output, guard order and legacy exit behavior | [Startup fixtures](../../tests/provider_startup.rs), [standalone baseline](../../tools/standalone-baseline/) |
+| Successful saved-config startup notice includes the full configured path. | [`startup_prints_the_configured_saved_config_path`](../../src/config/tests.rs), confirmed against pre-extraction behavior |
+| Guard order, legacy exit behavior and the malformed-file startup transcript | [Provider startup fixtures](../../tests/provider_startup.rs), [standalone baseline](../../tools/standalone-baseline/) |
+
+## Compatibility follow-ups
+
+- CFG-03 owns concurrent saves and failed-write behavior. Overlapping admin saves to the same local file can return HTTP 400 with `writer got too little data` and leave invalid JSON on disk. The compatibility review reproduced invalid files with 40 saves at a concurrency of eight on both sides of the extraction. The next startup ignores the invalid file and falls back to environment and defaults.
+- CFG-03 owns save-side CSS timing. Save invalidates CSS after a successful write. The existing save fixture verifies the refreshed result after save and leaves the ordering relative to the write unpinned.
+- CFG-03 owns status reporting. The store reports load status. `Config` sets `Loaded` before a save writes and sets `NotFound` after a reset deletes the file.
+- CFG-07 owns conditional revisions and will change the store signatures to carry a revision and support compare-and-swap. The current interface carries neither.
 
 CFG-03 owns configuration assembly in `ConfigManager`, immutable snapshots and the separate failed-write fix. CFG-04 owns field classification. CFG-05 owns provider selection, startup wiring and managed releases. [Later configuration packages](https://github.com/andrewreid/vaultwarden/wiki/HA-Configuration#cfg-03-separate-configmanager-from-persistence)
