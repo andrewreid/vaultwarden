@@ -1,11 +1,43 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { sql } from "./database.mjs";
-import { EXTERNAL_URL, Recorder, Server, encrypted, signUp } from "./lib.mjs";
-import { collectionsOf, createOrganization, join, login, many, sendData } from "./through-proxy.mjs";
+import { sql, withInnoDbRowLock } from "./database.mjs";
+import { EXTERNAL_URL, Recorder, Server, encrypted, signUp, until } from "./lib.mjs";
+import { collectionsOf, createOrganization, join, login, many, sendData, sync } from "./through-proxy.mjs";
 
 const local = { skip: EXTERNAL_URL && "needs a server of its own" };
+const isolatedInnoDb = !EXTERNAL_URL && process.env.VW_BASELINE_SQL_CLIENT &&
+    process.env.VW_BASELINE_DATABASE_URL?.startsWith("mysql:");
+const innodb = { skip: !isolatedInnoDb && "needs the isolated MySQL or MariaDB harness database" };
+const grant = (id) => ({ id, readOnly: false, hidePasswords: false, manage: false });
+
+async function probe(t, failures, name, width, count, action) {
+    const started = performance.now();
+    const errors = [];
+    await Promise.all(many(width, async (worker) => {
+        for (let round = 0; round < count; round++) {
+            const response = await action(worker, round);
+            if (response.status !== 200) errors.push([response.status, response.body?.message]);
+        }
+    }));
+    const total = width * count;
+    t.diagnostic(`${name}: ${errors.length}/${total} errors, ${Math.round(1000 * total / (performance.now() - started))} req/s`);
+    if (errors.length) failures[name] = errors[0];
+}
+
+const createShared = (device, organizationId, collection, name) => device.call("POST", "/api/ciphers/create", {
+    cipher: login(name, { organizationId }), collectionIds: [collection],
+});
+
+async function organizationWithMembers(recorder, size) {
+    const owner = await signUp(recorder, "parallel-owner");
+    const devices = [owner];
+    for (let i = 1; i < size; i++) devices.push(await signUp(recorder, `parallel-member-${i}`));
+    const { id: org } = await createOrganization(owner);
+    const [collection] = await collectionsOf(owner, org);
+    const members = await join(owner, org, [collection], devices.slice(1));
+    return { owner, devices, org, collection, members };
+}
 
 test("DB-04 parallel writes keep succeeding on one revision stream", local, async (t) => {
     const server = await Server.start({ DATABASE_MAX_CONNS: "16", JOB_POLL_INTERVAL_MS: "0" });
@@ -28,26 +60,16 @@ test("DB-04 parallel writes keep succeeding on one revision stream", local, asyn
     const edit = (id, name, extra) => owner.call("PUT", `/api/ciphers/${id}`, login(name, extra));
 
     const failures = {};
-    const probe = async (name, count, action) => {
-        const errors = [];
-        await Promise.all(many(width, async (worker) => {
-            for (let round = 0; round < count; round++) {
-                const response = await action(worker, round);
-                if (response.status !== 200) errors.push([response.status, response.body?.message]);
-            }
-        }));
-        t.diagnostic(`${name}: ${errors.length}/${width * count} errors`);
-        if (errors.length) failures[name] = errors[0];
-    };
+    const run = (name, count, action) => probe(t, failures, name, width, count, action);
 
-    await probe("cipher create", 6, (i, j) => owner.call("POST", "/api/ciphers", login(`new ${i} ${j}`)));
-    await probe("folder create", 6, (i, j) => owner.call("POST", "/api/folders", { name: encrypted(`folder ${i} ${j}`) }));
-    await probe("Send create", 6, () => owner.call("POST", "/api/sends", sendData(recorder)));
-    await probe("favorite edit", 36, (i, j) => edit(own[i].id, `favorite ${j}`, { favorite: j % 2 === 0 }));
-    await probe("shared and own edit", 12, (i, j) => j % 2 === 0
+    await run("cipher create", 6, (i, j) => owner.call("POST", "/api/ciphers", login(`new ${i} ${j}`)));
+    await run("folder create", 6, (i, j) => owner.call("POST", "/api/folders", { name: encrypted(`folder ${i} ${j}`) }));
+    await run("Send create", 6, () => owner.call("POST", "/api/sends", sendData(recorder)));
+    await run("favorite edit", 36, (i, j) => edit(own[i].id, `favorite ${j}`, { favorite: j % 2 === 0 }));
+    await run("shared and own edit", 12, (i, j) => j % 2 === 0
         ? edit(shared[i].id, `shared edit ${j}`, { organizationId: org })
         : edit(own[i].id, `own edit ${j}`));
-    await probe("collection access save", 5, (i, j) =>
+    await run("collection access save", 5, (i, j) =>
         owner.call("PUT", `/api/organizations/${org}/collections/${collection}`, {
             name: encrypted(`collection ${i} ${j}`), externalId: null, groups: [],
             users: [{ id: membership, readOnly: j % 2 === 0, hidePasswords: false, manage: false }],
@@ -55,10 +77,95 @@ test("DB-04 parallel writes keep succeeding on one revision stream", local, asyn
     assert.deepEqual(failures, {});
 });
 
-test("DB-04 InnoDB advances the wire revision past a future stored value", {
-    skip: (!process.env.VW_BASELINE_SQL_CLIENT || !process.env.VW_BASELINE_DATABASE_URL?.startsWith("mysql:")) &&
-        "needs the isolated MySQL or MariaDB harness database",
+test("DB-04 organization writes succeed across concurrent actors", local, async (t) => {
+    const server = await Server.start({ DATABASE_MAX_CONNS: "16", JOB_POLL_INTERVAL_MS: "0", ORG_GROUPS_ENABLED: "true" });
+    t.after(() => server.stop());
+    const { owner, devices, org, collection, members } = await organizationWithMembers(new Recorder(server), 5);
+    const failures = {};
+    const run = (name, width, count, action) => probe(t, failures, name, width, count, action);
+    const create = (i, j) => createShared(devices[i], org, collection, `new shared ${i} ${j}`);
+    const items = [];
+    for (let i = 0; i < devices.length; i++) {
+        const { status, body } = await create(i, "seed");
+        assert.equal(status, 200, JSON.stringify(body));
+        items.push(body.id);
+    }
+    await run("organization cipher creates", devices.length, 10, create);
+    await run("organization cipher creates and shared edits", devices.length, 10, (i, j) => j % 2 === 0
+        ? create(i, j)
+        : devices[i].call("PUT", `/api/ciphers/${items[i]}`, login(`edit shared ${i} ${j}`, { organizationId: org })));
+    await run("organization cipher creates with two actors", 2, 30, (i, j) => create(i + 1, j));
+
+    // Use two different administrators and reverse their member lists. Neither grants access to itself.
+    await owner.ok("PUT", `/api/organizations/${org}/users/${members[0]}`, { type: 1, collections: [grant(collection)] });
+    const targets = members.slice(1);
+    const grants = (i) => i === 0 ? targets : targets.toReversed();
+    const groupData = (i) => ({ name: "Group", externalId: null, users: grants(i), collections: [grant(collection)] });
+    const group = await owner.ok("POST", `/api/organizations/${org}/groups`, groupData(0));
+    await run("group edits with opposing member order", 2, 12, (i) =>
+        devices[i].call("PUT", `/api/organizations/${org}/groups/${group.id}`, groupData(i)));
+    await run("collection grants with opposing member order", 2, 12, (i, j) =>
+        devices[i].call("PUT", `/api/organizations/${org}/collections/${collection}`, {
+            name: encrypted(`collection ${i} ${j}`), externalId: null, groups: [grant(group.id)], users: grants(i).map(grant),
+        }));
+    assert.deepEqual(failures, {});
+});
+
+test("DB-04 InnoDB locks the smallest affected user before any larger user", innodb, async (t) => {
+    const server = await Server.start({ JOB_POLL_INTERVAL_MS: "0" });
+    t.after(() => server.stop());
+    const { devices, org, collection } = await organizationWithMembers(new Recorder(server), 3);
+    const users = await Promise.all(devices.map(async (device) => ({ device, uuid: (await sync(device)).profile.id })));
+    users.sort((a, b) => a.uuid.localeCompare(b.uuid));
+    for (const { uuid } of users) assert.match(uuid, /^[0-9a-f-]{36}$/);
+    const lock = (uuid) => `SELECT uuid FROM users WHERE uuid = '${uuid}' FOR UPDATE`;
+    let request;
+    try {
+        await withInnoDbRowLock(lock(users[0].uuid), async () => {
+            request = createShared(users.at(-1).device, org, collection, "wait for smallest user");
+            const early = request.then(({ status }) => { throw new Error(`Organization cipher create completed early (${status})`); });
+            const waiting = until("the organization cipher create is waiting on its user locks", async () => {
+                const [count] = await sql(server, "SELECT COUNT(*) FROM information_schema.PROCESSLIST " +
+                    "WHERE ID <> CONNECTION_ID() AND REPLACE(INFO, CHAR(96), '') LIKE '%FROM users%FOR UPDATE%'");
+                return Number(count) > 0;
+            }, 5_000);
+            await Promise.race([early, waiting]);
+            // Each NOWAIT query has its own transaction. Any larger UUID held by the request fails.
+            for (const { uuid } of users.slice(1)) {
+                assert.deepEqual(await sql(server, `START TRANSACTION; ${lock(uuid)} NOWAIT; ROLLBACK`), [uuid]);
+            }
+        });
+    } finally {
+        if (request) assert.equal((await request).status, 200);
+    }
+});
+
+test("DB-04 InnoDB supports statement-based binary logging", {
+    skip: (!isolatedInnoDb || process.env.VW_BASELINE_INNODB_STATEMENT !== "1") && "needs a statement-mode server",
 }, async (t) => {
+    const server = await Server.start({ JOB_POLL_INTERVAL_MS: "0" });
+    t.after(() => server.stop());
+    assert.deepEqual(await sql(server, "SELECT @@GLOBAL.binlog_format"), ["STATEMENT"]);
+    assert.deepEqual(await sql(server, "SELECT @@GLOBAL.log_bin"), ["1"]);
+    const owner = await signUp(new Recorder(server), "statement-mode");
+    const revision = () => owner.ok("GET", "/api/accounts/revision-date");
+    let last = await revision();
+    for (const write of [
+        () => owner.ok("POST", "/api/folders", { name: encrypted("statement-mode folder") }),
+        async () => {
+            const { id } = await owner.ok("POST", "/api/ciphers", login("statement-mode cipher"));
+            await owner.ok("PUT", `/api/ciphers/${id}`, login("statement-mode edit"));
+        },
+    ]) {
+        await write();
+        const next = await revision();
+        assert.ok(next > last);
+        last = next;
+    }
+    assert.equal(server.log.match(/binlog_format=STATEMENT: using the configured transaction isolation/g)?.length, 1);
+});
+
+test("DB-04 InnoDB advances the wire revision past a future stored value", innodb, async (t) => {
     const server = await Server.start({ JOB_POLL_INTERVAL_MS: "0" });
     t.after(() => server.stop());
     const owner = await signUp(new Recorder(server), "mysql-clock");

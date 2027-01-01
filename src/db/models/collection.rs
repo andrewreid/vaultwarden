@@ -13,7 +13,7 @@ use crate::{
     CONFIG,
     api::EmptyResult,
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         schema::{
             ciphers_collections, collections, collections_groups, groups, groups_users, users_collections,
             users_organizations,
@@ -210,7 +210,7 @@ impl Collection {
 /// Database methods
 impl Collection {
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::organization(&self.org_uuid, self.default_user_uuid.as_slice()), async || {
             self.update_users_revision(conn).await?;
 
             if self.is_default_user_collection() {
@@ -252,19 +252,22 @@ impl Collection {
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
-            self.update_users_revision(conn).await?;
-            CollectionCipher::delete_all_by_collection(&self.uuid, conn).await?;
-            CollectionUser::delete_all_by_collection(&self.uuid, conn).await?;
-            CollectionGroup::delete_all_by_collection(&self.uuid, &self.org_uuid, conn).await?;
+        conn.transaction(
+            RevisionScope::Collection(self.uuid.clone(), self.default_user_uuid.as_slice().to_vec()),
+            async || {
+                self.update_users_revision(conn).await?;
+                CollectionCipher::delete_all_by_collection(&self.uuid, conn).await?;
+                CollectionUser::delete_all_by_collection(&self.uuid, conn).await?;
+                CollectionGroup::delete_all_by_collection(&self.uuid, &self.org_uuid, conn).await?;
 
-            conn.run(move |conn| {
-                diesel::delete(collections::table.filter(collections::uuid.eq(self.uuid)))
-                    .execute(conn)
-                    .map_res("Error deleting collection")
-            })
-            .await
-        })
+                conn.run(move |conn| {
+                    diesel::delete(collections::table.filter(collections::uuid.eq(self.uuid)))
+                        .execute(conn)
+                        .map_res("Error deleting collection")
+                })
+                .await
+            },
+        )
         .await
     }
 
@@ -277,10 +280,11 @@ impl Collection {
 
     pub async fn update_users_revision(&self, conn: &DbConn) -> EmptyResult {
         let users = if let Some(owner) = &self.default_user_uuid {
-            Membership::confirmed_revision_users(vec![owner.clone()], &self.org_uuid, conn).await?
+            Membership::confirmed_revision_users(vec![owner.clone()], &self.org_uuid, conn).await
         } else {
-            Membership::revision_users_by_collection(&self.uuid, &self.org_uuid, conn).await?
-        };
+            Membership::revision_users_by_collection(&self.uuid, &self.org_uuid, conn).await
+        }
+        .map_res("Error resolving collection revision recipients")?;
         User::try_update_uuid_revisions(&users, conn).await
     }
 
@@ -549,7 +553,7 @@ impl Collection {
                 ]))
                 .select(users_organizations::user_uuid);
             let result = conn
-                .transaction(async || {
+                .transaction(RevisionScope::Users(user_uuids.clone()), async || {
                     let changed = db_run! { conn:
                         mysql, postgresql {
                             // A concurrent removal locks the same membership before converting its collection.
@@ -977,7 +981,7 @@ impl CollectionUser {
         manage: bool,
         conn: &DbConn,
     ) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::user(user_uuid), async || {
             User::try_update_uuid_revision(user_uuid, conn).await?;
 
             let values = (
@@ -1013,7 +1017,7 @@ impl CollectionUser {
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
             User::try_update_uuid_revision(&self.user_uuid, conn).await?;
 
             conn.run(move |conn| {
@@ -1104,7 +1108,7 @@ impl CollectionUser {
     }
 
     pub async fn delete_all_by_collection(collection_uuid: &CollectionId, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::Collection(collection_uuid.clone(), Vec::new()), async || {
             let users: Vec<_> = Self::find_by_collection(collection_uuid, conn)
                 .await
                 .into_iter()
@@ -1154,7 +1158,7 @@ impl CollectionUser {
         org_uuid: &OrganizationId,
         conn: &DbConn,
     ) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::user(user_uuid), async || {
             User::try_update_uuid_revision(user_uuid, conn).await?;
 
             conn.run(move |conn| {
@@ -1189,7 +1193,7 @@ impl CollectionUser {
 /// Database methods
 impl CollectionCipher {
     pub async fn save(cipher_uuid: &CipherId, collection_uuid: &CollectionId, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::Collection(collection_uuid.clone(), Vec::new()), async || {
             Self::update_users_revision(collection_uuid, conn).await?;
 
             db_run! { conn:
@@ -1221,7 +1225,7 @@ impl CollectionCipher {
     }
 
     pub async fn delete(cipher_uuid: &CipherId, collection_uuid: &CollectionId, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::Collection(collection_uuid.clone(), Vec::new()), async || {
             Self::update_users_revision(collection_uuid, conn).await?;
 
             conn.run(move |conn| {
@@ -1257,8 +1261,10 @@ impl CollectionCipher {
     }
 
     pub async fn update_users_revision(collection_uuid: &CollectionId, conn: &DbConn) -> EmptyResult {
-        let collection =
-            conn.run(|conn| collections::table.find(collection_uuid).first::<Collection>(conn).optional()).await?;
+        let collection = conn
+            .run(|conn| collections::table.find(collection_uuid).first::<Collection>(conn).optional())
+            .await
+            .map_res("Error resolving the collection for a revision update")?;
         if let Some(collection) = collection {
             collection.update_users_revision(conn).await?;
         }

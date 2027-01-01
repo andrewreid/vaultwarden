@@ -13,7 +13,7 @@ use crate::{
     CONFIG,
     api::EmptyResult,
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         schema::{
             ciphers_collections, collections, collections_groups, groups, groups_users, org_policies,
             organization_api_key, organizations, users, users_collections, users_organizations,
@@ -742,7 +742,7 @@ impl OrganizationApiKey {
 /// Database methods
 impl Organization {
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::organization(&self.uuid, &[]), async || {
             if !crate::util::is_valid_email(&self.billing_email) {
                 err!(format!("BillingEmail {} is not a valid email address", self.billing_email.escape_debug()))
             }
@@ -1070,7 +1070,7 @@ impl Membership {
     }
 
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
             // The legacy `access_all` flag reaches every collection, which a Custom role may only do through its
             // permissions, so it must never be stored on one. `set_type` takes care of this.
             if self.has_type(MembershipType::Custom) && self.access_all {
@@ -1104,7 +1104,8 @@ impl Membership {
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        let scope = RevisionScope::organization(&self.org_uuid, std::slice::from_ref(&self.user_uuid));
+        conn.transaction(scope, async || {
             User::try_update_uuid_revision(&self.user_uuid, conn).await?;
 
             // Offboarding, like upstream's `OrganizationUser_DeleteById`: the member's My Items collection and its items

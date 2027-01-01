@@ -172,8 +172,8 @@
       "SELECT folders_ciphers",
       "SELECT favorites",
       "UPDATE users",
-      "COMMIT",
-      "SELECT users"
+      "SELECT users",
+      "COMMIT"
     ]
   },
   "import of 10 items": {
@@ -193,8 +193,8 @@
       "SELECT folders",
       "10 x (SELECT org_policies, INSERT ciphers, SELECT folders_ciphers, SELECT favorites)",
       "UPDATE users",
-      "COMMIT",
-      "SELECT users"
+      "SELECT users",
+      "COMMIT"
     ]
   },
   "import of 100 items": {
@@ -214,8 +214,8 @@
       "SELECT folders",
       "100 x (SELECT org_policies, INSERT ciphers, SELECT folders_ciphers, SELECT favorites)",
       "UPDATE users",
-      "COMMIT",
-      "SELECT users"
+      "SELECT users",
+      "COMMIT"
     ]
   }
 }

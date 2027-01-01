@@ -25,7 +25,7 @@ use tokio::{
 
 use crate::{
     CONFIG,
-    db::models::{User, UserId},
+    db::models::{Cipher, CipherId, CollectionId, MembershipId, OrganizationId, User, UserId},
     error::{Error, MapResult},
 };
 
@@ -128,8 +128,83 @@ pub struct DbConn {
     conn: Arc<Mutex<Option<PooledConnection<DbConnManager>>>>,
     permit: Option<OwnedSemaphorePermit>,
     transaction_open: AtomicBool,
+    revision_transaction: std::sync::Mutex<Option<RevisionTransaction>>,
+    #[cfg(mysql)]
+    mysql: Option<MysqlTransactionMode>,
+}
+
+#[derive(Default)]
+struct RevisionTransaction {
     /// Users whose revision the outer transaction writes before COMMIT.
-    deferred_revisions: std::sync::Mutex<Option<Vec<UserId>>>,
+    pending: Vec<UserId>,
+    #[cfg(mysql)]
+    prelocked: Option<Vec<UserId>>,
+}
+
+/// The user rows a write may touch directly, through foreign keys or through a revision bump.
+/// InnoDB locks the entire scope before the operation. The actual revision recipients are queued separately.
+#[cfg_attr(not(mysql), allow(dead_code))]
+pub(crate) enum RevisionScope {
+    Users(Vec<UserId>),
+    Organization(OrganizationId, Vec<UserId>),
+    Collection(CollectionId, Vec<UserId>),
+    Cipher(CipherId, UserId),
+    Membership(MembershipId),
+    All,
+}
+
+impl RevisionScope {
+    pub(crate) fn user(user: &UserId) -> Self {
+        Self::Users(vec![user.clone()])
+    }
+
+    pub(crate) fn organization(org: &OrganizationId, extra: &[UserId]) -> Self {
+        Self::Organization(org.clone(), extra.to_vec())
+    }
+
+    pub(crate) fn for_cipher(cipher: &Cipher, actor: Option<&UserId>) -> Self {
+        let mut users: Vec<_> = actor.cloned().into_iter().collect();
+        users.extend(cipher.user_uuid.clone());
+        match &cipher.organization_uuid {
+            Some(org) => Self::Organization(org.clone(), users),
+            None => Self::Users(users),
+        }
+    }
+}
+
+#[cfg(mysql)]
+#[derive(Clone, Copy)]
+enum MysqlTransactionMode {
+    ReadCommitted,
+    ServerDefault,
+}
+
+#[cfg(mysql)]
+impl MysqlTransactionMode {
+    fn detect(pool: &Pool<DbConnManager>) -> Self {
+        #[derive(diesel::QueryableByName)]
+        struct BinlogFormat {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            format: String,
+        }
+
+        if let Ok(mut conn) = pool.get() {
+            let format =
+                diesel::sql_query("SELECT @@SESSION.binlog_format AS format").get_result::<BinlogFormat>(&mut *conn);
+            match format {
+                Ok(result) if !result.format.eq_ignore_ascii_case("STATEMENT") => return Self::ReadCommitted,
+                Ok(_) => warn!(
+                    "binlog_format=STATEMENT: using the configured transaction isolation. On MariaDB with snapshot isolation, clients may need to retry concurrent writes that fail with error 1020."
+                ),
+                Err(error) => {
+                    warn!("Could not read binlog_format ({error}); using the configured transaction isolation.");
+                }
+            }
+        } else {
+            warn!("Could not get a connection to inspect binlog_format; using the configured transaction isolation.");
+        }
+        Self::ServerDefault
+    }
 }
 
 #[derive(Debug)]
@@ -151,6 +226,8 @@ pub struct DbPool {
     // This is an 'Option' so that we can drop the pool in a 'spawn_blocking'.
     pool: Option<Pool<DbConnManager>>,
     semaphore: Arc<Semaphore>,
+    #[cfg(mysql)]
+    mysql: Option<MysqlTransactionMode>,
 }
 
 impl Drop for DbConn {
@@ -234,12 +311,17 @@ impl DbPool {
             .build(manager)
             .map_res("Failed to create pool")?;
 
+        #[cfg(mysql)]
+        let mysql = matches!(conn_type, DbConnType::Mysql).then(|| MysqlTransactionMode::detect(&pool));
+
         // Set a global to determine the database more easily throughout the rest of the code
         if ACTIVE_DB_TYPE.set(conn_type).is_err() {
             error!("Tried to set the active database connection type more than once.");
         }
 
         Ok(Self {
+            #[cfg(mysql)]
+            mysql,
             pool: Some(pool),
             semaphore: Arc::new(Semaphore::new(max_conns as usize)),
         })
@@ -263,7 +345,9 @@ impl DbPool {
             conn: Arc::new(Mutex::new(Some(c))),
             permit: Some(permit),
             transaction_open: AtomicBool::new(false),
-            deferred_revisions: std::sync::Mutex::default(),
+            revision_transaction: std::sync::Mutex::default(),
+            #[cfg(mysql)]
+            mysql: self.mysql,
         })
     }
 }
@@ -365,7 +449,7 @@ impl DbConn {
     ///
     /// Nested model calls join the transaction. Propagate their errors to the outermost caller.
     /// User revision bumps are written once per user before the commit.
-    pub async fn transaction<F, Fut, T>(&self, operation: F) -> Result<T, Error>
+    pub(crate) async fn transaction<F, Fut, T>(&self, scope: RevisionScope, operation: F) -> Result<T, Error>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, Error>>,
@@ -373,13 +457,42 @@ impl DbConn {
         if self.in_transaction() {
             return operation().await;
         }
+        self.transaction_then(scope, operation, async |value| Ok(value)).await
+    }
+
+    /// Read the revision written by this transaction while a failure can still roll back its data.
+    pub(crate) async fn transaction_with_revision<F, Fut, T>(
+        &self,
+        user: &UserId,
+        operation: F,
+    ) -> Result<(T, chrono::NaiveDateTime), Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        self.transaction_then(RevisionScope::user(user), operation, async |value| {
+            Ok((value, User::revision_date(user, self).await?))
+        })
+        .await
+    }
+
+    async fn transaction_then<F, Fut, T, R>(
+        &self,
+        scope: RevisionScope,
+        operation: F,
+        after_revisions: impl AsyncFnOnce(T) -> Result<R, Error>,
+    ) -> Result<R, Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
         if self.transaction_open.load(Ordering::Acquire) {
             err!("Previous database transaction did not close")
         }
 
         self.run(|conn| {
             #[cfg(mysql)]
-            if matches!(conn, DbConnInner::Mysql(_)) {
+            if matches!(self.mysql, Some(MysqlTransactionMode::ReadCommitted)) {
                 // MariaDB's snapshot checks can reject a write to a row changed since an earlier consistent read.
                 // Use a fresh snapshot for each statement of this write transaction.
                 conn.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?;
@@ -389,13 +502,24 @@ impl DbConn {
         .await
         .map_res("Error starting database transaction")?;
         self.transaction_open.store(true, Ordering::Release);
-        self.deferred_revisions().get_or_insert_default();
-        let result = operation().await;
-        let revisions = self.deferred_revisions().take().expect("transaction has a revision queue");
-        let result = match result {
-            Ok(value) => User::write_revisions(revisions, self).await.map(|()| value),
-            Err(error) => Err(error),
-        };
+        self.revision_transaction().get_or_insert_default();
+        let result = async {
+            #[cfg(mysql)]
+            if self.mysql.is_some() {
+                self.prelock_mysql_users(scope).await?;
+            }
+            #[cfg(not(mysql))]
+            let _ = scope;
+            operation().await
+        }
+        .await;
+        let revisions = self.revision_transaction().take().expect("transaction has a revision queue").pending;
+        let result = async {
+            let value = result?;
+            User::write_revisions(revisions, self).await?;
+            after_revisions(value).await
+        }
+        .await;
         if result.is_ok() {
             let committed = self.run(|conn| conn.batch_execute("COMMIT")).await;
             let closed = committed.is_ok() || self.run(|conn| conn.batch_execute("ROLLBACK")).await.is_ok();
@@ -410,22 +534,30 @@ impl DbConn {
     }
 
     pub(crate) fn in_transaction(&self) -> bool {
-        self.deferred_revisions().is_some()
+        self.revision_transaction().is_some()
     }
 
     /// Queue a revision inside a transaction. Return false if the caller has to write it itself.
-    pub(crate) fn defer_revisions(&self, users: &[UserId]) -> bool {
-        match self.deferred_revisions().as_mut() {
-            Some(deferred) => {
-                deferred.extend_from_slice(users);
-                true
+    pub(crate) fn defer_revisions(&self, users: &[UserId]) -> Result<bool, Error> {
+        match self.revision_transaction().as_mut() {
+            Some(transaction) => {
+                #[cfg(mysql)]
+                if self.mysql.is_some()
+                    && transaction.prelocked.as_ref().is_none_or(|locked| {
+                        users.iter().any(|user| locked.binary_search_by(|row| row.as_ref().cmp(user.as_ref())).is_err())
+                    })
+                {
+                    err!("The users affected by this change were not all locked. Please retry the request.")
+                }
+                transaction.pending.extend_from_slice(users);
+                Ok(true)
             }
-            None => false,
+            None => Ok(false),
         }
     }
 
-    fn deferred_revisions(&self) -> std::sync::MutexGuard<'_, Option<Vec<UserId>>> {
-        self.deferred_revisions.lock().expect("deferred revisions lock poisoned")
+    fn revision_transaction(&self) -> std::sync::MutexGuard<'_, Option<RevisionTransaction>> {
+        self.revision_transaction.lock().expect("revision transaction lock poisoned")
     }
 
     /// How often a statement may be tried: only once in `transaction()`. A failed statement may have ended the
@@ -439,15 +571,108 @@ impl DbConn {
     }
 
     #[cfg(mysql)]
-    pub(crate) async fn is_mysql(&self) -> bool {
-        self.run(|conn| matches!(conn, DbConnInner::Mysql(_))).await
-    }
+    async fn prelock_mysql_users(&self, scope: RevisionScope) -> Result<(), Error> {
+        use diesel::prelude::*;
+        use schema::{ciphers, collections, users, users_collections, users_organizations};
 
-    #[cfg(mysql)]
-    pub(crate) fn revision_users_not_queued(&self, users: &[UserId]) -> Option<Vec<UserId>> {
-        self.deferred_revisions()
-            .as_ref()
-            .map(|queued| users.iter().filter(|user| !queued.contains(user)).cloned().collect())
+        if self.revision_transaction().as_ref().expect("transaction has a revision queue").prelocked.is_some() {
+            err!("The transaction already locked its user rows")
+        }
+        let mut users = self
+            .run(move |conn| {
+                let (org, mut extra) = match scope {
+                    RevisionScope::Users(users) => return Ok(users),
+                    RevisionScope::Organization(org, extra) => (Some(org), extra),
+                    RevisionScope::Collection(collection, mut extra) => {
+                        // Include existing direct grants, including stale ones from older data.
+                        extra.extend(
+                            users_collections::table
+                                .filter(users_collections::collection_uuid.eq(&collection))
+                                .select(users_collections::user_uuid)
+                                .load::<UserId>(conn)?,
+                        );
+                        let org = collections::table
+                            .find(collection)
+                            .select(collections::org_uuid)
+                            .first::<OrganizationId>(conn)
+                            .optional()?;
+                        (org, extra)
+                    }
+                    RevisionScope::Cipher(cipher, actor) => {
+                        let mut extra = vec![actor];
+                        let ownership = ciphers::table
+                            .find(cipher)
+                            .select((ciphers::organization_uuid, ciphers::user_uuid))
+                            .first::<(Option<OrganizationId>, Option<UserId>)>(conn)
+                            .optional()?;
+                        let org = ownership.and_then(|(org, owner)| {
+                            extra.extend(owner);
+                            org
+                        });
+                        (org, extra)
+                    }
+                    RevisionScope::Membership(member) => {
+                        return users_organizations::table
+                            .find(member)
+                            .select(users_organizations::user_uuid)
+                            .first::<UserId>(conn)
+                            .optional()
+                            .map(|user| user.into_iter().collect());
+                    }
+                    RevisionScope::All => return users::table.select(users::uuid).load(conn),
+                };
+                if let Some(org) = org {
+                    // Organization membership bounds the old and new audiences even as grants change.
+                    extra.extend(
+                        users_organizations::table
+                            .filter(users_organizations::org_uuid.eq(org))
+                            .select(users_organizations::user_uuid)
+                            .load::<UserId>(conn)?,
+                    );
+                }
+                Ok(extra)
+            })
+            .await
+            .map_res("Error resolving users affected by the change")?;
+        User::sort_revision_users(&mut users);
+        let locked = self
+            .run(|conn| {
+                use diesel::sql_types::Text;
+
+                #[derive(diesel::QueryableByName)]
+                struct LockedUser {
+                    #[diesel(sql_type = Text)]
+                    uuid: UserId,
+                }
+
+                let mut locked = Vec::with_capacity(users.len());
+                // Use the primary index for lock acquisition. Process disjoint batches in UUID order.
+                for batch in users.chunks(10_000) {
+                    let mut query =
+                        diesel::sql_query("SELECT uuid FROM users FORCE INDEX (PRIMARY) WHERE uuid IN (").into_boxed();
+                    for (index, uuid) in batch.iter().enumerate() {
+                        query = query
+                            .sql(if index == 0 {
+                                "?"
+                            } else {
+                                ", ?"
+                            })
+                            .bind::<Text, _>(uuid);
+                    }
+                    locked.extend(
+                        query
+                            .sql(") ORDER BY uuid FOR UPDATE")
+                            .load::<LockedUser>(conn)?
+                            .into_iter()
+                            .map(|row| row.uuid),
+                    );
+                }
+                Ok::<_, diesel::result::Error>(locked)
+            })
+            .await
+            .map_res("Error locking users affected by the change")?;
+        self.revision_transaction().as_mut().expect("transaction has a revision queue").prelocked = Some(locked);
+        Ok(())
     }
 
     #[cfg(postgresql)]
@@ -671,7 +896,7 @@ mod postgresql_migrations {
 /// A throwaway SQLite database with the real schema, for tests that need to run queries.
 #[cfg(all(test, sqlite))]
 pub mod test_db {
-    use super::{DbConn, DbConnManager, sqlite_migrations::MIGRATIONS};
+    use super::{DbConn, DbConnManager, RevisionScope, sqlite_migrations::MIGRATIONS};
     use diesel::{Connection, connection::SimpleConnection, r2d2::Pool, sqlite::SqliteConnection};
     use diesel_migrations::MigrationHarness;
     use std::sync::{Arc, atomic::AtomicBool};
@@ -700,7 +925,9 @@ pub mod test_db {
                 conn: Arc::new(Mutex::new(Some(self.pool.get().unwrap()))),
                 permit: None,
                 transaction_open: AtomicBool::new(false),
-                deferred_revisions: std::sync::Mutex::default(),
+                revision_transaction: std::sync::Mutex::default(),
+                #[cfg(mysql)]
+                mysql: None,
             }
         }
     }
@@ -850,7 +1077,9 @@ pub mod test_db {
                 ("INSERT INTO probe VALUES (1)", 1),
             ] {
                 let result: Result<(), super::Error> = conn
-                    .transaction(async || conn.run(move |c| c.batch_execute(sql)).await.map_res("Insert failed"))
+                    .transaction(RevisionScope::Users(Vec::new()), async || {
+                        conn.run(move |c| c.batch_execute(sql)).await.map_res("Insert failed")
+                    })
                     .await;
                 assert_eq!(result.is_ok(), expected == 1);
                 let count: i64 = conn
@@ -872,7 +1101,7 @@ pub mod test_db {
         run(async |db| {
             let conn = db.conn();
             let other = db.conn();
-            conn.transaction(async || {
+            conn.transaction(RevisionScope::Users(Vec::new()), async || {
                 // Read first, like the purge/import callers: a deferred BEGIN would only hold a
                 // read snapshot here, leaving the write lock free for the other connection and
                 // failing later when this transaction tries to write.
@@ -896,7 +1125,7 @@ pub mod test_db {
             let before = revision().await;
 
             let rolled_back: Result<(), super::Error> = conn
-                .transaction(async || {
+                .transaction(RevisionScope::user(&user.uuid), async || {
                     User::try_update_uuid_revision(&user.uuid, &conn).await?;
                     err!("Refused")
                 })
@@ -904,7 +1133,7 @@ pub mod test_db {
             assert!(rolled_back.is_err());
             assert_eq!(revision().await, before);
 
-            conn.transaction(async || {
+            conn.transaction(RevisionScope::user(&user.uuid), async || {
                 User::try_update_uuid_revision(&user.uuid, &conn).await?;
                 assert_eq!(revision().await, before);
                 Ok(())
@@ -927,7 +1156,7 @@ pub mod test_db {
             let owner = user.uuid.clone();
             let (written, reached_write) = tokio::sync::oneshot::channel();
             let request = tokio::spawn(async move {
-                conn.transaction(async || {
+                conn.transaction(RevisionScope::user(&owner), async || {
                     Folder::new(owner, "cancelled folder".to_owned()).save(&conn).await?;
                     written.send(()).unwrap();
                     std::future::pending::<crate::api::EmptyResult>().await

@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::{
     api::EmptyResult,
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         schema::{folders, folders_ciphers},
     },
     error::MapResult,
@@ -73,7 +73,7 @@ impl FolderCipher {
 /// Database methods
 impl Folder {
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
             User::try_update_uuid_revision(&self.user_uuid, conn).await?;
             self.updated_at = Utc::now().naive_utc();
 
@@ -102,7 +102,7 @@ impl Folder {
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
             User::try_update_uuid_revision(&self.user_uuid, conn).await?;
             FolderCipher::delete_all_by_folder(&self.uuid, conn).await?;
 

@@ -57,6 +57,7 @@ const COMMIT = /^COMMIT/;
 const LOG_OUT = 11;
 const SYNC_ORG_KEYS = 6;
 const FOLDER_CREATED = 7;
+const CIPHER_UPDATED = 0;
 
 async function start(t, env) {
     const service = await startThroughProxy(env);
@@ -551,6 +552,39 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         assert.ok(after < lastSync);
         assert.ok((await sync(second)).folders.some(({ id }) => id === folder.id));
         await hub.through((message) => message[4]?.[0]?.Type === FOLDER_CREATED && message[4][0].Payload.Id === folder.id);
+    });
+
+    test("cipher PUT only sends its update after COMMIT", async (t) => {
+        const { recorder, whileHeld } = await start(t);
+        const alice = await signUp(recorder, "cipher-commit");
+        const { id } = await createItem(alice, "before commit");
+        const second = await secondDevice(alice);
+        const hub = await second.hub(t);
+        const isEdit = (message) => message[4]?.[0]?.Type === CIPHER_UPDATED && message[4][0].Payload.Id === id;
+        const revision = await revisionOf(second);
+        const put = () => alice.ok("PUT", `/api/ciphers/${id}`, login("after commit"));
+        const [, earlyNotification] = await whileHeld(COMMIT, put, async () => {
+            assert.equal((await second.ok("GET", `/api/ciphers/${id}`)).name, encrypted("before commit"));
+            assert.equal(await revisionOf(second), revision);
+            return (await hub.throughKeepAlive()).some(isEdit);
+        });
+        assert.equal(earlyNotification, false, "cipher edit was announced before COMMIT");
+        await hub.through(isEdit);
+        assert.equal((await second.ok("GET", `/api/ciphers/${id}`)).name, encrypted("after commit"));
+        assert.ok((await revisionOf(second)) > revision);
+    });
+
+    test("personal import rolls back if reading its new revision fails", async (t) => {
+        const { recorder, interrupted } = await start(t);
+        const alice = await signUp(recorder, "import-revision-read");
+        const revision = await revisionOf(alice);
+        const readRevision = /^SELECT "users"\."updated_at" FROM "users"/;
+        const response = await interrupted(["fail", readRevision], () =>
+            alice.call("POST", "/api/ciphers/import", importData(2)));
+        assert.equal(response.status, 400);
+        assert.equal(response.body.message, "Error reading user revision");
+        assert.equal((await sync(alice)).ciphers.length, 0);
+        assert.equal(await revisionOf(alice), revision);
     });
 
     test("folder delete rolls back when its revision cannot be written", async (t) => {

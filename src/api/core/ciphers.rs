@@ -19,7 +19,7 @@ use crate::{
     config::PathType,
     crypto,
     db::{
-        DbConn, DbPool,
+        DbConn, DbPool, RevisionScope,
         models::{
             Archive, Attachment, AttachmentId, Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher,
             CollectionGroup, CollectionId, CollectionUser, CustomPermission, EventType, Favorite, Folder, FolderCipher,
@@ -27,6 +27,7 @@ use crate::{
             Send, User, UserId, access_rank, is_data_blob_encrypted,
         },
     },
+    error::MapResult,
     util::{NumberOrString, deser_opt_nonempty_str, save_temp_file},
 };
 
@@ -706,18 +707,20 @@ async fn save_cipher_data(
     }
 
     let affected_users = conn
-        .transaction(async || {
-            // InnoDB checks user foreign keys on the data writes. Lock the whole current audience first
-            // so that another write cannot also acquire a shared lock and then wait for our revision.
+        .transaction(RevisionScope::for_cipher(cipher, Some(&headers.user.uuid)), async || {
+            // Sharing and organization import collect the final audience after writing collection links.
             let defer_audience = shared_to_collections.is_some() && !emit_side_effects;
             let mut users = if defer_audience {
                 Vec::new()
             } else {
-                cipher.revision_users(conn).await?
+                cipher.revision_users(conn).await.map_res("Error resolving cipher revision recipients")?
             };
             users.push(headers.user.uuid.clone());
             User::try_update_uuid_revisions(&users, conn).await?;
             users.pop();
+
+            set_cipher_content(cipher, &mut data)?;
+            cipher.save_row(conn).await?;
 
             // Modify attachments name and keys when rotating
             if let Some(attachments) = data.attachments2.take() {
@@ -745,9 +748,6 @@ async fn save_cipher_data(
                 }
             }
 
-            set_cipher_content(cipher, &mut data)?;
-
-            cipher.save_row(conn).await?;
             cipher.move_to_folder(data.folder_id, &headers.user.uuid, conn).await?;
             cipher.set_favorite(data.favorite, &headers.user.uuid, conn).await?;
 
@@ -945,8 +945,9 @@ async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbC
     let relations = data.folder_relationships.into_iter().map(|r| (r.key, r.value));
 
     // In one transaction: a failure at any cipher must not leave a part of the import behind
-    let mut headers = conn
-        .transaction(async || {
+    let user_uuid = headers.user.uuid.clone();
+    let (mut headers, revision) = conn
+        .transaction_with_revision(&user_uuid, async || {
             User::try_update_uuid_revision(&headers.user.uuid, &conn).await?;
             let cipher_folders = import_folders(data.folders, relations, &headers.user.uuid, &conn).await?;
 
@@ -975,7 +976,7 @@ async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbC
             Ok(headers)
         })
         .await?;
-    headers.user.read_revision(&conn).await?;
+    headers.user.updated_at = revision;
     nt.send_user_update(UpdateType::SyncVault, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
 
     Ok(())
@@ -1128,7 +1129,7 @@ async fn put_cipher_partial(
         err!("Invalid folder", "Folder does not exist or belongs to another user");
     }
 
-    conn.transaction(async || {
+    conn.transaction(RevisionScope::user(&headers.user.uuid), async || {
         cipher.move_to_folder(data.folder_id, &headers.user.uuid, &conn).await?;
         cipher.set_favorite(Some(data.favorite), &headers.user.uuid, &conn).await
     })
@@ -1297,7 +1298,7 @@ async fn update_collections_by_scope(
     nt: Notify<'_>,
 ) -> JsonResult {
     let (cipher, posted_collections, org_uuid, affected_users) = conn
-        .transaction(async || {
+        .transaction(RevisionScope::Cipher(cipher_id.clone(), headers.user.uuid.clone()), async || {
             let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
                 err!("Cipher doesn't exist")
             };
@@ -1624,8 +1625,15 @@ async fn share_cipher_by_uuid(
     } else {
         UpdateType::SyncCipherCreate
     };
+    let revision_scope = if let Some(org) = &data.cipher.organization_id {
+        RevisionScope::organization(org, std::slice::from_ref(&headers.user.uuid))
+    } else if new_cipher.is_none() {
+        RevisionScope::Cipher(cipher_id.clone(), headers.user.uuid.clone())
+    } else {
+        RevisionScope::user(&headers.user.uuid)
+    };
     let (cipher, shared_to_collections, transfer_cipher, affected_users) = conn
-        .transaction(async || {
+        .transaction(revision_scope, async || {
             let mut cipher = if let Some(cipher) = new_cipher {
                 cipher
             } else if let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await {
@@ -2398,7 +2406,7 @@ async fn move_cipher_selected(
     // Find all ciphers a user has access to, all others will be ignored
     let accessible_ciphers = Cipher::find_by_user_and_ciphers(user_id, &data.ids, &conn).await;
     let accessible_ciphers_count = accessible_ciphers.len();
-    conn.transaction(async || {
+    conn.transaction(RevisionScope::user(user_id), async || {
         if accessible_ciphers_count > 0 {
             User::try_update_uuid_revision(user_id, &conn).await?;
         }
@@ -2782,7 +2790,7 @@ async fn archive_cipher(
     }
 
     let users = conn
-        .transaction(async || {
+        .transaction(RevisionScope::for_cipher(&cipher, Some(&headers.user.uuid)), async || {
             cipher.set_archived_at(Utc::now().naive_utc(), &headers.user.uuid, conn).await?;
             if multi_archive {
                 Ok(Vec::new())
@@ -2815,7 +2823,7 @@ async fn unarchive_cipher(
     }
 
     let users = conn
-        .transaction(async || {
+        .transaction(RevisionScope::for_cipher(&cipher, Some(&headers.user.uuid)), async || {
             cipher.unarchive(&headers.user.uuid, conn).await?;
             if multi_unarchive {
                 Ok(Vec::new())

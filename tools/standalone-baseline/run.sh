@@ -16,6 +16,7 @@
 # - VW_BASELINE_URL: test the server that runs there instead. Nothing is built or started, and the fixtures that need to
 #   start the server are skipped. Its DOMAIN has to be this URL, and its rate limits raised as in lib.mjs.
 # - VW_BASELINE_DEADLINE_SECONDS: how long the test run may take before it is killed and fails. By default 900.
+# - VW_BASELINE_INNODB_STATEMENT=1: start the isolated MySQL or MariaDB server with statement-based binary logging.
 #
 # Needs: Node.js >= 24 and, for the databases, docker with the compose plugin.
 set -euo pipefail
@@ -89,9 +90,19 @@ if [[ -z "${VW_BASELINE_URL:-}" ]]; then
       export DOCKER_CONTEXT
     fi
     project="vw-baseline-$$-${RANDOM}"
+    compose_files=(--file "${PLAYWRIGHT}/docker-compose.yml" --file "${HERE}/compose.yml")
+    if [[ "${VW_BASELINE_INNODB_STATEMENT:-}" == 1 && "${scheme}" == mysql ]]; then
+      statement_file="${scratch}/statement-binlog.yml"
+      cat > "${statement_file}" <<EOF
+services:
+  ${service}:
+    command: ["--log-bin", "--binlog-format=STATEMENT"]
+EOF
+      compose_files+=(--file "${statement_file}")
+    fi
     compose() {
       docker compose --project-name "${project}" --project-directory "${PLAYWRIGHT}" \
-        --file "${PLAYWRIGHT}/docker-compose.yml" --file "${HERE}/compose.yml" --env-file "${PLAYWRIGHT}/test.env" \
+        "${compose_files[@]}" --env-file "${PLAYWRIGHT}/test.env" \
         --profile playwright "$@"
     }
     setting() { sed -nE "s/^${prefix}_($1)=//p" "${PLAYWRIGHT}/test.env"; }

@@ -11,7 +11,7 @@ use crate::{
     auth::{encode_jwt, generate_file_download_claims},
     config::PathType,
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         schema::{attachments, ciphers},
     },
     error::MapResult,
@@ -106,12 +106,7 @@ impl Attachment {
         {
             let () = db_run! { conn:
                 postgresql {
-                    let write = diesel::insert_into(attachments::table)
-                        .values(self)
-                        .on_conflict(attachments::id)
-                        .do_update()
-                        .set(self);
-                    User::write_with_revision(write, owner, conn)
+                    Self::require_saved(User::write_with_revision(self.postgresql_write(), owner, conn))
                 }
                 mysql, sqlite { let _ = conn; unreachable!() }
             }
@@ -119,7 +114,7 @@ impl Attachment {
             return Ok(vec![owner.clone()]);
         }
 
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::for_cipher(cipher, None), async || {
             let users = cipher.revise_users(conn).await?;
             self.save(conn).await?;
             Ok(users)
@@ -129,7 +124,7 @@ impl Attachment {
 
     pub async fn delete_with_revision(&self, cipher: &Cipher, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
         let users = conn
-            .transaction(async || {
+            .transaction(RevisionScope::for_cipher(cipher, None), async || {
                 let users = cipher.revise_users(conn).await?;
                 self.delete_row(conn).await?;
                 Ok(users)
@@ -150,7 +145,10 @@ impl Attachment {
                     .execute(conn)
                     .map_res("Error saving attachment")
             }
-            postgresql, sqlite {
+            postgresql {
+                Self::require_saved(self.postgresql_write().execute(conn)).map_res("Error saving attachment")
+            }
+            sqlite {
                 diesel::insert_into(attachments::table)
                     .values(self)
                     .on_conflict(attachments::id)
@@ -159,6 +157,41 @@ impl Attachment {
                     .execute(conn)
                     .map_res("Error saving attachment")
             }
+        }
+    }
+
+    #[cfg(postgresql)]
+    fn postgresql_write(
+        &self,
+    ) -> impl diesel::query_builder::QueryFragment<diesel::pg::Pg>
+    + diesel::query_builder::QueryId
+    + RunQueryDsl<PgConnection>
+    + '_ {
+        use diesel::sql_types::{BigInt, Nullable, Text, Untyped};
+
+        // Take the cipher lock before the attachment upsert. Hard deletion takes the same parent lock
+        // before deleting attachments, so it cannot hold the parent while this write holds a child.
+        diesel::dsl::sql::<Untyped>("INSERT INTO \"attachments\" (id, cipher_uuid, file_name, file_size, akey) SELECT ")
+            .bind::<Text, _>(&self.id)
+            .sql(", ciphers.uuid, ")
+            .bind::<Text, _>(&self.file_name)
+            .sql(", ")
+            .bind::<BigInt, _>(self.file_size)
+            .sql(", ")
+            .bind::<Nullable<Text>, _>(&self.akey)
+            .sql(" FROM ciphers WHERE ciphers.uuid = ")
+            .bind::<Text, _>(&self.cipher_uuid)
+            .sql(
+                " FOR KEY SHARE ON CONFLICT (id) DO UPDATE SET cipher_uuid = EXCLUDED.cipher_uuid, \
+                  file_name = EXCLUDED.file_name, file_size = EXCLUDED.file_size, akey = EXCLUDED.akey",
+            )
+    }
+
+    #[cfg(postgresql)]
+    fn require_saved(rows: QueryResult<usize>) -> QueryResult<()> {
+        match rows? {
+            0 => Err(diesel::result::Error::NotFound),
+            _ => Ok(()),
         }
     }
 

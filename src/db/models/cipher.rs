@@ -12,7 +12,7 @@ use crate::{
         core::{CipherData, CipherSyncData, CipherSyncType},
     },
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         schema::{
             ciphers, ciphers_collections, collections, collections_groups, folders, folders_ciphers, groups,
             groups_users, users_collections, users_organizations,
@@ -558,13 +558,13 @@ impl Cipher {
     }
 
     pub async fn revise_users(&self, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
-        let users = self.revision_users(conn).await?;
+        let users = self.revision_users(conn).await.map_res("Error resolving cipher revision recipients")?;
         User::try_update_uuid_revisions(&users, conn).await?;
         Ok(users)
     }
 
     pub async fn save(&mut self, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::for_cipher(self, None), async || {
             let users = self.revise_users(conn).await?;
             self.save_row(conn).await?;
             Ok(users)
@@ -598,7 +598,9 @@ impl Cipher {
     }
 
     pub async fn delete(&self, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
-        let (users, attachments) = conn.transaction(async || self.delete_rows(conn, false).await).await?;
+        let (users, attachments) = conn
+            .transaction(RevisionScope::for_cipher(self, None), async || self.delete_rows(conn, false).await)
+            .await?;
         let mut result = Ok(());
         for attachment in attachments {
             result = result.and(attachment.delete_file().await);
@@ -654,7 +656,7 @@ impl Cipher {
     /// member's My Items collection are kept, they are only removed from the shared collections. In one transaction
     /// like there; as there, the attachment files are removed along with their items.
     pub async fn purge_organization(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
             let my_items = CollectionCipher::find_my_items_by_org(org_uuid, conn).await;
             for cipher in Self::find_by_org(org_uuid, conn).await {
                 if !my_items.contains_key(&cipher.uuid) {
@@ -707,7 +709,7 @@ impl Cipher {
         user_uuid: &UserId,
         conn: &DbConn,
     ) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::user(user_uuid), async || {
             User::try_update_uuid_revision(user_uuid, conn).await?;
             self.move_to_folder_without_revision_update(folder_uuid, user_uuid, conn).await
         })

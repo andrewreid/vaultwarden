@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::{
     api::EmptyResult,
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         schema::{collections, collections_groups, groups, groups_users, users_organizations},
     },
     error::MapResult,
@@ -278,7 +278,7 @@ impl Group {
     }
 
     pub async fn delete(&self, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
             CollectionGroup::delete_all_by_group(&self.uuid, org_uuid, conn).await?;
             GroupUser::delete_all_by_group(&self.uuid, org_uuid, conn).await?;
 
@@ -316,7 +316,7 @@ impl Group {
 
 impl CollectionGroup {
     pub async fn save(&self, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
             let group_users = GroupUser::find_by_group(&self.groups_uuid, org_uuid, conn).await;
             for group_user in group_users {
                 group_user.update_user_revision(conn).await?;
@@ -422,7 +422,7 @@ impl CollectionGroup {
     }
 
     pub async fn delete(&self, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
             let group_users = GroupUser::find_by_group(&self.groups_uuid, org_uuid, conn).await;
             for group_user in group_users {
                 group_user.update_user_revision(conn).await?;
@@ -441,7 +441,7 @@ impl CollectionGroup {
     }
 
     pub async fn delete_all_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
             let group_users = GroupUser::find_by_group(group_uuid, org_uuid, conn).await;
             for group_user in group_users {
                 group_user.update_user_revision(conn).await?;
@@ -463,7 +463,7 @@ impl CollectionGroup {
         org_uuid: &OrganizationId,
         conn: &DbConn,
     ) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
             let collection_assigned_to_groups = Self::find_by_collection(collection_uuid, conn).await;
             for collection_assigned_to_group in collection_assigned_to_groups {
                 let group_users =
@@ -487,7 +487,7 @@ impl CollectionGroup {
 
 impl GroupUser {
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::Membership(self.users_organizations_uuid.clone()), async || {
             self.update_user_revision(conn).await?;
 
             let values = (
@@ -601,7 +601,8 @@ impl GroupUser {
                     .first::<UserId>(conn)
                     .optional()
             })
-            .await?;
+            .await
+            .map_res("Error resolving the group member for a revision update")?;
         if let Some(user) = user {
             User::try_update_uuid_revision(&user, conn).await?;
         }
@@ -609,7 +610,7 @@ impl GroupUser {
     }
 
     pub async fn delete_all_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
             let group_users = Self::find_by_group(group_uuid, org_uuid, conn).await;
             for group_user in group_users {
                 group_user.update_user_revision(conn).await?;
@@ -627,7 +628,7 @@ impl GroupUser {
     }
 
     pub async fn delete_all_by_member(member_uuid: &MembershipId, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::Membership(member_uuid.clone()), async || {
             Self::revise_member(member_uuid, conn).await?;
 
             conn.run(move |conn| {

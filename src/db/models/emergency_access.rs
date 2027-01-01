@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::{
     api::EmptyResult,
-    db::{DbConn, schema::emergency_access},
+    db::{DbConn, RevisionScope, schema::emergency_access},
     error::MapResult,
 };
 use macros::UuidFromParam;
@@ -159,8 +159,14 @@ pub enum EmergencyAccessStatus {
 // region Database methods
 
 impl EmergencyAccess {
+    fn lock_users(&self) -> Vec<UserId> {
+        let mut users = vec![self.grantor_uuid.clone()];
+        users.extend(self.grantee_uuid.clone());
+        users
+    }
+
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::Users(self.lock_users()), async || {
             User::try_update_uuid_revision(&self.grantor_uuid, conn).await?;
             self.updated_at = Utc::now().naive_utc();
 
@@ -196,7 +202,7 @@ impl EmergencyAccess {
         conn: &DbConn,
     ) -> EmptyResult {
         let grantee = self.grantee_uuid.as_ref().expect("Error getting grantee");
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::Users(self.lock_users()), async || {
             User::try_update_uuid_revision(grantee, conn).await?;
             let count: usize = conn
                 .run(|conn| {
@@ -258,7 +264,7 @@ impl EmergencyAccess {
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::Users(self.lock_users()), async || {
             User::try_update_uuid_revision(&self.grantor_uuid, conn).await?;
 
             conn.run(move |conn| {

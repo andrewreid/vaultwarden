@@ -3,7 +3,7 @@ use diesel::prelude::*;
 
 use crate::{
     api::EmptyResult,
-    db::{DbConn, schema::archives},
+    db::{DbConn, RevisionScope, schema::archives},
     error::MapResult,
 };
 
@@ -39,7 +39,7 @@ impl Archive {
         archived_at: NaiveDateTime,
         conn: &DbConn,
     ) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::user(user_uuid), async || {
             User::try_update_uuid_revision(user_uuid, conn).await?;
             db_run! { conn:
                 mysql {
@@ -75,7 +75,7 @@ impl Archive {
 
     // Deletes an archive record for a specific cipher
     pub async fn delete_by_cipher(user_uuid: &UserId, cipher_uuid: &CipherId, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::user(user_uuid), async || {
             User::try_update_uuid_revision(user_uuid, conn).await?;
             conn.run(move |conn| {
                 diesel::delete(

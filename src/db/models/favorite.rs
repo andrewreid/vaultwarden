@@ -2,7 +2,7 @@ use diesel::prelude::*;
 
 use crate::{
     api::EmptyResult,
-    db::{DbConn, schema::favorites},
+    db::{DbConn, RevisionScope, schema::favorites},
     error::MapResult,
 };
 
@@ -37,7 +37,7 @@ impl Favorite {
         user_uuid: &UserId,
         conn: &DbConn,
     ) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::user(user_uuid), async || {
             let (old, new) = (Self::is_favorite(cipher_uuid, user_uuid, conn).await, favorite);
             match (old, new) {
                 (false, true) => {

@@ -10,7 +10,7 @@ use crate::{
     auth::DEFAULT_ACCESS_VALIDITY,
     crypto,
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         models::DeviceId,
         schema::{invitations, sso_users, twofactor_incomplete, users},
     },
@@ -89,11 +89,6 @@ impl<Q: diesel::query_builder::QueryFragment<diesel::pg::Pg>> diesel::query_buil
 
 #[cfg(postgresql)]
 impl<Q> RunQueryDsl<PgConnection> for WriteWithRevision<Q> {}
-
-fn sort_revision_users(uuids: &mut Vec<UserId>) {
-    uuids.sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
-    uuids.dedup();
-}
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset, Selectable)]
 #[diesel(table_name = users)]
@@ -651,36 +646,15 @@ impl User {
         if uuids.is_empty() {
             return Ok(());
         }
-        #[cfg(mysql)]
-        if let Some(users) = conn.revision_users_not_queued(uuids) {
-            Self::lock_mysql_revision_users(users, conn).await?;
-        }
-        if conn.defer_revisions(uuids) {
+        if conn.defer_revisions(uuids)? {
             return Ok(());
         }
         Self::write_revisions(uuids.to_vec(), conn).await
     }
 
-    #[cfg(mysql)]
-    pub(crate) async fn lock_mysql_revision_users(mut users: Vec<UserId>, conn: &DbConn) -> EmptyResult {
-        if users.is_empty() || !conn.is_mysql().await {
-            return Ok(());
-        }
-        sort_revision_users(&mut users);
-        db_run! { conn:
-            mysql {
-                for batch in users.chunks(10_000) {
-                    users::table
-                        .filter(users::uuid.eq_any(batch))
-                        .order(users::uuid)
-                        .select(users::uuid)
-                        .for_update()
-                        .load::<UserId>(conn)?;
-                }
-                Ok(())
-            }
-            postgresql, sqlite { let _ = conn; unreachable!() }
-        }
+    pub(crate) fn sort_revision_users(uuids: &mut Vec<UserId>) {
+        uuids.sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
+        uuids.dedup();
     }
 
     #[cfg(postgresql)]
@@ -701,7 +675,7 @@ impl User {
     }
 
     async fn write_revisions_at(mut uuids: Vec<UserId>, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
-        sort_revision_users(&mut uuids);
+        Self::sort_revision_users(&mut uuids);
         if uuids.is_empty() {
             return Ok(());
         }
@@ -758,7 +732,7 @@ impl User {
     }
 
     pub async fn update_all_revisions(conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::All, async || {
             let uuids = conn.run(|conn| users::table.select(users::uuid).load::<UserId>(conn)).await?;
             Self::try_update_uuid_revisions(&uuids, conn).await
         })
@@ -771,11 +745,14 @@ impl User {
     }
 
     pub async fn read_revision(&mut self, conn: &DbConn) -> EmptyResult {
-        self.updated_at = conn
-            .run(|conn| users::table.find(&self.uuid).select(users::updated_at).first(conn))
-            .await
-            .map_res("Error reading user revision")?;
+        self.updated_at = Self::revision_date(&self.uuid, conn).await?;
         Ok(())
+    }
+
+    pub(crate) async fn revision_date(uuid: &UserId, conn: &DbConn) -> Result<NaiveDateTime, crate::Error> {
+        conn.run(|conn| users::table.find(uuid).select(users::updated_at).first(conn))
+            .await
+            .map_res("Error reading user revision")
     }
 
     pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {
@@ -1105,7 +1082,7 @@ mod revision_tests {
         let second = UserId::from("b".to_owned());
         let third = UserId::from("c".to_owned());
         let mut users = vec![third.clone(), first.clone(), second.clone(), first.clone(), third.clone()];
-        sort_revision_users(&mut users);
+        User::sort_revision_users(&mut users);
         assert_eq!(users, [first, second, third]);
     }
 

@@ -1,8 +1,10 @@
 // Reads and changes the database of a server directly, for what no client can do: to give a row an earlier date.
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+
+import { until } from "./lib.mjs";
 
 // The command line client of the database, which takes statements on stdin and prints bare values. Set by run.sh.
 const CLIENT = process.env.VW_BASELINE_SQL_CLIENT?.split(" ");
@@ -23,6 +25,31 @@ export async function sql(server, statement) {
         child.stdin.end(`${statement};\n`);
     });
     return output.split("\n").filter(Boolean);
+}
+
+// Run a check on other connections while an isolated InnoDB session holds a row lock.
+export async function withInnoDbRowLock(statement, action) {
+    if (!CLIENT) throw new Error("VW_BASELINE_SQL_CLIENT isn't set, see run.sh");
+    const client = spawn(CLIENT[0], [...CLIENT.slice(1), "--unbuffered"], { stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    client.stdout.on("data", (data) => { stdout += data; });
+    client.stderr.on("data", (data) => { stderr += data; });
+    client.on("error", (error) => { stderr += error; });
+    client.stdin.on("error", (error) => { stderr += error; });
+    const closed = new Promise((resolve) => client.once("close", resolve));
+    try {
+        client.stdin.write(`START TRANSACTION;\n${statement};\nSELECT 'lock acquired';\n`);
+        await until("the InnoDB lock holder is ready", () => {
+            if (stderr && (client.exitCode !== null || client.pid === undefined)) throw new Error(stderr);
+            return stdout.includes("lock acquired\n");
+        }, 5_000);
+        return await action();
+    } finally {
+        client.stdin.end("ROLLBACK;\n");
+        const timer = setTimeout(() => client.kill("SIGKILL"), 5_000);
+        await closed.finally(() => clearTimeout(timer));
+    }
 }
 
 // Inserts a row. Strings are quoted, so they can't contain quotes themselves.

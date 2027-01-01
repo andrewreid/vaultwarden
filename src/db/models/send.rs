@@ -14,7 +14,7 @@ use crate::{
     api::EmptyResult,
     config::PathType,
     db::{
-        DbConn, DbPool,
+        DbConn, DbPool, RevisionScope,
         schema::{sends, sends_otp},
     },
     error::MapResult,
@@ -235,7 +235,7 @@ impl Send {
             };
         }
 
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::user(&send.user_uuid), async || {
             User::try_update_uuid_revision(&send.user_uuid, conn).await?;
             let saved: EmptyResult = db_run! { conn:
                 mysql {
@@ -280,12 +280,12 @@ impl Send {
         };
         #[cfg(postgresql)]
         let pg_write = if conn.is_postgresql().await {
-            Some(
-                db_run! { conn:
-                    postgresql { User::write_with_revision(write(), owner, conn) }
-                    mysql, sqlite { let _ = conn; unreachable!() }
-                }? != 0,
-            )
+            let rows: usize = db_run! { conn:
+                postgresql { User::write_with_revision(write(), owner, conn) }
+                mysql, sqlite { let _ = conn; unreachable!() }
+            }
+            .map_res("Error registering Send access")?;
+            Some(rows != 0)
         } else {
             None
         };
@@ -294,14 +294,13 @@ impl Send {
         let updated = if let Some(changed) = pg_write {
             changed
         } else {
-            conn.transaction(async || {
-                #[cfg(mysql)]
-                User::lock_mysql_revision_users(vec![owner.clone()], conn).await?;
-                let changed = conn.run(move |conn| write().execute(conn)).await? != 0;
-                if changed {
+            conn.transaction(RevisionScope::user(owner), async || {
+                let rows: usize =
+                    conn.run(move |conn| write().execute(conn)).await.map_res("Error registering Send access")?;
+                if rows != 0 {
                     User::try_update_uuid_revision(owner, conn).await?;
                 }
-                Ok(changed)
+                Ok(rows != 0)
             })
             .await?
         };
@@ -335,7 +334,7 @@ impl Send {
             operator.delete_with(&format!("{}/", self.uuid)).recursive(true).await.ok();
         }
 
-        conn.transaction(async || {
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
             User::try_update_uuid_revision(&self.user_uuid, conn).await?;
             SendOTP::delete_all_by_send(&self.uuid, conn).await?;
 

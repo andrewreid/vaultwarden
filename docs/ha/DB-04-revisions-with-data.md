@@ -18,11 +18,28 @@ response can leave the whole change committed.
 
 PostgreSQL takes ordered `FOR NO KEY UPDATE` locks in a separate statement when more than one user is affected.
 The subsequent set-based update reads a fresh snapshot after waiting. Single-user updates lock directly. Send saves,
-counted access and personal attachment saves use a single PostgreSQL statement with a data-modifying CTE. MySQL and
-MariaDB use READ COMMITTED for these transactions, acquire exclusive user locks before writes that would otherwise
-take shared foreign-key locks, and flush revisions using ordered primary-index updates. SQLite uses
+counted access and personal attachment saves use a single PostgreSQL statement with a data-modifying CTE. Attachment
+upserts lock the parent cipher before the attachment row. Hard deletion also locks the parent first. SQLite uses
 `BEGIN IMMEDIATE` and set-based updates under its writer lock. The revision queue sorts and deduplicates recipients.
 Dropping a request rolls back the open transaction before the connection returns to the pool.
+
+On MySQL and MariaDB the outer transaction locks the entire user scope once in primary-key order before its first
+write. Personal writes scope to their owners and actors. Organization writes that can change the audience include
+the current membership, the actor and explicit incoming users. That bounds both old and new audiences for ciphers,
+collections and groups. Collection access removal also locks existing direct grantees. Versioned access upgrades scope
+to the members being updated. Emergency access locks both ends of the grant. Nested writes queue their actual
+recipients, and a recipient outside the locked scope aborts the transaction so the client can retry with current data.
+The prelock serializes writes that share a user. In alternating MariaDB probes, same-user folder creation fell from
+995 and 1,699 requests per second to 711 and 806. That throughput cost is accepted to avoid foreign-key lock upgrades
+on the revision row.
+
+InnoDB normally issues `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` immediately before `BEGIN` for every shared
+`DbConn::transaction`, including the import, share, organization purge and invitation transactions that predate DB-04.
+PostgreSQL already runs those paths at READ COMMITTED. My Items provisioning still uses membership row locks and its
+unique index. Counted Send access still uses one conditional increment. Attachment quota still uses a plain read.
+When the pool detects `binlog_format=STATEMENT` at startup, it retains the deployment's configured isolation and still
+takes the same ordered user locks. This preserves statement-based binary logging support. The startup warning explains
+that MariaDB with snapshot isolation may return error 1020 on concurrent changes. The client can retry that request.
 
 The revision is the later of the application time sampled at the flush and the stored value truncated to
 milliseconds plus one millisecond. The database compares under its write lock. The numeric wire format and stored
@@ -33,10 +50,10 @@ OBS-04 own detection and operator recovery for skew.
 
 The timestamp is assigned before COMMIT. A client that starts a sync after that timestamp but while the transaction
 is still uncommitted can get the old data and record a local sync-start time later than the revision that eventually
-commits. If it misses the post-commit hint, a subsequent revision check can miss the edit. The PostgreSQL test holds
-COMMIT to reproduce this window, which can include time waiting for synchronous replication. BUS-04 owns delivery of
-committed hints and BUS-05 owns recovery from missed hints. Import and user-save notifications read back the stored
-revision to use that value in their payload.
+commits. If it misses the post-commit hint, a subsequent revision check can miss the edit. The PostgreSQL tests hold
+COMMIT and verify that folder and cipher notifications arrive after it. COMMIT can wait for synchronous replication.
+BUS-04 owns delivery of committed hints and BUS-05 owns recovery from missed hints. Personal import reads back its
+flushed revision before COMMIT so a failed read rolls back the import. User-save notifications use the stored revision.
 
 ## PostgreSQL round trips
 
@@ -60,21 +77,27 @@ These are warm-connection counts from the standalone proxy. Each revised measure
 
 Cipher edits replace repeated revision writes with one batch and resolve the shared audience once. New ciphers skip
 the archive deletion for a row they cannot already have. Imports save that query per item and move their revision
-write inside the existing transaction, with one read after commit for the notification date. Shared edits add one
+write inside the existing transaction, with one read before commit for the notification date. Shared edits add one
 ordered lock query, independent of recipient count. Folder creation, trash, and text Send deletion make an explicit
 BEGIN and COMMIT, replacing multiple autocommitted writes with one durable commit. The attachment and Send CTEs
 combine data and revision writes. The Send grant also avoids its redundant second revision update.
 
 The PostgreSQL fixtures cut the connection at each statement of own edit, shared edit with overlapping grants, and
 delete, including after commit. The wire tests exercise concurrent edits and 60 edits against a future stored revision.
-The same parallel create, folder, Send, favorite, mixed shared edit and collection probes run on all four databases.
-The InnoDB fixtures also exercise the future revision directly. Rust tests cover ordering, deduplication, clock skew,
-emergency access rollback, millisecond rollover and request cancellation.
+All four databases run the same parallel single-account and multi-account probes, including overlapping organization
+cipher creation and editing, reversed group membership lists and reversed collection grants. On MySQL and MariaDB an
+independent session holds the smallest affected UUID while a largest-UUID actor starts a cipher create. A second
+session must be able to lock every larger UUID without waiting. The InnoDB fixtures also exercise the future revision
+and run writes under statement-based binary logging. Rust tests cover ordering, deduplication, clock skew, emergency
+access rollback, millisecond rollover and request cancellation.
 
 ## Remaining boundaries
 
 DB-05 owns account-key rotation and password changes as complete operations. DB-06 owns conflict handling and the
 transaction boundaries of compound organization creation and multi-item actions that still commit in stages.
+Emergency access status transitions now try the conditional update once per transaction. Retrying just that
+statement after an InnoDB deadlock could run outside the transaction that was rolled back. A transient database
+failure returns an error for the client to retry. DB-06 owns general transaction retry policy.
 DB-06 and BUS-04 own event, mail and notification ordering. FIL-03 owns byte and row consistency, including file Send
 upload completion, which changes only stored bytes, and the organization purge path that still deletes bytes inside
 its existing transaction. Standalone hard deletes release SQL locks before deleting bytes. A failed object removal
