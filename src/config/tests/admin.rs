@@ -216,6 +216,39 @@ fn successful_save_refreshes_cached_web_css() {
 }
 
 #[test]
+fn successful_reset_refreshes_cached_web_css() {
+    run_isolated(
+        |root, command| {
+            command.env("SENDS_ALLOWED", "true");
+            fs::write(root.join("data/config.json"), r#"{"sends_allowed":false}"#).unwrap();
+            let templates = root.join("data/templates/scss");
+            fs::create_dir_all(&templates).unwrap();
+            fs::write(
+                templates.join("vaultwarden.scss.hbs"),
+                "{{#if sends_allowed}}.sends-enabled{{else}}.sends-disabled{{/if}} { display: none; }",
+            )
+            .unwrap();
+        },
+        async || {
+            use rocket::{http::Status, local::asynchronous::Client};
+
+            let client = Client::tracked(rocket::build().mount("/", crate::api::web_routes())).await.unwrap();
+            let path = "/css/vaultwarden.css";
+            let before = client.get(path).dispatch().await;
+            assert_eq!(before.status(), Status::Ok);
+            assert!(before.into_string().await.unwrap().contains(".sends-disabled"));
+
+            CONFIG.delete_user_config().await.unwrap();
+            assert!(CONFIG.sends_allowed());
+
+            let after = client.get(path).dispatch().await;
+            assert_eq!(after.status(), Status::Ok);
+            assert!(after.into_string().await.unwrap().contains(".sends-enabled"));
+        },
+    );
+}
+
+#[test]
 fn failed_save_changes_live_config_without_persisting() {
     run_isolated(
         |_, command| {
