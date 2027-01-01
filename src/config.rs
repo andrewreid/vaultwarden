@@ -1,6 +1,7 @@
 use std::{
     env::consts::EXE_SUFFIX,
     fmt,
+    io::Write,
     process::exit,
     sync::{
         LazyLock, RwLock,
@@ -57,6 +58,45 @@ pub static CONFIG: LazyLock<Config> = LazyLock::new(|| {
 });
 
 pub type Pass = String;
+
+fn load_dotenv() {
+    let env_file = get_env("ENV_FILE").unwrap_or_else(|| String::from(".env"));
+    match dotenvy::from_path(&env_file) {
+        Ok(()) => {
+            println!("[INFO] Using environment file `{env_file}` for configuration.\n");
+        }
+        Err(e) => match e {
+            dotenvy::Error::LineParse(msg, pos) => {
+                println!(
+                    "[ERROR] Failed parsing environment file: `{env_file}`\nNear {msg:?} on position {pos}\nPlease fix and restart!\n"
+                );
+                exit(255);
+            }
+            dotenvy::Error::Io(ioerr) => match ioerr.kind() {
+                std::io::ErrorKind::NotFound => {
+                    // Only exit if this environment variable is set, but the file was not found.
+                    // This prevents incorrectly configured environments.
+                    if let Some(env_file) = get_env::<String>("ENV_FILE") {
+                        println!("[ERROR] The configured ENV_FILE `{env_file}` was not found!\n");
+                        exit(255);
+                    }
+                }
+                std::io::ErrorKind::PermissionDenied => {
+                    println!("[ERROR] Permission denied while trying to read environment file `{env_file}`!\n");
+                    exit(255);
+                }
+                _ => {
+                    println!("[ERROR] Reading environment file `{env_file}` failed:\n{ioerr:?}\n");
+                    exit(255);
+                }
+            },
+            _ => {
+                println!("[ERROR] Reading environment file `{env_file}` failed:\n{e:?}\n");
+                exit(255);
+            }
+        },
+    }
+}
 
 macro_rules! make_config {
     // Support string print
@@ -227,40 +267,14 @@ macro_rules! make_config {
 
         impl ConfigBuilder {
             fn from_env() -> Self {
-                let env_file = get_env("ENV_FILE").unwrap_or_else(|| String::from(".env"));
-                match dotenvy::from_path(&env_file) {
-                    Ok(_) => {
-                        println!("[INFO] Using environment file `{env_file}` for configuration.\n");
-                    },
-                    Err(e) => match e {
-                        dotenvy::Error::LineParse(msg, pos) => {
-                            println!("[ERROR] Failed parsing environment file: `{env_file}`\nNear {msg:?} on position {pos}\nPlease fix and restart!\n");
-                            exit(255);
-                        },
-                        dotenvy::Error::Io(ioerr) => match ioerr.kind() {
-                            std::io::ErrorKind::NotFound => {
-                                // Only exit if this environment variable is set, but the file was not found.
-                                // This prevents incorrectly configured environments.
-                                if let Some(env_file) = get_env::<String>("ENV_FILE") {
-                                    println!("[ERROR] The configured ENV_FILE `{env_file}` was not found!\n");
-                                    exit(255);
-                                }
-                            },
-                            std::io::ErrorKind::PermissionDenied => {
-                                println!("[ERROR] Permission denied while trying to read environment file `{env_file}`!\n");
-                                exit(255);
-                            },
-                            _ => {
-                                println!("[ERROR] Reading environment file `{env_file}` failed:\n{ioerr:?}\n");
-                                exit(255);
-                            }
-                        },
-                        _ => {
-                            println!("[ERROR] Reading environment file `{env_file}` failed:\n{e:?}\n");
-                            exit(255);
-                        }
-                    }
-                };
+                // dotenv replaces variables that aren't valid Unicode, but its own errors come first
+                let encoding = crate::provider::check_input_encoding();
+                load_dotenv();
+                if let Err(e) = encoding.and_then(|()| crate::provider::check_standalone_inputs()) {
+                    // Exit in the same way when nobody reads stderr, `eprintln!` would panic
+                    let _written = writeln!(std::io::stderr(), "Error loading config:\n  {e}\n");
+                    exit(12);
+                }
 
                 let mut builder = ConfigBuilder::default();
                 $($(
