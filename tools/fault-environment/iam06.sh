@@ -14,13 +14,7 @@ case "$(uname -s):$(uname -m)" in
     chrome_platform=mac-arm64
     chrome_sha=b08e7beaf02a19e2ee5ed6955f9c3853ab9176cd5bb57ba87afbb82e9f81cc29
     ;;
-  Linux:x86_64)
-    bw_platform=linux
-    bw_sha=bfc7643cbc20f970bf04b994f96489703fcf77217a2384f1743e43848363b0ba
-    chrome_platform=linux64
-    chrome_sha=77a6442fd3c8acd3bef9e1067fc26f5ef464277d22f0e8cb58dc3e4077a3e458
-    ;;
-  *) echo "IAM-06 has pinned client assets for macOS arm64 and Linux x86_64." >&2; exit 2 ;;
+  *) echo "IAM-06 requires the macOS arm64 client sandbox." >&2; exit 2 ;;
 esac
 
 download() {

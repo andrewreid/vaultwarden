@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdir, readFile, writeFile, rm, realpath } from "node:fs/promises";
 import { request } from "node:http";
 import { createServer } from "node:https";
+import { createServer as tcpServer } from "node:net";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -19,6 +20,7 @@ const { chromium, expect } = require("@playwright/test");
 const exec = promisify(execFile);
 const bwPath = join(assets, "bw");
 const certPath = join(assets, "iam06.crt");
+const sandboxPath = join(assets, "lab-only.sb");
 const password = "Fixture-only Strong Vault Passphrase 31!";
 const oldName = "IAM06 revision one";
 const newName = "IAM06 revision two";
@@ -53,7 +55,8 @@ class Ingress {
         const path = pathOf(incoming.url);
         const row = { replica, path };
         reply.on("finish", () => {
-            if (isSync(path) || path === tokenPath || isPrelogin(path)) {
+            if (isSync(path) || path === tokenPath || isPrelogin(path) ||
+                (incoming.method === "PUT" && /^\/api\/ciphers\/[^/]+$/.test(path))) {
                 this.rows.push({
                     ...row, status: reply.statusCode,
                 });
@@ -121,19 +124,57 @@ before(async () => {
         "-keyout", keyPath, "-out", certPath], { timeout: 10_000 });
     ingress = new Ingress({ key: await readFile(keyPath), cert: await readFile(certPath) });
     await ingress.open();
+    await isolateClients();
     lab = new Lab({
         DOMAIN: ingress.origin, WEB_VAULT_ENABLED: "true", WEB_VAULT_FOLDER: join(assets, "web-vault"),
         PUSH_ENABLED: "false", _ENABLE_SMTP: "false", CLIENT_SUPPRESS_ONBOARDING: "true",
     });
     await lab.start();
-    const { stdout: version } = await exec(bwPath, ["--version"], { timeout: 10_000 });
-    assert.equal(version.trim(), "2026.11.0");
-    browser = await chromium.launch({ executablePath: process.env.VW_IAM06_CHROME });
+    const probe = new Cli(join(assets, "bw-version"));
+    await probe.configure();
+    const { stdout: version } = await probe.run(["--version"]);
+    assert.equal(version, "2026.11.0");
+    const home = join(assets, "chrome-home");
+    await mkdir(home);
+    const launcher = join(assets, "chromium-in-sandbox");
+    await writeFile(launcher, '#!/bin/sh\nexec /usr/bin/sandbox-exec -f "$IAM06_SANDBOX" "$IAM06_CHROMIUM" "$@"\n', { mode: 0o700 });
+    browser = await chromium.launch({
+        executablePath: launcher,
+        env: { PATH: process.env.PATH, HOME: home, TMPDIR: home,
+            IAM06_SANDBOX: sandboxPath, IAM06_CHROMIUM: process.env.VW_IAM06_CHROME },
+    });
     assert.equal(browser.version(), "159.0.8154.6");
     lab.event("iam06-clients", { bw: version.trim(), web: "2026.11.5", chromium: browser.version(),
         platform: process.platform, architecture: process.arch });
 });
 after(close);
+
+async function isolateClients() {
+    assert.equal(process.platform, "darwin", "No supported client sandbox on this host");
+    await writeFile(sandboxPath, `(version 1)
+(allow default)
+(deny network-outbound)
+(deny mach-lookup (global-name "com.apple.mDNSResponder"))
+(allow network-outbound (remote ip "localhost:${ingress.port}"))
+`, { mode: 0o600 });
+
+    // A listening second loopback port distinguishes sandbox denial from a server being down.
+    const decoy = tcpServer((socket) => socket.end());
+    try {
+        const ready = once(decoy, "listening");
+        decoy.listen(0, "127.0.0.1");
+        await ready;
+        const nc = (port) => ["-nvz", "-w", "2", "127.0.0.1", String(port)];
+        await exec("/usr/bin/nc", nc(decoy.address().port), { timeout: 3_000 });
+        await exec("/usr/bin/sandbox-exec", ["-f", sandboxPath, "/usr/bin/nc", ...nc(ingress.port)], { timeout: 3_000 });
+        await assert.rejects(
+            exec("/usr/bin/sandbox-exec", ["-f", sandboxPath, "/usr/bin/nc", ...nc(decoy.address().port)], { timeout: 3_000 }),
+            { code: 1, stderr: /operation not permitted|permission denied/i },
+        );
+    } finally {
+        await new Promise((resolve) => decoy.close(resolve));
+    }
+}
 
 async function webPage(t) {
     const context = await browser.newContext({
@@ -209,19 +250,28 @@ async function webHasNew(page) {
 
 class Cli {
     session;
+    #configured = false;
 
     constructor(dir) {
         this.dir = dir;
     }
 
     async run(args, { allowFailure = false, session = this.session } = {}) {
+        const home = join(this.dir, "home");
+        const data = join(this.dir, "data");
         const env = {
-            PATH: process.env.PATH, LANG: "en_US.UTF-8", BITWARDENCLI_APPDATA_DIR: this.dir, BW_FIXTURE_PASSWORD: password,
+            PATH: process.env.PATH, LANG: "en_US.UTF-8", HOME: home, TMPDIR: home,
+            BITWARDENCLI_APPDATA_DIR: data, BW_FIXTURE_PASSWORD: password,
             NODE_EXTRA_CA_CERTS: certPath,
             ...(session && { BW_SESSION: session }),
         };
+        const scratch = `${await realpath(assets)}/`;
+        assert.ok((await realpath(env.HOME)).startsWith(scratch) &&
+            (await realpath(env.BITWARDENCLI_APPDATA_DIR)).startsWith(scratch), "bw requires its scratch profile and home");
+        if (!this.#configured) assert.deepEqual(args, ["config", "server", ingress.origin], "configure bw before other commands");
         try {
-            const { stdout } = await exec(bwPath, args, { env, timeout: 25_000, maxBuffer: 4 * 1024 * 1024 });
+            const { stdout } = await exec("/usr/bin/sandbox-exec", ["-f", sandboxPath, bwPath, ...args],
+                { env, timeout: 25_000, maxBuffer: 4 * 1024 * 1024 });
             return { stdout: stdout.trim(), ok: true };
         } catch (error) {
             assert.ok(Number.isInteger(error.code), `bw ${args[0]} did not finish normally`);
@@ -232,11 +282,14 @@ class Cli {
 
     async configure() {
         await mkdir(this.dir);
+        await mkdir(join(this.dir, "home"));
+        await mkdir(join(this.dir, "data"));
         await this.run(["config", "server", ingress.origin]);
+        this.#configured = true;
     }
 
     async accessToken(expireLocally = false) {
-        const file = join(this.dir, "data.json");
+        const file = join(this.dir, "data", "data.json");
         const data = JSON.parse(await readFile(file, "utf8"));
         const key = `user_${data.global_account_activeAccountId}_token_accessToken`;
         const token = data[key];
@@ -280,14 +333,19 @@ class Cli {
         await this.status("unlocked");
     }
 
-    async sync(ok = true) {
-        const result = await this.run(["sync", "--force"], { allowFailure: !ok });
+    async sync({ ok = true, force = true } = {}) {
+        const result = await this.run(force ? ["sync", "--force"] : ["sync"], { allowFailure: !ok });
         assert.equal(result.ok, ok, "bw sync exit status");
         return result;
     }
+
+    async edit(id, name, allowFailure = false) {
+        const edited = { ...await this.read(id), name };
+        return this.run(["edit", "item", id, Buffer.from(JSON.stringify(edited)).toString("base64")], { allowFailure });
+    }
 }
 
-async function seed(t, from) {
+async function seed(t, from, beforeEdit) {
     ingress.replica = from;
     const number = ++fixtureNumber;
     const email = `iam06-${number}@example.com`;
@@ -300,21 +358,17 @@ async function seed(t, from) {
     const { id } = await cli.read(oldName);
     await page.reload();
     await expect(unlockPrompt(page)).toBeVisible();
-    const [synced] = await Promise.all([
-        page.waitForResponse((r) => pathOf(r.url()) === syncPath && r.ok()), unlockWeb(page),
-    ]);
-    const oldSync = await synced.body();
+    await unlockWeb(page);
     await expect(item(page, oldName)).toBeVisible();
-    const old = await cli.read(id);
-    const edit = JSON.stringify({ ...old, name: newName });
-    await cli.run(["edit", "item", id, Buffer.from(edit).toString("base64")]);
+    await beforeEdit?.();
+    await cli.edit(id, newName);
     await cli.sync();
     await cli.hasNew(id);
     await page.reload();
     await expect(unlockPrompt(page)).toBeVisible();
     await unlockWeb(page);
     await webHasNew(page);
-    return { cli, page, id, email, oldSync, auth };
+    return { cli, page, id, email, auth };
 }
 
 const phase = (name, details) => lab.event(`iam06-${name}`, details);
@@ -326,7 +380,7 @@ for (const [from, to] of [["A", "B"], ["B", "A"]]) {
         ingress.replica = to;
         try {
             const mark = ingress.rows.length;
-            await cli.sync(false);
+            await cli.sync({ ok: false });
             const refresh = ingress.seen(mark, to, tokenPath, 503);
             assert.equal(refresh?.retryAfter, "5", JSON.stringify(ingress.rows.slice(mark)));
             await cli.hasNew(id);
@@ -364,40 +418,80 @@ const unavailable = {
 };
 const futureRevision = () => jsonFault(200, Date.now() + 24 * 60 * 60 * 1000);
 
-test("negative controls: stale HTTP 200 rolls back and false sync 401 logs out", { timeout: 90_000 }, async (t) => {
-    const { cli, page, id, oldSync } = await seed(t, "A");
+test("an older PostgreSQL copy rolls back forced sync and ordinary sync can stay stale on return",
+    { timeout: 100_000 }, async (t) => {
+        const snapshot = "iam06_older";
+        const { cli, page, id } = await seed(t, "A", async () => {
+            await Promise.all(["A", "B"].map((replica) => lab.replicaFault(replica, "stop")));
+            await lab.db.cloneDatabase(snapshot);
+            await lab.replicaFault("A", "restart");
+            await lab.replicaFault("B", "restart", { DATABASE_URL: lab.db.url("B", snapshot) });
+        });
+
+        const ordinary = async (replica, name) => {
+            const mark = ingress.rows.length;
+            await cli.sync({ force: false });
+            assert.equal((await cli.read(id)).name, name);
+            await Promise.all([webSync(page),
+                page.waitForResponse((r) => pathOf(r.url()) === revisionPath && r.ok())]);
+            await expect(item(page, name)).toBeVisible();
+            assert.ok(ingress.seen(mark, replica, revisionPath, 200));
+            assert.equal(ingress.seen(mark, replica, syncPath, 200), undefined, "only revision checks should run");
+        };
+        const force = async (replica, name) => {
+            const mark = ingress.rows.length;
+            await cli.sync();
+            assert.equal((await cli.read(id)).name, name);
+            assert.ok(ingress.seen(mark, replica, syncPath, 200));
+            await lockWeb(page);
+            const browserMark = ingress.rows.length;
+            await Promise.all([unlockWeb(page),
+                page.waitForResponse((r) => pathOf(r.url()) === syncPath && r.ok())]);
+            await expect(item(page, name)).toBeVisible();
+            assert.ok(ingress.seen(browserMark, replica, syncPath, 200));
+        };
+
+        try {
+            ingress.replica = "B";
+            await ordinary("B", newName);
+            await force("B", oldName);
+            await assert.rejects(() => cli.hasNew(id), { message: /CLI retains the newer revision/ });
+            await assert.rejects(() => webHasNew(page), { message: /web retains the newer revision/ });
+            ingress.replica = "A";
+            await ordinary("A", oldName);
+
+            const mark = ingress.rows.length;
+            const rejected = await cli.edit(id, "IAM06 stale edit", true);
+            assert.equal(rejected.ok, false);
+            assert.match(rejected.error, /out of date/i);
+            assert.ok(ingress.seen(mark, "A", `/api/ciphers/${id}`, 400), "authority rejected the stale edit");
+
+            await force("A", newName);
+            phase("older-database", { ordinaryOnB: "newer", forcedOnB: "older",
+                ordinaryBackOnA: "older", forcedBackOnA: "newer", staleWriteOnA: 400 });
+        } finally {
+            ingress.replica = "A";
+            await lab.replicaFault("B", "restart");
+        }
+    });
+
+test("negative control: false full-sync 401 logs out both clients", { timeout: 90_000 }, async (t) => {
+    const { cli, page, id } = await seed(t, "A");
     ingress.replica = "B";
 
     try {
         ingress.inject = (path) => path === syncPath ? unavailable : path === revisionPath ? futureRevision() : undefined;
-        await cli.sync(false);
+        await cli.sync({ ok: false });
         await cli.hasNew(id);
         await Promise.all([webSync(page), page.waitForResponse((r) => pathOf(r.url()) === syncPath && r.status() === 503)]);
         await webHasNew(page);
         phase("sync-fault", { clients: ["bw", "web"], to: "B", sync: 503, retainedNewer: true });
 
-        ingress.inject = (path) => path === syncPath
-            ? { status: 200, headers: { "content-type": "application/json" }, body: oldSync }
-            : path === revisionPath ? futureRevision() : undefined;
-        await cli.sync();
-        assert.equal((await cli.read(id)).name, oldName);
-        await assert.rejects(() => cli.hasNew(id), { message: /CLI retains the newer revision/ });
-        await webSync(page);
-        await expect(item(page, oldName)).toBeVisible();
-        await assert.rejects(() => webHasNew(page), { message: /web retains the newer revision/ });
-        phase("negative-control", { substitution: "older 200", detectedBy: ["bw item mismatch", "web item mismatch"] });
-
-        ingress.inject = undefined;
-        await cli.sync();
-        await cli.hasNew(id);
-        await lockWeb(page);
-        await unlockWeb(page);
-        await webHasNew(page);
         const mark = ingress.rows.length;
         ingress.inject = (path) => path === syncPath ? jsonFault(401, { error: "Unauthorized" })
             : path === revisionPath ? futureRevision() : undefined;
         // Both real clients process the stub fault through the same calls used by the retention assertions.
-        await cli.sync(false);
+        await cli.sync({ ok: false });
         await cli.status("unauthenticated");
         assert.equal((await cli.run(["get", "item", id], { allowFailure: true })).ok, false);
         await webSync(page);
@@ -416,7 +510,7 @@ test("unreachable origin: CLI restart and web in-memory unlock versus reload", {
     ingress.replica = "A";
     await ingress.close();
     try {
-        assert.match((await cli.sync(false)).error, /ECONNREFUSED/i);
+        assert.match((await cli.sync({ ok: false })).error, /ECONNREFUSED/i);
         await cli.run(["lock"]);
         cli.session = undefined;
         await cli.status("locked");
@@ -524,7 +618,7 @@ test("access expiry, failed refresh and timeout preserve existing sessions", { t
     const mark = ingress.rows.length;
     await lab.db.stop();
     try {
-        await cli.sync(false);
+        await cli.sync({ ok: false });
         const response = ingress.seen(mark, "B", tokenPath, 503);
         assert.equal(response?.retryAfter, "5");
         assert.ok(!ingress.rows.slice(mark).some(({ path }) => isSync(path)), "CLI refresh precedes sync after expiry");
@@ -597,7 +691,7 @@ for (const action of ["security stamp", "admin deauthorize", "device removal"]) 
             await ingress.open();
         }
         const mark = ingress.rows.length;
-        await cli.sync(false);
+        await cli.sync({ ok: false });
         await cli.status("unauthenticated");
         assert.equal((await cli.run(["get", "item", id], { allowFailure: true })).ok, false);
         assert.ok(ingress.seen(mark, "B", tokenPath, 400));
@@ -685,7 +779,7 @@ test("server SSO-only cutover: cached native session survives offline, then refr
     assert.equal((await destination.call("SSO-only", "GET", syncPath, { token: access })).status, 200);
     await cli.accessToken(true);
     const mark = ingress.rows.length;
-    await cli.sync(false);
+    await cli.sync({ ok: false });
     await cli.status("unauthenticated");
     assert.ok(ingress.seen(mark, "A", tokenPath, 400));
 

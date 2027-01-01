@@ -74,8 +74,8 @@ class Postgres {
         await withReadinessLogs(() => this.ready(), this.runtime.logs, this.#startup.signal);
     }
 
-    url(replica) {
-        const url = new URL(`postgresql://127.0.0.1:${this.#endpoint.port}/${encodeURIComponent(POSTGRES_DB)}`);
+    url(replica, database = POSTGRES_DB) {
+        const url = new URL(`postgresql://127.0.0.1:${this.#endpoint.port}/${encodeURIComponent(database)}`);
         url.username = POSTGRES_USER;
         url.password = POSTGRES_PASSWORD;
         url.search = new URLSearchParams({ application_name: `vw-${replica}`, connect_timeout: "2" });
@@ -98,11 +98,18 @@ class Postgres {
         }, 45_000);
     }
 
-    sql(statement, { application = "observer", timeout = 8_000 } = {}) {
+    sql(statement, { application = "observer", timeout = 8_000, database = POSTGRES_DB } = {}) {
         return this.runtime.exec(["-e", `PGPASSWORD=${POSTGRES_PASSWORD}`, "-e", "PGCONNECT_TIMEOUT=2",
             "-e", `PGAPPNAME=${application}`, "-e", "PGOPTIONS=-c default_transaction_read_only=off"],
-            ["psql", "-qXh", "127.0.0.1", "-U", POSTGRES_USER, "-d", POSTGRES_DB,
+            ["psql", "-qXh", "127.0.0.1", "-U", POSTGRES_USER, "-d", database,
             "-At", "-v", "ON_ERROR_STOP=1", "-c", statement], timeout);
+    }
+
+    // The caller must stop the replicas so PostgreSQL can copy the fixture database.
+    async cloneDatabase(name) {
+        assert.match(name, /^[a-z][a-z0-9_]*$/);
+        const source = '"' + POSTGRES_DB.replaceAll('"', '""') + '"';
+        await this.sql(`CREATE DATABASE "${name}" TEMPLATE ${source}`, { database: "postgres" });
     }
 
     stop() {
