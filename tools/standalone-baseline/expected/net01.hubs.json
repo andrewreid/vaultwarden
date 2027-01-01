@@ -1,0 +1,8 @@
+{
+  "authenticated": 101,
+  "missing": 401,
+  "invalid": 401,
+  "anonymous": 101,
+  "anonymousMissing": 422,
+  "limit": 429
+}

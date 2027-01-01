@@ -130,7 +130,8 @@ export class Server {
             if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) {
                 throw new Error(`The server exited:\n${this.log}`);
             }
-            return fetch(`${this.url}/alive`, { signal: AbortSignal.timeout(TIMEOUT_MS) }).then((r) => r.ok, () => false);
+            const prefix = env.DOMAIN ? new URL(env.DOMAIN).pathname.replace(/\/$/, "") : "";
+            return fetch(`${this.url}${prefix}/alive`, { signal: AbortSignal.timeout(TIMEOUT_MS) }).then((r) => r.ok, () => false);
         }, 60_000).catch((e) => {
             throw new Error(`${e.message}\n${this.log}`);
         });
