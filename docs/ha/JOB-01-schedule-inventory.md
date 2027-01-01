@@ -18,7 +18,7 @@ come from reading the code.
 | Aspect | Behaviour |
 |---|---|
 | Syntax | `cron` 0.17: seconds first, an optional year last, days of the week counted from Sunday = 1. An expression that doesn't parse stops the startup (`src/config.rs:1368-1411`) |
-| Timezone | **Always UTC.** `JobScheduler::new` uses offset 0 and nothing calls `set_timezone`. `TZ` has no influence on when jobs run (**F**), nor on what is due, as all handlers compare with `Utc::now()`. It only shows in the date in the mail about an incomplete login (`src/mail.rs:561`) |
+| Timezone | **Always UTC.** `JobScheduler::new` uses offset 0 and nothing calls `set_timezone`. `TZ` has no influence on when jobs run (**F**), nor on what is due, as all handlers compare with `Utc::now()`. It only shows in the date in the mail about an incomplete login (`src/mail.rs:562`) |
 | Empty schedule | The job isn't registered, so its work piles up until it is enabled (**F**, **F3**). There is no message about it. A schedule of only spaces isn't empty and doesn't parse |
 | Poll interval | `JOB_POLL_INTERVAL_MS`, 30000 by default, is slept after each tick. A job starts up to one interval late |
 | `JOB_POLL_INTERVAL_MS=0` | Logs `Job scheduler disabled.` and returns before anything else: no thread, no job, whatever the schedules are (**F**, **F3**). Nothing else does this work |
