@@ -1,0 +1,348 @@
+//! The scheduled jobs: when they run, and the store that says which process gets to run them.
+//! See docs/ha/JOB-02-job-store.md.
+
+use std::{future::ready, panic::AssertUnwindSafe, thread, time::Duration};
+
+use chrono::{DateTime, Utc};
+use futures::FutureExt;
+use job_scheduler_ng::Schedule;
+use tokio::{runtime::Runtime, task::JoinHandle};
+
+use crate::{
+    CONFIG, api,
+    api::{EmptyResult, core::two_factor::duo_oidc::purge_duo_contexts, purge_auth_requests},
+    db::{
+        DbPool,
+        models::{SendOTP, SsoAuth},
+    },
+    provider::Capability,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// Starts the scheduler, unless `JOB_POLL_INTERVAL_MS` is 0.
+pub fn schedule_jobs(pool: DbPool) {
+    let scheduler = Scheduler::new(SystemClock, LocalJobStore, Job::scheduled(), move |job: Job| job.run(pool.clone()));
+    start(scheduler, || CONFIG.job_poll_interval_ms());
+}
+
+/// A scheduled job. Each has a schedule of its own, and runs independently of the others.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Job {
+    PurgeSends,
+    PurgeTrashedCiphers,
+    SendIncomplete2faNotifications,
+    EmergencyRequestTimeout,
+    EmergencyNotificationReminder,
+    PurgeAuthRequests,
+    PurgeDuoContexts,
+    EventCleanup,
+    PurgeIncompleteSsoAuth,
+    PurgeSendsOtp,
+}
+
+impl Job {
+    /// Note that the scheduler checks jobs in this order, so if two jobs are both eligible to run at a given tick, the
+    /// one that is listed earlier will start first.
+    const ALL: [Self; 10] = [
+        Self::PurgeSends,
+        Self::PurgeTrashedCiphers,
+        Self::SendIncomplete2faNotifications,
+        // This job should run before the emergency access reminders job to avoid
+        // sending reminders for requests that are about to be granted anyway.
+        Self::EmergencyRequestTimeout,
+        Self::EmergencyNotificationReminder,
+        Self::PurgeAuthRequests,
+        Self::PurgeDuoContexts,
+        Self::EventCleanup,
+        Self::PurgeIncompleteSsoAuth,
+        Self::PurgeSendsOtp,
+    ];
+
+    /// The jobs that are turned on, with their schedules
+    fn scheduled() -> Vec<(Self, Schedule)> {
+        Self::ALL.into_iter().filter_map(|job| Some((job, job.schedule()?))).collect()
+    }
+
+    /// The configured schedule, or `None` if the job is turned off
+    fn schedule(self) -> Option<Schedule> {
+        let schedule = match self {
+            Self::PurgeSends => CONFIG.send_purge_schedule(),
+            Self::PurgeTrashedCiphers => CONFIG.trash_purge_schedule(),
+            Self::SendIncomplete2faNotifications => CONFIG.incomplete_2fa_schedule(),
+            Self::EmergencyRequestTimeout => CONFIG.emergency_request_timeout_schedule(),
+            Self::EmergencyNotificationReminder => CONFIG.emergency_notification_reminder_schedule(),
+            Self::PurgeAuthRequests => CONFIG.auth_request_purge_schedule(),
+            Self::PurgeDuoContexts => CONFIG.duo_context_purge_schedule(),
+            Self::EventCleanup => CONFIG.event_cleanup_schedule(),
+            Self::PurgeIncompleteSsoAuth => CONFIG.purge_incomplete_sso_auth(),
+            Self::PurgeSendsOtp => CONFIG.purge_sends_otp(),
+        };
+        let enabled = match self {
+            Self::PurgeDuoContexts => CONFIG._enable_duo(),
+            Self::EventCleanup => CONFIG.org_events_enabled() && CONFIG.events_days_retain().is_some_and(|d| d != 0),
+            _ => true,
+        };
+        // The config doesn't load with a schedule that can't be parsed
+        (enabled && !schedule.is_empty()).then(|| schedule.parse().unwrap())
+    }
+
+    /// Runs the handler. Most of them log their errors themselves and return nothing, which counts as success.
+    async fn run(self, pool: DbPool) -> EmptyResult {
+        match self {
+            // Purge sends that are past their deletion date.
+            Self::PurgeSends => api::purge_sends(pool).await,
+            // Purge trashed items that are old enough to be auto-deleted.
+            Self::PurgeTrashedCiphers => api::purge_trashed_ciphers(pool).await,
+            // Send email notifications about incomplete 2FA logins, which potentially
+            // indicates that a user's master password has been compromised.
+            Self::SendIncomplete2faNotifications => api::send_incomplete_2fa_notifications(pool).await,
+            // Grant emergency access requests that have met the required wait time.
+            Self::EmergencyRequestTimeout => api::emergency_request_timeout_job(pool).await,
+            // Send reminders to emergency access grantors that there are pending
+            // emergency access requests.
+            Self::EmergencyNotificationReminder => api::emergency_notification_reminder_job(pool).await,
+            Self::PurgeAuthRequests => purge_auth_requests(pool).await,
+            // Clean unused, expired Duo authentication contexts.
+            Self::PurgeDuoContexts => purge_duo_contexts(pool).await,
+            // Cleanup the event table of records x days old.
+            Self::EventCleanup => api::event_cleanup_job(pool).await,
+            // Purge sso auth from incomplete flow (default to daily at 00h20).
+            Self::PurgeIncompleteSsoAuth => return SsoAuth::delete_expired(pool).await,
+            // Purge expired sends OTP (default to daily at 00h22).
+            Self::PurgeSendsOtp => return SendOTP::delete_expired(pool).await,
+        }
+        Ok(())
+    }
+}
+
+/// What the scheduler goes by, so that tests can control it.
+trait Clock: Send + 'static {
+    fn now(&self) -> DateTime<Utc>;
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send;
+}
+
+struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+
+    async fn sleep(&self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
+}
+
+/// The time by which a handler tells what is due. In tests it is the one that the run was given, if any.
+pub(crate) fn now() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Ok(now) = tests::HANDLER_NOW.try_with(Clone::clone) {
+        return now;
+    }
+    SystemClock.now()
+}
+
+/// Identifies a run. A store that is shared between processes has at most one run for each value.
+#[allow(dead_code, reason = "pending provider integration")]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Run {
+    job: Job,
+    /// The time in the schedule that the run is for. If several were missed, it is the first of them.
+    occurrence: DateTime<Utc>,
+    /// The part of the work, for a job that is split into several runs. None is so far.
+    partition: Option<String>,
+}
+
+/// The right to do a run. It is given back with `complete` or `fail`.
+#[allow(dead_code, reason = "pending provider integration")]
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Claim {
+    run: Run,
+    /// A fenced store raises it each time that the run is claimed, and only accepts the last one.
+    generation: i64,
+}
+
+#[allow(dead_code, reason = "pending provider integration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum JobStoreError {
+    /// The store didn't do what was asked for, such as when it can't be reached.
+    Unavailable,
+    /// The claim has expired, was taken over, or has ended. Its holder has to stop.
+    Stale,
+    /// The store may or may not have done what was asked for, such as when the connection is lost during a commit.
+    Ambiguous,
+}
+
+/// Decides which process does a run, and keeps what came of it. When a run is due is up to the scheduler.
+///
+/// This is the contract for all stores. What a store guarantees beyond it is what `capabilities` lists: without
+/// `Fenced`, claims neither expire nor exclude each other. See docs/ha/JOB-02-job-store.md.
+pub(crate) trait JobStore: Clone + Send + Sync + 'static {
+    #[allow(dead_code, reason = "pending provider integration")]
+    fn capabilities(&self) -> &'static [Capability];
+
+    /// Asks for a run that is due. It may only start once this has returned a claim. `None` means that it isn't for
+    /// this process, as another one has it or it was done before.
+    fn claim(&self, run: Run) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send;
+
+    /// Extends a claim. If this fails, the claim still lasts until the time that it had before, except for `Stale`.
+    #[allow(dead_code, reason = "pending provider integration")]
+    fn renew(&self, claim: &Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send;
+
+    /// Ends a run that did its work, which isn't to be done again.
+    fn complete(&self, claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send;
+
+    /// Ends a run that returned an error or panicked. The store decides whether it is tried again.
+    fn fail(&self, claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send;
+
+    /// Takes over a run of this job that has to be done again: its claim expired, or it failed and is to be retried.
+    /// Returns one at a time, as its claim starts to expire right away, and `None` if there is none.
+    #[allow(dead_code, reason = "pending provider integration")]
+    fn recover(&self, job: Job) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send;
+}
+
+/// For a server that is the only one on its database. It grants every claim and keeps nothing, so it neither keeps
+/// another process from doing the same, nor knows of a run that was lost.
+#[derive(Clone, Copy)]
+struct LocalJobStore;
+
+impl JobStore for LocalJobStore {
+    fn capabilities(&self) -> &'static [Capability] {
+        &[]
+    }
+
+    fn claim(&self, run: Run) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send {
+        ready(Ok(Some(Claim {
+            run,
+            generation: 1,
+        })))
+    }
+
+    fn renew(&self, _claim: &Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send {
+        ready(Ok(()))
+    }
+
+    fn complete(&self, _claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send {
+        ready(Ok(()))
+    }
+
+    fn fail(&self, _claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send {
+        ready(Ok(()))
+    }
+
+    fn recover(&self, _job: Job) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send {
+        ready(Ok(None))
+    }
+}
+
+struct ScheduledJob {
+    job: Job,
+    schedule: Schedule,
+    last_tick: Option<DateTime<Utc>>,
+}
+
+impl ScheduledJob {
+    /// The first time in the schedule since the last tick, if that is over. Any others until now are skipped.
+    /// The first tick only notes the time, so nothing is due at startup.
+    fn due(&mut self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let last_tick = self.last_tick.replace(now)?;
+        self.schedule.after(&last_tick).next().filter(|occurrence| *occurrence <= now)
+    }
+}
+
+struct Scheduler<C, S, H> {
+    clock: C,
+    store: S,
+    jobs: Vec<ScheduledJob>,
+    handler: H,
+}
+
+impl<C, S, H, F> Scheduler<C, S, H>
+where
+    C: Clock,
+    S: JobStore,
+    H: Fn(Job) -> F + Send + 'static,
+    F: Future<Output = EmptyResult> + Send + 'static,
+{
+    fn new(clock: C, store: S, jobs: Vec<(Job, Schedule)>, handler: H) -> Self {
+        let jobs = jobs
+            .into_iter()
+            .map(|(job, schedule)| ScheduledJob {
+                job,
+                schedule,
+                last_tick: None,
+            })
+            .collect();
+        Self {
+            clock,
+            store,
+            jobs,
+            handler,
+        }
+    }
+
+    /// Starts a run of each job that is due, and waits for none of them. Each handle returns once its run has ended and
+    /// the store knows.
+    fn tick(&mut self) -> Vec<JoinHandle<()>> {
+        let mut started = Vec::new();
+        for scheduled in &mut self.jobs {
+            if let Some(occurrence) = scheduled.due(self.clock.now()) {
+                let run = Run {
+                    job: scheduled.job,
+                    occurrence,
+                    partition: None,
+                };
+                started.push(tokio::spawn(execute(self.store.clone(), run, (self.handler)(scheduled.job))));
+            }
+        }
+        started
+    }
+}
+
+/// Claims a run, and ends the claim however the handler ends. Without a claim the handler doesn't start.
+async fn execute(store: impl JobStore, run: Run, handler: impl Future<Output = EmptyResult> + Send) {
+    let Ok(Some(claim)) = store.claim(run).await else {
+        return;
+    };
+    // The panic hook has logged a panic by the time that it is caught
+    let result = AssertUnwindSafe(handler).catch_unwind().await;
+    // The local store accepts both. One that doesn't recovers the run once the claim has expired.
+    let _recorded = match result {
+        Ok(Ok(())) => store.complete(claim).await,
+        Ok(Err(_)) | Err(_) => store.fail(claim).await,
+    };
+}
+
+fn start<C, S, H, F>(mut scheduler: Scheduler<C, S, H>, poll_interval_ms: impl Fn() -> u32 + Send + 'static)
+where
+    C: Clock,
+    S: JobStore,
+    H: Fn(Job) -> F + Send + 'static,
+    F: Future<Output = EmptyResult> + Send + 'static,
+{
+    if poll_interval_ms() == 0 {
+        info!(target: "vaultwarden", "Job scheduler disabled.");
+        return;
+    }
+
+    let runtime = Runtime::new().unwrap();
+
+    thread::Builder::new()
+        .name("job-scheduler".to_owned())
+        .spawn(move || {
+            let _runtime_guard = runtime.enter();
+
+            // Periodically check for jobs to run. We probably won't need any
+            // jobs that run more often than once a minute, so a default poll
+            // interval of 30 seconds should be sufficient. Users who want to
+            // schedule jobs to run more frequently for some reason can reduce
+            // the poll interval accordingly.
+            loop {
+                drop(scheduler.tick());
+                runtime.block_on(scheduler.clock.sleep(Duration::from_millis(u64::from(poll_interval_ms()))));
+            }
+        })
+        .expect("Error spawning job scheduler thread");
+}
