@@ -14,10 +14,6 @@ if [[ ! "${suite}" =~ ^(scenarios|shared-storage)$ ]]; then
   exit 2
 fi
 
-if [[ "$(uname -s)" != Linux ]]; then
-  echo "Run in Linux (a Linux VM with Docker also works). Push TLS trust is scoped to the server processes via SSL_CERT_FILE." >&2
-  exit 2
-fi
 if [[ -n "${VW_BASELINE_URL:-}" ]]; then
   echo "Unset VW_BASELINE_URL to let the lab start its own replicas." >&2
   exit 2

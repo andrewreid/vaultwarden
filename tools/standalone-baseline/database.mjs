@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 // The command line client of the database, which takes statements on stdin and prints bare values. Set by run.sh.
-const CLIENT = process.env.VW_BASELINE_SQL_CLIENT?.split(" ");
+const CLIENT = process.env.VW_BASELINE_SQL_CLIENT_ARGS
+    ? JSON.parse(process.env.VW_BASELINE_SQL_CLIENT_ARGS)
+    : process.env.VW_BASELINE_SQL_CLIENT?.split(" ");
 
 // Runs one statement and returns the first column of its rows, as strings. The values have to be trusted.
 export async function sql(server, statement) {
