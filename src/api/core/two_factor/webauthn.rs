@@ -498,7 +498,11 @@ pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &Db
     let rsp: PublicKeyCredentialCopy = serde_json::from_str(response)?;
     let rsp: PublicKeyCredential = rsp.into();
 
-    let mut registrations = get_webauthn_registrations(user_id, conn).await?.1;
+    let saved = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Webauthn, conn).await;
+    let mut registrations: Vec<WebauthnRegistration> = match &saved {
+        Some(saved) => serde_json::from_str(&saved.data)?,
+        None => Vec::new(),
+    };
 
     // We need to check for and update the backup_eligible flag when needed.
     // Vaultwarden did not have knowledge of this flag prior to migrating to webauthn-rs v0.5.x
@@ -512,10 +516,12 @@ pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &Db
             // If the cred id matches and the credential is updated, Some(true) is returned
             // In those cases, update the record, else leave it alone
             let credential_updated = reg.credential.update_credential(&authentication_result) == Some(true);
-            if credential_updated || backup_flags_updated {
-                TwoFactor::new(user_id.clone(), TwoFactorType::Webauthn, serde_json::to_string(&registrations)?)
-                    .save(conn)
-                    .await?;
+            if let Some(saved) = saved
+                && (credential_updated || backup_flags_updated)
+            {
+                // If another request has changed or deleted the keys since, possibly on another server, that stands. What
+                // this login tells about its key is then saved by the next one.
+                saved.update_data(&serde_json::to_string(&registrations)?, conn).await?;
             }
             return Ok(());
         }

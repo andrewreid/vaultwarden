@@ -29,7 +29,10 @@ use tokio::{
 
 use crate::{
     CONFIG,
-    db::models::{User, UserId},
+    db::{
+        bootstrap::{LockError, MigrationError},
+        models::{User, UserId},
+    },
     error::{Error, MapResult},
 };
 
@@ -184,7 +187,10 @@ impl Drop for DbPool {
 impl DbPool {
     /// The database bootstrap of a standalone server: for the configured database URL, guess its type, run migrations,
     /// create pool, and return it. Each try of `retry_db` starts from the beginning.
-    pub fn from_config() -> Result<Self, Error> {
+    ///
+    /// On PostgreSQL only one server at a time migrates. `convert_credentials` is then part of that, and the others wait
+    /// here, where they neither listen nor run jobs. It isn't called for the other databases.
+    pub fn from_config(convert_credentials: fn(&mut DbConnInner)) -> Result<Self, Error> {
         let db_url = CONFIG.database_url();
         let conn_type = DbConnType::from_url(&db_url)?;
 
@@ -196,8 +202,36 @@ impl DbPool {
             drop(diesel::connection::set_default_instrumentation(query_logger::simple_logger));
         }
 
-        // This connection is closed at the end of the statement, before the pool opens its own
-        bootstrap::migrate(&mut bootstrap::connect(&conn_type, &db_url)?, CONFIG.enable_db_wal());
+        // Each round has a connection of its own, which is closed before the next, and before the pool opens its own
+        loop {
+            let mut conn = bootstrap::connect(&conn_type, &db_url)?;
+            let migrated = bootstrap::exclusively(&mut conn, bootstrap::MIGRATION_WAIT, |conn| {
+                bootstrap::migrate(conn, CONFIG.enable_db_wal())?;
+                if conn_type.serializes_migrations() {
+                    convert_credentials(conn);
+                }
+                Ok(())
+            });
+            match migrated {
+                Ok(Ok(())) => break,
+                Ok(Err(MigrationError::Failed(e))) => panic!("Error running migrations: {e}"),
+                Ok(Err(MigrationError::Newer(versions))) => {
+                    error!(
+                        "The database was migrated by a newer version of Vaultwarden, this one doesn't know {}. Start \
+                        the newer version, or restore a backup from before the update.",
+                        versions.join(", ")
+                    );
+                    // Trying again can't help
+                    std::process::exit(12);
+                }
+                Err(LockError::Held(pid)) => warn!(
+                    "Another server is still migrating the database (PostgreSQL process {}). This one isn't ready and \
+                    keeps waiting",
+                    pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string())
+                ),
+                Err(LockError::Unavailable(e)) => return Err(e.into()),
+            }
+        }
 
         Self::open(&db_url)
     }
@@ -264,6 +298,19 @@ impl DbConnType {
     #[allow(dead_code, clippy::unused_self, reason = "pending provider integration")]
     pub(crate) fn capabilities(&self) -> &'static [crate::provider::Capability] {
         &[]
+    }
+
+    /// Whether servers that start together take turns to migrate the database, and convert its credentials as a part of
+    /// that. With the others only one server may use the database, and it converts them once its jobs are scheduled.
+    pub fn serializes_migrations(&self) -> bool {
+        match self {
+            #[cfg(mysql)]
+            Self::Mysql => false,
+            #[cfg(postgresql)]
+            Self::Postgresql => true,
+            #[cfg(sqlite)]
+            Self::Sqlite => false,
+        }
     }
 
     pub fn from_url(url: &str) -> Result<Self, Error> {
@@ -601,12 +648,43 @@ mod mysql_migrations {
 
 #[cfg(postgresql)]
 mod postgresql_migrations {
-    use diesel::pg::PgConnection;
+    use diesel::{
+        migration::{Migration, MigrationSource},
+        pg::{Pg, PgConnection},
+    };
     use diesel_migrations::{EmbeddedMigrations, MigrationHarness};
+
+    use super::bootstrap::MigrationError;
+
     pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations/postgresql");
 
-    pub fn run_migrations(connection: &mut PgConnection) {
-        connection.run_pending_migrations(MIGRATIONS).expect("Error running migrations");
+    /// Migrations that got another version before any release had them. Only builds from in between applied these.
+    const RENAMED: [&str; 2] = ["20210210174254", "20220721200424"];
+
+    /// Does what `run_pending_migrations` does, with the same statements. But that ignores migrations that the database
+    /// has and this build doesn't.
+    pub fn run_migrations(connection: &mut PgConnection) -> Result<(), MigrationError> {
+        let applied = connection.applied_migrations().map_err(|e| MigrationError::Failed(format!("{e:?}")))?;
+        let mut migrations =
+            MigrationSource::<Pg>::migrations(&MIGRATIONS).map_err(|e| MigrationError::Failed(format!("{e:?}")))?;
+
+        let mut unknown: Vec<_> = applied
+            .iter()
+            .filter(|version| !migrations.iter().any(|migration| migration.name().version() == **version))
+            .map(ToString::to_string)
+            .filter(|version| !RENAMED.contains(&version.as_str()))
+            .collect();
+        if !unknown.is_empty() {
+            unknown.sort_unstable();
+            return Err(MigrationError::Newer(unknown));
+        }
+
+        migrations.retain(|migration| !applied.contains(&migration.name().version()));
+        migrations.sort_unstable_by(|a, b| a.name().version().cmp(&b.name().version()));
+        for migration in migrations {
+            connection.run_migration(&migration).map_err(|e| MigrationError::Failed(format!("{e:?}")))?;
+        }
+        Ok(())
     }
 }
 

@@ -2,14 +2,14 @@
   "[vaultwarden::auth][INFO] Private key '<data>/rsa_key.pem' created correctly",
   "[vaultwarden::db::query_logger][DEBUG] Establishing connection: <url>",
   "[vaultwarden::db::query_logger][DEBUG] Connection established: <url>",
+  "[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: \"SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND pid = pg_catalog.pg_backend_pid() AND classid = ($1 >> 32)::oid AND objid = ($1 & 4294967295)::oid AND objsubid = 1) THEN false ELSE pg_catalog.pg_try_advisory_lock($1) END AS acquired, pg_catalog.set_config('tcp_keepalives_idle', '30', false), pg_catalog.set_config('tcp_keepalives_interval', '10', false), pg_catalog.set_config('tcp_keepalives_count', '3', false)\", binds: [8536411918178607476] }",
   "[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: \"CREATE TABLE IF NOT EXISTS __diesel_schema_migrations (\\n       version VARCHAR(50) PRIMARY KEY NOT NULL,\\n       run_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP\\n);\\n\", binds: [] }",
   "[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: \"SELECT \\\"__diesel_schema_migrations\\\".\\\"version\\\" FROM \\\"__diesel_schema_migrations\\\" ORDER BY \\\"__diesel_schema_migrations\\\".\\\"version\\\" DESC\", binds: [] }",
+  "[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: \"SELECT \\\"twofactor\\\".\\\"uuid\\\", \\\"twofactor\\\".\\\"user_uuid\\\", \\\"twofactor\\\".\\\"atype\\\", \\\"twofactor\\\".\\\"enabled\\\", \\\"twofactor\\\".\\\"data\\\", \\\"twofactor\\\".\\\"last_used\\\" FROM \\\"twofactor\\\" WHERE (\\\"twofactor\\\".\\\"atype\\\" = $1)\", binds: [4] }",
+  "[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: \"SELECT \\\"twofactor\\\".\\\"uuid\\\", \\\"twofactor\\\".\\\"user_uuid\\\", \\\"twofactor\\\".\\\"atype\\\", \\\"twofactor\\\".\\\"enabled\\\", \\\"twofactor\\\".\\\"data\\\", \\\"twofactor\\\".\\\"last_used\\\" FROM \\\"twofactor\\\" WHERE (\\\"twofactor\\\".\\\"atype\\\" = $1)\", binds: [7] }",
+  "[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: \"SELECT pg_catalog.pg_advisory_unlock($1) AS released\", binds: [8536411918178607476] }",
   "[vaultwarden::db::query_logger][DEBUG] Establishing connection: <url>",
   "[vaultwarden::db::query_logger][DEBUG] Connection established: <url>",
   "[vaultwarden][INFO] Job scheduler disabled.",
-  "[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: \"SELECT 1\", binds: [] }",
-  "[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: \"SELECT \\\"twofactor\\\".\\\"uuid\\\", \\\"twofactor\\\".\\\"user_uuid\\\", \\\"twofactor\\\".\\\"atype\\\", \\\"twofactor\\\".\\\"enabled\\\", \\\"twofactor\\\".\\\"data\\\", \\\"twofactor\\\".\\\"last_used\\\" FROM \\\"twofactor\\\" WHERE (\\\"twofactor\\\".\\\"atype\\\" = $1)\", binds: [4] }",
-  "[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: \"SELECT 1\", binds: [] }",
-  "[vaultwarden::db::query_logger][DEBUG] QUERY: Query { sql: \"SELECT \\\"twofactor\\\".\\\"uuid\\\", \\\"twofactor\\\".\\\"user_uuid\\\", \\\"twofactor\\\".\\\"atype\\\", \\\"twofactor\\\".\\\"enabled\\\", \\\"twofactor\\\".\\\"data\\\", \\\"twofactor\\\".\\\"last_used\\\" FROM \\\"twofactor\\\" WHERE (\\\"twofactor\\\".\\\"atype\\\" = $1)\", binds: [7] }",
   "[start][INFO] Rocket has launched from http://127.0.0.1:<port>"
 ]

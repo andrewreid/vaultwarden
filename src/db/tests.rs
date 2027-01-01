@@ -1,4 +1,5 @@
 use super::*;
+use crate::db::models::two_factor_fixtures as fixtures;
 
 fn backend(url: &str) -> Result<DbConnType, String> {
     DbConnType::from_url(url).map_err(|e| e.message().to_owned())
@@ -66,9 +67,18 @@ fn assert_bootstraps_without_config(url: &str) {
         DbConnInner::Sqlite(_) => "PRAGMA query_only = ON",
     };
     conn.batch_execute(read_only).unwrap();
-    let panic = catch_unwind(AssertUnwindSafe(|| migrate(&mut conn, false))).unwrap_err();
-    let message = panic.downcast_ref::<String>().unwrap();
-    assert!(message.starts_with("Error running migrations: "), "{message}");
+    match catch_unwind(AssertUnwindSafe(|| migrate(&mut conn, false))) {
+        // With PostgreSQL it is up to the caller how the start ends
+        Ok(result) => {
+            assert!(conn_type.serializes_migrations());
+            assert!(matches!(&result, Err(MigrationError::Failed(e)) if e.contains("read-only")), "{result:?}");
+        }
+        Err(panic) => {
+            assert!(!conn_type.serializes_migrations());
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert!(message.starts_with("Error running migrations: "), "{message}");
+        }
+    }
 
     // The deployment is known before anything is migrated
     let mut conn = connect(&conn_type, url).unwrap();
@@ -112,11 +122,17 @@ fn assert_bootstraps_without_config(url: &str) {
     let count = |conn: &mut DbConnInner| {
         diesel::select(sql::<BigInt>("(SELECT COUNT(*) FROM __diesel_schema_migrations)")).get_result::<i64>(conn)
     };
-    migrate(&mut conn, false);
+    migrate(&mut conn, false).unwrap();
     let applied = count(&mut conn).unwrap();
     assert!(applied > 50, "{applied}");
-    migrate(&mut conn, false);
+    migrate(&mut conn, false).unwrap();
     assert_eq!(count(&mut conn), Ok(applied));
+
+    // Only the migrations of the others turn the foreign keys off, and there are no accounts here
+    if conn_type.serializes_migrations() {
+        conn.batch_execute("SET session_replication_role = replica").unwrap();
+    }
+    fixtures::assert_converts_once(&mut conn);
 }
 
 /// tools/standalone-baseline/bootstrap.test.mjs runs it, with a database and a config that can't be loaded.
@@ -136,6 +152,11 @@ mod sqlite {
         sql_types::{BigInt, Text},
         sqlite::Sqlite,
     };
+
+    /// SQLite doesn't convert the credentials before the jobs are scheduled.
+    fn converts_later(_: &mut DbConnInner) {
+        unreachable!();
+    }
 
     const IN_CHILD: &str = "VAULTWARDEN_BOOTSTRAP_TEST";
 
@@ -175,7 +196,7 @@ mod sqlite {
             // The write-ahead log is an argument, and the database keeps it
             let mut conn = bootstrap::connect(&DbConnType::Sqlite, url).unwrap();
             assert_eq!(journal_mode(&mut conn), "delete");
-            bootstrap::migrate(&mut conn, true);
+            bootstrap::migrate(&mut conn, true).unwrap();
             assert_eq!(journal_mode(&mut conn), "wal");
             // Why this connection must not serve requests
             assert_eq!(pragma(&mut conn, "foreign_keys"), 0);
@@ -224,7 +245,7 @@ mod sqlite {
     #[test]
     fn a_new_database_and_the_next_start() {
         isolated(&[], async || {
-            let pool = DbPool::from_config().unwrap();
+            let pool = DbPool::from_config(converts_later).unwrap();
             assert!(ACTIVE_DB_TYPE.get() == Some(&DbConnType::Sqlite));
 
             let first = applied(&pool).await;
@@ -250,7 +271,7 @@ mod sqlite {
                 })
                 .await;
 
-            let next = DbPool::from_config().unwrap();
+            let next = DbPool::from_config(converts_later).unwrap();
             assert_eq!(applied(&next).await, first);
         });
     }
@@ -281,7 +302,7 @@ mod sqlite {
     #[test]
     fn defaults_of_the_pool() {
         isolated(&[], async || {
-            let pool = DbPool::from_config().unwrap();
+            let pool = DbPool::from_config(converts_later).unwrap();
             let inner = pool.pool.as_ref().unwrap();
             assert_eq!((inner.max_size(), inner.min_idle()), (10, Some(2)));
             assert_eq!(inner.idle_timeout(), Some(Duration::from_secs(600)));
@@ -305,7 +326,7 @@ mod sqlite {
             ("ENABLE_DB_WAL", "false"),
         ];
         isolated(&env, async || {
-            let pool = DbPool::from_config().unwrap();
+            let pool = DbPool::from_config(converts_later).unwrap();
             let inner = pool.pool.as_ref().unwrap();
             assert_eq!((inner.max_size(), inner.min_idle()), (7, Some(3)));
             assert_eq!(inner.idle_timeout(), Some(Duration::from_secs(11)));
@@ -325,5 +346,323 @@ mod sqlite {
                 })
                 .await;
         });
+    }
+}
+
+/// What servers that share a PostgreSQL database rely on when they start, see docs/ha/DB-03-serialized-migrations.md.
+/// tools/standalone-baseline/migrations.test.mjs runs these, and has the same with whole servers.
+#[cfg(postgresql)]
+mod postgresql {
+    use std::{
+        sync::{Barrier, atomic::AtomicUsize},
+        thread::{scope, sleep},
+        time::Instant,
+    };
+
+    use diesel::{
+        Connection,
+        dsl::sql,
+        migration::{Migration, MigrationSource},
+        pg::{Pg, PgConnection},
+        sql_types::{Bool, Integer, Text},
+    };
+    use diesel_migrations::MigrationHarness;
+
+    use super::*;
+    use crate::db::{
+        bootstrap::{connect, exclusively, migrate, postgresql_lock},
+        models::{TwoFactor, TwoFactorType},
+    };
+
+    const PATIENT: Duration = Duration::from_secs(60);
+
+    /// An empty database of its own on the server of the test run.
+    struct Database {
+        url: String,
+        name: String,
+    }
+
+    fn server() -> (String, String) {
+        let url = std::env::var("VW_BASELINE_DATABASE_URL").unwrap();
+        let (server, _) = url.rsplit_once('/').unwrap();
+        (server.to_owned(), url)
+    }
+
+    impl Database {
+        fn new() -> Self {
+            let (server, admin) = server();
+            let name = format!("migrations_{}", crate::util::get_uuid().replace('-', ""));
+            PgConnection::establish(&admin).unwrap().batch_execute(&format!("CREATE DATABASE {name}")).unwrap();
+            Self {
+                url: format!("{server}/{name}"),
+                name,
+            }
+        }
+
+        /// With the first `count` migrations.
+        fn at(count: usize) -> Self {
+            let database = Self::new();
+            let mut conn = database.raw();
+            conn.applied_migrations().unwrap();
+            for migration in &migrations()[..count] {
+                conn.run_migration(migration).unwrap();
+            }
+            database
+        }
+
+        fn raw(&self) -> PgConnection {
+            PgConnection::establish(&self.url).unwrap()
+        }
+
+        fn connect(&self) -> DbConnInner {
+            connect(&DbConnType::Postgresql, &self.url).unwrap()
+        }
+
+        /// What a server does to this database when it starts.
+        fn bootstrap(&self, running: &AtomicUsize) -> Result<Result<(), MigrationError>, LockError> {
+            exclusively(&mut self.connect(), PATIENT, |conn| {
+                assert_eq!(running.fetch_add(1, Ordering::SeqCst), 0, "two at the same time");
+                let result = migrate(conn, false);
+                if result.is_ok() {
+                    TwoFactor::migrate_u2f_to_webauthn(conn).unwrap();
+                    TwoFactor::migrate_credential_to_passkey(conn).unwrap();
+                }
+                running.fetch_sub(1, Ordering::SeqCst);
+                result
+            })
+        }
+
+        /// The versions in the order in which they were stored, each in a transaction of its own.
+        fn applied(&self) -> Vec<String> {
+            sql::<Text>("SELECT version FROM __diesel_schema_migrations ORDER BY xmin::text::bigint")
+                .load(&mut self.raw())
+                .unwrap()
+        }
+
+        fn is_locked(&self) -> bool {
+            sql::<Bool>(
+                "SELECT EXISTS (SELECT FROM pg_locks JOIN pg_database d ON d.oid = database \
+                WHERE locktype = 'advisory' AND datname = current_database())",
+            )
+            .get_result(&mut self.raw())
+            .unwrap()
+        }
+    }
+
+    impl Drop for Database {
+        fn drop(&mut self) {
+            let drop = format!("DROP DATABASE {} WITH (FORCE)", self.name);
+            PgConnection::establish(&server().1).unwrap().batch_execute(&drop).unwrap();
+        }
+    }
+
+    fn migrations() -> Vec<Box<dyn Migration<Pg>>> {
+        let mut migrations = MigrationSource::<Pg>::migrations(&postgresql_migrations::MIGRATIONS).unwrap();
+        migrations.sort_by_key(|migration| migration.name().version().to_string());
+        migrations
+    }
+
+    fn versions() -> Vec<String> {
+        migrations().iter().map(|migration| migration.name().version().to_string()).collect()
+    }
+
+    /// Calls `start` in several threads at the same time.
+    fn together<T: Send>(start: impl Fn() -> T + Sync) -> Vec<T> {
+        const SERVERS: usize = 6;
+        let barrier = Barrier::new(SERVERS);
+        let started = || {
+            barrier.wait();
+            start()
+        };
+        scope(|scope| {
+            // All have to be started before the first is joined
+            #[expect(clippy::needless_collect)]
+            let threads: Vec<_> = (0..SERVERS).map(|_| scope.spawn(started)).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        })
+    }
+
+    #[test]
+    #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+    fn servers_that_start_together_migrate_once_and_in_order() {
+        for count in [0, 1, 40, versions().len()] {
+            let database = Database::at(count);
+            let running = AtomicUsize::new(0);
+            for result in together(|| database.bootstrap(&running)) {
+                result.unwrap().unwrap();
+            }
+            assert_eq!(database.applied(), versions(), "from {count}");
+            assert!(!database.is_locked());
+        }
+    }
+
+    /// The lock covers all steps, whatever they commit.
+    #[test]
+    #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+    fn the_lock_lasts_until_the_last_step_is_done() {
+        let database = Database::new();
+        let refused = || exclusively(&mut database.connect(), Duration::ZERO, |_| ());
+        let holder = exclusively(&mut database.connect(), PATIENT, |conn| {
+            migrate(conn, false).unwrap();
+            assert!(matches!(refused(), Err(LockError::Held(Some(_)))));
+            conn.batch_execute("BEGIN; COMMIT; BEGIN; ROLLBACK").unwrap();
+            let pid = sql::<Integer>("SELECT pg_backend_pid()").get_result::<i32>(conn).unwrap();
+            assert!(matches!(refused(), Err(LockError::Held(Some(holder))) if holder == pid));
+
+            // PostgreSQL notices a host that is gone
+            let setting = |conn: &mut DbConnInner, name| {
+                sql::<Text>(&format!("SHOW tcp_keepalives_{name}")).get_result::<String>(conn).unwrap()
+            };
+            assert_eq!(["idle", "interval", "count"].map(|name| setting(conn, name)), ["30", "10", "3"]);
+        });
+        holder.unwrap();
+        refused().unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+    fn a_server_that_waited_too_long_does_nothing() {
+        let database = Database::new();
+        exclusively(&mut database.connect(), PATIENT, |_| {
+            let started = Instant::now();
+            let result =
+                exclusively(&mut database.connect(), Duration::from_secs(2), |_| unreachable!("without the lock"));
+            assert!(matches!(result, Err::<(), _>(LockError::Held(Some(_)))));
+            assert!((2..10).contains(&started.elapsed().as_secs()), "{:?}", started.elapsed());
+        })
+        .unwrap();
+    }
+
+    /// The next server goes on with the migration that didn't get to its end.
+    #[test]
+    #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+    fn a_lost_connection_releases_the_lock() {
+        let database = Database::at(40);
+        let running = AtomicUsize::new(0);
+        scope(|scope| {
+            let waiting = exclusively(&mut database.connect(), PATIENT, |conn| {
+                let waiting = scope.spawn(|| database.bootstrap(&running));
+                conn.batch_execute(&format!("BEGIN; CREATE TABLE half (id TEXT); INSERT INTO __diesel_schema_migrations VALUES ('{}')", versions()[40]))
+                    .unwrap();
+                sleep(Duration::from_millis(1500));
+                assert!(!waiting.is_finished());
+                let terminate = "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND granted \
+                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+                assert!(sql::<Bool>(terminate).get_result::<bool>(&mut database.raw()).unwrap());
+                // It can't go on without the lock
+                conn.batch_execute("COMMIT").unwrap_err();
+                migrate(conn, false).unwrap_err();
+                waiting
+            })
+            .unwrap();
+            waiting.join().unwrap().unwrap().unwrap();
+        });
+        assert_eq!(database.applied(), versions());
+        assert!(database.raw().batch_execute("SELECT FROM half").is_err());
+    }
+
+    #[test]
+    #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+    fn a_failed_migration_fails_every_server() {
+        let database = Database::at(40);
+        // The name of a table that a later migration creates
+        database.raw().batch_execute("CREATE TABLE sends_otp (conflict TEXT)").unwrap();
+        let running = AtomicUsize::new(0);
+        for result in together(|| database.bootstrap(&running)) {
+            let result = result.unwrap();
+            assert!(matches!(&result, Err(MigrationError::Failed(e)) if e.contains("add_sends_emails")), "{result:?}");
+        }
+        // Those before it stay, and the next start goes on from there
+        let applied = database.applied();
+        assert!(applied.len() > 40 && versions().starts_with(&applied), "{applied:?}");
+        assert!(!database.is_locked());
+        assert!(database.raw().batch_execute("SELECT auth_type FROM sends").is_err());
+        database.raw().batch_execute("DROP TABLE sends_otp").unwrap();
+        database.bootstrap(&running).unwrap().unwrap();
+        assert_eq!(database.applied(), versions());
+    }
+
+    #[test]
+    #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+    fn a_newer_schema_is_refused_and_left_alone() {
+        let database = Database::at(40);
+        // Versions of builds from before two migrations were renamed are no reason
+        let record = "INSERT INTO __diesel_schema_migrations (version) VALUES";
+        database.raw().batch_execute(&format!("{record} ('20210210174254'), ('20220721200424')")).unwrap();
+        exclusively(&mut database.connect(), PATIENT, |conn| {
+            conn.batch_execute("BEGIN").unwrap();
+            migrate(conn, false).unwrap();
+            conn.batch_execute("ROLLBACK").unwrap();
+        })
+        .unwrap();
+
+        // One of these is older than the last that this build has
+        database.raw().batch_execute(&format!("{record} ('29990101000000'), ('20190101000000')")).unwrap();
+        let before = database.applied();
+        let result = database.bootstrap(&AtomicUsize::new(0)).unwrap();
+        assert!(
+            matches!(&result, Err(MigrationError::Newer(unknown)) if *unknown == ["20190101000000", "29990101000000"]),
+            "{result:?}"
+        );
+        assert_eq!(database.applied(), before);
+    }
+
+    /// A pooler in transaction mode can give a new connection the session that another server took the lock in. To
+    /// PostgreSQL that is the same session, which may have its lock twice.
+    #[test]
+    #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+    fn a_session_that_already_has_the_lock_does_not_get_it_again() {
+        let database = Database::new();
+        let mut session = database.raw();
+        postgresql_lock::acquire(&mut session, Duration::ZERO).unwrap();
+        assert!(matches!(postgresql_lock::acquire(&mut session, Duration::ZERO), Err(LockError::Held(Some(_)))));
+        // Released once is released
+        postgresql_lock::release(&mut session);
+        assert!(!database.is_locked());
+        // Another session than the one with the lock only logs that
+        postgresql_lock::release(&mut session);
+    }
+
+    /// Even without the lock the conversions don't get in each other's way, nor in that of a server that is running.
+    #[test]
+    #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+    fn conversions_that_run_together_convert_once() {
+        let database = Database::at(versions().len());
+        // The accounts aren't needed for this
+        let mut conn = database.raw();
+        conn.batch_execute("ALTER TABLE twofactor DROP CONSTRAINT twofactor_user_uuid_fkey").unwrap();
+        for i in 0..40 {
+            fixtures::insert(&mut database.connect(), &format!("u2f-{i}"), TwoFactorType::U2f, &fixtures::u2f());
+            fixtures::insert(&mut database.connect(), &format!("v3-{i}"), TwoFactorType::Webauthn, &fixtures::v3());
+        }
+        let ids = |conn: &mut PgConnection| {
+            sql::<Text>("SELECT uuid FROM twofactor WHERE user_uuid LIKE 'v3-%' ORDER BY uuid")
+                .load::<String>(conn)
+                .unwrap()
+        };
+        let before = ids(&mut conn);
+        together(|| {
+            let mut conn = database.connect();
+            TwoFactor::migrate_u2f_to_webauthn(&mut conn).unwrap();
+            TwoFactor::migrate_credential_to_passkey(&mut conn).unwrap();
+        });
+        let rows = |kind: i32, conn: &mut PgConnection| {
+            let select = format!("SELECT user_uuid, data FROM twofactor WHERE atype = {kind} ORDER BY user_uuid");
+            sql::<(Text, Text)>(&select).load::<(String, String)>(conn).unwrap()
+        };
+        let old = rows(4, &mut conn);
+        let new = rows(7, &mut conn);
+        assert_eq!((old.len(), new.len()), (40, 80));
+        let parse = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        assert!(old.iter().all(|(_, text)| parse(text) == fixtures::migrated_u2f()));
+        for (user, text) in new {
+            let expected = if user.starts_with("u2f") {
+                fixtures::from_u2f()
+            } else {
+                fixtures::from_v3()
+            };
+            assert_eq!(parse(&text), expected, "{user}");
+        }
+        assert_eq!(ids(&mut conn), before);
     }
 }

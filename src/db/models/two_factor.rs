@@ -6,8 +6,8 @@ use webauthn_rs_proto::{AttestationFormat, RegisteredExtensions};
 
 use crate::{
     api::{EmptyResult, core::two_factor::webauthn::WebauthnRegistration},
-    db::{DbConn, schema::twofactor},
-    error::MapResult,
+    db::{DbConn, DbConnInner, schema::twofactor},
+    error::{Error, MapResult},
 };
 
 use super::UserId;
@@ -157,34 +157,53 @@ impl TwoFactor {
         .await
     }
 
-    pub async fn migrate_u2f_to_webauthn(conn: &DbConn) -> EmptyResult {
-        use crate::api::core::two_factor::webauthn::{U2FRegistration, get_webauthn_registrations};
+    /// Replaces the data, unless another server or request has changed or deleted it since this was loaded. Returns
+    /// whether it did.
+    fn replace_data(&self, data: &str, conn: &mut DbConnInner) -> Result<bool, Error> {
+        diesel::update(twofactor::table.filter(twofactor::uuid.eq(&self.uuid)).filter(twofactor::data.eq(&self.data)))
+            .set(twofactor::data.eq(data))
+            .execute(conn)
+            .map(|updated| updated != 0)
+            .map_res("Error saving twofactor")
+    }
+
+    /// The same for a request.
+    pub async fn update_data(&self, data: &str, conn: &DbConn) -> Result<bool, Error> {
+        conn.run(move |conn| self.replace_data(data, conn)).await
+    }
+
+    fn load_all(atype: TwoFactorType, conn: &mut DbConnInner) -> Vec<Self> {
+        twofactor::table.filter(twofactor::atype.eq(atype as i32)).load::<Self>(conn).expect("Error loading twofactor")
+    }
+
+    /// Each account is converted in a transaction, and only if nobody else has done it since it was loaded.
+    pub fn migrate_u2f_to_webauthn(conn: &mut DbConnInner) -> EmptyResult {
+        use crate::api::core::two_factor::webauthn::U2FRegistration;
         use webauthn_rs::prelude::{COSEEC2Key, COSEKey, COSEKeyType, ECDSACurve};
         use webauthn_rs_proto::{COSEAlgorithm, UserVerificationPolicy};
 
-        let u2f_factors = conn
-            .run(move |conn| {
-                twofactor::table
-                    .filter(twofactor::atype.eq(TwoFactorType::U2f as i32))
-                    .load::<Self>(conn)
-                    .expect("Error loading twofactor")
-            })
-            .await;
-
-        for mut u2f in u2f_factors {
+        for u2f in Self::load_all(TwoFactorType::U2f, conn) {
             let mut regs: Vec<U2FRegistration> = serde_json::from_str(&u2f.data)?;
             // If there are no registrations or they are migrated (we do the migration in batch so we can consider them all migrated when the first one is)
             if regs.first().is_none_or(|reg| reg.migrated == Some(true)) {
                 continue;
             }
 
-            let (_, mut webauthn_regs) = get_webauthn_registrations(&u2f.user_uuid, conn).await?;
+            let webauthn = twofactor::table
+                .filter(twofactor::user_uuid.eq(&u2f.user_uuid))
+                .filter(twofactor::atype.eq(TwoFactorType::Webauthn as i32))
+                .first::<Self>(conn)
+                .optional()?;
 
-            // If the user already has webauthn registrations saved, don't overwrite them
-            if !webauthn_regs.is_empty() {
+            // If the user already has webauthn registrations saved, don't overwrite them. They can still be in the format
+            // that `migrate_credential_to_passkey` converts.
+            if let Some(webauthn) = &webauthn
+                && !serde_json::from_str::<Vec<Value>>(&webauthn.data)?.is_empty()
+            {
                 continue;
             }
 
+            let mut webauthn_regs = Vec::new();
             for reg in &mut regs {
                 let x: [u8; 32] = reg.reg.pub_key[1..33].try_into().unwrap();
                 let y: [u8; 32] = reg.reg.pub_key[33..65].try_into().unwrap();
@@ -224,39 +243,44 @@ impl TwoFactor {
                 reg.migrated = Some(true);
             }
 
-            u2f.data = serde_json::to_string(&regs)?;
-            u2f.save(conn).await?;
-
-            Self::new(u2f.user_uuid.clone(), TwoFactorType::Webauthn, serde_json::to_string(&webauthn_regs)?)
-                .save(conn)
-                .await?;
+            let data = serde_json::to_string(&regs)?;
+            let converted =
+                Self::new(u2f.user_uuid.clone(), TwoFactorType::Webauthn, serde_json::to_string(&webauthn_regs)?);
+            conn.transaction::<_, Error, _>(|conn| {
+                if !u2f.replace_data(&data, conn)? {
+                    return Ok(());
+                }
+                // One without registrations makes room. If it has got some by now, the insert fails, and nothing changes.
+                if let Some(empty) = &webauthn {
+                    let _: () = diesel::delete(
+                        twofactor::table
+                            .filter(twofactor::uuid.eq(&empty.uuid))
+                            .filter(twofactor::data.eq(&empty.data)),
+                    )
+                    .execute(conn)
+                    .map_res("Error deleting twofactor for insert")?;
+                }
+                diesel::insert_into(twofactor::table).values(&converted).execute(conn).map_res("Error saving twofactor")
+            })?;
         }
 
         Ok(())
     }
 
-    pub async fn migrate_credential_to_passkey(conn: &DbConn) -> EmptyResult {
-        let webauthn_factors = conn
-            .run(move |conn| {
-                twofactor::table
-                    .filter(twofactor::atype.eq(TwoFactorType::Webauthn as i32))
-                    .load::<Self>(conn)
-                    .expect("Error loading twofactor")
-            })
-            .await;
-
-        for webauthn_factor in webauthn_factors {
+    pub fn migrate_credential_to_passkey(conn: &mut DbConnInner) -> EmptyResult {
+        for webauthn_factor in Self::load_all(TwoFactorType::Webauthn, conn) {
             // assume that a failure to parse into the old struct, means that it was already converted
             // alternatively this could also be checked via an extra field in the db
             let Ok(regs) = serde_json::from_str::<Vec<WebauthnRegistrationV3>>(&webauthn_factor.data) else {
                 continue;
             };
+            // An empty list is the same in both
+            if regs.is_empty() {
+                continue;
+            }
 
             let regs = regs.into_iter().map(Into::into).collect::<Vec<WebauthnRegistration>>();
-
-            Self::new(webauthn_factor.user_uuid.clone(), TwoFactorType::Webauthn, serde_json::to_string(&regs)?)
-                .save(conn)
-                .await?;
+            webauthn_factor.replace_data(&serde_json::to_string(&regs)?, conn)?;
         }
 
         Ok(())
@@ -282,5 +306,217 @@ impl From<WebauthnRegistrationV3> for WebauthnRegistration {
             migrated: value.migrated,
             credential: Credential::from(value.credential).into(),
         }
+    }
+}
+
+/// Keys as older versions stored them, and what they become. The public key is from the tests of webauthn-rs.
+#[cfg(test)]
+pub mod fixtures {
+    use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+
+    use super::*;
+
+    const X: &str = "c27e7f6dfc178315fc06df632cfe8c1be6115e05851c68299045ab95a11ac8f3";
+    const Y: &str = "8f7bb79c18b215f8759fa245ab34bcfc1a3b062f675c133a7567f900db085fc4";
+
+    fn bytes(hex: &str) -> Vec<u8> {
+        HEXLOWER.decode(hex.as_bytes()).unwrap()
+    }
+
+    fn base64(hex: &str) -> String {
+        BASE64URL_NOPAD.encode(&bytes(hex))
+    }
+
+    pub fn u2f() -> Value {
+        json!([{
+            "id": 3,
+            "name": "synthetic U2F key",
+            "reg": {
+                "keyHandle": [1, 2, 3],
+                "pubKey": ([vec![4], bytes(X), bytes(Y)].concat()),
+                "attestationCert": [7, 8],
+                "deviceName": null,
+            },
+            "counter": 41,
+            "compromised": false,
+            "migrated": null,
+        }])
+    }
+
+    /// The U2F registration stays, so that an older version still has it.
+    pub fn migrated_u2f() -> Value {
+        let mut regs = u2f();
+        regs[0]["migrated"] = true.into();
+        regs
+    }
+
+    fn cose_key() -> Value {
+        json!({"type_": "ES256", "key": {"EC_EC2": {"curve": "SECP256R1", "x": base64(X), "y": base64(Y)}}})
+    }
+
+    fn passkey(cred_id: &str, counter: u32, user_verified: bool, policy: &str) -> Value {
+        json!({"cred": {
+            "cred_id": cred_id,
+            "cred": cose_key(),
+            "counter": counter,
+            "transports": null,
+            "user_verified": user_verified,
+            "backup_eligible": false,
+            "backup_state": false,
+            "registration_policy": policy,
+            "extensions": {
+                "cred_protect": "NotRequested",
+                "hmac_create_secret": "NotRequested",
+                "appid": "NotRequested",
+                "cred_props": "NotRequested",
+            },
+            "attestation": {"data": "None", "metadata": "None"},
+            "attestation_format": "none",
+        }})
+    }
+
+    pub fn from_u2f() -> Value {
+        json!([{
+            "id": 3,
+            "name": "synthetic U2F key",
+            "migrated": true,
+            "credential": passkey("AQID", 41, false, "discouraged"),
+        }])
+    }
+
+    /// As version 3 of webauthn-rs had it
+    pub fn v3() -> Value {
+        json!([{
+            "id": 1,
+            "name": "synthetic key",
+            "migrated": false,
+            "credential": {
+                "cred_id": "BAUG",
+                "cred": cose_key(),
+                "counter": 17,
+                "verified": true,
+                "registration_policy": "preferred",
+            },
+        }])
+    }
+
+    pub fn from_v3() -> Value {
+        json!([{
+            "id": 1,
+            "name": "synthetic key",
+            "migrated": false,
+            "credential": passkey("BAUG", 17, true, "preferred"),
+        }])
+    }
+
+    pub fn insert(conn: &mut DbConnInner, user: &str, atype: TwoFactorType, data: &Value) -> TwoFactor {
+        let factor = TwoFactor::new(user.to_owned().into(), atype, data.to_string());
+        diesel::insert_into(twofactor::table).values(&factor).execute(conn).unwrap();
+        factor
+    }
+
+    pub fn rows(user: &str, conn: &mut DbConnInner) -> Vec<(i32, Value)> {
+        twofactor::table
+            .filter(twofactor::user_uuid.eq(user))
+            .select((twofactor::atype, twofactor::data))
+            .order(twofactor::atype)
+            .load::<(i32, String)>(conn)
+            .unwrap()
+            .into_iter()
+            .map(|(atype, data)| (atype, serde_json::from_str(&data).unwrap()))
+            .collect()
+    }
+
+    fn all(conn: &mut DbConnInner) -> Vec<(String, String)> {
+        twofactor::table.select((twofactor::uuid, twofactor::data)).order(twofactor::uuid).load(conn).unwrap()
+    }
+
+    /// Converts keys that are stored in `conn`, which doesn't check the accounts that they belong to.
+    pub fn assert_converts_once(conn: &mut DbConnInner) {
+        use TwoFactorType::{U2f, Webauthn};
+        insert(conn, "u2f", U2f, &u2f());
+        insert(conn, "u2f without any since", U2f, &u2f());
+        insert(conn, "u2f without any since", Webauthn, &json!([]));
+        insert(conn, "u2f and webauthn", U2f, &u2f());
+        let kept = insert(conn, "u2f and webauthn", Webauthn, &v3());
+
+        TwoFactor::migrate_u2f_to_webauthn(conn).unwrap();
+        TwoFactor::migrate_credential_to_passkey(conn).unwrap();
+
+        for user in ["u2f", "u2f without any since"] {
+            assert_eq!(rows(user, conn), [(4, migrated_u2f()), (7, from_u2f())], "{user}");
+        }
+        assert_eq!(rows("u2f and webauthn", conn), [(4, u2f()), (7, from_v3())]);
+
+        // Again, nothing changes
+        let converted = all(conn);
+        assert!(converted.iter().any(|(uuid, _)| *uuid == kept.uuid.0));
+        TwoFactor::migrate_u2f_to_webauthn(conn).unwrap();
+        TwoFactor::migrate_credential_to_passkey(conn).unwrap();
+        assert_eq!(all(conn), converted);
+    }
+}
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use diesel::connection::SimpleConnection;
+
+    use super::{fixtures::rows, *};
+    use crate::db::test_db;
+
+    #[test]
+    fn conversions_of_old_keys() {
+        test_db::run(async |db| {
+            db.conn()
+                .run(|conn| {
+                    // The accounts aren't needed for this
+                    conn.batch_execute("PRAGMA foreign_keys = OFF").unwrap();
+                    fixtures::assert_converts_once(conn);
+                })
+                .await;
+        });
+    }
+
+    /// An account whose second write fails keeps its U2F keys as they were, so that the next start converts them.
+    #[test]
+    fn a_conversion_is_all_or_nothing() {
+        test_db::run(async |db| {
+            db.conn()
+                .run(|conn| {
+                    conn.batch_execute(
+                        "PRAGMA foreign_keys = OFF;
+                        CREATE TRIGGER refuse BEFORE INSERT ON twofactor WHEN NEW.atype = 7
+                        BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                    )
+                    .unwrap();
+                    fixtures::insert(conn, "u2f", TwoFactorType::U2f, &fixtures::u2f());
+                    TwoFactor::migrate_u2f_to_webauthn(conn).unwrap_err();
+                    assert_eq!(rows("u2f", conn), [(4, fixtures::u2f())]);
+                    conn.batch_execute("DROP TRIGGER refuse").unwrap();
+                    TwoFactor::migrate_u2f_to_webauthn(conn).unwrap();
+                    assert_eq!(rows("u2f", conn), [(4, fixtures::migrated_u2f()), (7, fixtures::from_u2f())]);
+                })
+                .await;
+        });
+    }
+
+    /// What another server has changed or deleted since the row was loaded stands.
+    #[test]
+    fn data_is_only_replaced_if_it_is_unchanged() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let loaded = conn
+                .run(|conn| {
+                    conn.batch_execute("PRAGMA foreign_keys = OFF").unwrap();
+                    fixtures::insert(conn, "user", TwoFactorType::Webauthn, &fixtures::v3())
+                })
+                .await;
+            assert!(loaded.update_data("[1]", &conn).await.unwrap());
+            assert!(!loaded.update_data("[2]", &conn).await.unwrap());
+            assert_eq!(conn.run(|conn| rows("user", conn)).await, [(7, json!([1]))]);
+            conn.run(|conn| diesel::delete(twofactor::table).execute(conn).unwrap()).await;
+            assert!(!loaded.update_data("[3]", &conn).await.unwrap());
+            assert_eq!(conn.run(|conn| rows("user", conn)).await, []);
+        });
     }
 }

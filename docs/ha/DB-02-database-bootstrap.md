@@ -7,6 +7,9 @@ under the rules of [FND-05](FND-05-provider-rules.md#rel-00-parallel-work-rules)
 **A standalone server does the same as before**, with the same statements, messages, retries and exits. The tests below
 passed on the code before the change, and pass on it with the same expectations.
 
+[DB-03](DB-03-serialized-migrations.md) has since changed the start on **PostgreSQL**: a lock around the migrations, the
+conversions of credentials inside of it, and a refusal of newer schemas. The sections below say where.
+
 ## Steps
 
 They are functions in [`src/db/bootstrap.rs`](../../src/db/bootstrap.rs), and one on the pool. None but the last reads
@@ -17,7 +20,7 @@ functions.
 |---|---|---|---|
 | `connect(&DbConnType, url)` | Opens one connection of its own, outside any pool | yes | yes |
 | `verify_deployment(&mut conn, id)` | Compares the [deployment of the database](#identity-of-a-deployment). Only reads | **no** | yes, before anything is migrated |
-| `migrate(&mut conn, sqlite_wal)` | Prepares the connection and runs the missing migrations. Panics if one fails | yes | yes, on the connection that was verified |
+| `migrate(&mut conn, sqlite_wal)` | Prepares the connection and runs the missing migrations. Panics if one fails, and on PostgreSQL returns the error. Belongs inside `exclusively`, see [DB-03](DB-03-serialized-migrations.md#mechanism) | yes | yes, on the connection that was verified |
 | `DbPool::open(url)` | Opens the pool, without migrating, and sets `ACTIVE_DB_TYPE`. The URL alone decides the backend. Its sizes and times come from `CONFIG` | yes | yes, after the shared policy is active |
 
 `DbPool::from_config` is still the entry point of a standalone server, and `create_db_pool` in `main.rs` its only
@@ -28,12 +31,13 @@ Nothing moves in the [startup order](FND-05-provider-rules.md#startup-order). Th
 
 1. Banner, config and logging, data folder, private key, web vault, temporary folder
 2. **Database bootstrap**, tried again as a whole by `retry_db`
-3. Job scheduler, then the U2F and passkey conversions, then Rocket
+3. Job scheduler, then the U2F and passkey conversions, then Rocket. On PostgreSQL the conversions are part of step 2
 
 ### Identity of a deployment
 
-**The comment of the PostgreSQL database is accepted as provisional. DB-03 owns the final decision, and must make it
-before CFG-05 uses the identity for admission.** Nothing uses it until then.
+**The comment of the PostgreSQL database is accepted as provisional.** DB-03 recommends to keep it, which is
+[a decision for review](DB-03-serialized-migrations.md#identity-of-a-deployment). CFG-05 must not use the identity for
+admission before that. Nothing uses it until then.
 
 The operator records the ID in the comment, and `VW_HA_DEPLOYMENT_ID` has to be the same:
 
@@ -78,7 +82,7 @@ Not tested: managed services, where the administrator is a restricted superuser 
 that can act as the owner; and PgBouncer, behind which `current_database()` is the database that it connects to, and not
 the name that the client used.
 
-The alternatives, for DB-03:
+The alternatives, which DB-03 compares in more detail:
 
 | Alternative | For | Against |
 |---|---|---|
@@ -87,24 +91,25 @@ The alternatives, for DB-03:
 
 ## What moved
 
-`src/db/mod.rs` at `1b54d2de`, and where it is now. `DbPool::open` detects the backend from its URL again, which for a
+`src/db/mod.rs` at `1b54d2de`, and where it is since DB-02. `DbPool::open` detects the backend from its URL again, which for a
 standalone server gives the same as before:
 
 | Before | After |
 |---|---|
-| The three `establish` calls of the pool (`:72-95`) and those of the migrations (`:580`, `:607`, `:628`) | `bootstrap::connect` (`bootstrap.rs:13`), used by both |
-| The choice of the migrations (`:210-223`) | `bootstrap::migrate` (`bootstrap.rs:77`) |
-| Opening the pool (`:225-247`) | `DbPool::open` (`mod.rs:207`) |
-| `run_migrations(url)` of each backend (`:577`, `:605`, `:626`) | `run_migrations(connection)` in the same place (`mod.rs:569`, `:591`, `:608`) |
+| The three `establish` calls of the pool (`:72-95`) and those of the migrations (`:580`, `:607`, `:628`) | `bootstrap::connect` in `bootstrap.rs`, used by both |
+| The choice of the migrations (`:210-223`) | `bootstrap::migrate` in `bootstrap.rs` |
+| Opening the pool (`:225-247`) | `DbPool::open` in `mod.rs` |
+| `run_migrations(url)` of each backend (`:577`, `:605`, `:626`) | `run_migrations(connection)` in the same place |
 
 The migrations stay in `mod.rs` because a panic names its source file, which FND-05 counts as part of the contract. No
 `log` macro changed its module.
 
 ## Statements
 
-Before and after are identical. Each backend has one connection for the migrations, which is **closed before the pool
-opens** its own. For PostgreSQL the proxy shows that, for MySQL and MariaDB the general log of the server. For SQLite it
-follows from the code alone.
+Before and after DB-02 are identical. What DB-03 added for PostgreSQL is
+[listed there](DB-03-serialized-migrations.md#statements). Each backend has one connection for the migrations, which is
+**closed before the pool opens** its own. For PostgreSQL the proxy shows that, for MySQL and MariaDB the general log of
+the server. For SQLite it follows from the code alone.
 
 | | SQLite | MySQL and MariaDB | PostgreSQL |
 |---|---|---|---|
@@ -113,7 +118,7 @@ follows from the code alone.
 | Every start | `CREATE TABLE IF NOT EXISTS __diesel_schema_migrations`, `SELECT version` | the same | the same |
 | Each missing migration | `BEGIN`, its `up.sql`, `INSERT` of its version, `COMMIT` | the same | the same, saving and restoring `search_path` |
 | Connection of the pool | `PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;` or `DATABASE_CONN_INIT` instead | `DATABASE_CONN_INIT`, if set, after those of a new connection | the same |
-| First use, by the conversions | `SELECT 1`, `SELECT` of the two-factor rows, twice | the same | the same |
+| First use, by the conversions | `SELECT 1`, `SELECT` of the two-factor rows, twice | the same | On the connection of the migrations, without `SELECT 1` |
 
 The full text is in [`sqlite-*.log`](../../tests/fixtures/database_bootstrap) and
 [`bootstrap.*.json`](../../tools/standalone-baseline/expected). They show all migrations as one line, if each ran once
@@ -149,12 +154,10 @@ Each test of B has a database of its own, and migrates it first if it needs that
 ## Left to others
 
 - **DB-03**
-  - The [final mechanism for the identity](#identity-of-a-deployment) of a deployment, before CFG-05 relies on it.
-  - The lock, across the schema migrations **and** the conversions of credentials, which still run after the scheduler
-    starts. Until then servers that start together on an empty database run the same migrations, and
-    [some fail](DB-01-consistency-boundaries.md#servers-that-start-together). The lock and the check of the schema
-    version fit between `verify_deployment` and `migrate`, on the same connection.
-  - `migrate` has to return an error to an independent bootstrap, while a standalone server keeps its panic.
+  - Done in [DB-03](DB-03-serialized-migrations.md): the lock across the schema migrations **and** the conversions, the
+    check of the schema version, and an error from `migrate` on PostgreSQL.
+  - The [final mechanism for the identity](DB-03-serialized-migrations.md#identity-of-a-deployment) is recommended there,
+    for review.
 - **DB-07** Nothing here checks whether the server is the writer, and the pool neither retires connections nor follows a
   new writer.
 - **CFG-05**
