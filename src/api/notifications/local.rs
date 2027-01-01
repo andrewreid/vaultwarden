@@ -11,6 +11,8 @@ use super::{
     UpdateType, UserSenders, WebSocketUsers,
 };
 
+const DELIVERY_LOG_TARGET: &str = "vaultwarden::api::notifications";
+
 pub(super) struct LocalNotificationBus<'a> {
     pub(super) users: &'a WebSocketUsers,
     pub(super) anonymous: &'a AnonymousWebSocketSubscriptions,
@@ -213,7 +215,7 @@ fn queue_update(senders: &[UserSenders], data: &Bytes) -> Vec<uuid::Uuid> {
         match sender.try_send(Message::binary(data.clone())) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => stalled.push(*entry_uuid),
-            Err(e) => error!(target: "vaultwarden::api::notifications", "Error sending WS update {e}"),
+            Err(e) => error!(target: DELIVERY_LOG_TARGET, "Error sending WS update {e}"),
         }
     }
     stalled
@@ -226,7 +228,7 @@ impl WebSocketUsers {
         };
         let stalled = queue_update(&senders, data);
         if !stalled.is_empty() {
-            warn!(target: "vaultwarden::api::notifications", "Dropping {} WS connection(s) of user {user_id} that stopped reading updates", stalled.len());
+            warn!(target: DELIVERY_LOG_TARGET, "Dropping {} WS connection(s) of user {user_id} that stopped reading updates", stalled.len());
             if let Some(mut entry) = self.map.get_mut(user_id.as_ref()) {
                 entry.retain(|(uuid, _)| !stalled.contains(uuid));
             }
@@ -240,7 +242,7 @@ impl AnonymousWebSocketSubscriptions {
         let senders = self.map.get(token).map_or_default(|v| v.clone());
         let stalled = queue_update(&senders, data);
         if !stalled.is_empty() {
-            warn!(target: "vaultwarden::api::notifications", "Dropping {} anonymous WS connection(s) that stopped reading updates", stalled.len());
+            warn!(target: DELIVERY_LOG_TARGET, "Dropping {} anonymous WS connection(s) that stopped reading updates", stalled.len());
             if let Some(mut entry) = self.map.get_mut(token) {
                 entry.retain(|(uuid, _)| !stalled.contains(uuid));
             }

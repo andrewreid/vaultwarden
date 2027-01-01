@@ -1,4 +1,9 @@
-use std::{collections::HashMap, sync::mpsc::sync_channel, thread};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    sync::mpsc::sync_channel,
+    thread,
+};
 
 use dashmap::DashMap;
 use data_encoding::HEXLOWER;
@@ -33,24 +38,262 @@ impl LocalSockets {
 }
 
 fn subscribe(map: &DashMap<String, Vec<UserSenders>>, key: &str) -> Receiver<Message> {
-    let (tx, rx) = channel(1);
+    subscribe_with_capacity(map, key, 1)
+}
+
+fn subscribe_with_capacity(map: &DashMap<String, Vec<UserSenders>>, key: &str, capacity: usize) -> Receiver<Message> {
+    let (tx, rx) = channel(capacity);
     map.entry(key.to_owned()).or_default().push((uuid::Uuid::new_v4(), tx));
     rx
 }
 
-// The common contract permits loss, duplicates and reordering. Only the local fixture
-// below expects an immediate, single frame on every eligible socket.
-fn check_publish_contract<B: NotificationBus>(
-    bus: &B,
-    event: NotificationEvent<'_>,
-    capabilities: &[crate::provider::Capability],
-) {
-    assert_eq!(bus.capabilities(), capabilities);
-    let envelope = NotificationEnvelope::new(event);
-    assert_eq!(envelope.version, 1);
-    assert_eq!(envelope.origin, *INSTANCE_ID);
-    assert_ne!(envelope.event_id, uuid::Uuid::nil());
-    bus.publish(envelope);
+struct ContractFixture {
+    user: UserId,
+    request: AuthRequestId,
+    frames: [Message; 3],
+}
+
+impl ContractFixture {
+    fn new() -> Self {
+        let frames: HashMap<&str, &str> = serde_json::from_str(include_str!("frames.json")).unwrap();
+        Self {
+            user: UserId::from("11111111-1111-4111-8111-111111111111"),
+            request: AuthRequestId::from("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee".to_owned()),
+            frames: ["settings refresh", "vault refresh after import", "approval A anonymous response"]
+                .map(|label| Message::binary(HEXLOWER.decode(frames[label].as_bytes()).unwrap())),
+        }
+    }
+
+    // A delivered frame must match a publication for that subscriber, regardless of delivery count or order.
+    fn check_publish_contract(
+        &self,
+        bus: &impl NotificationBus,
+        capabilities: &[crate::provider::Capability],
+        receivers: [Receiver<Message>; 4],
+    ) -> Result<[Vec<Message>; 4], &'static str> {
+        assert_eq!(bus.capabilities(), capabilities);
+        let payload = UpdatePayload::User {
+            user_id: &self.user,
+            date: chrono::DateTime::from_timestamp(1_700_000_000, 123_456_000).unwrap().naive_utc(),
+            reason: None,
+        };
+        for update_type in [UpdateType::SyncSettings, UpdateType::SyncVault] {
+            bus.publish(NotificationEnvelope::new(NotificationEvent::Users {
+                recipients: from_ref(&self.user),
+                update_type,
+                context_id: None,
+                payload: &payload,
+            }));
+        }
+        bus.publish(NotificationEnvelope::new(NotificationEvent::AnonymousApproval {
+            user_id: &self.user,
+            request_id: &self.request,
+        }));
+
+        let permissions: [(&str, &[Message]); 4] = [
+            ("target account", &self.frames[..2]),
+            ("other account", &[]),
+            ("target approval", &self.frames[2..]),
+            ("other approval", &[]),
+        ];
+        let mut received = std::array::from_fn(|_| Vec::new());
+        for ((mut rx, (subscriber, allowed)), inbox) in receivers.into_iter().zip(permissions).zip(&mut received) {
+            while let Ok(frame) = rx.try_recv() {
+                if !allowed.contains(&frame) {
+                    return Err(subscriber);
+                }
+                inbox.push(frame);
+            }
+        }
+        Ok(received)
+    }
+
+    fn check_script(&self, script: &[&[Delivery<'_>]]) -> Result<[Vec<Message>; 4], &'static str> {
+        let [
+            (user, user_rx),
+            (other_user, other_user_rx),
+            (approval, approval_rx),
+            (other_approval, other_approval_rx),
+        ] = std::array::from_fn(|_| channel(4));
+        let bus = ScriptedBus {
+            senders: [user, other_user, approval, other_approval],
+            script: Cell::new(script),
+        };
+        let observed = self.check_publish_contract(&bus, &[], [user_rx, other_user_rx, approval_rx, other_approval_rx]);
+        assert!(bus.script.get().is_empty(), "each publication consumed a scripted step");
+        observed
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TestSocket {
+    Account,
+    OtherAccount,
+    Approval,
+    OtherApproval,
+}
+
+type Delivery<'a> = (TestSocket, &'a Message);
+
+struct ScriptedBus<'a> {
+    senders: [Sender<Message>; 4],
+    script: Cell<&'a [&'a [Delivery<'a>]]>,
+}
+
+impl NotificationBus for ScriptedBus<'_> {
+    fn capabilities(&self) -> &'static [crate::provider::Capability] {
+        &[]
+    }
+
+    fn publish(&self, _: NotificationEnvelope<'_>) {
+        let (batch, rest) = self.script.get().split_first().unwrap();
+        self.script.set(rest);
+        for &(socket, frame) in *batch {
+            self.senders[socket as usize].try_send(frame.clone()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn local_bus_satisfies_publish_contract() {
+    let fixture = ContractFixture::new();
+    let sockets = LocalSockets::new();
+    let receivers = [
+        subscribe_with_capacity(&sockets.users.map, &fixture.user, 4),
+        subscribe(&sockets.users.map, "22222222-2222-4222-8222-222222222222"),
+        subscribe(&sockets.anonymous.map, &fixture.request),
+        subscribe(&sockets.anonymous.map, "ffffffff-ffff-4fff-8fff-ffffffffffff"),
+    ];
+    let [account, other_account, approval, other_approval] =
+        fixture.check_publish_contract(&sockets.bus(), &[], receivers).unwrap();
+    assert_eq!(account, fixture.frames[..2]);
+    assert_eq!(approval, fixture.frames[2..]);
+    assert!(other_account.is_empty() && other_approval.is_empty());
+}
+
+#[test]
+fn publish_contract_allows_loss_duplicates_and_reordering() {
+    use TestSocket::{Account, Approval};
+
+    let fixture = ContractFixture::new();
+    let [first, second, approval] = &fixture.frames;
+    let approval_step = [(Approval, approval)];
+
+    let lost = fixture.check_script(&[&[], &[(Account, second)], &approval_step]).unwrap();
+    assert_eq!(lost[0].as_slice(), from_ref(second));
+    let duplicated =
+        fixture.check_script(&[&[(Account, first), (Account, first)], &[(Account, second)], &approval_step]).unwrap();
+    assert_eq!(duplicated[0], [first.clone(), first.clone(), second.clone()]);
+    let reordered = fixture.check_script(&[&[], &[(Account, second), (Account, first)], &approval_step]).unwrap();
+    assert_eq!(reordered[0], [second.clone(), first.clone()]);
+}
+
+#[test]
+fn publish_contract_rejects_recipient_leaks_and_corrupt_frames() {
+    use TestSocket::{Account, Approval, OtherAccount, OtherApproval};
+
+    let fixture = ContractFixture::new();
+    let [first, second, approval] = &fixture.frames;
+    assert_eq!(
+        fixture.check_script(&[
+            &[(Account, first), (OtherAccount, first)],
+            &[(Account, second)],
+            &[(Approval, approval)]
+        ]),
+        Err("other account"),
+    );
+    assert_eq!(
+        fixture.check_script(&[
+            &[(Account, first)],
+            &[(Account, second)],
+            &[(Approval, approval), (OtherApproval, approval)]
+        ]),
+        Err("other approval"),
+    );
+    assert_eq!(
+        fixture.check_script(&[
+            &[(Account, &Message::binary(b"corrupt".as_slice()))],
+            &[(Account, second)],
+            &[(Approval, approval)]
+        ]),
+        Err("target account"),
+    );
+}
+
+#[test]
+fn publication_ids_are_distinct_within_one_origin() {
+    let fixture = ContractFixture::new();
+    let new_envelope = || {
+        NotificationEnvelope::new(NotificationEvent::AnonymousApproval {
+            user_id: &fixture.user,
+            request_id: &fixture.request,
+        })
+    };
+    let first = new_envelope();
+    let second = new_envelope();
+    assert_eq!(first.version, 1);
+    assert_eq!(second.version, first.version);
+    assert_eq!(first.origin, *INSTANCE_ID);
+    assert_eq!(second.origin, first.origin);
+    assert_ne!(first.event_id, uuid::Uuid::nil());
+    assert_ne!(second.event_id, uuid::Uuid::nil());
+    assert_ne!(first.event_id, second.event_id);
+}
+
+type DeliveryLog = (log::Level, String, String);
+
+thread_local! {
+    static DELIVERY_LOGS: RefCell<Option<Vec<DeliveryLog>>> = const { RefCell::new(None) };
+}
+
+struct DeliveryLogger;
+
+impl log::Log for DeliveryLogger {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        DELIVERY_LOGS.with_borrow(Option::is_some)
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        DELIVERY_LOGS.with_borrow_mut(|logs| {
+            if let Some(logs) = logs {
+                logs.push((record.level(), record.target().to_owned(), record.args().to_string()));
+            }
+        });
+    }
+
+    fn flush(&self) {}
+}
+
+#[test]
+fn anonymous_eviction_and_closed_channel_keep_the_original_log_target() {
+    static LOGGER: DeliveryLogger = DeliveryLogger;
+    log::set_logger(&LOGGER).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
+
+    let fixture = ContractFixture::new();
+    let sockets = LocalSockets::new();
+    let _full = subscribe(&sockets.anonymous.map, &fixture.request);
+    sockets.anonymous.map.get(fixture.request.as_ref()).unwrap()[0].1.try_send(Message::binary(vec![0])).unwrap();
+    drop(subscribe(&sockets.anonymous.map, &fixture.request));
+
+    DELIVERY_LOGS.replace(Some(Vec::new()));
+    sockets.bus().publish(NotificationEnvelope::new(NotificationEvent::AnonymousApproval {
+        user_id: &fixture.user,
+        request_id: &fixture.request,
+    }));
+    let logs = DELIVERY_LOGS.take().unwrap();
+    let target = "vaultwarden::api::notifications";
+    assert_eq!(
+        logs,
+        [
+            (log::Level::Error, target.to_owned(), "Error sending WS update channel closed".to_owned()),
+            (
+                log::Level::Warn,
+                target.to_owned(),
+                "Dropping 1 anonymous WS connection(s) that stopped reading updates".to_owned(),
+            ),
+        ],
+    );
 }
 
 #[test]
@@ -202,7 +445,7 @@ fn local_bus_delivers_each_event_to_matching_sockets() {
             ("unrelated approval", subscribe(&sockets.anonymous.map, "other request")),
         ];
 
-        check_publish_contract(&sockets.bus(), event, &[]);
+        sockets.bus().publish(NotificationEnvelope::new(event));
 
         let expected = Message::binary(HEXLOWER.decode(frames[label].as_bytes()).unwrap());
         for (name, rx) in &mut connections {
