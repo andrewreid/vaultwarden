@@ -47,9 +47,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential libpq-dev libssl-dev openssl pkg-config shellcheck
 
       - name: Check runner
-        run: shellcheck tools/fault-environment/run.sh
+        run: |
+          shellcheck tools/fault-environment/run.sh
+          node --test tools/fault-environment/ledger.test.mjs
 
       - name: Build PostgreSQL and S3 binary
+        id: build
         run: |
           rustup toolchain install
           cargo build --locked --features postgresql,s3
@@ -58,10 +61,16 @@ jobs:
         run: tools/fault-environment/run.sh
 
       - name: Loopback S3
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           VW_FAULT_STORAGE: s3
         run: tools/fault-environment/run.sh
+
+      - name: Interrupt Compose startup
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          mkdir -p "$VW_FAULT_EVIDENCE_DIR"
+          node --test tools/fault-environment/interrupt.test.mjs
 
       - name: Upload fault evidence
         if: ${{ !cancelled() }}

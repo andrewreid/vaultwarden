@@ -1,15 +1,23 @@
 // Only synthetic operation markers and outcomes belong in this file, never request/response bodies.
 import { closeSync, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 
 const clock = () => ({ utc: new Date().toISOString(), elapsedMs: Math.round(performance.now()) });
 const outcomes = new Set(["acknowledged", "rejected", "ambiguous-no-response"]);
 
 export class Ledger {
     #next = 0;
+    #inFlight = new Set();
 
     constructor(path) {
         this.path = path;
         closeSync(openSync(path, "wx", 0o600));
+        const directory = openSync(dirname(path), "r");
+        try {
+            fsyncSync(directory);
+        } finally {
+            closeSync(directory);
+        }
     }
 
     #append(entry) {
@@ -23,6 +31,18 @@ export class Ledger {
     }
 
     async attempt(replica, effect, send, witness = () => ({})) {
+        if (effect.object && this.#inFlight.has(effect.object)) {
+            throw new UnverifiedLedger("overlapping operations on the same object");
+        }
+        this.#inFlight.add(effect.object);
+        try {
+            return await this.#attempt(replica, effect, send, witness);
+        } finally {
+            this.#inFlight.delete(effect.object);
+        }
+    }
+
+    async #attempt(replica, effect, send, witness) {
         const id = ++this.#next;
         this.#append({ event: "offered", id });
         this.#append({ event: "attempt", id, replica, effect });
@@ -37,16 +57,17 @@ export class Ledger {
             return { id, outcome: "ambiguous-no-response" };
         }
 
-        const outcome = answer.status >= 200 && answer.status < 300 ? "acknowledged" : "rejected";
+        const outcome = [502, 503, 504].includes(answer.status) ? "ambiguous-no-response"
+            : answer.status >= 200 && answer.status < 300 ? "acknowledged" : "rejected";
         this.#append({
             event: "response", id, outcome, status: answer.status,
-            ...(outcome === "acknowledged" && { witness: witness(answer.body) }),
+            ...(outcome === "acknowledged" && { witness: await witness(answer.body) }),
         });
         return { ...answer, id, outcome };
     }
 
-    seal() {
-        this.#append({ event: "sealed", offered: this.#next });
+    seal(offered) {
+        this.#append({ event: "sealed", offered });
     }
 }
 
@@ -98,23 +119,62 @@ export async function reconcile(path, probe) {
         }
     }
 
-    if (seal.offered !== offered.size || offered.size !== attempts.size || attempts.size !== responses.size) {
+    if (!seal.offered || seal.offered !== offered.size || offered.size !== attempts.size || attempts.size !== responses.size) {
         throw gap(`offered ${seal.offered}, offer records ${offered.size}, attempts ${attempts.size}, responses ${responses.size}`);
     }
-    const results = [];
+    const histories = new Map();
     for (const attempt of attempts.values()) {
         const response = responses.get(attempt.id);
-        const state = await probe(attempt.effect, response.witness ?? {});
-        if (!["present", "absent", "partial"].includes(state)) throw gap(`invalid probe result for ${attempt.id}`);
-        const classification = state === "partial" ? "partial-effect"
-            : response.outcome === "ambiguous-no-response" ? `ambiguous-${state}`
-            : response.outcome === "acknowledged" ? (state === "present" ? "acknowledged-and-present" : "acknowledged-and-LOST")
-            : (state === "present" ? "rejected-but-present" : "rejected-and-absent");
-        results.push({ id: attempt.id, replica: attempt.replica, outcome: response.outcome, status: response.status, classification });
+        const object = attempt.effect.object ?? attempt.id;
+        if (!histories.has(object)) histories.set(object, []);
+        histories.get(object).push({ ...attempt, ...response });
     }
+    const results = [];
+    for (const history of histories.values()) results.push(...await compareHistory(history, probe));
+    results.sort((a, b) => a.id - b.id);
     const report = { offered: seal.offered, recorded: attempts.size, results };
-    if (results.some(({ classification }) => ["acknowledged-and-LOST", "partial-effect"].includes(classification))) {
+    if (results.some(({ classification, expectedRejection }) =>
+        ["acknowledged-and-LOST", "partial-effect"].includes(classification) ||
+        (classification === "rejected-but-present" && !expectedRejection))) {
         throw new ReconciliationFailure(report);
     }
     return report;
+}
+
+// Work on a single object is issued serially. A later durable acknowledgement supersedes earlier
+// operations; an ambiguous operation can supersede it only with a matching recovered witness.
+async function compareHistory(history, probe) {
+    const anchor = history.findLastIndex(({ outcome }) => outcome === "acknowledged");
+    const observed = new Map();
+    for (const entry of history.slice(Math.max(0, anchor))) {
+        const state = await probe(entry.effect, entry.witness ?? {});
+        if (!["present", "absent", "partial"].includes(state)) {
+            throw new UnverifiedLedger(`Unverified ledger: invalid probe result for ${entry.id}`);
+        }
+        observed.set(entry, state);
+    }
+    const matches = (entry) => observed.get(entry) === (entry.effect.deleted ? "absent" : "present");
+    const current = anchor !== -1 && matches(history[anchor]) ? anchor : history.findLastIndex((entry) =>
+        entry.outcome === "ambiguous-no-response" && matches(entry));
+    return history.map((entry, index) => {
+        const { id, replica, outcome, status, effect } = entry;
+        const state = observed.get(entry);
+        let classification;
+        if (index < anchor || (index < current && index === anchor)) {
+            classification = `${outcome === "ambiguous-no-response" ? "ambiguous" : outcome}-superseded`;
+        } else if (outcome === "acknowledged") {
+            if (matches(entry)) classification = effect.deleted ? "acknowledged-delete-absent" : "acknowledged-and-present";
+            else classification = state === "partial" && !effect.deleted ? "partial-effect" : "acknowledged-and-LOST";
+        } else if (current !== -1 && index !== current && !matches(entry)) {
+            classification = outcome === "rejected" ? "rejected-and-absent" : "ambiguous-absent";
+        } else if (state === "partial") {
+            classification = "partial-effect";
+        } else if (outcome === "ambiguous-no-response") {
+            classification = matches(entry) ? "ambiguous-present" : "ambiguous-absent";
+        } else {
+            classification = matches(entry) ? "rejected-but-present" : "rejected-and-absent";
+        }
+        return { id, replica, outcome, status, classification,
+            ...(effect.expectedRejection && { expectedRejection: true }) };
+    });
 }

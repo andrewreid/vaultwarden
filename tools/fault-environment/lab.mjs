@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,23 +15,63 @@ const playwright = join(root, "playwright");
 const fixtureEnv = join(playwright, "test.env");
 const { POSTGRES_USER, POSTGRES_DB, POSTGRES_PASSWORD } = parseEnv(readFileSync(fixtureEnv, "utf8"));
 
+// A terminal interrupt goes to the foreground group; let Docker finish its current request before cleanup.
+function dockerCommand(args, timeout, operation = args[0]) {
+    return new Promise((resolve, reject) => {
+        const child = spawn("docker", args, { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+        const out = [];
+        child.stdout.on("data", (chunk) => out.push(chunk));
+        child.stderr.resume();
+        const timer = setTimeout(() => {
+            try {
+                if (child.pid) process.kill(-child.pid, "SIGKILL");
+            } catch (e) {
+                if (e.code !== "ESRCH") reject(e);
+            }
+        }, timeout);
+        child.once("error", reject);
+        child.once("close", (code, signal) => {
+            clearTimeout(timer);
+            if (code === 0) resolve(Buffer.concat(out).toString().trim());
+            else reject(Object.assign(new Error(`Docker ${operation} failed with ${signal ?? code}`), { killed: signal === "SIGKILL" }));
+        });
+    });
+}
+
 // Use the baseline's Postgres service and dynamic-port override, with a separate project and volume per run.
 class Postgres {
     project = `vw-fault-${process.pid}-${randomBytes(4).toString("hex")}`;
     #paused = false;
     #endpoint;
+    #controls = new Set();
 
-    async compose(args, timeout = 15_000) {
-        const { stdout } = await exec("docker", ["compose", "--project-name", this.project,
+    constructor(event) {
+        this.event = event;
+    }
+
+    compose(args, timeout = 15_000) {
+        return dockerCommand(["compose", "--project-name", this.project,
             "--project-directory", playwright, "--file", join(playwright, "docker-compose.yml"),
             "--file", join(root, "tools/standalone-baseline/compose.yml"), "--env-file", fixtureEnv,
-            "--profile", "playwright", ...args], { timeout });
-        return stdout.trim();
+            "--profile", "playwright", ...args], timeout, `compose ${args[0]}`);
+    }
+
+    async #control(fault, apply) {
+        const pending = apply();
+        this.#controls.add(pending);
+        try {
+            const details = await pending;
+            this.event("postgres-fault", { fault, ...details });
+            return details;
+        } finally {
+            this.#controls.delete(pending);
+        }
     }
 
     async start() {
         this.#endpoint = await databaseEndpoint();
-        await this.compose(["up", "--detach", "Postgres"], 120_000);
+        this.event("postgres-compose-up");
+        await this.#control("start", () => this.compose(["up", "--detach", "Postgres"], 120_000).then(() => ({})));
         await this.#connectEndpoint();
     }
 
@@ -72,41 +112,82 @@ class Postgres {
     stop() {
         // Existing sessions remain connected until PostgreSQL stops. Refuse new sessions until it is back.
         this.#endpoint.forwardTo(undefined);
-        return this.compose(["stop", "--timeout", "5", "Postgres"]);
+        return this.#control("stop", async () => {
+            await this.compose(["stop", "--timeout", "5", "Postgres"]);
+            return { exitCode: await this.#exitCode() };
+        });
+    }
+
+    async #exitCode() {
+        const container = await this.compose(["ps", "--all", "--quiet", "Postgres"]);
+        const state = await dockerCommand(["inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", container], 8_000);
+        assert.match(state, /^exited \d+$/);
+        return Number(state.split(" ")[1]);
+    }
+
+    crash() {
+        this.#endpoint.forwardTo(undefined);
+        return this.#control("crash", async () => {
+            await this.compose(["kill", "--signal", "SIGKILL", "Postgres"]);
+            const exitCode = await this.#exitCode();
+            assert.equal(exitCode, 137, "PostgreSQL exited after SIGKILL");
+            return { exitCode, signal: "SIGKILL" };
+        });
     }
 
     async restart() {
         // 'start' retains the container and volume after 'stop'.
-        await this.compose(["start", "Postgres"]);
-        await this.#connectEndpoint();
+        await this.#control("restart", async () => {
+            await this.compose(["start", "Postgres"]);
+            await this.#connectEndpoint();
+            return { postmasterStarted: await this.sql("SELECT pg_postmaster_start_time()") };
+        });
     }
 
     async pause() {
-        await this.compose(["pause", "Postgres"]);
-        this.#paused = true;
+        await this.#control("pause", async () => {
+            await this.compose(["pause", "Postgres"]);
+            this.#paused = true;
+        });
     }
 
     async resume() {
-        await this.compose(["unpause", "Postgres"]);
-        this.#paused = false;
+        await this.#control("resume", async () => {
+            await this.compose(["unpause", "Postgres"]);
+            this.#paused = false;
+        });
     }
 
-    terminateSessions() {
-        return this.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name IN ('vw-A','vw-B') AND pg_terminate_backend(pid)");
+    async terminateSessions() {
+        const severed = Number(await this.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name IN ('vw-A','vw-B') AND pg_terminate_backend(pid)"));
+        this.event("postgres-fault", { fault: "terminate-sessions", severed });
+        return severed;
     }
 
     async readOnly(enabled) {
         const database = '"' + POSTGRES_DB.replaceAll('"', '""') + '"';
         await this.sql(`ALTER DATABASE ${database} SET default_transaction_read_only = ${enabled ? "on" : "off"}`);
         await this.terminateSessions();
+        this.event("postgres-fault", { fault: "read-only", enabled });
     }
 
     async close() {
+        await Promise.allSettled(this.#controls);
         try {
             if (this.#paused) await this.resume();
         } finally {
             try {
-                await this.compose(["down", "--timeout", "5", "--volumes", "--remove-orphans"], 30_000);
+                const project = `label=com.docker.compose.project=${this.project}`;
+                await until(`Compose project ${this.project} has no resources`, async () => {
+                    try {
+                        await this.compose(["down", "--timeout", "5", "--volumes", "--remove-orphans"], 8_000);
+                    } catch (error) {
+                        this.event("postgres-cleanup-retry", { error: error.message });
+                    }
+                    const lists = await Promise.all([["ps", "-aq"], ["network", "ls", "-q"], ["volume", "ls", "-q"]].map((cmd) =>
+                        dockerCommand([...cmd, "--filter", project], 5_000)));
+                    return lists.every((result) => result === "");
+                }, 15_000);
             } finally {
                 await this.#endpoint?.close();
             }
@@ -131,13 +212,15 @@ async function tlsOptions(dir) {
 }
 
 export class Lab {
-    db = new Postgres();
+    db = new Postgres((event, details) => this.event(event, details));
     #replicas = new Map();
     #env = new Map();
     #services = [];
     #closing;
     #starting;
     #blockedAttachment;
+    #offered = new Map();
+    #lastPid = new Map();
 
     constructor() {
         const evidenceParent = process.env.VW_FAULT_EVIDENCE_DIR;
@@ -156,7 +239,13 @@ export class Lab {
     }
 
     ledger(name) {
-        return new Ledger(join(this.evidence, `${name}.ndjson`));
+        const ledger = new Ledger(join(this.evidence, `${name}.ndjson`));
+        this.#offered.set(ledger, 0);
+        return ledger;
+    }
+
+    seal(ledger) {
+        ledger.seal(this.#offered.get(ledger));
     }
 
     start() {
@@ -192,14 +281,21 @@ export class Lab {
         };
         // A initializes the schema and shared RSA material before B starts.
         for (const replica of ["A", "B"]) {
+            if (this.#closing) return;
             const tmp = join(this.dir, `tmp-${replica}`);
             mkdirSync(tmp);
             const settings = { ...env, TMP_FOLDER: tmp, DATABASE_URL: this.db.url(replica) };
             if (replica === "B") settings.DOMAIN = this.server("A").url;
             this.#env.set(replica, settings);
-            const server = await Server.start(settings);
+            let server;
+            try {
+                server = await Server.start(settings);
+            } catch (error) {
+                this.#captureLog(replica, error.message, "startup");
+                throw new Error(`Replica ${replica} could not start; see retained server diagnostics`);
+            }
             this.#replicas.set(replica, server);
-            this.event("replica-ready", { replica, url: server.url });
+            this.event("replica-ready", { replica, url: server.url, pid: server.pid });
         }
     }
 
@@ -209,22 +305,45 @@ export class Lab {
         return server;
     }
 
-    async call(replica, method, path, options) {
+    async call(replica, method, path, options, operation) {
         assert.ok(path.startsWith("/") && !path.startsWith("//"), "Replica calls require a relative API path");
-        return new Recorder(this.server(replica)).call(replica, method, path, options);
+        assert.ok(!this.#closing, "Lab is closing");
+        const send = () => new Recorder(this.server(replica)).call(replica, method, path, options);
+        if (method === "GET" || method === "HEAD" ||
+            (method === "POST" && path === "/identity/accounts/register/send-verification-email")) return send();
+        assert.ok(this.#offered.has(operation?.ledger), "Mutation requires a lab ledger");
+        const { ledger, effect, witness } = operation;
+        this.#offered.set(ledger, this.#offered.get(ledger) + 1);
+        return ledger.attempt(replica, effect, send, witness);
     }
 
     async replicaFault(replica, fault, restartOverrides = {}) {
-        this.event("replica-fault", { replica, fault });
         const server = this.server(replica);
+        const pid = server.pid;
+        const previousPid = pid ?? this.#lastPid.get(replica);
+        if (fault !== "restart") assert.ok(pid, `Replica ${replica} is already down`);
+        let details;
         switch (fault) {
-            case "stop": return server.terminate();
-            case "kill": return server.terminate("SIGKILL");
-            case "pause": return server.signal("SIGSTOP");
-            case "resume": return server.signal("SIGCONT");
-            case "restart": return server.restart({ ...this.#env.get(replica), ...restartOverrides });
+            case "stop":
+            case "kill": {
+                details = await server.terminate(fault === "kill" ? "SIGKILL" : "SIGTERM");
+                assert.ok(details, `Replica ${replica} did not exit`);
+                if (fault === "kill") assert.equal(details.signal, "SIGKILL");
+                this.#lastPid.set(replica, pid);
+                break;
+            }
+            case "pause": server.signal("SIGSTOP"); break;
+            case "resume": server.signal("SIGCONT"); break;
+            case "restart":
+                this.#captureLog(replica, server.log, previousPid);
+                await server.restart({ ...this.#env.get(replica), ...restartOverrides });
+                assert.ok(server.pid && server.pid !== previousPid, `Replica ${replica} did not restart`);
+                details = { previousPid, newPid: server.pid };
+                break;
             default: throw new Error(`Unknown replica fault ${fault}`);
         }
+        this.event("replica-fault", { replica, fault, pid, ...details });
+        return details;
     }
 
     serviceFault(service, mode) {
@@ -252,17 +371,41 @@ export class Lab {
         this.event("local-attachment-unblocked");
     }
 
-    async close() {
-        return this.#closing ??= this.#close();
+    #captureLog(replica, log, pid) {
+        // Retain only recognized diagnostics. Request paths, SQL, exception text and payloads can contain secrets.
+        const lines = log.split("\n").flatMap((line) => {
+            const match = line.match(/^\[([\d :.-]+)\]\[[\w: ]+\]\[(\w+)\] (.+)$/);
+            if (!match) return [];
+            const [, time, level, message] = match;
+            const safe = [
+                "Rocket has launched", "Purging sends", "Can't connect to database", "Error creating database pool",
+                "Error acquiring connection", "Timeout waiting for database connection",
+                "Received SIGTERM", "Received SIGINT",
+            ].find((prefix) => message.startsWith(prefix));
+            return safe ? [`${time} ${level} ${safe}`] : [];
+        });
+        writeFileSync(join(this.evidence, `server-${replica}-${pid ?? "unknown"}.log`), lines.join("\n") + "\n", { mode: 0o600 });
     }
 
-    async #close() {
+    async close({ failed = false } = {}) {
+        return this.#closing ??= this.#close(failed);
+    }
+
+    async #close(failed) {
         await this.#starting?.catch(() => {});
-        const results = await Promise.allSettled([...this.#replicas.values()].map((server) => server.stop()));
+        const results = await Promise.allSettled([...this.#replicas].map(async ([replica, server]) => {
+            const pid = server.pid ?? this.#lastPid.get(replica);
+            try {
+                await server.stop();
+            } finally {
+                this.#captureLog(replica, server.log, pid);
+            }
+        }));
         results.push(...await Promise.allSettled([this.db.close(), ...this.#services.map((service) => service.close())]));
         rmSync(this.dir, { recursive: true, force: true });
-        if (!this.keepEvidence) rmSync(this.evidence, { recursive: true, force: true });
         const errors = results.filter(({ status }) => status === "rejected").map(({ reason }) => reason);
+        if (failed || errors.length) process.stderr.write(`Fault evidence retained at ${this.evidence}\n`);
+        else if (!this.keepEvidence) rmSync(this.evidence, { recursive: true, force: true });
         if (errors.length) throw new AggregateError(errors, "Fault lab cleanup failed");
     }
 }

@@ -148,6 +148,10 @@ export class Server {
         if (!this.#child?.kill(signal)) throw new Error(`Could not send ${signal} to the server`);
     }
 
+    get pid() {
+        return this.#child?.pid && this.#child.exitCode === null && this.#child.signalCode === null ? this.#child.pid : undefined;
+    }
+
     // Stop the process but keep its folder and address for a later restart.
     async terminate(signal = "SIGTERM") {
         const child = this.#child;
@@ -159,6 +163,7 @@ export class Server {
         try {
             await until("the server exits", () => child.exitCode !== null || child.signalCode !== null, TIMEOUT_MS + 5_000);
             await exited;
+            return { exitCode: child.exitCode, signal: child.signalCode };
         } finally {
             clearTimeout(force);
         }

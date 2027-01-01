@@ -17,15 +17,19 @@ a root generated for this run via `SSL_CERT_FILE`, scoped to the two children. H
 
 - `VW_BASELINE_BIN=/absolute/path/to/vaultwarden` reuses a previously built PostgreSQL binary.
 - `VW_FAULT_STORAGE=s3` uses the S3 stub. A supplied binary must include `s3`. The runner adds that feature to its own build in this mode.
-- `VW_FAULT_EVIDENCE_DIR=/path/to/output` keeps a uniquely named directory with the JSON Lines ledgers and timeline. By default
-  the runner removes them when it exits. The CI job retains them as the `fault-evidence` artifact.
+- `VW_FAULT_EVIDENCE_DIR=/path/to/output` keeps a uniquely named directory with the JSON Lines ledgers, timeline
+  and allowlisted server log messages. By default the runner removes this directory after success and prints its
+  location on failure. CI uploads the `fault-evidence` artifact even when a drill fails. The logs omit request paths,
+  SQL, free-form errors and payloads.
 - `CARGO_PROFILE_DEV_DEBUG=0` reduces the build footprint. The suites use Node.js built-ins and install no JavaScript packages.
 - Automatic builds use `target/fault-environment/local` or `target/fault-environment/s3`, with `CARGO_TARGET_DIR`
   as an optional parent instead of `target`. These paths keep concurrent baseline and fault builds from
   replacing each other's executable.
 
 CI uses a sibling workflow, so the standalone baseline keeps its existing build features and four-backend matrix.
-The fault job builds `postgresql,s3` once and runs both storage modes. It also runs ShellCheck.
+The fault job builds `postgresql,s3` once and runs both storage modes, the ledger regression tests, ShellCheck
+and the Compose interrupt regression. To repeat the 12 interrupted starts with a prebuilt binary, run
+`VW_BASELINE_BIN=/absolute/path/to/vaultwarden node --test tools/fault-environment/interrupt.test.mjs`.
 
 ## Topology and routing
 
@@ -41,6 +45,12 @@ baseline's allowlist plus explicit fixture settings. All listeners and the publi
 The PostgreSQL project uses the FND-03 Compose manifests and a unique `vw-fault-*` name. A loopback TCP
 forwarder keeps the replicas' endpoint stable when Docker reallocates the published port on restart.
 
+The replicas use `DATABASE_TIMEOUT=2` seconds for pool acquisition (the default is 30),
+`DATABASE_MAX_CONNS=4`, a libpq `connect_timeout=2` seconds and `ROCKET_WORKERS=2`. The short deadlines keep
+probes bounded during outages. The pool and worker settings keep resource usage predictable as projects run
+concurrently. Pool recovery timings start after PostgreSQL has answered the readiness query and describe this
+lab configuration.
+
 `Lab.call("A", method, path, options)` and `Lab.call("B", …)` select the listener for each call. When an attachment
 link advertises the canonical origin, the test preserves the path and query and chooses the receiving listener.
 For the FND-03 client fixtures, set `VW_BASELINE_URL` to that listener and `VW_BASELINE_DOMAIN` to the canonical
@@ -48,8 +58,9 @@ origin when they differ. The latter normalizes advertised links in snapshots. Th
 read-only `server information` fixture on both listeners. It uses FND-03's recorder, devices, encrypted fixture
 values and SignalR client throughout.
 
-The lab shuts down both processes, closes stub sockets, removes its Compose containers and volumes, and removes
-the runtime data on ordinary exit, failure, SIGINT or SIGTERM. An uncatchable kill can require
+The lab shuts down both processes, closes stub sockets, removes its Compose containers, networks and volumes, and removes
+the runtime data on ordinary exit, failure, SIGINT or SIGTERM. Compose commands run in a separate process group.
+Cleanup waits for startup to settle, then repeats bounded teardown and checks the Docker project label. An uncatchable kill can require
 `docker compose --project-name <run-project> down --volumes` using the files and env shown in
 [`lab.mjs`](../../tools/fault-environment/lab.mjs). The timeline records the exact project name.
 
@@ -57,8 +68,8 @@ the runtime data on ordinary exit, failure, SIGINT or SIGTERM. An uncatchable ki
 
 | Boundary | Primitive | Evidence and bounds |
 | --- | --- | --- |
-| App process | `replicaFault(replica, "stop" / "kill" / "pause" / "resume" / "restart")` | SIGTERM with SIGKILL fallback, SIGKILL, SIGSTOP, SIGCONT and relaunch at the same address. Startup waits for a real `/alive` response. |
-| PostgreSQL | `db.stop()`, `db.restart()`, `db.pause()`, `db.resume()` | Compose stop/start preserves the volume. The forwarder picks up the new published port. Readiness uses bounded TCP SQL probes. PostgreSQL pause freezes the existing connections. |
+| App process | `replicaFault(replica, "stop" / "kill" / "pause" / "resume" / "restart")` | SIGTERM with SIGKILL fallback, SIGKILL, SIGSTOP, SIGCONT and relaunch at the same address. The timeline records outcomes and old/new PIDs after confirmation. Startup waits for a real `/alive` response. |
+| PostgreSQL | `db.stop()`, `db.crash()`, `db.restart()`, `db.pause()`, `db.resume()` | Stop is graceful. Crash sends SIGKILL and checks for exit 137. Start preserves the volume and the forwarder picks up the published port. Readiness uses bounded TCP SQL probes. Pause freezes the existing connections. These controls record completion in the timeline. |
 | PostgreSQL sessions | `db.terminateSessions()`, `db.readOnly(true / false)` | Terminate active sessions labeled for A/B. Toggle the database default and retire existing sessions so new sessions inherit it. The observer connection is explicitly read/write. |
 | Mail and push | `serviceFault("smtp" / "push", mode)` | `ok`, `fail` or `hang` at submission. SMTP responds with a DATA rejection or withholds its reply. Push returns HTTP 503 or withholds its response. In-flight requests have deadlines and cleanup closes their sockets. |
 | Files | `blockLocalAttachment(cipher)` / `unblockLocalAttachment()` or `serviceFault("s3", mode)` | A regular file in the expected per-cipher directory path forces a real filesystem write error. S3 supports `ok`, `fail` with HTTP 403, and `hang`. It checks that the requests use the fixture's signing scope and credentials, including presigned downloads. |
@@ -72,15 +83,19 @@ Each scenario has a separate append-only JSON Lines file under the load generato
 the application data, database and file stub. The load generator writes and syncs each offer and then each
 attempt before dispatch. Each record carries a UTC timestamp and a monotonic elapsed time. The sequence joins
 the offer, attempt and response. The attempt carries the replica, operation kind, actor and synthetic state
-marker. The response carries the classification input and status, with an ID or revision when relevant. Attachment
+marker. The response carries the classification input, status and content digests where applicable. Cipher witnesses
+cover the returned content, revision and trash state, and the backing SQL payload. Account and device witnesses hash
+the persisted credentials, keys or token fields. Attachment reservations hash the exact key, size and name. Attachment
 reservations and uploads are separate operations. Uploads carry a SHA-256 of the synthetic bytes, and reconciliation
 downloads the bytes through the supported path. The fixture records account, device, cipher, invite, upload and
 config writes. Fault controls and the test-only database deletion are recorded as drill events or separate controls.
 
-The generator seals the ledger with its independent offered total. The reconciler reads the file back from disk,
-checks matching unique offer, attempt and response records and probes the authoritative state. Incomplete or
-malformed evidence, unavailable authoritative state, an acknowledged loss or a partial effect fails the drill.
-A complete non-2xx reply is a rejection. Transport errors and read deadlines without a complete response are ambiguous.
+`Lab.call` counts offered writes separately and requires an associated ledger before dispatch. The reconciler reads
+the file back from disk, checks that the nonzero seal count matches unique offer, attempt and response records,
+and probes the authoritative state. Incomplete or malformed evidence, unavailable authoritative state, an acknowledged
+loss or a partial effect fails the drill. A complete non-2xx application reply is a rejection. HTTP 502, 503 and 504,
+transport errors and read deadlines without a complete response are ambiguous. A rejected operation whose effect
+survives fails the drill unless the effect is explicitly expected.
 
 | Durable response | Authoritative effect present | Authoritative effect absent |
 | --- | --- | --- |
@@ -90,6 +105,11 @@ A complete non-2xx reply is a rejection. Transport errors and read deadlines wit
 
 For a compound operation whose probes show only part of the expected state, the result is `partial-effect`,
 regardless of response class. A missing outcome record is a ledger gap, even if state can be recovered.
+
+Serialize operations on the same object within a ledger. A later acknowledgement supersedes earlier responses for
+that object. An acknowledged permanent delete requires absence. A later ambiguous operation can explain a change if
+its own expected effect matches the recovered state. The reconciler checks the latest durable acknowledgement and
+those later possibilities together. It reports earlier superseded entries explicitly.
 
 For OBS-01, a success received by the generator but lost before its response record is durably synced
 is **unverified**. The same rule applies when the generator crashed and cannot establish whether a success was
@@ -101,14 +121,15 @@ remove an attempt, a response and the seal independently and require each case t
 ## Drills and findings
 
 Both storage runs passed locally on Linux arm64 in Colima, with Rust 1.100.1, a single `postgresql,s3` build,
-PostgreSQL 18.7 and Node.js 24.24.0. Each run passed all seven drills in about 25 seconds. The FND-03 PostgreSQL suite
-ran concurrently against its own project and passed all 15 tests. All three projects were removed after the runs.
+PostgreSQL 18.7 and Node.js 24.24.0. Each review run passed all ten drills in about 30 seconds. Twelve starts
+interrupted during Compose startup exited with status 130 and left no project containers, networks or volumes.
 
 | Scenario | Evidence and owning package |
 | --- | --- |
 | Write on A, read on B | Both fixtures reach the chosen listener. A new cipher is immediately visible on B at its acknowledged revision. Deliberately deleting a separately acknowledged cipher makes reconciliation report `acknowledged-and-LOST`. **DB-06** can extend this to compound writes. |
-| Kill A mid-workload | The push stub witnesses an in-flight submission after SQL commit, then A is killed before it can reply. B writes while A is down. After restart the interrupted write is ambiguous and present, and all acknowledged writes remain. **DB-05/06** can use this ledger with operation-specific stage probes. |
-| Restart PostgreSQL | A table lock blocks both writers. The observer verifies both wait on the lock before stopping PostgreSQL. Locally the interrupted writes returned 400, and both sync calls returned 401 during the outage. Both pools then served sync without restarting the application processes and accepted new writes. The first successful sync probes took 864–942 ms from the start of post-restart probing across the two runs. **DB-07** owns writer replacement and pool qualification. |
+| Content and history controls | Deliberately corrupting the cipher payload or trash state, account password or key, device name or push token, or attachment key, size or bytes fails reconciliation. A healthy update and permanent delete supersede their creates. Reverting the update and reintroducing the deleted row both fail. |
+| Kill A mid-workload | The barrier deliberately lands after SQL commit and before A replies, so the interrupted write is ambiguous and present by construction. B writes while A is down, and all acknowledged writes survive. **DB-05/06** own faults at the commit boundary. |
+| Restart or crash PostgreSQL | A table lock proves that both writers are blocked before graceful stop. Both pools recover and write after TCP readiness. A separate SIGKILL drill with PostgreSQL's default `synchronous_commit=on` checks acknowledged writes across crash recovery. It does not qualify unsafe commit settings or a loss of the storage device. **DB-07** owns writer replacement and pool qualification. |
 | Fail mail, push and files | A rejected SMTP DATA causes the admin invite to fail without a user row. A push relay rejection leaves the acknowledged cipher committed, with a submission recorded at the stub. A failed attachment PUT leaves its acknowledged metadata reservation and no bytes. A successful control reserves through A, uploads through B and downloads matching bytes through A. **BUS-03/04** and **FIL-02/03** own distributed delivery and incomplete upload handling. |
 | Cross-replica notification | A's socket sees the edit and B's socket receives a local B marker. B receives no A update through the marker and another 3 seconds of listening. The same assertion rejects the A event when fed the origin frames. **BUS-04** replaces this current expectation with B receiving A's committed update. |
 | Pause, terminate sessions and make PostgreSQL read-only | Paused PostgreSQL stalls both database-backed clients. After session termination, a fresh read-only session serves sync and rejects a write. When A is paused, B still serves sync. Writes resume when writable sessions are restored. **DB-07** can reuse these controls and **JOB-04** can pause an old worker across a lease deadline. |
@@ -120,7 +141,10 @@ This is one host and one database authority. It exercises stop/start, session br
 dependency failures. It has no independent network failure domains, asymmetric partitions, latency/loss shaping,
 database promotion, concurrent startup migration case or durable S3 replication. The in-memory S3 double survives
 application or database restart within a run. It checks the signing envelope, and does not validate signatures,
-imitate all S3 APIs or qualify a provider. Local folder mode injects a write error. Use S3 mode for a hung file RPC.
+imitate all S3 APIs or qualify a provider. S3 LIST behavior belongs to **FIL-02/JOB-04**. Local folder mode injects a
+write error. Use S3 mode for a hung file RPC. Mail and push submissions stay in the stub records for now.
+Their operation-ledger evidence belongs to **JOB-04/BUS-03**. Shared helper consolidation can follow the separate
+baseline extensions.
 
 LAB-01 can move the replicas, clients and dependencies into separate network namespaces or hosts, add a proxy
 or traffic control per link, and have the same client-side ledger observe the replicated database and shared file
@@ -132,4 +156,4 @@ timings are diagnostics. FND-02's workload, measurement windows, repetitions and
 | Start two processes on one PostgreSQL database with controlled mail, push and files | The timeline records both replica addresses and PostgreSQL version. Enrollment records a mobile registration. The service-faults ledger reconciles SMTP, push and file outcomes for the selected storage mode. |
 | Route calls to a chosen replica | Both directed FND-03 fixture invocations, A-to-B cipher read, B upload with A download, and same- and cross-replica WebSocket controls. |
 | Interrupt a dependency and reconcile after restart | SQL-lock and in-flight push barriers, per-pool recovery events, and the `postgres-restart` and `kill-a` ledger comparisons. The final comparison repeats all prior checks after both replicas restart. |
-| Fail on lost acknowledgements and missing ledger records | `deliberate-loss-detected` and `deliberate-gap-detected` events in the artifact. Both controls depend on the reconciler rejecting damaged evidence. |
+| Fail on lost acknowledgements and missing ledger records | `negative-control-detected`, `deliberate-gap-detected` and `deliberate-untracked-write-blocked` events in the artifact. They cover corruption, reversion, reappearance, lost acknowledgements and missing evidence. |
