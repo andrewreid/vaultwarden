@@ -125,7 +125,7 @@ With one command, the same drills run on a server that was written by others and
 by itself. The stub then only passes requests on, unchanged, and injects the faults: it holds, loses or falsifies single requests.
 
 ```sh
-# On macOS, with Apple's runtime: VW_CONTAINER_RUNTIME=container, and VW_BASELINE_BIN for a binary with postgresql,s3
+# macOS defaults to Apple container for both services. Set VW_CONTAINER_RUNTIME=docker to use Docker Compose.
 tools/fault-environment/real-store.sh
 ```
 
