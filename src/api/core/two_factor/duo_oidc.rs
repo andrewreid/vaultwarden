@@ -492,3 +492,48 @@ pub async fn validate_duo_login(
         }
     }
 }
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use diesel::{RunQueryDsl, sql_query};
+
+    use super::*;
+    use crate::db::test_db;
+
+    #[test]
+    fn test_context_must_be_consumed_before_use() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let state = "test-duo-state";
+            let email = "duo@example.test";
+            TwoFactorDuoContext::save(state, email, "nonce", 120, &conn).await.unwrap();
+
+            conn.run(|conn| {
+                sql_query(
+                    "CREATE TRIGGER deny_duo_delete BEFORE DELETE ON twofactor_duo_ctx
+                    BEGIN SELECT RAISE(ABORT, 'statement unavailable'); END",
+                )
+                .execute(conn)
+            })
+            .await
+            .unwrap();
+            let Err(err) = extract_context(state, &conn).await else {
+                panic!("a context remained usable despite unconfirmed deletion");
+            };
+            assert_eq!(Error::auth_storage(err).get_code(), 503);
+            conn.run(|conn| sql_query("DROP TRIGGER deny_duo_delete").execute(conn)).await.unwrap();
+            assert!(extract_context(state, &conn).await.unwrap().is_some());
+            assert!(extract_context(state, &conn).await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn test_duo_user_query_failure_is_propagated() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            conn.run(|conn| sql_query("ALTER TABLE users RENAME TO unavailable_users").execute(conn)).await.unwrap();
+            let err = get_duo_keys_email("duo@example.test", &conn).await.unwrap_err();
+            assert_eq!(Error::auth_storage(err).get_code(), 503);
+        });
+    }
+}

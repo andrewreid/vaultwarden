@@ -229,6 +229,7 @@ impl Device {
             self.updated_at = Utc::now().naive_utc();
         }
 
+        let tries = conn.max_tries(10);
         db_run! { conn:
             mysql {
                 crate::util::retry(||
@@ -238,7 +239,7 @@ impl Device {
                         .do_update()
                         .set(&*self)
                         .execute(conn),
-                    10,
+                    tries,
                 ).map_res("Error saving device")
             }
             postgresql, sqlite {
@@ -249,7 +250,7 @@ impl Device {
                         .do_update()
                         .set(&*self)
                         .execute(conn),
-                    10,
+                    tries,
                 ).map_res("Error saving device")
             }
         }
@@ -491,6 +492,14 @@ impl DeviceType {
     Clone, Debug, DieselNewType, Display, From, FromForm, Hash, PartialEq, Eq, Serialize, Deserialize, IdFromParam,
 )]
 pub struct DeviceId(String);
+
+impl DeviceId {
+    pub(crate) fn fits_storage(&self) -> bool {
+        // Device identifiers are opaque, and the server also accepts legacy non-UUID identifiers.
+        // The strictest schema stores up to 36 characters and PostgreSQL text cannot contain NUL.
+        !self.0.is_empty() && !self.0.contains('\0') && self.0.chars().count() <= 36
+    }
+}
 
 #[derive(Clone, Debug, DieselNewType, Display, From, FromForm, Serialize, Deserialize, UuidFromParam)]
 pub struct PushId(pub String);

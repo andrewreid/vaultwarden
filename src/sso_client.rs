@@ -1,4 +1,13 @@
-use std::{borrow::Cow, collections::HashSet, pin::Pin, sync::LazyLock, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    pin::Pin,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU16, Ordering},
+    },
+    time::Duration,
+};
 
 use openidconnect::{
     AccessToken, AsyncHttpClient, AuthDisplay, AuthPrompt, AuthType, AuthenticationFlow, AuthorizationCode,
@@ -63,24 +72,26 @@ type RefreshResult = Result<RefreshTokenResponse, (u16, String)>;
 
 #[derive(Clone)]
 pub struct Client {
-    pub http_client: OidcHttpClient,
+    pub http_client: OidcHttpClient<'static>,
     pub core_client: CustomClient,
 }
 
 #[derive(Clone)]
-pub struct OidcHttpClient {
+pub struct OidcHttpClient<'a> {
     client: reqwest::Client,
+    token_response_status: Option<&'a AtomicU16>,
 }
 
-impl OidcHttpClient {
+impl OidcHttpClient<'static> {
     fn new() -> Result<Self, reqwest::Error> {
         get_reqwest_client_builder(false).redirect(reqwest::redirect::Policy::none()).build().map(|client| Self {
             client,
+            token_response_status: None,
         })
     }
 }
 
-impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
+impl<'c> AsyncHttpClient<'c> for OidcHttpClient<'_> {
     type Error = HttpClientError<reqwest::Error>;
     type Future = Pin<Box<dyn Future<Output = Result<HttpResponse, Self::Error>> + Send + Sync + 'c>>;
 
@@ -112,6 +123,9 @@ impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
             let body = response.bytes().await.map_err(Box::new)?;
             if CONFIG.sso_debug_tokens() {
                 debug!("Response body {}", String::from_utf8_lossy(&body));
+            }
+            if let Some(token_status) = self.token_response_status {
+                token_status.store(status.as_u16(), Ordering::Relaxed);
             }
             builder.body(body.to_vec()).map_err(HttpClientError::Http)
         })
@@ -145,7 +159,7 @@ impl Client {
         provider_metadata: CoreProviderMetadata,
         client_id: ClientId,
         client_secret: ClientSecret,
-        http_client: OidcHttpClient,
+        http_client: OidcHttpClient<'static>,
     ) -> ApiResult<Self> {
         let auth_methods: Option<HashSet<CoreClientAuthMethod>> = provider_metadata
             .token_endpoint_auth_methods_supported()
@@ -275,8 +289,21 @@ impl Client {
             exchange = exchange.set_pkce_verifier(PkceCodeVerifier::new(client_verifier.into()));
         }
 
-        match exchange.request_async(&self.http_client).await {
-            Err(err) => err_code!(format!("Failed to contact token endpoint: {err}"), token_error_status(&err)),
+        // oauth2's parse error drops the status. Capture it for this exchange so plain 400/401
+        // responses preserve their existing rejection body and log, without affecting refresh.
+        let status = AtomicU16::new(0);
+        let http_client = OidcHttpClient {
+            client: self.http_client.client.clone(),
+            token_response_status: Some(&status),
+        };
+        match exchange.request_async(&http_client).await {
+            Err(err) => {
+                let code = match err {
+                    RequestTokenError::Parse(..) if matches!(status.load(Ordering::Relaxed), 400 | 401) => 400,
+                    _ => token_error_status(&err),
+                };
+                err_code!(format!("Failed to contact token endpoint: {err}"), code)
+            }
             Ok(token_response) => {
                 let oidc_nonce = Nonce::new(sso_auth.nonce.clone());
 
@@ -309,9 +336,10 @@ impl Client {
         access_token: AccessToken,
         expected_subject: Option<SubjectIdentifier>,
     ) -> ApiResult<CoreUserInfoClaims> {
+        let login = expected_subject.is_some();
         match self.core_client.user_info(access_token, expected_subject).request_async(&self.http_client).await {
             Err(err) => {
-                let code = user_info_error_status(&err);
+                let code = user_info_error_status(&err, login);
                 err_code!(format!("Request to user_info endpoint failed: {err}"), code)
             }
             Ok(user_info) => Ok(user_info),
@@ -418,7 +446,7 @@ where
     }
 }
 
-fn user_info_error_status<RE>(err: &UserInfoError<RE>) -> u16
+fn user_info_error_status<RE>(err: &UserInfoError<RE>, login: bool) -> u16
 where
     RE: std::error::Error + 'static,
 {
@@ -426,6 +454,7 @@ where
     // Anything else (rate limiting, a misconfigured scope, a body that does not parse) is not a rejection of the session.
     match err {
         UserInfoError::Response(status, ..) if *status == http::StatusCode::UNAUTHORIZED => 400,
+        UserInfoError::Response(status, ..) if login && status.is_client_error() => 400,
         UserInfoError::ClaimsVerification(_) => 400,
         _ => 503,
     }
@@ -503,6 +532,7 @@ mod tests {
         Client {
             http_client: OidcHttpClient {
                 client: reqwest::Client::new(),
+                token_response_status: None,
             },
             core_client,
         }
@@ -646,6 +676,7 @@ mod tests {
             crypto::install_rustls_crypto_provider();
             let http_client = OidcHttpClient {
                 client: reqwest::Client::new(),
+                token_response_status: None,
             };
             let result = Client::from_metadata(
                 metadata,

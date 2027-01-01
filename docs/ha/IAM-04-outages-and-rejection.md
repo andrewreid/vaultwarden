@@ -1,10 +1,25 @@
 # IAM-04 — Separate outages from credential rejection
 
-The authority must answer a required check before a request can proceed. An optional SQL lookup returns `Ok(None)` only for Diesel's `NotFound`. Other query failures retain their typed error. Authentication handlers map Diesel failures to the retryable response, and guards propagate the checkout status or return the same response on query failure. Existing credential checks still handle verified absence, bad credentials, disabled accounts, stale stamps and unsupported policies.
+The authority must answer a required check before a request can proceed. An optional SQL lookup returns `Ok(None)` only for Diesel's `NotFound`. Other query failures retain their typed error. Authentication handlers and guards use the database error kind and, when available, SQLSTATE. Invalid request identifiers are rejected before they reach a database query that depends on account existence. Existing credential checks still handle verified absence, bad credentials, disabled accounts, stale stamps and unsupported policies.
 
 The response is HTTP **503**, `Content-Type: application/json`, `Retry-After: 5`, `Cache-Control: no-cache, no-store, max-age=0`, and the body `{"error":"temporarily_unavailable"}`. The five-second retry hint is fixed. [NET-01](NET-01-client-proxy-requirements.md) requires preserving no-store and supplies no retry interval. The hint describes the service condition. A lost write response can still be ambiguous, so proxies must follow NET-01's replay rules.
 
 The small `Error` change retains diagnostic information privately, adds an auth-specific mapping for Diesel errors, and uses one representation in the Rocket 503 catcher and the handler responder. Existing rejection responders and logging still run when the auth check reaches a rejection.
+
+## Failure classification
+
+| Condition | Response |
+| --- | --- |
+| Connection pool unavailable, connection lost, temporary SQL resource or lock failure | 503 |
+| Optional SQL lookup completes with `NotFound` | Existing behavior for an absent record, including genuine credential rejection |
+| Invalid request identifier, including a NUL or device identifier exceeding 36 characters | Existing 400 response family. The unauthenticated approval creation and email 2FA routes reject uniformly before account lookup. |
+| Driver encoding, serialization, length, or constraint error | 500 for unexpected database errors. Identifiers rejected by application validation receive 400. |
+| Provider unreachable, timeout, 408, 429, 5xx, `server_error` or `temporarily_unavailable` | 503 |
+| Provider rejects a credential, including token endpoint `invalid_grant`, plain 400/401 during code exchange, or userinfo 401/403 during login | Existing rejection. A refresh userinfo 403 still signals a provider or scope configuration problem. |
+| Provider `invalid_client` | 503 for an operator configuration problem |
+| Required new-device notification or email 2FA transport failure | 503 |
+
+PostgreSQL and MySQL supply SQLSTATE for server errors. A missing dependency relation and a lock or execution timeout are temporary service failures at these boundaries. For SQLite, Diesel identifies key and check constraints but its unclassified errors have no SQLite result code. Authentication therefore uses 503 for unclassified SQLite errors from these queries after identifier validation. This also covers storage errors that the SQLite adapter cannot separate from lock failures.
 
 ## Before and after
 
@@ -33,9 +48,16 @@ The small `Error` change retains diagnostic information privately, adds an auth-
 | Provider-backed refresh and refresh userinfo | Provider connection, timeout, 408, 429 or 5xx | 503 with legacy body. Transient exchange errors could be cached. | 503 | The client keeps its session and can reattempt after recovery. The cache still deduplicates successful exchanges. |
 | Provider-backed refresh | Provider gives a verified 400/401 `invalid_grant` | 400 `invalid_grant` | 400 `invalid_grant` | Clients take their existing logout path. |
 | TOTP, email, WebAuthn and protected-action verification | Factor, challenge, pending state or replay-state query/write fails | 400, missing/invalid factor or generic storage error. The initial factor-list query could panic and return 500. | 503 | No factor is verified through missing evidence. Required replay state must be stored. |
-| Recovery code | Org 2FA policy query fails | A failed policy query could be treated as empty and recovery could continue. | 503 | The organization check precedes removing the account's factors or clearing remembered proofs. |
-| Duo and YubiKey second factor | Context lookup/consumption fails, or required remote verification is temporarily unavailable | 400, missing or invalid verification. A failed Duo context delete could be ignored. | 503 | The factor stays required. A confirmed credential rejection still takes the original path. |
+| Recovery code or removing the last factor | Required org 2FA policy query fails | A failed recovery policy read could be treated as empty. Factor settings read the policy after deletion. | 503 | The policy read succeeds before the factor is removed. Concurrent settings removals are serialized by the account lock, and membership changes commit with factor removal. |
+| Sync and profile | An authoritative organization, cipher, folder, favorite, archive, attachment, collection, Send, policy or decryption read fails | Some reads returned an incomplete 200. Others returned 500. | 503 | The client receives no replacement cache data. |
+| Member restoration, personal ownership and single-organization checks | Policy, membership or count read fails | A policy could look absent or inapplicable. A failed count could look like zero. | 503 | No permission decision is taken from missing evidence. |
+| Emergency trusted contacts | Account lookup fails during an invitation read | 200 with contacts missing. An invitation could be removed. | 503 | Invitation state is kept. |
+| Required device notification and sending email 2FA codes | SMTP or sendmail transport fails | 400 | 503 | Required delivery still gates login. The client can request another code after recovery. |
+| Duo second factor | Required account lookup or context consumption fails | 400 or fallback to default provider keys. | 503 | SQLite faults verify the failed lookup and that a valid context may only be returned after deletion. |
+| YubiKey second factor | Required remote verification is temporarily unavailable | 400 | 503 | Loopback verifies transport refusal separately from a locally unregistered key. |
 | Send access grant and access route | Send/OTP query or required count update fails | 404, missing/inaccessible Send, or 400 from a failed count update | 503 | No grant or successful access response is produced from an unknown decision. A count update may already have committed. |
+
+For required device mail, the server completes the response reads, saves the device in a transaction, sends the mail, and commits before issuing credentials. Failure to save prevents delivery. A transport failure rolls back the change that marks the device as seen. Delivery can already have succeeded if the final commit fails or its result is lost. Best-effort mail starts only after the device save and required reads succeed. The required-device-mail fixture now expects 503 and verifies the same device still requires mail on retry. The email 2FA fixture also verifies 503 and successful delivery after recovery.
 
 The OIDC HTTP client retains its ten-second per-request timeout. No production database timeout or retry is introduced here. Pausing PostgreSQL can stall an already dispatched query, including the database's own timers. FND-04 therefore pauses in-flight work and terminates the blocked sessions after resuming it. DB-07 owns bounding a stalled database I/O path and its recovery. The SSO userinfo request follows a single-use code exchange. If that code was spent before the outage surfaced, the user may need to start a fresh authorization. IAM-05 owns provider exchange and rotation ambiguity across processes.
 
@@ -53,12 +75,12 @@ The MySQL/MariaDB SSO account-matching defect is described in [IAM-01](IAM-01-au
 | Admin cookie | Valid admin JWT, then an available connection for a database route | SQLite pool exhaustion returns 503 without a replacement cookie. The original cookie succeeds on recovery. |
 | `PublicToken` | Signed unexpired org claim and the corresponding current SQL key | The organization API-key test covers a valid key, an invalid token, and failure of the authoritative lookup. |
 | `SendHeaders` and Send access | Signed unexpired claim plus current accessibility, applicable OTP or password, and the count update when required | Synthetic Send probes cover valid access, invalid token, unavailable Send authority and access after restoration. The PostgreSQL count-write witness checks that an ambiguous 503 cannot be replayed as successful access. |
-| Login and second factor | Primary proof and any required policy, challenge, replay state and device checks | Existing healthy and rejection fixtures plus the new SQLite account/device/factor/policy faults. A failed recovery policy lookup leaves TOTP required and the validated recovery code usable on the next attempt. |
+| Login and second factor | Primary proof and any required policy, challenge, replay state and device checks | Existing healthy and rejection fixtures plus SQLite and PostgreSQL dependency faults. A failed recovery policy lookup leaves TOTP required and the recovery code usable on the next attempt. In a PostgreSQL overlap, the second factor removal waits for the first, then enforces the policy when no factors remain. |
 | Refresh | Verified grant, device/account, applicable provider proof and successful required saves | SQLite and PostgreSQL fixtures isolate pool, query and write failures. The two-replica witness compares the entire authoritative device row across the lookup and checkout faults. The OIDC stub distinguishes provider failure from an OAuth refusal. |
 
 ## Client cache proof
 
-The two-replica scenario starts from a real encrypted sync result. It applies the JavaScript, Android and iOS HTTP decisions documented in [IAM-01](IAM-01-authentication-state.md#what-clients-do-with-it) and [NET-01](NET-01-client-proxy-requirements.md). The script keeps the same tokens and cached item through 503s from a terminated database query and a pool outage. After the database returns, it refreshes on one replica with the retained token and syncs on the other without signing in again. A genuine `invalid_grant` exercises the terminal session branch. The proof covers cache retention across a retryable HTTP failure. Actual offline unlock, reload and OS persistence are IAM-06 evidence.
+The two-replica scenario starts from a real encrypted sync result. It applies the JavaScript, Android and iOS HTTP decisions documented in [IAM-01](IAM-01-authentication-state.md#what-clients-do-with-it) and [NET-01](NET-01-client-proxy-requirements.md). The script keeps the same tokens and cached item through 503s from a terminated database query and a pool outage. After the database returns, it refreshes on one replica with the retained token and syncs on the other without signing in again. A genuine `invalid_grant` exercises the terminal session branch. Separate PostgreSQL query faults verify the exact response and cache retention when individual sync reads fail after authentication, including profile memberships and cipher metadata. The proof covers cache retention across a retryable HTTP failure. Actual offline unlock, reload and OS persistence are IAM-06 evidence.
 
 The OIDC fixture exercises a 502 carrying a misleading OAuth body, a request deadline and recovery with the same refresh token. A real 401 `invalid_grant` ends the session. Password, passkey and personal API-key authentication and their supported renewals make no IdP requests during the fixture outage.
 
@@ -68,7 +90,11 @@ The OIDC fixture exercises a 502 carrying a misleading OAuth body, a request dea
 - **AVL-04** owns admission and fencing during isolation, including existing connections and safe re-entry.
 - **NET-02** must provision matching `DOMAIN`, signing key material and deployment secrets so that cryptographic rejection still means what clients expect.
 - **DB-07** owns connection and statement deadlines, evacuation of stale sessions, and connection-pool behavior during recovery.
-- **IAM-05** owns simultaneous revocation and refresh, coordination of provider rotation, and portable continuation. **IAM-06** owns stock-client offline unlock qualification.
+- **IAM-05** owns simultaneous revocation and refresh, coordination of provider rotation, and portable continuation. A Duo context is consumed before the provider health check and exchange, so a later outage requires a new Duo flow. A provider `server_error` recorded on the OIDC authorization state keeps that attempt failed until the state expires.
+- **CFG-09** owns the HTML admin error experience. Admin pages can currently display the JSON 503 response.
+- **DB-06** owns registration and email-change writes when an account lookup cannot establish that an address is free.
+- **DB-05** owns taking emergency access to an account when organization membership cannot be read or removed.
+- **IAM-06** owns stock-client offline unlock qualification.
 
 ## Evidence commands
 
@@ -78,7 +104,7 @@ The OIDC fixture exercises a 502 carrying a misleading OAuth body, a request dea
 - `tools/standalone-baseline/run.sh sqlite` and `tools/standalone-baseline/run.sh postgresql`
 - `node --test tools/fault-environment/iam04.test.mjs` with the lab database and `VW_BASELINE_BIN` set
 
-The historical IAM-01 snapshots stay available. The two new outage snapshots record the new wire behavior. PostgreSQL continues using DB-01's historical observations and selects the 503 target for the session query and write cases.
+The historical IAM-01 snapshots stay available. The two new outage snapshots record the new wire behavior. PostgreSQL continues using DB-01's historical observations and selects the 503 target for session queries and writes, authoritative sync queries, organization policy decisions, and emergency contact reads.
 
 ## Mutation checks
 
@@ -96,3 +122,19 @@ Each disposable mutant built successfully and the corresponding fixture failed.
 | Treat provider refresh 5xx as rejection | OIDC dependency error and recovery |
 | Omit the retry hint | SQLite guard and grant matrix |
 | Turn verified refresh rejection into 503 | SQLite refresh tokens |
+
+## Statement-level regression checks
+
+| Branch | Fault evidence |
+| --- | --- |
+| Login device lookup | PostgreSQL device read returns 503 and leaves no device row. |
+| Passkey factor requirement | PostgreSQL factor-list read returns 503. |
+| TOTP replay state | A separate PostgreSQL replay-state read fails. The valid code works when the database recovers and a replay is refused. |
+| SSO identity and email association | Independent PostgreSQL statements fail in separate requests. |
+| Best-effort user event | The PostgreSQL event insert fails and the original valid login still succeeds. |
+| Master password policy | The PostgreSQL policy read fails and normal login succeeds after recovery. |
+| Duo context consumption and user lookup | SQLite model tests isolate each failure. |
+| OIDC callback `server_error` | A provider callback refusal is retryable at the token endpoint. |
+| Approving device | The trusted-device response requires the PostgreSQL device list. |
+| Pending email login | A failed PostgreSQL read prevents sending the code. The same client sends it after recovery. |
+| YubiKey verification | A local transport refusal is retryable. An unregistered key still fails. |

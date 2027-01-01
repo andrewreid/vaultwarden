@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{self, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType, core::log_event},
+    api::{self, ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType, core::log_event},
     auth::ClientVersion,
     auth::{Headers, OrgIdGuard, OwnerHeaders},
     config::PathType,
@@ -27,6 +27,7 @@ use crate::{
             Send, User, UserId, access_rank, is_data_blob_encrypted,
         },
     },
+    error::Error,
     util::{NumberOrString, deser_opt_nonempty_str, save_temp_file},
 };
 
@@ -126,10 +127,10 @@ struct SyncData {
 
 #[get("/sync?<data..>")]
 async fn sync(data: SyncData, headers: Headers, client_version: Option<ClientVersion>, conn: DbConn) -> JsonResult {
-    let user_json = headers.user.to_json(&conn).await;
+    let user_json = headers.user.to_json(&conn).await?;
 
     // Get all ciphers which are visible by the user
-    let mut ciphers = Cipher::find_by_user_visible(&headers.user.uuid, &conn).await;
+    let mut ciphers = Cipher::try_find_by_user_visible(&headers.user.uuid, &conn).await.map_err(Error::auth_storage)?;
 
     // Filter out SSH keys if the client version is less than 2024.12.0
     let show_ssh_keys = client_version.is_some_and(|v| {
@@ -140,7 +141,7 @@ async fn sync(data: SyncData, headers: Headers, client_version: Option<ClientVer
         ciphers.retain(|c| c.atype != 5);
     }
 
-    let cipher_sync_data = CipherSyncData::new(&headers.user.uuid, CipherSyncType::User, &conn).await;
+    let cipher_sync_data = CipherSyncData::new(&headers.user.uuid, CipherSyncType::User, &conn).await?;
 
     // Lets generate the ciphers_json using all the gathered info
     let mut ciphers_json = Vec::with_capacity(ciphers.len());
@@ -150,23 +151,37 @@ async fn sync(data: SyncData, headers: Headers, client_version: Option<ClientVer
         );
     }
 
-    let collections = Collection::find_by_user_uuid(headers.user.uuid.clone(), &conn).await;
+    let collections =
+        Collection::try_find_by_user_uuid(headers.user.uuid.clone(), &conn).await.map_err(Error::auth_storage)?;
     let mut collections_json = Vec::with_capacity(collections.len());
     for c in collections {
         collections_json.push(c.to_json_details(&headers.user.uuid, Some(&cipher_sync_data), &conn).await);
     }
 
-    let folders_json: Vec<Value> =
-        Folder::find_by_user(&headers.user.uuid, &conn).await.iter().map(Folder::to_json).collect();
+    let folders_json: Vec<Value> = Folder::try_find_by_user(&headers.user.uuid, &conn)
+        .await
+        .map_err(Error::auth_storage)?
+        .iter()
+        .map(Folder::to_json)
+        .collect();
 
-    let sends_json: Vec<Value> =
-        Send::find_by_user(&headers.user.uuid, &conn).await.iter().map(Send::to_json).collect();
+    let sends_json: Vec<Value> = Send::try_find_by_user(&headers.user.uuid, &conn)
+        .await
+        .map_err(Error::auth_storage)?
+        .iter()
+        .map(Send::to_json)
+        .collect();
 
-    let policies_json: Vec<Value> =
-        OrgPolicy::find_confirmed_by_user(&headers.user.uuid, &conn).await.iter().map(OrgPolicy::to_json).collect();
+    let policies_json: Vec<Value> = OrgPolicy::try_find_confirmed_by_user(&headers.user.uuid, &conn)
+        .await
+        .map_err(Error::auth_storage)?
+        .iter()
+        .map(OrgPolicy::to_json)
+        .collect();
 
     let policies_new_json: Vec<Value> = OrgPolicy::find_accepted_and_confirmed_by_user(&headers.user.uuid, &conn)
         .await
+        .map_err(Error::auth_storage)?
         .iter()
         .map(OrgPolicy::to_json)
         .collect();
@@ -196,8 +211,8 @@ async fn sync(data: SyncData, headers: Headers, client_version: Option<ClientVer
 
 #[get("/ciphers")]
 async fn get_ciphers(headers: Headers, conn: DbConn) -> JsonResult {
-    let ciphers = Cipher::find_by_user_visible(&headers.user.uuid, &conn).await;
-    let cipher_sync_data = CipherSyncData::new(&headers.user.uuid, CipherSyncType::User, &conn).await;
+    let ciphers = Cipher::try_find_by_user_visible(&headers.user.uuid, &conn).await.map_err(Error::auth_storage)?;
+    let cipher_sync_data = CipherSyncData::new(&headers.user.uuid, CipherSyncType::User, &conn).await?;
 
     let mut ciphers_json = Vec::with_capacity(ciphers.len());
     for c in ciphers {
@@ -251,7 +266,7 @@ async fn cipher_json_for_scope(
     headers: &Headers,
     scope: CipherAccessScope,
     conn: &DbConn,
-) -> Result<Value, crate::Error> {
+) -> Result<Value, Error> {
     match scope {
         CipherAccessScope::User => {
             cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, conn).await
@@ -360,7 +375,7 @@ pub struct CipherValidationError {
     pub message: String,
 }
 
-impl From<CipherValidationError> for crate::Error {
+impl From<CipherValidationError> for Error {
     fn from(e: CipherValidationError) -> Self {
         Self::new_msg(e.message)
     }
@@ -553,7 +568,7 @@ async fn enforce_personal_ownership_policy(data: Option<&CipherData>, headers: &
     if data.is_none_or(|d| d.organization_id.is_none()) {
         let user_id = &headers.user.uuid;
         let policy_type = OrgPolicyType::PersonalOwnership;
-        if OrgPolicy::is_applicable_to_user(user_id, policy_type, None, conn).await {
+        if OrgPolicy::is_applicable_to_user(user_id, policy_type, None, conn).await? {
             err!("Due to an Enterprise Policy, you are restricted from saving items to your personal vault.")
         }
     }
@@ -845,7 +860,7 @@ pub async fn seed_cipher(
     folder_ids: &HashMap<FolderId, FolderId>,
     mut attachment_files: HashMap<String, Vec<u8>>,
     conn: &DbConn,
-) -> api::ApiResult<CipherId> {
+) -> ApiResult<CipherId> {
     // Not in the request model, but a trashed cipher has to stay trashed
     let deleted_at = encrypted.get("deletedDate").and_then(Value::as_str).map(parse_seed_date).transpose()?;
     let mut data: CipherData = serde_json::from_value(encrypted)?;
@@ -896,7 +911,7 @@ pub async fn seed_cipher(
 }
 
 #[cfg(feature = "unsafe_test_mode")]
-fn parse_seed_date(date: &str) -> api::ApiResult<NaiveDateTime> {
+fn parse_seed_date(date: &str) -> ApiResult<NaiveDateTime> {
     match chrono::DateTime::parse_from_rfc3339(date) {
         Ok(date) => Ok(date.naive_utc()),
         Err(e) => err!(format!("Invalid date {}: {e}", date.escape_debug())),
@@ -982,7 +997,7 @@ pub async fn import_folders(
     relations: impl Iterator<Item = (usize, usize)>,
     user_id: &UserId,
     conn: &DbConn,
-) -> Result<HashMap<usize, FolderId>, crate::Error> {
+) -> Result<HashMap<usize, FolderId>, Error> {
     let existing_folders: HashSet<Option<FolderId>> =
         Folder::find_by_user(user_id, conn).await.into_iter().map(|f| Some(f.uuid)).collect();
     let mut folder_ids: Vec<FolderId> = Vec::with_capacity(folders.len());
@@ -1909,7 +1924,7 @@ async fn save_attachment(
     scope: CipherAccessScope,
     conn: DbConn,
     nt: Notify<'_>,
-) -> Result<(Cipher, DbConn), crate::error::Error> {
+) -> Result<(Cipher, DbConn), Error> {
     let data = data.into_inner();
 
     let Ok(size) = i64::try_from(data.data.len()) else {
@@ -2932,7 +2947,7 @@ pub enum CipherSyncType {
 }
 
 impl CipherSyncData {
-    pub async fn new(user_id: &UserId, sync_type: CipherSyncType, conn: &DbConn) -> Self {
+    pub async fn new(user_id: &UserId, sync_type: CipherSyncType, conn: &DbConn) -> ApiResult<Self> {
         let cipher_folders: HashMap<CipherId, FolderId>;
         let cipher_favorites: HashSet<CipherId>;
         let cipher_archives: HashMap<CipherId, NaiveDateTime>;
@@ -2940,13 +2955,19 @@ impl CipherSyncData {
             // User Sync supports Folders, Favorites, and Archives
             CipherSyncType::User => {
                 // Generate a HashMap with the Cipher UUID as key and the Folder UUID as value
-                cipher_folders = FolderCipher::find_by_user(user_id, conn).await.into_iter().collect();
+                cipher_folders =
+                    FolderCipher::find_by_user(user_id, conn).await.map_err(Error::auth_storage)?.into_iter().collect();
 
                 // Generate a HashSet of all the Cipher UUID's which are marked as favorite
-                cipher_favorites = Favorite::get_all_cipher_uuid_by_user(user_id, conn).await.into_iter().collect();
+                cipher_favorites = Favorite::get_all_cipher_uuid_by_user(user_id, conn)
+                    .await
+                    .map_err(Error::auth_storage)?
+                    .into_iter()
+                    .collect();
 
                 // Generate a HashMap with the Cipher UUID as key and the archived date time as value
-                cipher_archives = Archive::find_by_user(user_id, conn).await.into_iter().collect();
+                cipher_archives =
+                    Archive::find_by_user(user_id, conn).await.map_err(Error::auth_storage)?.into_iter().collect();
             }
             // Organization Sync does not support Folders, Favorites, or Archives.
             // If these are set, it will cause issues in the web-vault.
@@ -2958,15 +2979,17 @@ impl CipherSyncData {
         }
 
         // Generate a HashMap with the Organization UUID as key and the Membership record
-        let members: HashMap<OrganizationId, Membership> = Membership::find_confirmed_by_user(user_id, conn)
+        let members: HashMap<OrganizationId, Membership> = Membership::try_find_confirmed_by_user(user_id, conn)
             .await
+            .map_err(Error::auth_storage)?
             .into_iter()
             .map(|m| (m.org_uuid.clone(), m))
             .collect();
 
         // Generate a list of Cipher UUID's containing a Vec with one or more Attachment records
         let orgs: Vec<OrganizationId> = members.keys().cloned().collect();
-        let attachments = Attachment::find_all_by_user_and_orgs(user_id, &orgs, conn).await;
+        let attachments =
+            Attachment::find_all_by_user_and_orgs(user_id, &orgs, conn).await.map_err(Error::auth_storage)?;
         let mut cipher_attachments: HashMap<CipherId, Vec<Attachment>> = HashMap::with_capacity(attachments.len());
         for attachment in attachments {
             cipher_attachments.entry(attachment.cipher_uuid.clone()).or_default().push(attachment);
@@ -2976,21 +2999,25 @@ impl CipherSyncData {
         // lists every collection of its ciphers instead, so it fills this map itself.
         let mut cipher_collections: HashMap<CipherId, Vec<CollectionId>> = HashMap::new();
         if sync_type == CipherSyncType::User {
-            for (cipher, collection) in Cipher::get_collections_with_cipher_by_user(user_id.clone(), None, conn).await {
+            for (cipher, collection) in Cipher::get_collections_with_cipher_by_user(user_id.clone(), None, conn)
+                .await
+                .map_err(Error::auth_storage)?
+            {
                 cipher_collections.entry(cipher).or_default().push(collection);
             }
         }
 
         // Generate a HashMap with the User_Collections UUID as key and the CollectionUser record
-        let user_collections: HashMap<CollectionId, CollectionUser> = CollectionUser::find_by_user(user_id, conn)
+        let user_collections: HashMap<CollectionId, CollectionUser> = CollectionUser::try_find_by_user(user_id, conn)
             .await
+            .map_err(Error::auth_storage)?
             .into_iter()
             .map(|uc| (uc.collection_uuid.clone(), uc))
             .collect();
 
         // Generate a HashMap with the collections_uuid as key and the CollectionGroup record
         let user_collections_groups: HashMap<CollectionId, CollectionGroup> = if CONFIG.org_groups_enabled() {
-            CollectionGroup::find_by_user(user_id, None, conn).await.into_iter().fold(
+            CollectionGroup::try_find_by_user(user_id, None, conn).await.map_err(Error::auth_storage)?.into_iter().fold(
                 HashMap::new(),
                 |mut combined_permissions, cg| {
                     combined_permissions
@@ -3014,7 +3041,11 @@ impl CipherSyncData {
 
         // Get all organizations that the given user has full access to via group assignment
         let user_group_full_access_for_organizations: HashSet<OrganizationId> = if CONFIG.org_groups_enabled() {
-            Group::get_orgs_by_user_with_full_access(user_id, conn).await.into_iter().collect()
+            Group::get_orgs_by_user_with_full_access(user_id, conn)
+                .await
+                .map_err(Error::auth_storage)?
+                .into_iter()
+                .collect()
         } else {
             HashSet::new()
         };
@@ -3028,12 +3059,14 @@ impl CipherSyncData {
                     .filter(|m| m.has_full_access() || user_group_full_access_for_organizations.contains(&m.org_uuid))
                     .map(|m| m.org_uuid.clone())
                     .collect();
-                CollectionCipher::find_my_items_only_by_orgs(full_access_orgs, conn).await
+                CollectionCipher::try_find_my_items_only_by_orgs(full_access_orgs, conn)
+                    .await
+                    .map_err(Error::auth_storage)?
             }
             CipherSyncType::Organization => HashSet::new(),
         };
 
-        Self {
+        Ok(Self {
             cipher_attachments,
             cipher_folders,
             cipher_favorites,
@@ -3044,7 +3077,7 @@ impl CipherSyncData {
             user_collections_groups,
             user_group_full_access_for_organizations,
             my_items_only_ciphers,
-        }
+        })
     }
 }
 
@@ -3115,7 +3148,7 @@ mod custom_role_tests {
                     }
                 );
                 assert_eq!(Folder::find_by_user(&user.uuid, &conn).await.len(), usize::from(valid));
-                assert_eq!(FolderCipher::find_by_user(&user.uuid, &conn).await.len(), usize::from(valid));
+                assert_eq!(FolderCipher::find_by_user(&user.uuid, &conn).await.unwrap().len(), usize::from(valid));
                 let revision = User::find_by_uuid(&user.uuid, &conn).await.unwrap().updated_at;
                 assert_eq!(revision.year() > 2000, valid);
             }

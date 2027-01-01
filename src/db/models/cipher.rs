@@ -1059,6 +1059,15 @@ impl Cipher {
         cipher_uuids: &Vec<CipherId>,
         conn: &DbConn,
     ) -> Vec<Self> {
+        Self::try_find_by_user(user_uuid, visible_only, cipher_uuids, conn).await.expect("Error loading ciphers")
+    }
+
+    pub(crate) async fn try_find_by_user(
+        user_uuid: &UserId,
+        visible_only: bool,
+        cipher_uuids: &Vec<CipherId>,
+        conn: &DbConn,
+    ) -> QueryResult<Vec<Self>> {
         // access_all and admin rights don't reach the items stored only in another member's My Items collection
         if CONFIG.org_groups_enabled() {
             conn.run(move |conn| {
@@ -1111,7 +1120,7 @@ impl Cipher {
                     query = query.filter(ciphers::uuid.eq_any(cipher_uuids));
                 }
 
-                query.select(ciphers::all_columns).distinct().load::<Self>(conn).expect("Error loading ciphers")
+                query.select(ciphers::all_columns).distinct().load::<Self>(conn)
             })
             .await
         } else {
@@ -1149,7 +1158,7 @@ impl Cipher {
                     query = query.filter(ciphers::uuid.eq_any(cipher_uuids));
                 }
 
-                query.select(ciphers::all_columns).distinct().load::<Self>(conn).expect("Error loading ciphers")
+                query.select(ciphers::all_columns).distinct().load::<Self>(conn)
             })
             .await
         }
@@ -1158,6 +1167,10 @@ impl Cipher {
     // Find all ciphers visible to the specified user.
     pub async fn find_by_user_visible(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
         Self::find_by_user(user_uuid, true, &vec![], conn).await
+    }
+
+    pub(crate) async fn try_find_by_user_visible(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
+        Self::try_find_by_user(user_uuid, true, &vec![], conn).await
     }
 
     pub async fn find_by_user_and_ciphers(
@@ -1326,6 +1339,7 @@ impl Cipher {
     pub async fn get_accessible_collections(&self, user_uuid: UserId, conn: &DbConn) -> Vec<CollectionId> {
         Self::get_collections_with_cipher_by_user(user_uuid, Some(self.uuid.clone()), conn)
             .await
+            .unwrap_or_default()
             .into_iter()
             .map(|(_, collection_uuid)| collection_uuid)
             .collect()
@@ -1436,7 +1450,7 @@ impl Cipher {
         user_uuid: UserId,
         cipher_uuid: Option<CipherId>,
         conn: &DbConn,
-    ) -> Vec<(CipherId, CollectionId)> {
+    ) -> QueryResult<Vec<(CipherId, CollectionId)>> {
         let groups_enabled = CONFIG.org_groups_enabled();
         conn.run(move |conn| {
             let mut query = ciphers_collections::table
@@ -1488,11 +1502,7 @@ impl Cipher {
             if let Some(cipher_uuid) = cipher_uuid {
                 query = query.filter(ciphers_collections::cipher_uuid.eq(cipher_uuid));
             }
-            query
-                .select(ciphers_collections::all_columns)
-                .distinct()
-                .load::<(CipherId, CollectionId)>(conn)
-                .unwrap_or_default()
+            query.select(ciphers_collections::all_columns).distinct().load::<(CipherId, CollectionId)>(conn)
         })
         .await
     }
@@ -1501,14 +1511,13 @@ impl Cipher {
     pub async fn get_collections_with_cipher_by_organization(
         org_uuid: &OrganizationId,
         conn: &DbConn,
-    ) -> Vec<(CipherId, CollectionId)> {
+    ) -> QueryResult<Vec<(CipherId, CollectionId)>> {
         conn.run(move |conn| {
             ciphers_collections::table
                 .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
                 .filter(collections::org_uuid.eq(org_uuid))
                 .select(ciphers_collections::all_columns)
                 .load::<(CipherId, CollectionId)>(conn)
-                .unwrap_or_default()
         })
         .await
     }
@@ -1530,6 +1539,7 @@ impl Cipher {
         let in_collections: HashSet<CipherId> =
             Self::get_collections_with_cipher_by_organization(&member.org_uuid, conn)
                 .await
+                .unwrap_or_default()
                 .into_iter()
                 .map(|(cipher, _)| cipher)
                 .collect();
@@ -1583,11 +1593,11 @@ mod tests {
             cipher.save(&conn).await.unwrap();
             cipher.set_archived_at(Utc::now().naive_utc(), &user.uuid, &conn).await.unwrap();
 
-            assert_eq!(Archive::find_by_user(&user.uuid, &conn).await.len(), 1);
+            assert_eq!(Archive::find_by_user(&user.uuid, &conn).await.unwrap().len(), 1);
 
             cipher.delete(&conn).await.unwrap();
 
-            assert_eq!(Archive::find_by_user(&user.uuid, &conn).await, Vec::new());
+            assert_eq!(Archive::find_by_user(&user.uuid, &conn).await.unwrap(), Vec::new());
         });
     }
 }

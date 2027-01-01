@@ -28,7 +28,7 @@ import {
     until,
     upgradeStatus,
 } from "./lib.mjs";
-import { createOrganization, join as joinOrganization, organizationData } from "./through-proxy.mjs";
+import { createOrganization, join as joinOrganization, migrate, needsPostgres, organizationData, startThroughProxy } from "./through-proxy.mjs";
 import { expectUnavailable } from "./iam04-client.mjs";
 
 const server = sharedServer();
@@ -648,10 +648,12 @@ test("required new-device mail blocks personal API-key login when delivery fails
             const { apiKey } = await alice.ok("POST", "/api/accounts/api-key", secret);
             assert.equal((await personalKeyLogin(recorder.device(alice.account, "cli"), id, apiKey)).status, 200);
             mailbox.refuseMail();
-            assertRefused(
-                await personalKeyLogin(recorder.device(alice.account, "another CLI"), id, apiKey),
-                "Could not send login notification email. Please contact your administrator.",
-            );
+            const another = recorder.device(alice.account, "another CLI");
+            for (let attempt = 0; attempt < 2; attempt++) {
+                expectUnavailable(await personalKeyLogin(another, id, apiKey), "required new-device email");
+            }
+            mailbox.acceptMail();
+            assert.equal((await personalKeyLogin(another, id, apiKey)).status, 200);
         });
     } finally {
         mailbox.close();
@@ -820,6 +822,56 @@ test("codes by email", ownServer, async (t) => {
             await own.restart(mailbox.env);
             steps.add("a code from before a restart", await withCode(kept.code), remembered);
             steps.matches(t, "email");
+        });
+    } finally {
+        mailbox.close();
+    }
+});
+
+test("invalid login identifiers are rejected uniformly and mail outages are retryable", ownServer, async () => {
+    const mailbox = await Mailbox.open();
+    try {
+        await withServer({ ...mailbox.env, ORG_EVENTS_ENABLED: "true" }, async (own, recorder) => {
+            const alice = await signUp(recorder, "alice");
+            const { id } = await alice.ok("GET", "/api/accounts/profile");
+            const known = alice.account.email;
+            const unknown = recorder.account("unknown").email;
+            for (const deviceIdentifier of ["id".repeat(19), "device\0id"]) {
+                const request = (email) => ({
+                    json: { deviceIdentifier, email, accessCode: ACCESS_CODE, publicKey: "a2V5" },
+                });
+                const askApproval = (email) => recorder.call("anyone", "POST", "/api/auth-requests", request(email));
+                const loggedIn = await askApproval(known);
+                const absent = await askApproval(unknown);
+                assertRefused(loggedIn, "AuthRequest doesn't exist");
+                assert.equal(absent.status, loggedIn.status);
+                assert.deepEqual(absent.body, loggedIn.body);
+
+                const send = (email, extra) => recorder.call("anyone", "POST", "/api/two-factor/send-email-login", {
+                    json: { email, ...extra },
+                });
+                for (const data of [{ deviceIdentifier }, { authRequestId: "x".repeat(37), authRequestAccessCode: ACCESS_CODE }]) {
+                    const existing = await send(known, data);
+                    const missing = await send(unknown, data);
+                    assertRefused(existing, "Username or password is incorrect. Try again");
+                    assert.equal(missing.status, existing.status);
+                    assert.deepEqual(missing.body, existing.body);
+                }
+            }
+
+            const failures = () => sql(own, `SELECT COUNT(*) FROM event WHERE user_uuid = '${id}' AND event_type = 1005`);
+            const [before] = await failures();
+            assertRefused(await login(alice, withRequest("x".repeat(37))), "Auth request not found. Try again.");
+            assert.deepEqual(await failures(), [String(Number(before) + 1)]);
+            assertRefused(await login(alice, { deviceIdentifier: "x".repeat(37) }), "Error saving device");
+
+            await enableEmailFactor(alice, mailbox);
+            const sendCode = () => alice.call("POST", "/api/two-factor/send-email-login", { email: known, ...secret });
+            mailbox.refuseMail();
+            expectUnavailable(await sendCode(), "required second-factor email");
+            mailbox.acceptMail();
+            assert.equal((await sendCode()).status, 200);
+            assert.equal((await login(alice, second(PROVIDER.email, await mailbox.code(known)))).status, 200);
         });
     } finally {
         mailbox.close();
@@ -1466,3 +1518,158 @@ test("a refresh while the sessions are ended", sqliteOnly, (t) =>
         });
     }),
 );
+
+
+test("login and factor operations keep required SQL failures separate from best-effort events", needsPostgres, async (t) => {
+    await migrate();
+    const mailbox = await Mailbox.open();
+    t.after(() => mailbox.close());
+    const { proxy, recorder, stop } = await startThroughProxy({
+        ...mailbox.env, DOMAIN: "http://localhost", ORG_EVENTS_ENABLED: "true",
+        YUBICO_CLIENT_ID: "1", YUBICO_SECRET_KEY: Buffer.alloc(20, 1).toString("base64"),
+        YUBICO_SERVER: "https://127.0.0.1:1",
+    });
+    t.after(stop);
+    const alice = await signUp(recorder, "statement-failures");
+    const newDevice = recorder.device(alice.account, "new device");
+    const { id } = await alice.ok("GET", "/api/accounts/profile");
+    const count = (query) => sql(recorder.server, query);
+    async function fail(statement, request, options) {
+        const fault = proxy.interrupt("fail", statement, options);
+        try {
+            return await request();
+        } finally {
+            proxy.clear();
+            assert.ok(fault.fired, `no statement matched ${statement}`);
+        }
+    }
+
+    const byDevice = `WHERE uuid = '${newDevice.id}' AND user_uuid = '${id}'`;
+    expectUnavailable(await fail(/^SELECT .* FROM "devices"/s, () => login(newDevice)), "login device lookup");
+    assert.deepEqual(await count(`SELECT COUNT(*) FROM devices ${byDevice}`), ["0"]);
+    const eventFailure = await fail(/^INSERT INTO "event"/, () => login(newDevice));
+    assert.equal(eventFailure.status, 200);
+
+    const authenticator = await createPasskey(alice, "http://localhost");
+    const passkey = async () => {
+        const { body } = await passkeyOptions(recorder);
+        return passkeyLogin(newDevice, body.token, authenticator.sign(body.options));
+    };
+    expectUnavailable(await fail(/^SELECT .* FROM "twofactor" WHERE .*"atype" </s, passkey), "passkey factor list");
+
+    const member = await signUp(recorder, "member");
+    const [code] = await enableTotp(member);
+    const memberDevice = recorder.device(member.account, "new TOTP device");
+    const totp = () => login(memberDevice, second(PROVIDER.authenticator, code));
+    const replay = /^SELECT .* FROM "twofactor" WHERE .*"atype" =/s;
+    expectUnavailable(await fail(replay, totp), "TOTP replay state");
+    assert.equal((await totp()).status, 200);
+    const repeated = await totp();
+    assert.equal(repeated.status, 400);
+
+    const policy = /^SELECT .* FROM \("org_policies" INNER JOIN "users_organizations"/s;
+    expectUnavailable(await fail(policy, () => login(alice)), "master password policy");
+    assert.equal((await login(alice)).status, 200);
+
+    const emailAccount = await signUp(recorder, "email");
+    await enableEmailFactor(emailAccount, mailbox);
+    const emailDevice = recorder.device(emailAccount.account, "pending");
+    assert.equal((await login(emailDevice)).status, 400);
+    const send = () => emailDevice.call("POST", "/api/two-factor/send-email-login", {
+        email: emailAccount.account.email, deviceIdentifier: emailDevice.id,
+    });
+    expectUnavailable(await fail(/^SELECT .* FROM "twofactor_incomplete"/s, send), "pending email login");
+    assert.equal((await send()).status, 200);
+    assert.ok(await mailbox.code(emailAccount.account.email));
+
+    const { randomUUID } = await import("node:crypto");
+    const yubico = await signUp(recorder, "yubico");
+    const yubicoId = (await yubico.ok("GET", "/api/accounts/profile")).id;
+    const yubicoKey = "cccccccccccc";
+    await insert(recorder.server, "twofactor", {
+        uuid: randomUUID(), user_uuid: yubicoId, atype: 3, enabled: true,
+        data: JSON.stringify({ keys: [yubicoKey], nfc: false }), last_used: 0,
+    });
+    expectUnavailable(await login(yubico, second(3, yubicoKey + "c".repeat(32))), "Yubico transport");
+    assert.equal((await login(yubico, second(3, "v".repeat(44)))).status, 400);
+
+    const { authenticator: data, userVerificationToken } = await member.ok("POST", "/api/two-factor/get-authenticator", secret);
+    const remove = () => member.call("DELETE", "/api/two-factor/authenticator", { key: data.key, userVerificationToken });
+    expectUnavailable(await fail(/^SELECT .* FROM \("users_organizations" INNER JOIN "org_policies"/s, remove), "factor removal policy");
+    const memberProfile = await member.ok("GET", "/api/accounts/profile");
+    assert.equal(memberProfile.twoFactorEnabled, true);
+    assert.equal((await remove()).status, 200);
+});
+
+
+test("a failed login device save sends no required notification", needsPostgres, async (t) => {
+    await migrate();
+    const mailbox = await Mailbox.open();
+    t.after(() => mailbox.close());
+    const { proxy, recorder, stop } = await startThroughProxy({ ...mailbox.env, REQUIRE_DEVICE_EMAIL: "true" });
+    t.after(stop);
+    const alice = await signUp(recorder, "required-notice");
+    const before = mailbox.deliveryCount;
+    const device = recorder.device(alice.account, "new device");
+    // Let the initial pending-device insert succeed and fail the final device save.
+    const fault = proxy.interrupt("fail", /^INSERT INTO "devices"/, { skip: 1 });
+    try {
+        expectUnavailable(await login(device), "device save before notification");
+        assert.equal(mailbox.deliveryCount, before);
+    } finally {
+        proxy.clear();
+    }
+    assert.ok(fault.fired);
+    assert.equal((await login(device)).status, 200);
+    assert.equal(mailbox.deliveryCount, before + 1);
+});
+
+
+test("concurrent factor removals enforce policy when the last provider goes away", needsPostgres, async (t) => {
+    await migrate();
+    const origin = "http://localhost";
+    const { proxy, recorder, stop } = await startThroughProxy({ DOMAIN: origin });
+    t.after(stop);
+    const owner = await signUp(recorder, "factor-policy-owner");
+    const member = await signUp(recorder, "concurrent-factor-removal");
+    await enableTotp(member);
+
+    const key = new Authenticator(origin);
+    const { userVerificationToken: enrollment } = await member.ok("POST", "/api/two-factor/get-webauthn", secret);
+    const { options } = await member.ok("POST", "/api/two-factor/get-webauthn-challenge", { userVerificationToken: enrollment });
+    await member.ok("PUT", "/api/two-factor/webauthn", {
+        id: 1, name: "synthetic key", deviceResponse: key.register(options), userVerificationToken: enrollment,
+    });
+
+    const organization = await createOrganization(owner);
+    await joinOrganization(owner, organization.id, [], [member]);
+    await owner.ok("PUT", `/api/organizations/${organization.id}/policies/0`, { policy: { enabled: true, data: null } });
+    const profile = () => member.ok("GET", "/api/accounts/profile");
+    assert.equal((await profile()).organizations.length, 1);
+
+    const totp = await member.ok("POST", "/api/two-factor/get-authenticator", secret);
+    const webauthn = await member.ok("POST", "/api/two-factor/get-webauthn", secret);
+    const hold = proxy.interrupt("hold", /^SELECT .* FROM "twofactor" WHERE .*"atype" </s);
+    const first = member.call("DELETE", "/api/two-factor/authenticator", {
+        key: totp.authenticator.key, userVerificationToken: totp.userVerificationToken,
+    });
+    let second;
+    try {
+        await Promise.race([hold.held, first.then(() => assert.fail("first removal did not reach the factor list"))]);
+        second = member.call("DELETE", "/api/two-factor/webauthn", { id: 1, userVerificationToken: webauthn.userVerificationToken });
+        await until("second removal is waiting for the account lock", async () => {
+            const [waiting] = await sql(recorder.server, `SELECT COUNT(*) FROM pg_stat_activity
+                WHERE wait_event_type = 'Lock' AND query LIKE '%FROM "users"%FOR UPDATE%'`);
+            return Number(waiting) === 1;
+        });
+        proxy.clear();
+        assert.equal((await first).status, 200);
+        assert.equal((await second).status, 200);
+    } finally {
+        proxy.clear();
+        await Promise.allSettled([first, second]);
+    }
+    const state = await profile();
+    assert.equal(state.organizations.length, 0);
+    assert.equal(state.twoFactorEnabled, false);
+});

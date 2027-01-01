@@ -147,25 +147,28 @@ async fn activate_duo_put(data: Json<EnableDuoData>, headers: Headers, conn: DbC
 
 #[delete("/two-factor/duo", data = "<data>")]
 async fn disable_duo(data: Json<VerificationTokenData>, headers: Headers, conn: DbConn) -> EmptyResult {
-    let user = headers.user;
+    let user = &headers.user;
+    super::remove_2fa(&headers, &conn, async |removal| {
+        if let Some(twofactor) = TwoFactor::try_find_by_user_and_type(&user.uuid, TwoFactorType::Duo, &conn).await? {
+            // Apply the same transformation than in `get_duo` to check we are disabling the correct one
+            let duo = match to_user_duo_data(&twofactor) {
+                DuoStatus::Global(_) => Some(DuoData::secret()),
+                DuoStatus::User(data) => Some(data.obscure()),
+                DuoStatus::Disabled(_) => None,
+            };
 
-    if let Some(twofactor) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Duo, &conn).await {
-        // Apply the same transformation than in `get_duo` to check we are disabling the correct one
-        let duo = match to_user_duo_data(&twofactor) {
-            DuoStatus::Global(_) => Some(DuoData::secret()),
-            DuoStatus::User(data) => Some(data.obscure()),
-            DuoStatus::Disabled(_) => None,
-        };
+            two_factor::validate_duo(&data.user_verification_token, &user.uuid, duo.as_ref(), true)?;
 
-        two_factor::validate_duo(&data.user_verification_token, &user.uuid, duo.as_ref(), true)?;
+            removal.prepare(user, &[TwoFactorType::Duo as i32], &conn).await?;
+            twofactor.delete(&conn).await?;
+            removal.disabled = true;
+        } else {
+            removal.prepare(user, &[], &conn).await?;
+        }
 
-        twofactor.delete(&conn).await?;
-        log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-    }
-
-    super::check_2fa_state(&user, headers.device.atype, &headers.ip.ip, &conn).await?;
-
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 async fn duo_api_request(method: &str, path: &str, params: &str, data: &DuoData) -> EmptyResult {

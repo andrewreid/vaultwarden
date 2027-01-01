@@ -674,8 +674,9 @@ pub(crate) fn auth_lookup<T>(result: QueryResult<T>) -> Outcome<T, &'static str>
     match result {
         Ok(value) => Outcome::Success(value),
         Err(err) => {
-            error!(target: "auth", "Authentication database query failed: {err}");
-            Outcome::Error((Status::ServiceUnavailable, "Authentication database query failed"))
+            let err = Error::auth_storage(err);
+            error!(target: "auth", "Authentication database query failed: {err:?}");
+            Outcome::Error((Status::new(err.get_code()), "Authentication database query failed"))
         }
     }
 }

@@ -173,12 +173,44 @@ impl Error {
 
     /// Preserve typed database failures at authentication boundaries.
     pub(crate) fn auth_storage(error: impl Into<Self>) -> Self {
+        use diesel::result::{DatabaseErrorKind, SqlStateClass};
+
         let error = error.into();
-        if matches!(error.kind, ErrorKind::Db(_)) {
-            error.with_code(Status::ServiceUnavailable.code)
-        } else {
-            error
-        }
+        let status = match &error.kind {
+            ErrorKind::Db(DieselErr::DatabaseError(kind, info)) => match kind {
+                DatabaseErrorKind::ClosedConnection
+                | DatabaseErrorKind::SerializationFailure
+                | DatabaseErrorKind::ReadOnlyTransaction => Status::ServiceUnavailable,
+                _ => match info.sqlstate() {
+                    Some(code) => match code.class() {
+                        SqlStateClass::CONNECTION_EXCEPTION => Status::ServiceUnavailable,
+                        // Driver codes for lock not available, timeout and a missing dependency relation.
+                        _ if matches!(code.class().as_str(), "53" | "57")
+                            || matches!(code.as_str(), "55P03" | "HYT00" | "HYT01" | "42P01" | "42S02") =>
+                        {
+                            Status::ServiceUnavailable
+                        }
+                        _ => Status::InternalServerError,
+                    },
+                    // SQLite has no SQLSTATE and Diesel reports lock and storage failures as Unknown.
+                    // Auth statements validate client-controlled identifiers before they reach storage.
+                    None if *kind == DatabaseErrorKind::Unknown => Status::ServiceUnavailable,
+                    None => Status::InternalServerError,
+                },
+            },
+            ErrorKind::Db(
+                DieselErr::BrokenTransactionManager
+                | DieselErr::RollbackErrorOnCommit {
+                    ..
+                },
+            )
+            | ErrorKind::R2d2(_)
+            | ErrorKind::R2d2Pool(_) => Status::ServiceUnavailable,
+            ErrorKind::Db(DieselErr::NotFound) => return error,
+            ErrorKind::Db(_) => Status::InternalServerError,
+            _ => return error,
+        };
+        error.with_code(status.code)
     }
 
     #[must_use]

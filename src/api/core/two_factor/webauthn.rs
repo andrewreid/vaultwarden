@@ -369,63 +369,78 @@ async fn inner_delete_webauthns(
     headers: Headers,
     conn: &DbConn,
 ) -> JsonResult {
-    let user = headers.user;
-
-    let Some(mut tf) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Webauthn, conn).await else {
-        err!("Webauthn data not found!")
-    };
-
-    let mut keys: Vec<WebauthnRegistration> = serde_json::from_str(&tf.data)?;
-    let keys_id: Vec<i32> = keys.iter().map(|r| r.id).collect();
-
-    two_factor::validate_webauthn(token, &user.uuid, &keys_id, true)?;
-
-    let mut removed: HashSet<Vec<u8>> = HashSet::new();
-    let mut migrated = false;
-
-    keys.extract_if(.., |key| !retain(key)).for_each(|key| {
-        removed.insert(key.credential.cred_id().clone());
-        migrated |= key.migrated;
-    });
-
-    if removed.is_empty() {
-        err!("Webauthn entry not found")
-    }
-
-    if keys.is_empty() {
-        tf.delete(conn).await?;
-        log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
-    } else {
-        tf.data = serde_json::to_string(&keys)?;
-        tf.save(conn).await?;
-        drop(tf);
-    }
-
-    // If entry is migrated from u2f, delete the u2f entry as well
-    if migrated && let Some(mut u2f) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::U2f, conn).await {
-        let Ok(mut data) = serde_json::from_str::<Vec<U2FRegistration>>(&u2f.data) else {
-            err!("Error parsing U2F data")
+    let user = &headers.user;
+    super::remove_2fa(&headers, conn, async |removal| {
+        let Some(mut tf) = TwoFactor::try_find_by_user_and_type(&user.uuid, TwoFactorType::Webauthn, conn).await?
+        else {
+            err!("Webauthn data not found!")
         };
 
-        data.retain(|old| !removed.contains(&old.reg.key_handle));
+        let mut keys: Vec<WebauthnRegistration> = serde_json::from_str(&tf.data)?;
+        let keys_id: Vec<i32> = keys.iter().map(|r| r.id).collect();
 
-        if data.is_empty() {
-            u2f.delete(conn).await?;
-        } else {
-            let new_data_str = serde_json::to_string(&data)?;
-            u2f.data = new_data_str;
-            u2f.save(conn).await?;
+        two_factor::validate_webauthn(token, &user.uuid, &keys_id, true)?;
+
+        let mut removed: HashSet<Vec<u8>> = HashSet::new();
+        let mut migrated = false;
+
+        keys.extract_if(.., |key| !retain(key)).for_each(|key| {
+            removed.insert(key.credential.cred_id().clone());
+            migrated |= key.migrated;
+        });
+
+        if removed.is_empty() {
+            err!("Webauthn entry not found")
         }
-    }
 
-    super::check_2fa_state(&user, headers.device.atype, &headers.ip.ip, conn).await?;
+        // Check both remaining factor records before editing either one.
+        let mut removed_types = Vec::new();
+        if keys.is_empty() {
+            removed_types.push(TwoFactorType::Webauthn as i32);
+        }
+        let legacy = if migrated
+            && let Some(mut factor) = TwoFactor::try_find_by_user_and_type(&user.uuid, TwoFactorType::U2f, conn).await?
+        {
+            let Ok(mut data) = serde_json::from_str::<Vec<U2FRegistration>>(&factor.data) else {
+                err!("Error parsing U2F data")
+            };
+            data.retain(|old| !removed.contains(&old.reg.key_handle));
+            let empty = data.is_empty();
+            if empty {
+                removed_types.push(TwoFactorType::U2f as i32);
+            } else {
+                factor.data = serde_json::to_string(&data)?;
+            }
+            Some((factor, empty))
+        } else {
+            None
+        };
 
-    Ok(Json(json!({
-        "webAuthn": json!({
-            "enabled": !keys.is_empty(),
-            "keys": keys.iter().map(WebauthnRegistration::to_json).collect::<Vec<Value>>(),
-        }),
-    })))
+        removal.prepare(user, &removed_types, conn).await?;
+        if keys.is_empty() {
+            tf.delete(conn).await?;
+            removal.disabled = true;
+        } else {
+            tf.data = serde_json::to_string(&keys)?;
+            tf.save(conn).await?;
+        }
+
+        if let Some((factor, empty)) = legacy {
+            if empty {
+                factor.delete(conn).await?;
+            } else {
+                factor.save(conn).await?;
+            }
+        }
+
+        Ok(Json(json!({
+            "webAuthn": json!({
+                "enabled": !keys.is_empty(),
+                "keys": keys.iter().map(WebauthnRegistration::to_json).collect::<Vec<Value>>(),
+            }),
+        })))
+    })
+    .await
 }
 
 pub async fn get_webauthn_registrations(

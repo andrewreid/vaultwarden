@@ -334,10 +334,11 @@ impl Send {
     }
 
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
-        conn.run(move |conn| {
-            sends::table.filter(sends::user_uuid.eq(user_uuid)).load::<Self>(conn).expect("Error loading sends")
-        })
-        .await
+        Self::try_find_by_user(user_uuid, conn).await.expect("Error loading sends")
+    }
+
+    pub(crate) async fn try_find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
+        conn.run(move |conn| sends::table.filter(sends::user_uuid.eq(user_uuid)).load::<Self>(conn)).await
     }
 
     pub async fn size_by_user(user_uuid: &UserId, conn: &DbConn) -> Option<i64> {

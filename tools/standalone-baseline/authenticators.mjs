@@ -177,8 +177,16 @@ export class Mailbox {
         });
     }
 
+    get deliveryCount() {
+        return this.#mails.length;
+    }
+
     refuseMail() {
         this.#refusing = true;
+    }
+
+    acceptMail() {
+        this.#refusing = false;
     }
 
     close() {

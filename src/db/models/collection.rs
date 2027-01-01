@@ -286,6 +286,10 @@ impl Collection {
     }
 
     pub async fn find_by_user_uuid(user_uuid: UserId, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_by_user_uuid(user_uuid, conn).await.expect("Error loading collections")
+    }
+
+    pub(crate) async fn try_find_by_user_uuid(user_uuid: UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         if CONFIG.org_groups_enabled() {
             conn.run(move |conn| {
                 collections::table
@@ -334,7 +338,6 @@ impl Collection {
                     .select(collections::all_columns)
                     .distinct()
                     .load::<Self>(conn)
-                    .expect("Error loading collections")
             })
             .await
         } else {
@@ -359,7 +362,6 @@ impl Collection {
                     .select(collections::all_columns)
                     .distinct()
                     .load::<Self>(conn)
-                    .expect("Error loading collections")
             })
             .await
         }
@@ -1093,6 +1095,10 @@ impl CollectionUser {
 
     // Only returns the collections of organizations the user is a confirmed member of
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_by_user(user_uuid, conn).await.expect("Error loading users_collections")
+    }
+
+    pub(crate) async fn try_find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             users_collections::table
                 .inner_join(collections::table.on(collections::uuid.eq(users_collections::collection_uuid)))
@@ -1105,7 +1111,6 @@ impl CollectionUser {
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                 .select(users_collections::all_columns)
                 .load::<Self>(conn)
-                .expect("Error loading users_collections")
         })
         .await
     }
@@ -1256,21 +1261,27 @@ impl CollectionCipher {
 
     /// The organizations' ciphers that are in My Items collections only.
     pub async fn find_my_items_only_by_orgs(org_uuids: Vec<OrganizationId>, conn: &DbConn) -> HashSet<CipherId> {
+        Self::try_find_my_items_only_by_orgs(org_uuids, conn).await.expect("Error loading My Items ciphers")
+    }
+
+    pub(crate) async fn try_find_my_items_only_by_orgs(
+        org_uuids: Vec<OrganizationId>,
+        conn: &DbConn,
+    ) -> QueryResult<HashSet<CipherId>> {
         if org_uuids.is_empty() {
-            return HashSet::new();
+            return Ok(HashSet::new());
         }
         conn.run(move |conn| {
-            ciphers_collections::table
+            Ok(ciphers_collections::table
                 .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
                 .filter(collections::org_uuid.eq_any(org_uuids))
                 .group_by(ciphers_collections::cipher_uuid)
                 .select((ciphers_collections::cipher_uuid, count(collections::default_user_uuid), count_star()))
-                .load::<(CipherId, i64, i64)>(conn)
-                .expect("Error loading My Items ciphers")
+                .load::<(CipherId, i64, i64)>(conn)?
                 .into_iter()
                 .filter(|(_, in_my_items, in_total)| in_my_items == in_total)
                 .map(|(cipher_uuid, _, _)| cipher_uuid)
-                .collect()
+                .collect())
         })
         .await
     }

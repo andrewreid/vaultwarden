@@ -263,7 +263,7 @@ impl Attachment {
         user_uuid: &UserId,
         org_uuids: &Vec<OrganizationId>,
         conn: &DbConn,
-    ) -> Vec<Self> {
+    ) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             attachments::table
                 .left_join(ciphers::table.on(ciphers::uuid.eq(attachments::cipher_uuid)))
@@ -271,7 +271,6 @@ impl Attachment {
                 .or_filter(ciphers::organization_uuid.eq_any(org_uuids))
                 .select(attachments::all_columns)
                 .load::<Self>(conn)
-                .expect("Error loading attachments")
         })
         .await
     }

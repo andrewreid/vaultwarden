@@ -211,7 +211,7 @@ async fn create_organization(headers: Headers, data: Json<OrgData>, conn: DbConn
     if !CONFIG.is_org_creation_allowed(&headers.user.email) {
         err!("User not allowed to create organizations")
     }
-    if OrgPolicy::is_applicable_to_user(&headers.user.uuid, OrgPolicyType::SingleOrg, None, &conn).await {
+    if OrgPolicy::is_applicable_to_user(&headers.user.uuid, OrgPolicyType::SingleOrg, None, &conn).await? {
         err!(
             "You may not create an organization. You belong to an organization which has a policy that prohibits you from being a member of any other organization."
         )
@@ -1043,10 +1043,12 @@ async fn get_org_details_impl(
         ciphers.retain(|c| !my_items_only.contains(&c.uuid));
     }
     let my_items = CollectionCipher::find_my_items_by_org(org_id, conn).await;
-    let mut cipher_sync_data = CipherSyncData::new(user_id, CipherSyncType::Organization, conn).await;
+    let mut cipher_sync_data = CipherSyncData::new(user_id, CipherSyncType::Organization, conn).await?;
     // Every cipher of the organization is listed, so list every collection of them too. The My Items ones are
     // sorted out below.
-    for (cipher_id, collection_id) in Cipher::get_collections_with_cipher_by_organization(org_id, conn).await {
+    for (cipher_id, collection_id) in
+        Cipher::get_collections_with_cipher_by_organization(org_id, conn).await.map_err(Error::auth_storage)?
+    {
         cipher_sync_data.cipher_collections.entry(cipher_id).or_default().push(collection_id);
     }
     if let Some(only_in) = only_in {
@@ -1089,7 +1091,7 @@ async fn get_assigned_org_details(data: OrgIdData, headers: Headers, conn: DbCon
     let (assigned, unassigned) = Cipher::find_assigned_to_member(&member, &conn).await;
     let mut ciphers_json = Vec::with_capacity(assigned.len() + unassigned.len());
     // The ciphers of the member's own vault, as they are there
-    let cipher_sync_data = CipherSyncData::new(&headers.user.uuid, CipherSyncType::User, &conn).await;
+    let cipher_sync_data = CipherSyncData::new(&headers.user.uuid, CipherSyncType::User, &conn).await?;
     for cipher in assigned {
         ciphers_json.push(
             cipher
@@ -2397,7 +2399,7 @@ mod org_import_tests {
                     usize::from(success && role == MembershipType::Custom)
                 );
                 assert_eq!(
-                    Cipher::get_collections_with_cipher_by_organization(&org.uuid, &conn).await.len(),
+                    Cipher::get_collections_with_cipher_by_organization(&org.uuid, &conn).await.unwrap().len(),
                     usize::from(success && case != "export")
                 );
             }
@@ -2863,7 +2865,9 @@ async fn enforce_single_org_policy_for_org(
         if member.atype < MembershipType::Admin
             && member.user_uuid != *acting_user_id
             && (member.has_status(MembershipStatus::Accepted) || member.has_status(MembershipStatus::Confirmed))
-            && Membership::count_accepted_confirmed_or_revoked_by_user(&member.user_uuid, &member.org_uuid, conn).await
+            && Membership::count_accepted_confirmed_or_revoked_by_user(&member.user_uuid, &member.org_uuid, conn)
+                .await
+                .map_err(Error::auth_storage)?
                 > 0
         {
             log_event(
@@ -4105,7 +4109,10 @@ async fn check_reset_password_applicable_and_permissions(
     // Recovering an account also gives access to the user's other organizations. A pending invitation doesn't count, or
     // anyone could block the recovery by inviting the user.
     if caller.has_type(MembershipType::Custom)
-        && Membership::count_accepted_confirmed_or_revoked_by_user(&target_user.user_uuid, org_id, conn).await > 0
+        && Membership::count_accepted_confirmed_or_revoked_by_user(&target_user.user_uuid, org_id, conn)
+            .await
+            .map_err(Error::auth_storage)?
+            > 0
     {
         err!("No permission to reset this user's password")
     }

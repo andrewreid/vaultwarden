@@ -215,19 +215,22 @@ async fn activate_yubikey_put(data: Json<EnableYubikeyData>, headers: Headers, c
 
 #[delete("/two-factor/yubikey", data = "<data>")]
 async fn delete_yubikeys(data: Json<VerificationTokenData>, headers: Headers, conn: DbConn) -> EmptyResult {
-    let user = headers.user;
+    let user = &headers.user;
+    super::remove_2fa(&headers, &conn, async |removal| {
+        if let Some(r) = TwoFactor::try_find_by_user_and_type(&user.uuid, TwoFactorType::YubiKey, &conn).await? {
+            let yubikey_metadata: YubikeyMetadata = serde_json::from_str(&r.data)?;
+            two_factor::validate_yubikey(&data.user_verification_token, &user.uuid, &yubikey_metadata.keys, true)?;
 
-    if let Some(r) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::YubiKey, &conn).await {
-        let yubikey_metadata: YubikeyMetadata = serde_json::from_str(&r.data)?;
-        two_factor::validate_yubikey(&data.user_verification_token, &user.uuid, &yubikey_metadata.keys, true)?;
+            removal.prepare(user, &[TwoFactorType::YubiKey as i32], &conn).await?;
+            r.delete(&conn).await?;
+            removal.disabled = true;
+        } else {
+            removal.prepare(user, &[], &conn).await?;
+        }
 
-        r.delete(&conn).await?;
-        log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-    }
-
-    super::check_2fa_state(&user, headers.device.atype, &headers.ip.ip, &conn).await?;
-
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 pub async fn validate_yubikey_login(response: &str, twofactor_data: &str) -> EmptyResult {

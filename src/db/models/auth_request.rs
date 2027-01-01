@@ -240,3 +240,9 @@ impl AuthRequest {
     UuidFromParam,
 )]
 pub struct AuthRequestId(String);
+
+impl AuthRequestId {
+    pub(crate) fn fits_storage(&self) -> bool {
+        self.0.len() <= 36 && uuid::Uuid::parse_str(&self.0).is_ok()
+    }
+}

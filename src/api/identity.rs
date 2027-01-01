@@ -164,7 +164,7 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
 // The provider details only go to the log, the client gets a generic message.
 fn refresh_failed<T>(err: &Error) -> ApiResult<T> {
     if err.is_server_error() {
-        err_code!("Unable to refresh login credentials, try again later", err.message(), err.get_code())
+        err_code!("Unable to refresh login credentials, try again later", format!("{err:?}"), err.get_code())
     }
     err_json!(json!({"error": "invalid_grant"}), format!("Unable to refresh login credentials: {}", err.message()))
 }
@@ -428,7 +428,12 @@ async fn verify_password_login(
 
     // If we get an auth request, we don't check the user's password, but the access code of the auth request
     let (method, expires_at) = if let Some(ref auth_request_id) = data.auth_request {
-        let Some(auth_request) = AuthRequest::find_by_uuid_and_user(auth_request_id, &user.uuid, conn).await? else {
+        let auth_request = if auth_request_id.fits_storage() {
+            AuthRequest::find_by_uuid_and_user(auth_request_id, &user.uuid, conn).await?
+        } else {
+            None
+        };
+        let Some(auth_request) = auth_request else {
             err!(
                 "Auth request not found. Try again.",
                 format!("IP: {}. Username: {log_username}.", ip.ip),
@@ -684,6 +689,9 @@ async fn send_new_device_email(user: &User, device: &Device, now: NaiveDateTime,
         if let Err(e) =
             mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, &device.name, device.atype).await
         {
+            if e.is_server_error() {
+                return Err(e);
+            }
             error!("Error sending new device email: {e:#?}");
             err!(
                 "Could not send login notification email. Please contact your administrator.",
@@ -705,6 +713,34 @@ async fn send_new_device_email(user: &User, device: &Device, now: NaiveDateTime,
     }
 
     Ok(())
+}
+
+// Required delivery must succeed before the device stops being new. Rolling back its save keeps
+// that check in force on the next attempt. Best-effort delivery starts after the save and response reads.
+async fn finish_device_login<T>(
+    user: &User,
+    device: &mut Device,
+    ip: &ClientIp,
+    conn: &DbConn,
+    read_response_data: impl AsyncFnOnce(&Device) -> ApiResult<T>,
+) -> ApiResult<T> {
+    let notify = CONFIG.mail_enabled() && device.is_new();
+    if notify && CONFIG.require_device_email() {
+        let response_data = read_response_data(device).await?;
+        conn.transaction(async || {
+            device.save(true, conn).await?;
+            send_new_device_email(user, device, Utc::now().naive_utc(), ip).await
+        })
+        .await?;
+        return Ok(response_data);
+    }
+
+    device.save(true, conn).await?;
+    let response_data = read_response_data(device).await?;
+    if notify {
+        send_new_device_email(user, device, Utc::now().naive_utc(), ip).await?;
+    }
+    Ok(response_data)
 }
 
 // Proofs stay inside this request. A user proof identifies the account by user.uuid, and the
@@ -871,11 +907,6 @@ async fn authenticated_response(
     ip: &ClientIp,
     sso_login: bool,
 ) -> JsonResult {
-    if CONFIG.mail_enabled() && device.is_new() {
-        let now = Utc::now().naive_utc();
-        send_new_device_email(user, device, now, ip).await?;
-    }
-
     // register push device
     if !device.is_new() {
         // Registering the device for push is best-effort: a failure talking to the
@@ -886,15 +917,15 @@ async fn authenticated_response(
         }
     }
 
-    // Save to update `device.updated_at` to track usage and toggle new status
-    device.save(true, conn).await?;
-
-    let master_password_policy = identity_master_password_policy(user, conn).await?;
-
-    let user_decryption_options =
-        super::user_decryption::build_token_user_decryption_options(user, device, sso_login, conn).await?;
-
-    let account_keys = user.try_account_keys_json(conn).await?;
+    let (master_password_policy, user_decryption_options, account_keys) =
+        finish_device_login(user, device, ip, conn, async |device| {
+            let master_password_policy = identity_master_password_policy(user, conn).await?;
+            let user_decryption_options =
+                super::user_decryption::build_token_user_decryption_options(user, device, sso_login, conn).await?;
+            let account_keys = user.try_account_keys_json(conn).await?;
+            Ok((master_password_policy, user_decryption_options, account_keys))
+        })
+        .await?;
 
     let mut result = json!({
         "access_token": auth_tokens.access_token(),
@@ -1009,11 +1040,6 @@ async fn issue_user_api_key(
     conn: &DbConn,
     ip: &ClientIp,
 ) -> JsonResult {
-    if CONFIG.mail_enabled() && device.is_new() {
-        let now = Utc::now().naive_utc();
-        send_new_device_email(&user, &device, now, ip).await?;
-    }
-
     // ---
     // Disabled this variable, it was used to generate the JWT
     // Because this might get used in the future, and is add by the Bitwarden Server, lets keep it, but then commented out
@@ -1022,13 +1048,13 @@ async fn issue_user_api_key(
     // let orgs = Membership::find_confirmed_by_user(&user.uuid, conn).await;
     let access_claims = auth::LoginJwtClaims::default(&device, &user, &AuthMethod::UserApiKey, client_id);
 
-    // Save to update `device.updated_at` to track usage and toggle new status
-    device.save(true, conn).await?;
-
-    let user_decryption_options =
-        super::user_decryption::build_token_user_decryption_options(&user, &device, false, conn).await?;
-
-    let account_keys = user.try_account_keys_json(conn).await?;
+    let (user_decryption_options, account_keys) = finish_device_login(&user, &mut device, ip, conn, async |device| {
+        let user_decryption_options =
+            super::user_decryption::build_token_user_decryption_options(&user, device, false, conn).await?;
+        let account_keys = user.try_account_keys_json(conn).await?;
+        Ok((user_decryption_options, account_keys))
+    })
+    .await?;
 
     info!("User {} logged in successfully via API key. IP: {}", user.email, ip.ip);
 
@@ -1100,6 +1126,10 @@ async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult
     let device_type = util::try_parse_string(data.device_type.as_ref()).unwrap_or(14);
     let device_id = data.device_identifier.clone().expect("No device id provided");
     let device_name = data.device_name.clone().expect("No device name provided");
+
+    if !device_id.fits_storage() {
+        err!("Error saving device", "Invalid device identifier");
+    }
 
     // Find device or create new
     if let Some(device) = Device::try_find_by_uuid_and_user(&device_id, &user.uuid, conn).await? {

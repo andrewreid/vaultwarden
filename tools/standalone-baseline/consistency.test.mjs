@@ -9,6 +9,7 @@ import { before, describe, test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 
 import { PASSWORD_HASH, encrypted, signUp } from "./lib.mjs";
+import { applyClientResponse, expectUnavailable } from "./iam04-client.mjs";
 import {
     collectionsOf, createOrganization, fileContent, fileSendData, importData, join, login, migrate, needsPostgres,
     organizationData, sendData, startThroughProxy, sync,
@@ -31,11 +32,11 @@ const NOW = {
     "import, answer to the commit lost": CURRENT, // DB-04
     "sync between a revision and its data": CURRENT, // DB-04
     "file Send delete, interrupted": CURRENT, // FIL-03
-    "sync, query failed": CURRENT, // IAM-04, which has to take it on: no package names it
+    "sync, query failed": TARGET, // IAM-04
     "session, query failed": TARGET, // IAM-04
     "session, write failed": TARGET, // IAM-04
-    "policy, query failed": CURRENT, // IAM-04, which has to take it on: no package names it
-    "emergency contacts, query failed": CURRENT, // IAM-04, which has to take it on: no package names it
+    "policy, query failed": TARGET, // IAM-04
+    "emergency contacts, query failed": TARGET, // IAM-04
 };
 
 // `states` has what is left today and at the target. The target can be a list, when there is more than one way to get there.
@@ -572,6 +573,29 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             });
         });
 
+        const original = { access: alice.token, refresh: alice.refreshToken, cache: before.ciphers };
+        const request = () => alice.call("GET", "/api/sync?excludeDomains=true");
+        for (const table of ["favorites", "archives", "attachments", "ciphers_collections", "users_collections",
+            "organizations", "collections", "folders", "sends", "org_policies"]) {
+            await t.test(`authoritative sync read from ${table}`, async () => {
+                const answer = await interrupted(["fail", from(table)], request);
+                expectUnavailable(answer, `sync from ${table}`);
+                for (const cohort of ["javascript", "android", "ios"]) {
+                    const state = structuredClone(original);
+                    applyClientResponse(cohort, state, "sync", answer);
+                    assert.deepEqual(state, original);
+                    const resumed = await request();
+                    assert.equal(resumed.status, 200);
+                    applyClientResponse(cohort, state, "sync", resumed);
+                    assert.deepEqual(state, original);
+                }
+            });
+        }
+        await t.test("authoritative profile read", async () => {
+            const answer = await interrupted(["fail", from("users_organizations")], () => alice.call("GET", "/api/accounts/profile"));
+            expectUnavailable(answer, "profile memberships");
+        });
+
         const error = ({ error }) => ({ error });
         for (const table of ["devices", "users"]) {
             await t.test(`${table} of an authenticated request`, async () => {
@@ -632,6 +656,52 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             current: { answer: { status: 200 }, isMember: true },
             target: { answer: "outage", isMember: false },
         });
+    });
+
+    test("ownership and single-organization policy checks require membership reads", async (t) => {
+        const { recorder, interrupted } = await start(t);
+        const owner = await signUp(recorder, "owner");
+        const member = await signUp(recorder, "member");
+        const org = await createOrganization(owner);
+        await join(owner, org.id, [], [member]);
+        const policy = { enabled: true, data: null };
+        const setPolicy = (type) => owner.ok("PUT", `/api/organizations/${org.id}/policies/${type}`, { policy });
+        const lookup = /^SELECT .* FROM "users_organizations" WHERE .*"org_uuid".*"status"/s;
+        const personal = () => member.call("POST", "/api/ciphers", login("personal"));
+        await setPolicy(3);
+        await setPolicy(5);
+        assert.equal((await personal()).status, 400);
+        expectUnavailable(await interrupted(["fail", lookup], personal), "personal ownership membership");
+        assert.equal((await sync(member)).ciphers.length, 0);
+
+        const create = () => member.call("POST", "/api/organizations", organizationData(member));
+        assert.equal((await create()).status, 400);
+        expectUnavailable(await interrupted(["fail", lookup], create), "single organization membership");
+        assert.equal((await sync(member)).profile.organizations.length, 1);
+
+        const other = await signUp(recorder, "other-owner");
+        const target = await createOrganization(other);
+        const independent = await signUp(recorder, "independent");
+        await createOrganization(independent);
+        const [restoring] = await join(other, target.id, [], [independent]);
+        await other.ok("PUT", `/api/organizations/${target.id}/users/${restoring}/revoke`, {});
+        await other.ok("PUT", `/api/organizations/${target.id}/policies/3`, { policy });
+        const restore = () => other.call("PUT", `/api/organizations/${target.id}/users/${restoring}/restore`, {});
+        assert.equal((await restore()).status, 400);
+        const countMemberships = /^SELECT COUNT\(\*\) FROM "users_organizations"/i;
+        expectUnavailable(await interrupted(["fail", countMemberships], restore), "single organization membership count for restore");
+        assert.equal((await sync(independent)).profile.organizations.length, 1);
+
+        // Admins are exempt. Demoting one checks the count of their active memberships.
+        const edit = (type) => other.call("PUT", `/api/organizations/${target.id}/users/${restoring}`, {
+            type, accessAll: false, collections: [], groups: [], permissions: {},
+        });
+        assert.equal((await edit(1)).status, 200);
+        assert.equal((await restore()).status, 200);
+        assert.equal((await edit(2)).status, 400);
+        expectUnavailable(await interrupted(["fail", countMemberships], () => edit(2)), "single organization membership count for member edits");
+        const { data: members } = await other.ok("GET", `/api/organizations/${target.id}/users`);
+        assert.equal(members.find(({ id }) => id === restoring).type, 1);
     });
 
     test("emergency contact that can't be read", async (t) => {

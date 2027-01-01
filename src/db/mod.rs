@@ -906,7 +906,7 @@ pub mod test_db {
                     member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await.unwrap(),
                     allowed
                 );
-                let sync = CipherSyncData::new(&user.uuid, CipherSyncType::User, &conn).await;
+                let sync = CipherSyncData::new(&user.uuid, CipherSyncType::User, &conn).await.unwrap();
                 for cached in [None, Some(&sync)] {
                     assert_eq!(
                         cipher

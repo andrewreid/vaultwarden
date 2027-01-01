@@ -233,7 +233,10 @@ impl Group {
         .await
     }
     //Returns all organizations the user has full access to
-    pub async fn get_orgs_by_user_with_full_access(user_uuid: &UserId, conn: &DbConn) -> Vec<OrganizationId> {
+    pub async fn get_orgs_by_user_with_full_access(
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> QueryResult<Vec<OrganizationId>> {
         conn.run(move |conn| {
             groups_users::table
                 .inner_join(
@@ -250,7 +253,6 @@ impl Group {
                 .select(groups::organizations_uuid)
                 .distinct()
                 .load::<OrganizationId>(conn)
-                .expect("Error loading organization group full access information for user")
         })
         .await
     }
@@ -368,6 +370,14 @@ impl CollectionGroup {
 
     /// With `collection_uuid`, only the ones of that collection.
     pub async fn find_by_user(user_uuid: &UserId, collection_uuid: Option<&CollectionId>, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_by_user(user_uuid, collection_uuid, conn).await.expect("Error loading user collection groups")
+    }
+
+    pub(crate) async fn try_find_by_user(
+        user_uuid: &UserId,
+        collection_uuid: Option<&CollectionId>,
+        conn: &DbConn,
+    ) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             let mut query = collections_groups::table
                 .inner_join(groups_users::table.on(groups_users::groups_uuid.eq(collections_groups::groups_uuid)))
@@ -390,10 +400,7 @@ impl CollectionGroup {
             if let Some(collection_uuid) = collection_uuid {
                 query = query.filter(collections_groups::collections_uuid.eq(collection_uuid));
             }
-            query
-                .select(collections_groups::all_columns)
-                .load::<Self>(conn)
-                .expect("Error loading user collection groups")
+            query.select(collections_groups::all_columns).load::<Self>(conn)
         })
         .await
     }

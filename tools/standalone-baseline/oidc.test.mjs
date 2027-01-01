@@ -13,6 +13,8 @@ import { applyClientResponse, expectUnavailable } from "./iam04-client.mjs";
 import { sql } from "./database.mjs";
 import { boundedFetch, EXTERNAL_URL, PASSWORD_HASH, Recorder, Server, signUp, encrypted } from "./lib.mjs";
 
+import { migrate, needsPostgres, startThroughProxy } from "./through-proxy.mjs";
+
 const idTokenLifetime = 3600;
 const ownServer = { skip: Boolean(EXTERNAL_URL) };
 const clientId = "baseline";
@@ -33,6 +35,15 @@ async function provider(t, { email, hasRefreshToken = false, accessLifetime = 36
                 return true;
             case "reject":
                 response.writeHead(401, { "Content-Type": "application/json" }).end('{"error":"invalid_grant"}');
+                return true;
+            case "reject-plain-400":
+                response.writeHead(400, { "Content-Type": "text/plain" }).end("rejected");
+                return true;
+            case "reject-plain-401":
+                response.writeHead(401, { "Content-Type": "text/plain" }).end("rejected");
+                return true;
+            case "forbidden":
+                response.writeHead(403, { "Content-Type": "text/plain" }).end("forbidden");
                 return true;
             default: return false;
         }
@@ -113,7 +124,7 @@ async function start(t, providerOptions = {}, env = {}) {
 const refresh = (device, refresh_token) =>
     device.tokenRequest({ grant_type: "refresh_token", client_id: "web", refresh_token });
 
-async function exchange(server, idp, device) {
+async function exchange(server, idp, device, providerError) {
     const verifier = randomBytes(32).toString("base64url");
     const state = randomBytes(32).toString("hex");
     const params = new URLSearchParams({
@@ -131,7 +142,7 @@ async function exchange(server, idp, device) {
     const binding = authorized.headers.get("set-cookie");
     assert.match(binding, /^VW_SSO_BINDING=.+; HttpOnly; SameSite=Lax; Path=\/identity\/connect\/; Max-Age=600$/i);
     const callback = new URL(authorization.searchParams.get("redirect_uri"));
-    callback.searchParams.set("code", randomBytes(16).toString("hex"));
+    callback.searchParams.set(providerError ? "error" : "code", providerError ?? randomBytes(16).toString("hex"));
     callback.searchParams.set("state", authorization.searchParams.get("state"));
     const signedIn = await boundedFetch(callback, { redirect: "manual", headers: { Cookie: binding.split(";")[0] } });
     assert.equal(signedIn.status, 307);
@@ -364,4 +375,51 @@ test("OIDC access-token-only refresh retains the session when userinfo is unavai
     expectUnavailable(await refresh(device, login.body.refresh_token), "refresh userinfo endpoint 502");
     idp.fault("userinfo", "ok");
     assert.equal((await refresh(device, login.body.refresh_token)).status, 200);
+});
+
+test("OIDC distinguishes provider rejections from an authorization callback outage", ownServer, async (t) => {
+    const email = `${randomBytes(8).toString("hex")}@example.test`;
+    const { server, idp, recorder } = await start(t, { email });
+    const device = recorder.device({ email }, "oidc-rejection");
+    for (const mode of ["reject-plain-400", "reject-plain-401"]) {
+        idp.fault("authorization_code", mode);
+        assert.equal((await (await exchange(server, idp, device))()).status, 400, mode);
+    }
+    idp.fault("authorization_code", undefined);
+    idp.fault("userinfo", "forbidden");
+    assert.equal((await (await exchange(server, idp, device))()).status, 400);
+    expectUnavailable(await (await exchange(server, idp, device, "server_error"))(), "provider callback outage");
+    idp.fault("userinfo", undefined);
+    assert.equal((await (await exchange(server, idp, device))()).status, 200);
+});
+
+test("SSO requires independent identity, email and approving-device lookups", needsPostgres, async (t) => {
+    await migrate();
+    const email = `${randomBytes(8).toString("hex")}@example.test`;
+    const idp = await provider(t, { email });
+    const { proxy, recorder, stop } = await startThroughProxy({
+        SSO_ENABLED: "true", SSO_ONLY: "false", SSO_AUTHORITY: idp.issuer, SSO_CLIENT_ID: clientId,
+        SSO_CLIENT_SECRET: "synthetic-client-secret", SSO_TRUSTED_DEVICE_ENCRYPTION: "true", SSO_SIGNUPS_MATCH_EMAIL: "true",
+    });
+    t.after(stop);
+    // The existing native account has a master password so the SSO response checks trusted-device eligibility.
+    const account = await signUp(recorder, "trusted");
+    idp.setEmail(account.account.email);
+    const device = recorder.device(account.account, "oidc");
+    const redeem = await exchange(recorder.server, idp, device);
+    const queries = [
+        ["provider identity", /^SELECT .* INNER JOIN "sso_users"/s],
+        ["matching email", /^SELECT .* LEFT OUTER JOIN "sso_users"/s],
+        ["approving device", /^SELECT .* FROM "devices" WHERE \(?"devices"\."user_uuid" =/s],
+    ];
+    for (const [label, query] of queries) {
+        const fault = proxy.interrupt("fail", query);
+        try {
+            expectUnavailable(await redeem(), label);
+        } finally {
+            proxy.clear();
+        }
+        assert.ok(fault.fired, label);
+    }
+    assert.equal((await (await exchange(recorder.server, idp, device))()).status, 200);
 });

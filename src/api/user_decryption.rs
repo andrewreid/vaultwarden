@@ -13,8 +13,8 @@ use crate::db::models::{Device, Membership, SsoUser, User};
 use crate::error::Error;
 
 pub async fn build_sync_user_decryption(user: &User, device: &Device, conn: &DbConn) -> ApiResult<Value> {
-    let with_trusted =
-        CONFIG.sso_enabled() && (CONFIG.sso_only() || SsoUser::find_by_user(&user.uuid, conn).await.is_some());
+    let with_trusted = CONFIG.sso_enabled()
+        && (CONFIG.sso_only() || SsoUser::find_by_user(&user.uuid, conn).await.map_err(Error::auth_storage)?.is_some());
     build_token_user_decryption_options(user, device, with_trusted, conn).await
 }
 

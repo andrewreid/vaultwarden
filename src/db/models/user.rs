@@ -6,7 +6,7 @@ use std::cmp;
 
 use crate::{
     CONFIG,
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     auth::DEFAULT_ACCESS_VALIDITY,
     crypto,
     db::{
@@ -14,7 +14,7 @@ use crate::{
         models::DeviceId,
         schema::{invitations, sso_users, twofactor_incomplete, users},
     },
-    error::MapResult,
+    error::{Error, MapResult},
     sso::OIDCIdentifier,
     util::{format_date, get_uuid, retry},
 };
@@ -419,18 +419,19 @@ impl User {
         self.v2_upgrade_token.as_ref().and_then(|token| serde_json::from_str(token).ok())
     }
 
-    pub async fn to_json(&self, conn: &DbConn) -> Value {
+    pub async fn to_json(&self, conn: &DbConn) -> ApiResult<Value> {
         let mut orgs_json = Vec::new();
-        for c in Membership::find_confirmed_by_user(&self.uuid, conn).await {
-            orgs_json.push(c.to_json(conn).await);
+        for c in Membership::try_find_confirmed_by_user(&self.uuid, conn).await.map_err(Error::auth_storage)? {
+            orgs_json.push(c.to_json(conn).await?);
         }
 
         let mut orgs_new_json = Vec::new();
-        for c in Membership::find_accepted_and_confirmed_by_user(&self.uuid, conn).await {
-            orgs_new_json.push(c.to_json(conn).await);
+        for c in Membership::find_accepted_and_confirmed_by_user(&self.uuid, conn).await.map_err(Error::auth_storage)? {
+            orgs_new_json.push(c.to_json(conn).await?);
         }
 
-        let twofactor_enabled = !TwoFactor::find_by_user(&self.uuid, conn).await.is_empty();
+        let twofactor_enabled =
+            !TwoFactor::try_find_by_user(&self.uuid, conn).await.map_err(Error::auth_storage)?.is_empty();
 
         // TODO: Might want to save the status field in the DB
         let status = if self.password_hash.is_empty() {
@@ -439,9 +440,9 @@ impl User {
             UserStatus::Enabled
         };
 
-        let account_keys = self.account_keys_json(conn).await;
+        let account_keys = self.try_account_keys_json(conn).await.map_err(Error::auth_storage)?;
 
-        json!({
+        Ok(json!({
             "_status": status as i32,
             "accountKeys": account_keys,
             "id": self.uuid,
@@ -464,7 +465,7 @@ impl User {
             "usesKeyConnector": false,
             "creationDate": format_date(&self.created_at),
             "object": "profile",
-        })
+        }))
     }
 
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
@@ -641,6 +642,16 @@ impl User {
 
     pub async fn find_by_uuid(uuid: &UserId, conn: &DbConn) -> Option<Self> {
         Self::try_find_by_uuid(uuid, conn).await.ok().flatten()
+    }
+
+    /// Acquire the account lock as the first statement of a factor-removal transaction.
+    pub(crate) async fn lock_factor_removal(uuid: &UserId, conn: &DbConn) -> QueryResult<()> {
+        let query = users::table.filter(users::uuid.eq(uuid)).select(users::uuid);
+        db_run! { conn:
+            mysql, postgresql { query.for_update().first::<UserId>(conn).map(|_| ()) }
+            // The transaction already acquired SQLite's writer lock.
+            sqlite { query.first::<UserId>(conn).map(|_| ()) }
+        }
     }
 
     pub(crate) async fn try_find_by_uuid(uuid: &UserId, conn: &DbConn) -> QueryResult<Option<Self>> {
@@ -850,12 +861,12 @@ impl SsoUser {
         .await
     }
 
-    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
+    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Option<Self>> {
         db_run! { conn: {
             sso_users::table
                 .filter(sso_users::user_uuid.eq(user_uuid))
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         }}
     }
 }
@@ -952,8 +963,8 @@ mod tests {
 
             user.delete(&conn).await.unwrap();
 
-            assert!(SsoUser::find_by_user(&user.uuid, &conn).await.is_none());
-            assert_eq!(Archive::find_by_user(&user.uuid, &conn).await, Vec::new());
+            assert!(SsoUser::find_by_user(&user.uuid, &conn).await.unwrap().is_none());
+            assert_eq!(Archive::find_by_user(&user.uuid, &conn).await.unwrap(), Vec::new());
 
             // Re-registering the same SSO identifier for a new user must succeed.
             let mut recreated = User::new("sso-user@example.com", None);
@@ -963,7 +974,7 @@ mod tests {
                 identifier,
             };
             relinked.save(&conn).await.unwrap();
-            assert!(SsoUser::find_by_user(&recreated.uuid, &conn).await.is_some());
+            assert!(SsoUser::find_by_user(&recreated.uuid, &conn).await.unwrap().is_some());
         });
     }
 }

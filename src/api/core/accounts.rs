@@ -861,8 +861,8 @@ async fn set_initial_password(
 }
 
 #[get("/accounts/profile")]
-async fn profile(headers: Headers, conn: DbConn) -> Json<Value> {
-    Json(headers.user.to_json(&conn).await)
+async fn profile(headers: Headers, conn: DbConn) -> JsonResult {
+    Ok(Json(headers.user.to_json(&conn).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -889,7 +889,7 @@ async fn post_profile(data: Json<ProfileData>, headers: Headers, conn: DbConn) -
     user.name = data.name;
 
     user.save(&conn).await?;
-    Ok(Json(user.to_json(&conn).await))
+    Ok(Json(user.to_json(&conn).await?))
 }
 
 #[derive(Deserialize)]
@@ -915,7 +915,7 @@ async fn put_avatar(data: Json<AvatarData>, headers: Headers, conn: DbConn) -> J
     user.avatar_color = data.avatar_color;
 
     user.save(&conn).await?;
-    Ok(Json(user.to_json(&conn).await))
+    Ok(Json(user.to_json(&conn).await?))
 }
 
 #[get("/users/<user_id>/public-key")]
@@ -2671,6 +2671,9 @@ async fn post_auth_request(
     crate::ratelimit::check_limit_unauthenticated(&client_headers.ip.ip)?;
 
     let data = data.into_inner();
+    if !data.device_identifier.fits_storage() || data.email.contains('\0') {
+        err!("AuthRequest doesn't exist", "Invalid auth request identifiers")
+    }
 
     let Some(user) = User::try_find_by_mail(&data.email, &conn).await.map_err(Error::auth_storage)? else {
         err!("AuthRequest doesn't exist", "User not found")

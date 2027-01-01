@@ -105,13 +105,12 @@ impl Archive {
 
     /// Return a vec with (cipher_uuid, archived_at)
     /// This is used during a full sync so we only need one query for all archive matches
-    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<(CipherId, NaiveDateTime)> {
+    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<(CipherId, NaiveDateTime)>> {
         conn.run(move |conn| {
             archives::table
                 .filter(archives::user_uuid.eq(user_uuid))
                 .select((archives::cipher_uuid, archives::archived_at))
                 .load::<(CipherId, NaiveDateTime)>(conn)
-                .unwrap_or_default()
         })
         .await
     }
