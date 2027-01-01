@@ -48,7 +48,7 @@ The MySQL/MariaDB SSO account-matching defect is described in [IAM-01](IAM-01-au
 | Guard or proof | Required evidence | Check |
 | --- | --- | --- |
 | `Headers` | Valid claims plus device, user and matching stamp or existing route exception | The SQLite account and device read faults and the two-replica fault test reject authenticated work with 503. Existing missing-device, expired-token and security-stamp fixtures cover verified rejection. |
-| `OrgHeaders`, `OrgMemberHeaders`, `AdminHeaders`, `OwnerHeaders` and custom permission guards | Membership lookup and existing status, role and permission tests | SQLite organization probes compare owner access, nonmember rejection and loss of the membership query. All generated permission guards propagate the same membership outcome. |
+| `OrgHeaders`, `OrgMemberHeaders`, `AdminHeaders`, `OwnerHeaders` and custom permission guards | Membership lookup and existing status, role and permission tests | SQLite probes cover owner access, nonmember rejection, restricted member denials and an unavailable membership query for every generated permission guard. |
 | Collection and manager guards | Confirmed membership and any required collection/assignment checks | SQLite collection read, users, edit and delete probes return 503 if the collection check fails. False or missing permission follows the existing denial. |
 | Admin cookie | Valid admin JWT, then an available connection for a database route | SQLite pool exhaustion returns 503 without a replacement cookie. The original cookie succeeds on recovery. |
 | `PublicToken` | Signed unexpired org claim and the corresponding current SQL key | The organization API-key test covers a valid key, an invalid token, and failure of the authoritative lookup. |

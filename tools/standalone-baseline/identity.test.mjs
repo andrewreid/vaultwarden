@@ -28,7 +28,7 @@ import {
     until,
     upgradeStatus,
 } from "./lib.mjs";
-import { createOrganization, join as joinOrganization } from "./through-proxy.mjs";
+import { createOrganization, join as joinOrganization, organizationData } from "./through-proxy.mjs";
 import { expectUnavailable } from "./iam04-client.mjs";
 
 const server = sharedServer();
@@ -1233,18 +1233,28 @@ test("authentication guards and grants fail closed on an unavailable SQL lookup"
     withFolder(async (folder) => {
         const { DatabaseSync } = await import("node:sqlite");
         const path = join(folder, "db.sqlite3");
-        await withServer({ DATABASE_URL: `sqlite://${path}` }, async (_own, recorder) => {
+        await withServer({ DATABASE_URL: `sqlite://${path}`, ORG_GROUPS_ENABLED: "true" }, async (_own, recorder) => {
             const owner = await signUp(recorder, "outage-owner");
             const outsider = await signUp(recorder, "outage-outsider");
             const { id: org } = await createOrganization(owner);
             const orgPath = `/api/organizations/${org}`;
             const { data: [collection] } = await owner.ok("GET", `${orgPath}/collections`);
             const collectionPath = `${orgPath}/collections/${collection.id}`;
+            const keys = organizationData(owner).keys;
+            const { id: orgWithoutKeys } = await owner.ok("POST", "/api/organizations", {
+                ...organizationData(owner), keys: undefined,
+            });
+            const { id: group } = await owner.ok("POST", `${orgPath}/groups`, {
+                name: "outage group", collections: [], users: [],
+            });
             const probes = [
                 ["OrgMemberHeaders", "GET", `${orgPath}/billing/vnext/warnings`],
                 ["OwnerHeaders", "GET", orgPath],
                 ["AdminHeaders", "GET", `${orgPath}/users/keys/pending-v2-upgrades`],
                 ["ManagePoliciesHeaders", "GET", `${orgPath}/policies/0`],
+                ["ManageUsersHeaders", "GET", `${orgPath}/private-key`],
+                ["ManageGroupsHeaders", "GET", `${orgPath}/groups/${group}/details`],
+                ["ManageResetPasswordHeaders", "POST", `/api/organizations/${orgWithoutKeys}/keys`, keys],
                 ["AccessEventLogsHeaders", "GET", `${orgPath}/events?start=2026-01-01&end=2026-01-02`],
                 ["ManagerHeadersLoose", "GET", `${orgPath}/collections`],
                 ["CollectionReadHeaders", "GET", `${collectionPath}/details`],
@@ -1261,25 +1271,33 @@ test("authentication guards and grants fail closed on an unavailable SQL lookup"
                 }
             };
             try {
-                for (const [name, method, url] of probes) {
-                    assert.equal((await owner.call(method, url)).status, 200, name);
-                    assert.equal((await outsider.call(method, url)).status, 401, name);
+                for (const [name, method, url, body] of probes) {
+                    assert.equal((await owner.call(method, url, body)).status, 200, name);
+                    assert.equal((await outsider.call(method, url, body)).status, 401, name);
                 }
                 await without("users_organizations", async () => {
-                    for (const [name, method, url] of probes) {
-                        expectUnavailable(await owner.call(method, url), name);
+                    for (const [name, method, url, body] of probes) {
+                        expectUnavailable(await owner.call(method, url, body), name);
                     }
                 });
                 await without("collections", async () => {
-                    for (const [name, method, url] of probes.slice(-2)) {
-                        expectUnavailable(await owner.call(method, url), name);
+                    for (const [name, method, url, body] of probes.slice(-2)) {
+                        expectUnavailable(await owner.call(method, url, body), name);
                     }
                     expectUnavailable(await owner.call("PUT", collectionPath, {}), "ManagerHeaders");
                     expectUnavailable(await owner.call("DELETE", collectionPath), "CollectionDeleteHeaders");
                 });
 
+                await joinOrganization(owner, org, [collection.id], [outsider]);
+                for (const url of [`${orgPath}/private-key`, `${orgPath}/policies/0`, `${orgPath}/groups/${group}/details`]) {
+                    assert.equal((await outsider.call("GET", url)).status, 403, "confirmed member without the permission");
+                }
+                assert.equal((await outsider.call("POST", `${orgPath}/keys`, keys)).status, 403);
+                assert.equal((await outsider.call("GET", `${orgPath}/events?start=2026-01-01&end=2026-01-02`)).status, 404);
+                assert.equal((await outsider.call("GET", `${orgPath}/collections`)).status, 401);
                 await without("users_collections", async () => {
                     expectUnavailable(await owner.call("GET", `${collectionPath}/details`), "collection assignment lookup");
+                    expectUnavailable(await outsider.call("GET", `${orgPath}/collections`), "loose manager assignment lookup");
                 });
 
                 const approvalRequest = () => owner.call("POST", "/api/auth-requests", {
