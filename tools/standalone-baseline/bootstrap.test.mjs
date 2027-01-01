@@ -209,9 +209,16 @@ test("connections of the migrations and of the pool", options, async (t) => {
         const connects = entries.filter((entry) => entry.endsWith(" connect"));
         assert.deepEqual(connects, ["1 connect", "2 connect", "3 connect"], database);
 
-        // The first migrates, without the configured statement, and is closed before the pool opens any
-        assert.ok(of(1).some((entry) => entry.includes("__diesel_schema_migrations")), database);
-        assert.ok(!of(1).some((entry) => entry.includes(init)), database);
+        // The first migrates, without the configured statement, and is closed before the pool opens any. On PostgreSQL it
+        // then converts the credentials, and those have always had that statement.
+        const lastMigration = of(1).findLastIndex((entry) => entry.includes("__diesel_schema_migrations"));
+        const configured = of(1).flatMap((entry, i) => (entry.includes(init) ? [i] : []));
+        assert.ok(lastMigration >= 0, database);
+        assert.equal(configured.length, backend === "postgresql" ? 1 : 0, database);
+        if (backend === "postgresql") {
+            const conversions = of(1).flatMap((entry, i) => (entry.includes('"twofactor"') ? [i] : []));
+            assert.ok(configured[0] > lastMigration && configured[0] < Math.min(...conversions), of(1).join("\n"));
+        }
         assert.ok(entries.indexOf("1 disconnect") > 0, database);
         assert.ok(entries.indexOf("1 disconnect") < entries.indexOf("2 connect"), database);
         // Each of the pool runs it once, before anything that the server asks

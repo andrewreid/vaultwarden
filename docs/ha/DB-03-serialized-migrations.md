@@ -23,7 +23,7 @@ of the migrations, runs the steps on that same connection, and releases the lock
 1. Connect.
 2. Ask for the lock with `pg_try_advisory_lock`, once a second. The first refusal is logged.
 3. With the lock, read the applied migrations. Stop if one is unknown, otherwise run the missing ones.
-4. Convert U2F keys, then the credentials of older versions, as [below](#conversions).
+4. Run `DATABASE_CONN_INIT`, if set. Convert U2F keys, then the credentials of older versions, as [below](#conversions).
 5. Release the lock and close the connection. The pool opens, then the scheduler starts, then Rocket.
 
 The state of the database is only read once the lock is held, so a server that waited sees what the other one did.
@@ -94,23 +94,52 @@ Everything that changes stored data because of its version, found by following e
 | Schema, the missing migrations | Start | Under the lock. One transaction each, together with its row in `__diesel_schema_migrations` |
 | U2F keys to WebAuthn, `TwoFactor::migrate_u2f_to_webauthn` | Start | Under the lock. One transaction per account: the mark on the old row and the new row were two separate writes |
 | Credentials of webauthn-rs 0.3 to passkeys, `TwoFactor::migrate_credential_to_passkey` | Start | Under the lock. One `UPDATE` per account: it was a `DELETE` and an `INSERT` |
-| The backup flags and the counter of a security key, `validate_webauthn_login` | Login | Not under the lock. It wrote the row back as it was read, which undid what another server did in between, even a removed key. It is now an `UPDATE` that applies only if the row is unchanged |
+| The backup flags and the counter of a security key, `validate_webauthn_login` | Login | Not under the lock. It is decided again if the row has changed, see [Security keys](#security-keys) |
 | Iterations of the password hash, `User::check_persist_kdf_upgrade` | Login, or another check of the password | Was safe already: an `UPDATE` with the old hash and iterations as a condition |
 
 Converting twice gives the same: a converted row is recognized and left alone. Each conversion at the start also compares
-the row with what it read, so that not even a server without the lock, such as an older version, makes it lose a change.
+the row with what it read. If a server without the lock, such as an older version, changed it in between, the row is read
+and converted again, so that it neither loses the change nor stays in the old format. After 20 tries the start fails.
 
 These convert nothing in the database: the SMTP settings in memory, the RSA key that a first start creates
 ([NET-02](https://github.com/andrewreid/vaultwarden/wiki/HA-Backlog)), the upgrades of the encryption that a client asks
 for, and the former Manager role, which is only shown differently.
 
-Three differences come with this, the last two on every database:
+Three differences come with this, the second on every database:
 
 - **On PostgreSQL the conversions now run before the scheduler starts.** FND-05 calls that a separate change of behavior.
   The acceptance criteria need it: a failed conversion must prevent jobs, and the lock has to cover both. SQLite and
   MySQL keep the old order.
 - A conversion to a passkey keeps the `uuid` and `last_used` of its row. It was a new row.
-- On PostgreSQL `DATABASE_CONN_INIT` doesn't apply to the conversions any more, as they don't use the pool.
+- On PostgreSQL the conversions have left the pool, but keep its settings: `DATABASE_CONN_INIT` runs on their connection
+  too, after the migrations, which never had it. If it fails, that counts as a failed connection, as it does for the pool.
+
+### Security keys
+
+The keys of an account are one row, and each has the count of its signatures. Whoever changes the row reads it, decides,
+and stores it only if it is still the same. Otherwise it starts over with what is stored by then (`change_registrations`
+in [`webauthn.rs`](../../src/api/core/two_factor/webauthn.rs)). So for logins, and for adding and removing a key:
+
+- A login is only accepted once its count is stored. A count never goes back.
+- The count has to be higher than the stored one. The library compares it with the one from when the challenge was made,
+  which misses what happened since.
+- A removed key stays removed, and a login with it is refused.
+
+What two requests at the same time did before, and do now. Key `a` starts with a count of 1, and so does `b`. It is the
+same on one server and on two:
+
+| Both have read the keys, then | Before DB-03 | Now |
+|---|---|---|
+| Two logins with `a`, stored in their order | Both accepted, 3 | The same |
+| The same, the later one stored first | Both accepted, **back to 2** | 3, and the earlier one is refused, as the count has passed it |
+| A login with `a`, then one with `b` | Both accepted, **that of `a` is lost** | Both accepted and stored |
+| One signature sent twice | **Both accepted** | The second is refused |
+| `a` is removed, then a login with it is stored | Accepted, **`a` is back** | Refused |
+| `b` is removed, then a login with `a` is stored | Accepted, **`b` is back** | Accepted, `b` stays removed |
+| A login with `a`, then the removal or the addition of another key is stored | Accepted, **its count is lost** | Accepted and stored |
+
+An account whose first two keys are added at the same time can still lose one of them. A key that doesn't count, and
+always sends 0, has nothing to compare, so a signature of it that is sent twice at the same moment is accepted twice.
 
 ## Failures and version skew
 
@@ -128,9 +157,24 @@ On PostgreSQL. "Unready" means: no job, no listener.
 | It is newer than the schema, and older servers still run | Migrates | **Keep running**, on a schema they weren't made for. Nothing stops them before CFG-05 and AVL-03 |
 | The release of the lock fails | Warns and goes on, as all steps are stored | Get it once the connection is closed |
 
-The refusal of a newer schema is new for a standalone server too. Before, an older version started silently on it. Two
-versions of migrations are tolerated, `20210210174254` and `20220721200424`: they were renamed before a release, and only
-databases of development builds have them.
+The refusal of a newer schema is new for a standalone server too. Before, an older version started silently on it.
+
+**Every** unknown migration counts, and not only one that is later than all known ones. Migrations come with branches
+that took long, so their dates say little: 17 of those for PostgreSQL were added when a later one was there already.
+Going by the date would overlook a newer schema. Two versions of migrations are tolerated, `20210210174254` and
+`20220721200424`: they were renamed before a release, and only databases of development builds have them.
+
+So a database that another build migrated is refused as well, and one where somebody applied a later migration by hand.
+Tried with the server from before DB-03 and with this one:
+
+| Database | Before | Now |
+|---|---|---|
+| With a migration of a fork that only adds a column | Starts | Exit 12 |
+| With migrations of a fork that conflict with those of this version | Panics in the migration | Exit 12 |
+| With a later migration applied by hand, and its row | Starts | Exit 12 |
+| With a known one applied by hand, without its row | Panics in the migration | The same |
+
+See [Migrations of another build](#migrations-of-another-build) for what to do.
 
 Not detected: a failed migration on SQLite and MySQL, and a newer schema on them, behave as before.
 
@@ -142,6 +186,10 @@ The lock needs the session to stay the same. Tried with PgBouncer 1.26.2, four s
 |---|---|
 | Session | Works |
 | Transaction, statement | **Not supported.** PgBouncer can hand out another session for each statement. One server migrated, and warned that it lost the lock. The lock stayed with the connection of the pooler, and the other three still waited, unready, when the trial ended after a minute |
+
+This also concerns a **single** server. Alone in its pool it gets the same connection each time, and all works. With
+other transactions in the same pool the lock was left behind in the trial, and the next start of the server waited for
+it. Before DB-03 it would have started.
 
 If the pooler gives a second server the very session that holds the lock, PostgreSQL would grant it again. The lock
 statement checks for that, and the server waits. But with the pooler in between, a server can still lose the lock without
@@ -199,6 +247,18 @@ There is no way back without a backup. The migrations can't be undone by the ser
 What was saved since the update is lost, and clients have to sync again. Items that only a client still has aren't uploaded
 by themselves, so export from it first if they matter.
 
+### Migrations of another build
+
+A server that stops with exit code 12 names the migrations. If they are from a fork or were applied by hand:
+
+1. Start the build that they belong to, if the data should stay with it.
+2. Otherwise make a backup, and find out what each of them changed. This version only works if that doesn't touch what it
+   uses, such as an additional table or a column that may be empty.
+3. Undo the change, or leave it if it is harmless. Then delete exactly these rows, with every server stopped:
+   `DELETE FROM __diesel_schema_migrations WHERE version = '…';`
+
+Never do that for a migration of a newer Vaultwarden, as its later start would run it again and fail.
+
 ### A server that waits for ever
 
 Find the session that has the lock, and what it does:
@@ -218,8 +278,8 @@ WHERE l.locktype = 'advisory' AND l.classid = 1987538281 AND l.objid = 173554930
 
 ### What not to do
 
-- Don't change `__diesel_schema_migrations` by hand, to skip a migration or to get past the exit with code 12. The server
-  then runs on a schema that it doesn't know.
+- Don't change `__diesel_schema_migrations` by hand, to skip a migration or to get past the exit with code 12, except for
+  [those of another build](#migrations-of-another-build). The server then runs on a schema that it doesn't know.
 - Don't run the `down.sql` of a migration or `diesel migration redo`. They delete columns and tables with their data, and
   nobody tests them.
 - Don't run `diesel migration run` or restore a dump while a server starts. They don't take the lock.
@@ -270,6 +330,9 @@ workflow does. `T` are the unit tests in [`two_factor.rs`](../../src/db/models/t
 | Conversions without the lock convert once, and are all or nothing | R `conversions_that_run_together_convert_once`, T |
 | A session that a pooler shares doesn't get the lock twice | R `a_session_that_already_has_the_lock_does_not_get_it_again` |
 | A login doesn't undo a change of another server | M `a login doesn't undo…` |
+| Requests at the same time that change the keys of an account, as in [the table](#security-keys) | `K`, which is [`security-keys.test.mjs`](../../tools/standalone-baseline/security-keys.test.mjs), each on one server and on two |
+| A row that changes while it is converted | M `a U2F key that changes…`, `a WebAuthn key that changes…` |
+| `DATABASE_CONN_INIT` applies to the conversions, and not to the migrations | M `the conversions have the settings…`, and `connections of the migrations and of the pool` in `bootstrap.test.mjs` |
 | A standalone server has the same statements and log, but for those above | [`bootstrap.test.mjs`](../../tools/standalone-baseline/bootstrap.test.mjs) and the other suites of [FND-03](FND-03-standalone-baseline.md) |
 
 To run M: `tools/standalone-baseline/run.sh postgresql --test-name-pattern="…"`, or with all others without a pattern.
@@ -297,7 +360,15 @@ Each of these changes of the source was made alone, and makes the named tests fa
 | A conversion replaces the row without comparing it | T `data_is_only_replaced_if_it_is_unchanged`; R `conversions_that_run_together_convert_once` |
 | The end of a round counts as a failed connection, so that retries run out | M `one waits for longer than a round` |
 | A session that has the lock gets it again | R `a_session_that_already_has_the_lock_does_not_get_it_again` |
-| A login writes the keys back as it read them | M `a login doesn't undo what happened on another server since it began` |
+| A request that changes the keys stores the whole row, whatever is there by then | K 12 of 18; M `a login doesn't undo what happened on another server since it began` |
+| It counts as done although the row had changed | K 16 of 18; M `a login doesn't undo what happened on another server since it began` |
+| The count may also be the same as the stored one | K `one signature sent twice` |
+| The count isn't compared with the stored one | K `one signature sent twice`, `two logins with one key, stored the other way around` |
+| Deciding again puts a removed key back | K `a login while its key is removed`, `a login while another key is removed`; M `a login doesn't undo what happened on another server since it began` |
+| A removal deletes the row without comparing it | K `the last key is removed while another is added` |
+| A passkey conversion that found the row changed counts as done | M `a WebAuthn key that changes while it is converted` |
+| The same for U2F | M `a U2F key that changes while it is converted` |
+| The conversions run without `DATABASE_CONN_INIT` | M `the conversions have the settings of DATABASE_CONN_INIT, and the migrations don't` |
 
 ## For the review
 
@@ -306,7 +377,11 @@ Each of these changes of the source was made alone, and makes the named tests fa
   everywhere. That changes the log of a standalone server.
 - Should `MIGRATION_WAIT` be a setting, or a waiter stop at some point? As it never gives up, the constant only decides how
   often it warns.
-- A lost lock only warns, as the steps are stored by then. It could stop the server instead.
+- **A lost lock only warns.** The server can find out for certain, if each migration and conversion asks for the lock inside
+  of its own transaction: a pooler doesn't change the session within one. Tried with PgBouncer, a check before the
+  transaction passed although the next statement went to another session, and one inside was right each time. The server
+  could then stop before it changes anything. It costs one more statement for each migration and conversion. It doesn't
+  help with the lock that stays behind.
 - MySQL and MariaDB have `GET_LOCK`, which would fit into `exclusively`. It isn't used: no HA profile supports them, and
   their schema changes aren't transactional, so a failed migration can't simply be tried again anyway.
 

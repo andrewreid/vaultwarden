@@ -141,7 +141,7 @@ any database. `U` is [`src/db/tests.rs`](../../src/db/tests.rs). `B` is
 | An unknown URL, a backend that isn't compiled in and a missing folder: exit 12 from the config with SQLite. Without SQLite the first two exit 1 from the bootstrap | R `urls_that_no_backend_takes`, `a_missing_folder_…`, U `backends_of_urls` |
 | Data folder, key, web vault and temporary folder come first. If one fails there is no database | R `checks_before_the_bootstrap` |
 | Size, times and initial connections of the pool, by default and configured | U `defaults_of_the_pool`, `configured_pool` |
-| `DATABASE_CONN_INIT` runs once on each connection of the pool before its first use, and not on that of the migrations, which is closed by then | B `connections of the migrations and of the pool`, U `configured_pool` for SQLite |
+| `DATABASE_CONN_INIT` runs once on each connection of the pool before its first use, and not for the migrations, whose connection is closed by then. On PostgreSQL it runs there too, [before the conversions](DB-03-serialized-migrations.md#conversions) | B `connections of the migrations and of the pool`, U `configured_pool` for SQLite |
 | The URL of the pool alone decides its backend, initial statements and active type | U `pool_of_another_url_than_the_configured` |
 | `backup` neither creates nor migrates a database | R `backup_command` |
 

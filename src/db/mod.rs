@@ -208,6 +208,12 @@ impl DbPool {
             let migrated = bootstrap::exclusively(&mut conn, bootstrap::MIGRATION_WAIT, |conn| {
                 bootstrap::migrate(conn, CONFIG.enable_db_wal())?;
                 if conn_type.serializes_migrations() {
+                    // The conversions get the settings that they have on a connection of the pool
+                    DbConnOptions {
+                        init_stmts: conn_type.get_init_stmts(),
+                    }
+                    .on_acquire(conn)
+                    .map_err(MigrationError::Settings)?;
                     convert_credentials(conn);
                 }
                 Ok(())
@@ -215,10 +221,13 @@ impl DbPool {
             match migrated {
                 Ok(Ok(())) => break,
                 Ok(Err(MigrationError::Failed(e))) => panic!("Error running migrations: {e}"),
+                Ok(Err(MigrationError::Settings(e))) => {
+                    return Err(Error::new("Failed to run DATABASE_CONN_INIT", e.to_string()));
+                }
                 Ok(Err(MigrationError::Newer(versions))) => {
                     error!(
-                        "The database was migrated by a newer version of Vaultwarden, this one doesn't know {}. Start \
-                        the newer version, or restore a backup from before the update.",
+                        "The database has migrations that this version of Vaultwarden doesn't know: {}. They come from a \
+                        newer version or from another build. Start that one, or restore a backup from before its update.",
                         versions.join(", ")
                     );
                     // Trying again can't help

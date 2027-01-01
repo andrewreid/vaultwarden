@@ -157,8 +157,11 @@ impl TwoFactor {
         .await
     }
 
+    /// How often to load a row again that others keep changing. Each time one of them got its change done.
+    pub const MAX_TRIES: usize = 20;
+
     /// Replaces the data, unless another server or request has changed or deleted it since this was loaded. Returns
-    /// whether it did.
+    /// whether it did. If not, nothing is stored, so the caller has to start over from what is stored now.
     fn replace_data(&self, data: &str, conn: &mut DbConnInner) -> Result<bool, Error> {
         diesel::update(twofactor::table.filter(twofactor::uuid.eq(&self.uuid)).filter(twofactor::data.eq(&self.data)))
             .set(twofactor::data.eq(data))
@@ -172,16 +175,44 @@ impl TwoFactor {
         conn.run(move |conn| self.replace_data(data, conn)).await
     }
 
+    /// Deletes it under the same condition, and returns whether it did.
+    pub async fn delete_if_unchanged(self, conn: &DbConn) -> Result<bool, Error> {
+        conn.run(move |conn| {
+            diesel::delete(twofactor::table.filter(twofactor::uuid.eq(self.uuid)).filter(twofactor::data.eq(self.data)))
+                .execute(conn)
+                .map(|deleted| deleted != 0)
+                .map_res("Error deleting twofactor")
+        })
+        .await
+    }
+
+    /// Runs `convert` until it has converted every row, which it returns. Only a server without the lock, such as an older
+    /// version, can change a row in between, and its change has to be converted as well.
+    fn convert_all(conn: &mut DbConnInner, convert: impl Fn(&mut DbConnInner) -> Result<bool, Error>) -> EmptyResult {
+        for _ in 0..Self::MAX_TRIES {
+            if convert(conn)? {
+                return Ok(());
+            }
+        }
+        err!("The second factors kept changing while they were converted")
+    }
+
     fn load_all(atype: TwoFactorType, conn: &mut DbConnInner) -> Vec<Self> {
         twofactor::table.filter(twofactor::atype.eq(atype as i32)).load::<Self>(conn).expect("Error loading twofactor")
     }
 
-    /// Each account is converted in a transaction, and only if nobody else has done it since it was loaded.
     pub fn migrate_u2f_to_webauthn(conn: &mut DbConnInner) -> EmptyResult {
+        Self::convert_all(conn, Self::try_migrate_u2f_to_webauthn)
+    }
+
+    /// Each account is converted in a transaction, and only if nobody has changed its row since it was loaded. Returns
+    /// whether that was so for all.
+    fn try_migrate_u2f_to_webauthn(conn: &mut DbConnInner) -> Result<bool, Error> {
         use crate::api::core::two_factor::webauthn::U2FRegistration;
         use webauthn_rs::prelude::{COSEEC2Key, COSEKey, COSEKeyType, ECDSACurve};
         use webauthn_rs_proto::{COSEAlgorithm, UserVerificationPolicy};
 
+        let mut complete = true;
         for u2f in Self::load_all(TwoFactorType::U2f, conn) {
             let mut regs: Vec<U2FRegistration> = serde_json::from_str(&u2f.data)?;
             // If there are no registrations or they are migrated (we do the migration in batch so we can consider them all migrated when the first one is)
@@ -246,28 +277,40 @@ impl TwoFactor {
             let data = serde_json::to_string(&regs)?;
             let converted =
                 Self::new(u2f.user_uuid.clone(), TwoFactorType::Webauthn, serde_json::to_string(&webauthn_regs)?);
-            conn.transaction::<_, Error, _>(|conn| {
-                if !u2f.replace_data(&data, conn)? {
-                    return Ok(());
-                }
-                // One without registrations makes room. If it has got some by now, the insert fails, and nothing changes.
+            complete &= conn.transaction::<_, Error, _>(|conn| {
+                // One without registrations makes room. If it has got some by now, those stay.
                 if let Some(empty) = &webauthn {
-                    let _: () = diesel::delete(
+                    let deleted: usize = diesel::delete(
                         twofactor::table
                             .filter(twofactor::uuid.eq(&empty.uuid))
                             .filter(twofactor::data.eq(&empty.data)),
                     )
                     .execute(conn)
                     .map_res("Error deleting twofactor for insert")?;
+                    if deleted == 0 {
+                        return Ok(false);
+                    }
                 }
-                diesel::insert_into(twofactor::table).values(&converted).execute(conn).map_res("Error saving twofactor")
+                if !u2f.replace_data(&data, conn)? {
+                    return Ok(false);
+                }
+                diesel::insert_into(twofactor::table)
+                    .values(&converted)
+                    .execute(conn)
+                    .map(|_| true)
+                    .map_res("Error saving twofactor")
             })?;
         }
 
-        Ok(())
+        Ok(complete)
     }
 
     pub fn migrate_credential_to_passkey(conn: &mut DbConnInner) -> EmptyResult {
+        Self::convert_all(conn, Self::try_migrate_credential_to_passkey)
+    }
+
+    fn try_migrate_credential_to_passkey(conn: &mut DbConnInner) -> Result<bool, Error> {
+        let mut complete = true;
         for webauthn_factor in Self::load_all(TwoFactorType::Webauthn, conn) {
             // assume that a failure to parse into the old struct, means that it was already converted
             // alternatively this could also be checked via an extra field in the db
@@ -280,10 +323,10 @@ impl TwoFactor {
             }
 
             let regs = regs.into_iter().map(Into::into).collect::<Vec<WebauthnRegistration>>();
-            webauthn_factor.replace_data(&serde_json::to_string(&regs)?, conn)?;
+            complete &= webauthn_factor.replace_data(&serde_json::to_string(&regs)?, conn)?;
         }
 
-        Ok(())
+        Ok(complete)
     }
 }
 

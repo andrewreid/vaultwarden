@@ -320,6 +320,52 @@ describe("servers on one PostgreSQL database", { skip, concurrency: 4 }, () => {
         });
     }
 
+    // A server without the lock, such as one of an older version, stores a login in between
+    for (const [name, kind] of [["U2F", U2F], ["WebAuthn", WEBAUTHN]]) {
+        test(`a ${name} key that changes while it is converted`, async (t) => {
+            const database = await createDatabase(t, older);
+            const account = await oldAccount(database, "first", kind);
+            const proxy = await PostgresProxy.start(database.url);
+            t.after(() => proxy.stop());
+            const fault = proxy.interrupt("hold", /^UPDATE "twofactor"/);
+            const { server, ready } = launch(t, proxy.url);
+            await fault.held;
+            const [key] = structuredClone(account.stored);
+            (key.credential ?? key).counter = 5;
+            await database.sql(`UPDATE twofactor SET data = ${quote(JSON.stringify([key]))} WHERE user_uuid = '${account.id}'`);
+            proxy.clear();
+            await ready;
+            const factors = await factorsOf(database, account);
+            assert.equal(factors[WEBAUTHN][0].credential.cred.counter, 5);
+            if (kind === U2F) assert.deepEqual(factors[U2F], [{ ...key, migrated: true }]);
+            // The next signature is the sixth
+            for (let i = 0; i < 4; i++) account.authenticator.sign({ challenge: "c3ludGhldGlj" });
+            assert.equal((await loginWithKey(server, account)).status, 200);
+        });
+    }
+
+    test("the conversions have the settings of DATABASE_CONN_INIT, and the migrations don't", async (t) => {
+        const database = await createDatabase(t, older);
+        const role = `${database.name}_role`;
+        await database.sql(`CREATE ROLE ${role} SUPERUSER`);
+        t.after(() => new Session(t).run(`DROP ROLE ${role}`));
+        const accounts = [await oldAccount(database, "first", U2F), await oldAccount(database, "second", WEBAUTHN)];
+        const settings = "current_user || ' ' || current_setting('search_path')";
+        await database.sql(`CREATE TABLE written_by (subject TEXT, settings TEXT);
+            CREATE FUNCTION record_settings() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                INSERT INTO public.written_by VALUES (TG_TABLE_NAME, ${settings}); RETURN NULL; END $$;
+            CREATE TRIGGER record_settings AFTER INSERT OR UPDATE ON twofactor FOR EACH ROW EXECUTE FUNCTION record_settings();
+            CREATE TRIGGER record_settings AFTER INSERT ON __diesel_schema_migrations FOR EACH ROW EXECUTE FUNCTION record_settings()`);
+        const { ready } = launch(t, database.url, { DATABASE_CONN_INIT: `SET ROLE ${role}; SET search_path TO public, pg_temp` });
+        await ready;
+        const [user] = await database.sql("SELECT current_user");
+        assert.deepEqual(await database.sql("SELECT DISTINCT subject || ' ' || settings FROM written_by ORDER BY 1"), [
+            `__diesel_schema_migrations ${user} "$user", public`,
+            `twofactor ${role} public, pg_temp`,
+        ]);
+        for (const account of accounts) assert.ok((await factorsOf(database, account))[WEBAUTHN]);
+    });
+
     test("one waits for longer than a round", async (t) => {
         const database = await createDatabase(t, older);
         const holder = new Session(t, database.name);
@@ -351,7 +397,7 @@ describe("servers on one PostgreSQL database", { skip, concurrency: 4 }, () => {
         await newer.run("INSERT INTO __diesel_schema_migrations (version) VALUES ('29990101000000')");
         await newer.close();
         await assert.rejects(old.ready, /^Error: The server exited:/);
-        assert.match(old.server.log, /\[ERROR\] The database was migrated by a newer version of Vaultwarden, this one doesn't know 29990101000000\./);
+        assert.match(old.server.log, /\[ERROR\] The database has migrations that this version of Vaultwarden doesn't know: 29990101000000\./);
         assert.doesNotMatch(old.server.log, /retrying|panicked|Job scheduler|Rocket has launched/);
         assert.equal(old.server.exitCode, 12);
         assert.deepEqual(await appliedVersions(database), [...versions, "29990101000000"]);
@@ -366,7 +412,7 @@ describe("servers on one PostgreSQL database", { skip, concurrency: 4 }, () => {
         const { server, ready } = launch(t, proxy.url);
         await ready;
 
-        // The counter of the key. Meanwhile the account removes the key.
+        // The counter of the key. Meanwhile the account removes the key, which then can't log in any more.
         const [account] = accounts;
         const key = `user_uuid = '${account.id}' AND atype = ${WEBAUTHN}`;
         let fault = proxy.interrupt("hold", /^UPDATE "twofactor"/);
@@ -374,7 +420,7 @@ describe("servers on one PostgreSQL database", { skip, concurrency: 4 }, () => {
         await fault.held;
         await database.sql(`DELETE FROM twofactor WHERE ${key}`);
         proxy.clear();
-        assert.equal((await login).status, 200);
+        assert.equal((await login).status, 400);
         assert.deepEqual(await database.sql(`SELECT data FROM twofactor WHERE ${key}`), []);
 
         // The iterations of the password's hash. Meanwhile the account gets another password.

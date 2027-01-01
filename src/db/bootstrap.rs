@@ -222,6 +222,8 @@ pub(crate) enum MigrationError {
     Newer(Vec<String>),
     /// What the driver said about the migration that failed. Those before it are applied.
     Failed(String),
+    /// The migrations are applied, but the connection didn't get the settings that the conversions need.
+    Settings(diesel::r2d2::Error),
 }
 
 /// Runs the migrations that the database doesn't have yet. On SQLite and MySQL it panics if one fails.
