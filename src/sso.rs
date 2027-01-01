@@ -321,7 +321,9 @@ pub async fn exchange_code(
     }
     sso_auth.auth_response = Some(authenticated_user.clone());
     sso_auth.updated_at = Utc::now().naive_utc();
-    store.save_sso(&sso_auth).await?;
+    if !store.identify_sso(&sso_auth).await? {
+        err!("Invalid code cannot retrieve sso auth")
+    }
 
     Ok((sso_auth, authenticated_user))
 }
@@ -334,7 +336,9 @@ pub(crate) async fn redeem(
     identifier: &OIDCIdentifier,
     conn: &DbConn,
 ) -> ApiResult<()> {
-    state::store(conn).consume_sso(sso_auth).await?;
+    if !state::store(conn).consume_sso(sso_auth).await? {
+        err!("Invalid code cannot retrieve sso auth")
+    }
 
     if sso_user.is_none() {
         let user_sso = SsoUser {

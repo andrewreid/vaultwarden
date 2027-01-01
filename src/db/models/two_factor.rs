@@ -5,7 +5,7 @@ use webauthn_rs_core::proto::CredentialV3;
 use webauthn_rs_proto::{AttestationFormat, RegisteredExtensions};
 
 use crate::{
-    api::{EmptyResult, core::two_factor::webauthn::WebauthnRegistration},
+    api::{ApiResult, EmptyResult, core::two_factor::webauthn::WebauthnRegistration},
     db::{DbConn, schema::twofactor},
     error::MapResult,
 };
@@ -122,6 +122,45 @@ impl TwoFactor {
             diesel::delete(twofactor::table.filter(twofactor::uuid.eq(self.uuid)))
                 .execute(conn)
                 .map_res("Error deleting twofactor")
+        })
+        .await
+    }
+
+    /// Like `delete`, but leaves a row whose data changed since. `false` then, or when it was already gone.
+    pub async fn take(self, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::delete(twofactor::table.filter(twofactor::uuid.eq(self.uuid)).filter(twofactor::data.eq(self.data)))
+                .execute(conn)
+                .map(|deleted| deleted == 1)
+                .map_res("Error deleting twofactor")
+        })
+        .await
+    }
+
+    /// Replaces the data, unless it changed since it was read as `seen`, or the row is gone. Then it returns `false`.
+    pub async fn replace_data(&self, seen: &str, data: &str, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::update(twofactor::table)
+                .filter(twofactor::uuid.eq(&self.uuid))
+                .filter(twofactor::data.eq(seen))
+                .set(twofactor::data.eq(data))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error saving twofactor")
+        })
+        .await
+    }
+
+    /// Raises the last used time step. `false` when this or a later one was used before, or the factor is gone.
+    pub async fn use_time_step(&self, time_step: i64, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::update(twofactor::table)
+                .filter(twofactor::uuid.eq(&self.uuid))
+                .filter(twofactor::last_used.lt(time_step))
+                .set(twofactor::last_used.eq(time_step))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error saving twofactor")
         })
         .await
     }

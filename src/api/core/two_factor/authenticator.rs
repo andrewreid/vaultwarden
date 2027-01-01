@@ -123,9 +123,8 @@ pub async fn validate_totp_code(
         err!("Invalid TOTP secret")
     };
 
-    let twofactor = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Authenticator, conn)
-        .await
-        .unwrap_or_else(|| TwoFactor::new(user_id.clone(), TwoFactorType::Authenticator, secret.to_owned()));
+    let stored = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Authenticator, conn).await;
+    let last_used = stored.as_ref().map_or(0, |twofactor| twofactor.last_used);
 
     // The amount of steps back and forward in time
     // Also check if we need to disable time drifted TOTP codes.
@@ -145,17 +144,33 @@ pub async fn validate_totp_code(
         let generated = totp_custom::<Sha1>(30, 6, &decoded_secret, time);
 
         // Check the given code equals the generated and if the time_step is larger then the one last used.
-        if generated == totp_code && time_step > twofactor.last_used {
+        if generated == totp_code && time_step > last_used {
             // If the step does not equals 0 the time is drifted either server or client side.
             if step != 0 {
                 warn!("TOTP Time drift detected. The step offset is {step}");
             }
 
             // Save the last used time step so only totp time steps higher then this one are allowed.
-            // This will also save a newly created twofactor if the code is correct.
-            state::store(conn).accept_totp_step(twofactor, time_step).await?;
+            let accepted = if let Some(twofactor) = stored {
+                state::store(conn).accept_totp_step(&twofactor, time_step).await?
+            } else {
+                // The code is correct, so this saves a newly created twofactor
+                let mut twofactor = TwoFactor::new(user_id.clone(), TwoFactorType::Authenticator, secret.to_owned());
+                twofactor.last_used = time_step;
+                twofactor.save(conn).await?;
+                true
+            };
+            if !accepted {
+                warn!("This TOTP or a TOTP code within {steps} steps back or forward has already been used!");
+                err!(
+                    format!("Invalid TOTP code! Server time: {} IP: {}", current_time.format("%F %T UTC"), ip.ip),
+                    ErrorEvent {
+                        event: EventType::UserFailedLogIn2fa
+                    }
+                );
+            }
             return Ok((time_step + steps + 1) * 30);
-        } else if generated == totp_code && time_step <= twofactor.last_used {
+        } else if generated == totp_code && time_step <= last_used {
             warn!("This TOTP or a TOTP code within {steps} steps back or forward has already been used!");
             err!(
                 format!("Invalid TOTP code! Server time: {} IP: {}", current_time.format("%F %T UTC"), ip.ip),

@@ -2,7 +2,7 @@ use chrono::Utc;
 use diesel::prelude::*;
 
 use crate::{
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{DbConn, schema::twofactor_duo_ctx},
     error::MapResult,
 };
@@ -59,10 +59,12 @@ impl TwoFactorDuoContext {
         .await
     }
 
-    pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+    /// `false` when it was already gone, so that only one login uses it.
+    pub async fn delete(&self, conn: &DbConn) -> ApiResult<bool> {
         conn.run(move |conn| {
             diesel::delete(twofactor_duo_ctx::table.filter(twofactor_duo_ctx::state.eq(&self.state)))
                 .execute(conn)
+                .map(|deleted| deleted == 1)
                 .map_res("Error deleting from twofactor_duo_ctx")
         })
         .await

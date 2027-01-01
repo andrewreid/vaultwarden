@@ -44,15 +44,22 @@ impl From<ChallengeKind> for TwoFactorType {
 
 /// A `find` returns state without using it up. Except for SSO, which only finds what hasn't expired, the caller checks
 /// the age, as it does the owner where the lookup isn't limited to one.
+///
+/// What returns a `bool` is one conditional write, which is `false` when the state isn't there any more as it was found.
+/// Of everyone who found the same state only one gets `true`, also in other processes, and only that one may go on.
 pub(crate) trait AuthenticationStateStore: Send + Sync {
     #[allow(dead_code, reason = "pending provider integration")]
     fn capabilities(&self) -> &'static [Capability];
 
-    /// Stores a new authorization, or what the provider answered to one.
+    /// Stores a new authorization.
     fn save_sso(&self, sso_auth: &SsoAuth) -> impl Future<Output = EmptyResult> + Send;
     fn find_sso_by_state(&self, state: &OIDCState) -> impl Future<Output = ApiResult<Option<SsoAuth>>> + Send;
     fn find_sso_by_code(&self, code: &OIDCCode) -> impl Future<Output = ApiResult<Option<SsoAuth>>> + Send;
-    fn consume_sso(&self, sso_auth: SsoAuth) -> impl Future<Output = EmptyResult> + Send;
+    /// Stores what the provider answered to one.
+    fn answer_sso(&self, sso_auth: &SsoAuth) -> impl Future<Output = ApiResult<bool>> + Send;
+    /// Stores the identity that its code was exchanged for.
+    fn identify_sso(&self, sso_auth: &SsoAuth) -> impl Future<Output = ApiResult<bool>> + Send;
+    fn consume_sso(&self, sso_auth: SsoAuth) -> impl Future<Output = ApiResult<bool>> + Send;
 
     /// Stores a challenge in place of the one of the same kind that the account had.
     fn save_challenge(&self, challenge: &TwoFactor) -> impl Future<Output = EmptyResult> + Send;
@@ -61,14 +68,21 @@ pub(crate) trait AuthenticationStateStore: Send + Sync {
         user_id: &UserId,
         kind: ChallengeKind,
     ) -> impl Future<Output = ApiResult<Option<TwoFactor>>> + Send;
-    fn consume_challenge(&self, challenge: TwoFactor) -> impl Future<Output = EmptyResult> + Send;
+    /// Counts a failed attempt, or uses up a code whose row stays. `seen` is the data that the attempt was checked with.
+    fn update_challenge(
+        &self,
+        challenge: &TwoFactor,
+        seen: &str,
+        data: &str,
+    ) -> impl Future<Output = ApiResult<bool>> + Send;
+    fn consume_challenge(&self, challenge: TwoFactor) -> impl Future<Output = ApiResult<bool>> + Send;
 
-    /// Records the time step of an accepted code. It is global replay state, and stays in the row of the factor.
-    /// A factor that isn't stored yet is.
-    fn accept_totp_step(&self, factor: TwoFactor, time_step: i64) -> impl Future<Output = EmptyResult> + Send;
+    /// Records the time step of an accepted code, which has to be later than that of the last one. It is global replay
+    /// state, and stays in the row of the factor.
+    fn accept_totp_step(&self, factor: &TwoFactor, time_step: i64) -> impl Future<Output = ApiResult<bool>> + Send;
 
-    /// Records that a passkey answered the challenge that was issued at this time, with its new counter. False if it
-    /// did before, or answered a newer one.
+    /// Records that a passkey answered the challenge that was issued at this time, with its new counter. It can't have
+    /// answered this or a newer one before.
     fn consume_passkey_challenge(
         &self,
         credential: &WebauthnCredential,
@@ -84,9 +98,9 @@ pub(crate) trait AuthenticationStateStore: Send + Sync {
         ttl: i64,
     ) -> impl Future<Output = EmptyResult> + Send;
     fn find_duo_context(&self, state: &str) -> impl Future<Output = ApiResult<Option<TwoFactorDuoContext>>> + Send;
-    fn consume_duo_context(&self, context: &TwoFactorDuoContext) -> impl Future<Output = EmptyResult> + Send;
+    fn consume_duo_context(&self, context: &TwoFactorDuoContext) -> impl Future<Output = ApiResult<bool>> + Send;
 
-    /// Stores a request to log in with another device, or that it was approved.
+    /// Stores a new request to log in with another device.
     fn save_auth_request(&self, auth_request: &AuthRequest) -> impl Future<Output = EmptyResult> + Send;
     /// For who asked, who isn't logged in: the caller has to check the access code.
     fn find_auth_request(&self, id: &AuthRequestId) -> impl Future<Output = ApiResult<Option<AuthRequest>>> + Send;
@@ -96,8 +110,9 @@ pub(crate) trait AuthenticationStateStore: Send + Sync {
         user_id: &UserId,
     ) -> impl Future<Output = ApiResult<Option<AuthRequest>>> + Send;
     fn auth_requests_of_user(&self, user_id: &UserId) -> impl Future<Output = ApiResult<Vec<AuthRequest>>> + Send;
-    fn deny_auth_request(&self, auth_request: &AuthRequest) -> impl Future<Output = EmptyResult> + Send;
-    /// False if it was used before.
+    /// Stores the answer that the request was approved with. A request is answered once.
+    fn approve_auth_request(&self, auth_request: &AuthRequest) -> impl Future<Output = ApiResult<bool>> + Send;
+    fn deny_auth_request(&self, auth_request: &AuthRequest) -> impl Future<Output = ApiResult<bool>> + Send;
     fn consume_auth_request(&self, id: &AuthRequestId) -> impl Future<Output = ApiResult<bool>> + Send;
 
     /// Records that a login passed its first step and waits for the second factor. A pending one keeps its time.
@@ -152,7 +167,15 @@ impl AuthenticationStateStore for SqlAuthenticationStateStore<'_> {
         Ok(SsoAuth::find_by_code(code, self.conn).await)
     }
 
-    async fn consume_sso(&self, sso_auth: SsoAuth) -> EmptyResult {
+    async fn answer_sso(&self, sso_auth: &SsoAuth) -> ApiResult<bool> {
+        sso_auth.set_code_response(self.conn).await
+    }
+
+    async fn identify_sso(&self, sso_auth: &SsoAuth) -> ApiResult<bool> {
+        sso_auth.set_auth_response(self.conn).await
+    }
+
+    async fn consume_sso(&self, sso_auth: SsoAuth) -> ApiResult<bool> {
         sso_auth.delete(self.conn).await
     }
 
@@ -164,13 +187,16 @@ impl AuthenticationStateStore for SqlAuthenticationStateStore<'_> {
         Ok(TwoFactor::find_by_user_and_type(user_id, kind.into(), self.conn).await)
     }
 
-    async fn consume_challenge(&self, challenge: TwoFactor) -> EmptyResult {
-        challenge.delete(self.conn).await
+    async fn update_challenge(&self, challenge: &TwoFactor, seen: &str, data: &str) -> ApiResult<bool> {
+        challenge.replace_data(seen, data, self.conn).await
     }
 
-    async fn accept_totp_step(&self, mut factor: TwoFactor, time_step: i64) -> EmptyResult {
-        factor.last_used = time_step;
-        factor.save(self.conn).await
+    async fn consume_challenge(&self, challenge: TwoFactor) -> ApiResult<bool> {
+        challenge.take(self.conn).await
+    }
+
+    async fn accept_totp_step(&self, factor: &TwoFactor, time_step: i64) -> ApiResult<bool> {
+        factor.use_time_step(time_step, self.conn).await
     }
 
     async fn consume_passkey_challenge(
@@ -190,7 +216,7 @@ impl AuthenticationStateStore for SqlAuthenticationStateStore<'_> {
         Ok(TwoFactorDuoContext::find_by_state(state, self.conn).await)
     }
 
-    async fn consume_duo_context(&self, context: &TwoFactorDuoContext) -> EmptyResult {
+    async fn consume_duo_context(&self, context: &TwoFactorDuoContext) -> ApiResult<bool> {
         context.delete(self.conn).await
     }
 
@@ -210,8 +236,12 @@ impl AuthenticationStateStore for SqlAuthenticationStateStore<'_> {
         Ok(AuthRequest::find_by_user(user_id, self.conn).await)
     }
 
-    async fn deny_auth_request(&self, auth_request: &AuthRequest) -> EmptyResult {
-        auth_request.delete(self.conn).await
+    async fn approve_auth_request(&self, auth_request: &AuthRequest) -> ApiResult<bool> {
+        auth_request.approve(self.conn).await
+    }
+
+    async fn deny_auth_request(&self, auth_request: &AuthRequest) -> ApiResult<bool> {
+        auth_request.deny(self.conn).await
     }
 
     async fn consume_auth_request(&self, id: &AuthRequestId) -> ApiResult<bool> {

@@ -290,8 +290,7 @@ pub async fn validate_email_code_str(
 ) -> ApiResult<i64> {
     let mut email_data = EmailTokenData::from_json(data)?;
     let store = state::store(conn);
-    let mut twofactor =
-        store.find_challenge(user_id, ChallengeKind::EmailCode).await?.map_res("Two factor not found")?;
+    let twofactor = store.find_challenge(user_id, ChallengeKind::EmailCode).await?.map_res("Two factor not found")?;
     let Some(issued_token) = &email_data.last_token else {
         err!(
             format!("No token available! IP: {ip}"),
@@ -306,8 +305,8 @@ pub async fn validate_email_code_str(
         if email_data.attempts >= u64::from(CONFIG.email_attempts_limit()) {
             email_data.reset_token();
         }
-        twofactor.data = email_data.to_json();
-        store.save_challenge(&twofactor).await?;
+        // An attempt that was checked with the same data and came first stays as it is
+        store.update_challenge(&twofactor, data, &email_data.to_json()).await?;
 
         err!(
             format!("Token is invalid! IP: {ip}"),
@@ -318,8 +317,15 @@ pub async fn validate_email_code_str(
     }
 
     email_data.reset_token();
-    twofactor.data = email_data.to_json();
-    store.save_challenge(&twofactor).await?;
+    // The code can have been used, or another attempt counted, since it was read
+    if !store.update_challenge(&twofactor, data, &email_data.to_json()).await? {
+        err!(
+            format!("No token available! IP: {ip}"),
+            ErrorEvent {
+                event: EventType::UserFailedLogIn2fa
+            }
+        )
+    }
 
     let dt = DateTime::from_timestamp(email_data.token_sent, 0).expect("Email token timestamp invalid.").naive_utc();
     let max_time = i64::from(CONFIG.email_expiration_time());

@@ -1628,7 +1628,9 @@ async fn oidcsignin_redirect(
     sso_auth.code_response = Some(code.clone());
     sso_auth.code_response_error = error;
     sso_auth.updated_at = Utc::now().naive_utc();
-    store.save_sso(&sso_auth).await?;
+    if !store.answer_sso(&sso_auth).await? {
+        err!(format!("Cannot retrieve sso_auth for {}", state.escape_debug()))
+    }
 
     let mut url = match url::Url::parse(&sso_auth.redirect_uri) {
         Ok(url) => url,

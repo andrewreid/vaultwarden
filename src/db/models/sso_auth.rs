@@ -10,7 +10,7 @@ use diesel::{
 };
 
 use crate::{
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{DbConn, DbPool, schema::sso_auth},
     error::MapResult,
     sso::{OIDCCode, OIDCCodeChallenge, OIDCIdentifier, OIDCState, SSO_AUTH_EXPIRATION},
@@ -130,10 +130,44 @@ impl SsoAuth {
         }}
     }
 
-    pub async fn delete(self, conn: &DbConn) -> EmptyResult {
+    /// Stores what the provider answered. `false` when the authorization is gone, or already has an identity.
+    pub async fn set_code_response(&self, conn: &DbConn) -> ApiResult<bool> {
+        db_run! { conn: mysql, postgresql, sqlite {
+            diesel::update(sso_auth::table)
+                .filter(sso_auth::state.eq(&self.state))
+                .filter(sso_auth::auth_response.is_null())
+                .set((
+                    sso_auth::code_response.eq(&self.code_response),
+                    sso_auth::code_response_error.eq(&self.code_response_error),
+                    sso_auth::updated_at.eq(self.updated_at),
+                ))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error saving SSO auth")
+        }}
+    }
+
+    /// Stores the identity that the code was exchanged for. `false` when the authorization is gone, has another code by
+    /// now, or already has an identity.
+    pub async fn set_auth_response(&self, conn: &DbConn) -> ApiResult<bool> {
+        db_run! { conn: mysql, postgresql, sqlite {
+            diesel::update(sso_auth::table)
+                .filter(sso_auth::state.eq(&self.state))
+                .filter(sso_auth::code_response.eq(&self.code_response))
+                .filter(sso_auth::auth_response.is_null())
+                .set((sso_auth::auth_response.eq(&self.auth_response), sso_auth::updated_at.eq(self.updated_at)))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error saving SSO auth")
+        }}
+    }
+
+    /// `false` when it was already gone, so that of several logins with one authorization only one goes on.
+    pub async fn delete(self, conn: &DbConn) -> ApiResult<bool> {
         conn.run(move |conn| {
             diesel::delete(sso_auth::table.filter(sso_auth::state.eq(self.state)))
                 .execute(conn)
+                .map(|deleted| deleted == 1)
                 .map_res("Error deleting sso_auth")
         })
         .await

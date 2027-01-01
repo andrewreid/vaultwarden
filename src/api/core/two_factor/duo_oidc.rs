@@ -335,8 +335,8 @@ async fn extract_context(state: &str, conn: &DbConn) -> ApiResult<Option<DuoAuth
         exp: ctx.exp,
     };
 
-    store.consume_duo_context(&ctx).await.ok();
-    Ok(Some(ret_ctx))
+    // Another login can have used it since it was found
+    Ok(store.consume_duo_context(&ctx).await?.then_some(ret_ctx))
 }
 
 // Task to clean up expired Duo authentication contexts that may have accumulated in the database.

@@ -122,7 +122,7 @@ async fn verify_otp(data: Json<ProtectedActionVerify>, headers: Headers, conn: D
 
 pub async fn validate_protected_action_otp(otp: &str, user_id: &UserId, conn: &DbConn) -> EmptyResult {
     let store = state::store(conn);
-    let mut pa = store
+    let pa = store
         .find_challenge(user_id, ChallengeKind::ProtectedAction)
         .await?
         .map_res("Protected action token not found, try sending the code again or restart the process")?;
@@ -143,13 +143,14 @@ pub async fn validate_protected_action_otp(otp: &str, user_id: &UserId, conn: &D
 
     if !crypto::ct_eq(&pa_data.token, otp) {
         pa_data.add_attempt();
-        pa.data = pa_data.to_json();
-
-        store.save_challenge(&pa).await?;
+        store.update_challenge(&pa, &pa.data, &pa_data.to_json()).await?;
         err!("Token is invalid")
     }
 
-    store.consume_challenge(pa).await?;
+    // It can have been used, or another attempt counted, since it was found
+    if !store.consume_challenge(pa).await? {
+        err!("Protected action token not found, try sending the code again or restart the process")
+    }
 
     Ok(())
 }

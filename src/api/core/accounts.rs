@@ -2740,8 +2740,9 @@ async fn put_auth_request(
         err!("AuthRequest doesn't exist", "Device verification failed")
     }
 
+    let answered_before = "An authentication request with the same device already exists";
     if auth_request.approved.is_some() {
-        err!("An authentication request with the same device already exists")
+        err!(answered_before)
     }
 
     // Set the date now so that the response returns it
@@ -2752,7 +2753,9 @@ async fn put_auth_request(
         auth_request.enc_key = Some(data.key);
         auth_request.master_password_hash = data.master_password_hash;
         auth_request.response_device_id = Some(data.device_identifier.clone());
-        store.save_auth_request(&auth_request).await?;
+        if !store.approve_auth_request(&auth_request).await? {
+            err!(answered_before)
+        }
 
         ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid);
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
@@ -2767,7 +2770,9 @@ async fn put_auth_request(
         .await;
     } else {
         // If denied, there's no reason to keep the request
-        store.deny_auth_request(&auth_request).await?;
+        if !store.deny_auth_request(&auth_request).await? {
+            err!(answered_before)
+        }
         log_user_event(
             EventType::OrganizationUserRejectedAuthRequest,
             &headers.user.uuid,

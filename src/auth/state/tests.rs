@@ -1,4 +1,10 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use chrono::{TimeDelta, Utc};
+use tokio::{sync::Barrier, task::JoinSet};
 use totp_lite::{Sha1, totp_custom};
 
 use super::*;
@@ -109,6 +115,10 @@ fn new_auth_request(user: &User) -> AuthRequest {
     )
 }
 
+async fn found_request(store: &impl AuthenticationStateStore, id: &AuthRequestId) -> AuthRequest {
+    store.find_auth_request(id).await.unwrap().unwrap()
+}
+
 fn approved(mut auth_request: AuthRequest, key: &str) -> AuthRequest {
     auth_request.approved = Some(true);
     auth_request.enc_key = Some(key.into());
@@ -144,12 +154,12 @@ async fn sso_contract(a: &impl AuthenticationStateStore, b: &impl Authentication
     assert!(b.find_sso_by_code(&code).await.unwrap().is_none());
 
     answered.code_response = Some(code.clone());
-    b.save_sso(&answered).await.unwrap();
+    assert!(b.answer_sso(&answered).await.unwrap());
     let mut identified = a.find_sso_by_code(&code).await.unwrap().unwrap();
     assert_eq!(*identified.state, *started.state);
     assert_eq!(*identified.client_challenge, *started.client_challenge);
     identified.auth_response = Some(identity("issuer/alice"));
-    a.save_sso(&identified).await.unwrap();
+    assert!(a.identify_sso(&identified).await.unwrap());
 
     // The identity stays for a login that is asked for its second factor first
     for found in [a.find_sso_by_code(&code).await, b.find_sso_by_code(&code).await] {
@@ -160,9 +170,12 @@ async fn sso_contract(a: &impl AuthenticationStateStore, b: &impl Authentication
     let other = new_sso();
     a.save_sso(&other).await.unwrap();
     let again = a.find_sso_by_code(&code).await.unwrap().unwrap();
-    // Two that found it both use it up
-    b.consume_sso(identified).await.unwrap();
-    a.consume_sso(again).await.unwrap();
+    let late = a.find_sso_by_code(&code).await.unwrap().unwrap();
+    assert!(b.consume_sso(identified).await.unwrap());
+    assert!(!a.consume_sso(again).await.unwrap());
+    // Nor does a step that started before bring it back
+    assert!(!a.answer_sso(&late).await.unwrap());
+    assert!(!a.identify_sso(&late).await.unwrap());
     for found in [
         a.find_sso_by_state(&started.state).await,
         b.find_sso_by_state(&started.state).await,
@@ -182,7 +195,7 @@ async fn sso_contract(a: &impl AuthenticationStateStore, b: &impl Authentication
         error: "access_denied".into(),
         error_description: None,
     });
-    b.save_sso(&refused).await.unwrap();
+    assert!(b.answer_sso(&refused).await.unwrap());
     let refused = a.find_sso_by_code(&code).await.unwrap().unwrap();
     assert_eq!(refused.code_response_error.unwrap().error, "access_denied");
 
@@ -214,15 +227,25 @@ async fn challenge_contract(a: &impl AuthenticationStateStore, b: &impl Authenti
         let replaced = a.find_challenge(&alice.uuid, kind).await.unwrap().unwrap();
         b.save_challenge(&challenge(alice, kind, "latest")).await.unwrap();
         assert_eq!(challenge_data(a, alice, kind).await.as_deref(), Some("latest"));
-        b.consume_challenge(replaced).await.unwrap();
+        assert!(!b.consume_challenge(replaced).await.unwrap());
         assert_eq!(challenge_data(a, alice, kind).await.as_deref(), Some("latest"));
 
         // Looking it up doesn't use it, and it is used once
         let first = a.find_challenge(&alice.uuid, kind).await.unwrap().unwrap();
         let second = b.find_challenge(&alice.uuid, kind).await.unwrap().unwrap();
-        // Two that found it both use it up
-        b.consume_challenge(first).await.unwrap();
-        a.consume_challenge(second).await.unwrap();
+        let late = a.find_challenge(&alice.uuid, kind).await.unwrap().unwrap();
+        drop(second);
+        assert!(!a.update_challenge(&late, "another", "changed").await.unwrap());
+        assert!(b.update_challenge(&late, "latest", "changed").await.unwrap());
+        assert!(!a.update_challenge(&late, "latest", "lost").await.unwrap());
+        assert_eq!(challenge_data(a, alice, kind).await.as_deref(), Some("changed"));
+        // Nor is one used up that changed since it was found
+        assert!(!b.consume_challenge(first).await.unwrap());
+        let first = b.find_challenge(&alice.uuid, kind).await.unwrap().unwrap();
+        let second = a.find_challenge(&alice.uuid, kind).await.unwrap().unwrap();
+        assert!(b.consume_challenge(first).await.unwrap());
+        assert!(!a.consume_challenge(second).await.unwrap());
+        assert!(!a.update_challenge(&late, "changed", "back").await.unwrap());
         assert!(challenge_data(a, alice, kind).await.is_none(), "{kind:?}");
         assert!(challenge_data(b, alice, kind).await.is_none(), "{kind:?}");
         assert_eq!(challenge_data(b, bob, kind).await.as_deref(), Some("of bob"));
@@ -255,9 +278,8 @@ async fn duo_contract(a: &impl AuthenticationStateStore, b: &impl Authentication
     assert!((290..=300).contains(&left), "{left}");
 
     let again = a.find_duo_context(&state).await.unwrap().unwrap();
-    // Two that found it both use it up
-    b.consume_duo_context(&found).await.unwrap();
-    a.consume_duo_context(&again).await.unwrap();
+    assert!(b.consume_duo_context(&found).await.unwrap());
+    assert!(!a.consume_duo_context(&again).await.unwrap());
     assert!(a.find_duo_context(&state).await.unwrap().is_none());
     assert!(b.find_duo_context(&state).await.unwrap().is_none());
     assert!(a.find_duo_context(&other).await.unwrap().is_some());
@@ -279,7 +301,12 @@ async fn auth_request_contract(
     assert_eq!(b.auth_requests_of_user(&alice.uuid).await.unwrap().len(), 1);
     assert!(b.auth_requests_of_user(&bob.uuid).await.unwrap().is_empty());
 
-    b.save_auth_request(&approved(request, "key")).await.unwrap();
+    let (first, second, third) =
+        (found_request(a, &id).await, found_request(a, &id).await, found_request(a, &id).await);
+    assert!(b.approve_auth_request(&approved(first, "key")).await.unwrap());
+    // Answered once
+    assert!(!a.approve_auth_request(&approved(second, "another key")).await.unwrap());
+    assert!(!a.deny_auth_request(&third).await.unwrap());
     let found = a.find_auth_request(&id).await.unwrap().unwrap();
     assert_eq!(found.approved, Some(true));
     assert_eq!(found.enc_key.as_deref(), Some("key"));
@@ -298,7 +325,10 @@ async fn auth_request_contract(
     // A denied one is gone
     let denied = new_auth_request(alice);
     a.save_auth_request(&denied).await.unwrap();
-    b.deny_auth_request(&denied).await.unwrap();
+    let (first, second) = (found_request(b, &denied.uuid).await, found_request(b, &denied.uuid).await);
+    assert!(b.deny_auth_request(&first).await.unwrap());
+    assert!(!a.deny_auth_request(&second).await.unwrap());
+    assert!(!a.approve_auth_request(&approved(second, "key")).await.unwrap());
     assert!(a.find_auth_request(&denied.uuid).await.unwrap().is_none());
     assert!(!a.consume_auth_request(&denied.uuid).await.unwrap());
 }
@@ -334,7 +364,7 @@ mod checks {
         assert!(error.message().starts_with(message), "{}", error.message());
     }
 
-    const KEY: &[u8] = b"a secret of 20 bytes";
+    pub(super) const KEY: &[u8] = b"a secret of 20 bytes";
 
     pub(super) async fn enable_totp(user: &User, conn: &DbConn) {
         let secret = data_encoding::BASE32.encode(KEY);
@@ -373,6 +403,16 @@ mod checks {
         assert_eq!(last_step(alice, a).await, step + 1);
         refused(use_totp(&alice.uuid, step + 1, a).await, "Invalid TOTP code!");
         refused(use_totp(&alice.uuid, step, a).await, "Invalid TOTP code!");
+
+        // Of two that found the factor before the code was used, one wins. An older step doesn't replace a newer one.
+        let found =
+            async || TwoFactor::find_by_user_and_type(&alice.uuid, TwoFactorType::Authenticator, a).await.unwrap();
+        let (first, second, third) = (found().await, found().await, found().await);
+        assert!(store(a).accept_totp_step(&first, step + 2).await.unwrap());
+        assert!(!store(b).accept_totp_step(&second, step + 2).await.unwrap());
+        assert!(!store(b).accept_totp_step(&third, step + 1).await.unwrap());
+        assert_eq!(last_step(alice, a).await, step + 2);
+        assert!(!store(b).accept_totp_step(&challenge(alice, ChallengeKind::EmailCode, ""), step).await.unwrap());
     }
 
     async fn store_email(user: &User, email: &EmailTokenData, conn: &DbConn) {
@@ -425,13 +465,20 @@ mod checks {
             assert!(stored(alice).await.last_token.is_none());
         }
 
-        // Two that read the code before it was used both pass, and a wrong one brings it back
+        // Of those that read the code before it was used, one passes. A wrong one doesn't bring it back.
         store_email(alice, &issued(), a).await;
         let data = email_row(&alice.uuid, a).await;
         validate_email_code_str(&alice.uuid, "123456", &data, &ip().ip, a).await.unwrap();
-        validate_email_code_str(&alice.uuid, "123456", &data, &ip().ip, b).await.unwrap();
+        refused(validate_email_code_str(&alice.uuid, "123456", &data, &ip().ip, b).await, "No token available!");
         refused(validate_email_code_str(&alice.uuid, "000000", &data, &ip().ip, b).await, "Token is invalid!");
-        assert_eq!(stored(alice).await.last_token.as_deref(), Some("123456"));
+        assert!(stored(alice).await.last_token.is_none());
+
+        // Nor does the right one pass if a wrong one was faster
+        store_email(alice, &issued(), a).await;
+        let data = email_row(&alice.uuid, a).await;
+        refused(validate_email_code_str(&alice.uuid, "000000", &data, &ip().ip, a).await, "Token is invalid!");
+        refused(validate_email_code_str(&alice.uuid, "123456", &data, &ip().ip, b).await, "No token available!");
+        assert_eq!(stored(alice).await.attempts, 1);
 
         assert_eq!(stored(bob).await.last_token.as_deref(), Some("654321"));
     }
@@ -477,6 +524,148 @@ mod checks {
         }
     }
 }
+/// An authorization that the provider answered with this code
+async fn answered_sso(store: &impl AuthenticationStateStore, code: &OIDCCode) -> SsoAuth {
+    let mut sso_auth = new_sso();
+    store.save_sso(&sso_auth).await.unwrap();
+    sso_auth.code_response = Some(code.clone());
+    assert!(store.answer_sso(&sso_auth).await.unwrap());
+    sso_auth
+}
+
+/// Attempts at the same time, each on a connection of its own
+const CONTENDERS: usize = 8;
+
+/// How many of the contenders succeed
+async fn winners<F, Fut>(pool: &DbPool, attempt: F) -> usize
+where
+    F: Fn(DbConn) -> Fut,
+    Fut: Future<Output = bool> + Send + 'static,
+{
+    let barrier = Arc::new(Barrier::new(CONTENDERS));
+    let mut attempts = JoinSet::new();
+    for _ in 0..CONTENDERS {
+        let (barrier, attempt) = (Arc::clone(&barrier), attempt(pool.get().await.unwrap()));
+        attempts.spawn(async move {
+            barrier.wait().await;
+            attempt.await
+        });
+    }
+    attempts.join_all().await.into_iter().filter(|won| *won).count()
+}
+
+/// Each finds the state and uses it up, as fast as the database lets them
+async fn races(pool: &DbPool) {
+    for _ in 0..5 {
+        let conn = pool.get().await.unwrap();
+        let accounts = Accounts::new(&conn).await;
+        let alice = accounts.alice.uuid.clone();
+
+        let code = new_code();
+        answered_sso(&store(&conn), &code).await;
+        let sso = winners(pool, |conn| {
+            let code = code.clone();
+            async move {
+                let store = store(&conn);
+                match store.find_sso_by_code(&code).await.unwrap() {
+                    Some(sso_auth) => store.consume_sso(sso_auth).await.unwrap(),
+                    None => false,
+                }
+            }
+        });
+        assert_eq!(sso.await, 1);
+
+        for kind in [ChallengeKind::WebauthnLogin, ChallengeKind::WebauthnRegistration] {
+            store(&conn).save_challenge(&challenge(&accounts.alice, kind, "data")).await.unwrap();
+            let challenges = winners(pool, |conn| {
+                let alice = alice.clone();
+                async move {
+                    let store = store(&conn);
+                    match store.find_challenge(&alice, kind).await.unwrap() {
+                        Some(challenge) => store.consume_challenge(challenge).await.unwrap(),
+                        None => false,
+                    }
+                }
+            });
+            assert_eq!(challenges.await, 1, "{kind:?}");
+        }
+
+        let state = crate::util::get_uuid();
+        store(&conn).save_duo_context(&state, "alice@example.test", "nonce", 300).await.unwrap();
+        let duo = winners(pool, |conn| {
+            let state = state.clone();
+            async move {
+                let store = store(&conn);
+                match store.find_duo_context(&state).await.unwrap() {
+                    Some(context) => store.consume_duo_context(&context).await.unwrap(),
+                    None => false,
+                }
+            }
+        });
+        assert_eq!(duo.await, 1);
+
+        // Half of them approve and half deny, and then those that are left log in
+        let request = new_auth_request(&accounts.alice);
+        let id = request.uuid.clone();
+        store(&conn).save_auth_request(&request).await.unwrap();
+        let approve = AtomicBool::new(false);
+        let answers = winners(pool, |conn| {
+            let (id, approve) = (id.clone(), approve.fetch_not(Ordering::Relaxed));
+            async move {
+                let store = store(&conn);
+                match store.find_auth_request(&id).await.unwrap() {
+                    Some(request) if approve => store.approve_auth_request(&approved(request, "key")).await.unwrap(),
+                    Some(request) => store.deny_auth_request(&request).await.unwrap(),
+                    None => false,
+                }
+            }
+        });
+        assert_eq!(answers.await, 1);
+        let is_approved = store(&conn).find_auth_request(&id).await.unwrap().is_some();
+        let logins = winners(pool, |conn| {
+            let id = id.clone();
+            async move { store(&conn).consume_auth_request(&id).await.unwrap() }
+        });
+        assert_eq!(logins.await, usize::from(is_approved));
+
+        let passkeys = winners(pool, |conn| {
+            let alice = alice.clone();
+            async move {
+                let credential = WebauthnCredential::find_by_user(&alice, &conn).await.pop().unwrap();
+                let passkey = credential.passkey().unwrap();
+                store(&conn).consume_passkey_challenge(&credential, 1_000, &passkey).await.unwrap()
+            }
+        });
+        assert_eq!(passkeys.await, 1);
+
+        checks::enable_totp(&accounts.alice, &conn).await;
+        let step = Utc::now().timestamp() / 30;
+        let codes = winners(pool, |conn| {
+            let alice = alice.clone();
+            async move { checks::use_totp(&alice, step, &conn).await.is_ok() }
+        });
+        assert_eq!(codes.await, 1);
+
+        let email = EmailTokenData::new("alice@example.test".into(), Some("123456".into()));
+        store(&conn)
+            .save_challenge(&challenge(&accounts.alice, ChallengeKind::EmailCode, &email.to_json()))
+            .await
+            .unwrap();
+        let data = checks::email_row(&alice, &conn).await;
+        let codes = winners(pool, |conn| {
+            let (alice, data) = (alice.clone(), data.clone());
+            async move { validate_email_code_str(&alice, "123456", &data, &ip().ip, &conn).await.is_ok() }
+        });
+        assert_eq!(codes.await, 1);
+
+        checks::store_otp(&accounts.alice, &ProtectedActionData::new("123456".into()), &conn).await;
+        let codes = winners(pool, |conn| {
+            let alice = alice.clone();
+            async move { validate_protected_action_otp("123456", &alice, &conn).await.is_ok() }
+        });
+        assert_eq!(codes.await, 1);
+    }
+}
 
 /// What tools/standalone-baseline/auth-state.test.mjs runs for each database server
 #[test]
@@ -491,6 +680,7 @@ fn sql_store_on_a_database() {
         checks::email(&a, &b, &Accounts::new(&a).await).await;
         checks::protected_action(&a, &b, &Accounts::new(&a).await).await;
         drop((a, b));
+        races(&pool).await;
     });
 }
 

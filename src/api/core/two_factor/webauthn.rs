@@ -312,7 +312,9 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: Headers, con
     let store = state::store(&conn);
     let state = if let Some(tf) = store.find_challenge(&user.uuid, ChallengeKind::WebauthnRegistration).await? {
         let state: PasskeyRegistration = serde_json::from_str(&tf.data)?;
-        store.consume_challenge(tf).await?;
+        if !store.consume_challenge(tf).await? {
+            err!("Can't recover challenge")
+        }
         state
     } else {
         err!("Can't recover challenge")
@@ -492,7 +494,14 @@ pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &Db
     let store = state::store(conn);
     let mut state = if let Some(tf) = store.find_challenge(user_id, ChallengeKind::WebauthnLogin).await? {
         let state: PasskeyAuthentication = serde_json::from_str(&tf.data)?;
-        store.consume_challenge(tf).await?;
+        if !store.consume_challenge(tf).await? {
+            err!(
+                "Can't recover login challenge",
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn2fa
+                }
+            )
+        }
         state
     } else {
         err!(
