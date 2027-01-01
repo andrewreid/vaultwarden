@@ -16,6 +16,43 @@ fn admin_setting<'a>(settings: &'a Value, name: &str) -> &'a Value {
 }
 
 #[test]
+fn standalone_admin_and_support_keep_the_existing_secret_display() {
+    run_isolated(
+        |root, command| {
+            fs::write(root.join("token"), "env-test-token\n").unwrap();
+            fs::write(root.join("data/config.json"), r#"{"admin_token":"saved-test-token"}"#).unwrap();
+            command
+                .env("ADMIN_TOKEN_FILE", "token")
+                .env("PUSH_INSTALLATION_KEY", "test-push-key")
+                .env("DATABASE_URL", "sqlite://data/db")
+                .env("SIGNUPS_DOMAINS_WHITELIST", "alpha.test,beta.test")
+                .env("ICON_CACHE_FOLDER", "s3://test-bucket/icons?secret_access_key=synthetic");
+        },
+        async || {
+            let config = Config::load().await.unwrap();
+            let support = config.get_support_json();
+            assert_eq!(support["admin_token"], "***");
+            assert_eq!(support["push_installation_key"], "***");
+            assert_eq!(support["smtp_password"], Value::Null);
+            assert_eq!(support["smtp_username"], Value::Null);
+            assert_eq!(support["database_url"], "******://*******");
+            assert_eq!(support["signups_domains_whitelist"], "**********,*********");
+            assert_eq!(support["icon_cache_folder"], "s3://test-bucket/icons?secret_access_key=synthetic");
+
+            let settings = config.prepare_json();
+            let token = admin_setting(&settings, "admin_token");
+            assert_eq!(token["type"], "password");
+            assert_eq!(token["value"], "saved-test-token");
+            assert_eq!(token["default"], "env-test-token");
+            let database = admin_setting(&settings, "database_url");
+            assert_eq!(database["type"], "text"); // The template sets the read-only input to password.
+            assert_eq!(database["value"], "sqlite://data/db");
+            assert_eq!(admin_setting(&settings, "push_installation_key")["type"], "password");
+        },
+    );
+}
+
+#[test]
 fn admin_save_and_reset_keep_the_existing_json_format() {
     run_isolated(
         |root, command| {
@@ -249,7 +286,47 @@ fn successful_reset_refreshes_cached_web_css() {
 }
 
 #[test]
-fn failed_save_changes_live_config_without_persisting() {
+fn save_keeps_settings_and_cached_web_css_until_the_file_is_written() {
+    run_isolated(
+        |root, _| {
+            let templates = root.join("data/templates/scss");
+            fs::create_dir_all(&templates).unwrap();
+            fs::write(
+                templates.join("vaultwarden.scss.hbs"),
+                "{{#if sends_allowed}}.sends-enabled{{else}}.sends-disabled{{/if}} { display: none; }",
+            )
+            .unwrap();
+        },
+        async || {
+            use futures::FutureExt as _;
+            use rocket::local::asynchronous::Client;
+
+            let client = Client::tracked(rocket::build().mount("/", crate::api::web_routes())).await.unwrap();
+            let web_css = async || client.get("/css/vaultwarden.css").dispatch().await.into_string().await.unwrap();
+            assert!(web_css().await.contains(".sends-enabled"));
+
+            let update = serde_json::from_str(r#"{"sends_allowed":false}"#).unwrap();
+            let (resume, paused) = std::sync::mpsc::channel::<()>();
+            let pause = tokio::task::spawn_blocking(move || paused.recv());
+            let mut save = std::pin::pin!(CONFIG.update_config(update, true));
+            assert!(save.as_mut().now_or_never().is_none(), "the save didn't wait for the file");
+
+            // Had the cache been cleared by now, this request would fill it with the old settings again.
+            assert!(CONFIG.sends_allowed());
+            assert!(web_css().await.contains(".sends-enabled"));
+            assert!(!Path::new("data/config.json").exists());
+
+            resume.send(()).unwrap();
+            pause.await.unwrap().unwrap();
+            save.await.unwrap();
+            assert!(!CONFIG.sends_allowed());
+            assert!(web_css().await.contains(".sends-disabled"));
+        },
+    );
+}
+
+#[test]
+fn failed_save_and_reset_keep_the_active_config() {
     run_isolated(
         |_, command| {
             command.env("SIGNUPS_ALLOWED", "true");
@@ -263,12 +340,18 @@ fn failed_save_changes_live_config_without_persisting() {
             fs::write("data/config.json/keep", "fixture").unwrap();
             let update = serde_json::from_str(r#"{"signups_allowed":false}"#).unwrap();
             config.update_config(update, true).await.unwrap_err();
-            assert!(!config.signups_allowed());
-            assert_eq!(config.get_overrides(), ["SIGNUPS_ALLOWED"]);
-            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Loaded));
+            assert!(config.signups_allowed());
+            assert_eq!(config.get_overrides(), Vec::<&str>::new());
+            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::NotFound));
             assert_eq!(fs::read_to_string("data/config.json/keep").unwrap(), "fixture");
 
-            // Reset updates memory only after a successful delete. The destination is nonempty.
+            // Save some settings, so that a failed reset has something to keep.
+            fs::remove_dir_all("data/config.json").unwrap();
+            let update = serde_json::from_str(r#"{"signups_allowed":false}"#).unwrap();
+            config.update_config(update, true).await.unwrap();
+            fs::remove_file("data/config.json").unwrap();
+            fs::create_dir("data/config.json").unwrap();
+            fs::write("data/config.json/keep", "fixture").unwrap();
             config.delete_user_config().await.unwrap_err();
             assert!(!config.signups_allowed());
             assert_eq!(config.get_overrides(), ["SIGNUPS_ALLOWED"]);
@@ -278,6 +361,61 @@ fn failed_save_changes_live_config_without_persisting() {
             let reloaded = Config::load().await.unwrap();
             assert!(reloaded.signups_allowed());
             assert!(matches!(reloaded.get_config_file_status(), ConfigFileStatus::Error));
+        },
+    );
+}
+
+#[test]
+fn admin_sees_the_error_and_the_active_settings_after_a_failed_save() {
+    run_isolated(
+        |_, command| {
+            command.env("DISABLE_ADMIN_TOKEN", "true").env("SIGNUPS_ALLOWED", "true");
+        },
+        async || {
+            use rocket::{
+                http::{ContentType, Status},
+                local::asynchronous::Client,
+            };
+
+            // The other admin routes need a database.
+            let mut routes = crate::api::admin_routes();
+            routes
+                .retain(|route| matches!(route.name.as_deref(), Some("admin_page" | "post_config" | "delete_config")));
+            assert_eq!(routes.len(), 3);
+            let client = Client::tracked(rocket::build().mount("/admin", routes)).await.unwrap();
+            let settings_page = async || {
+                let response = client.get("/admin").dispatch().await;
+                assert_eq!(response.status(), Status::Ok);
+                response.into_string().await.unwrap()
+            };
+            let post = async |path: &'static str| {
+                let request = client.post(path).header(ContentType::JSON).body(r#"{"signups_allowed":false}"#);
+                let response = request.dispatch().await;
+                (response.status(), response.into_string().await.unwrap_or_default())
+            };
+            let before = settings_page().await;
+
+            fs::create_dir("data/config.json").unwrap();
+            fs::write("data/config.json/keep", "fixture").unwrap();
+            let (status, body) = post("/admin/config").await;
+            assert_eq!(status, Status::BadRequest);
+            assert!(body.contains("Unable to save config: OpenDAL"), "{body}");
+            assert!(settings_page().await == before, "a failed save changed the settings page");
+            assert!(CONFIG.signups_allowed());
+
+            fs::remove_dir_all("data/config.json").unwrap();
+            assert_eq!(post("/admin/config").await.0, Status::Ok);
+            let saved = settings_page().await;
+            assert!(saved != before, "the settings page doesn't show the saved settings");
+
+            fs::remove_file("data/config.json").unwrap();
+            fs::create_dir("data/config.json").unwrap();
+            fs::write("data/config.json/keep", "fixture").unwrap();
+            let (status, body) = post("/admin/config/delete").await;
+            assert_eq!(status, Status::BadRequest);
+            assert!(body.contains("Unable to delete config: OpenDAL"), "{body}");
+            assert!(settings_page().await == saved, "a failed reset changed the settings page");
+            assert!(!CONFIG.signups_allowed());
         },
     );
 }
