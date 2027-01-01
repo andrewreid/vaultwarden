@@ -1,0 +1,352 @@
+//! PostgreSQL transport. The application continues to use Diesel for all durable operations.
+
+#[cfg(test)]
+mod tests;
+mod wire;
+
+use std::{future::poll_fn, sync::Arc, time::Duration};
+
+use rustls_platform_verifier::BuilderVerifierExt;
+use tokio::{
+    sync::{Notify, mpsc, watch},
+    task::JoinHandle,
+    time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout},
+};
+use tokio_postgres::{
+    AsyncMessage, Client, Config, Socket,
+    config::{SslMode, TargetSessionAttrs},
+    tls::MakeTlsConnect,
+};
+use tokio_postgres_rustls::MakeRustlsConnect;
+use uuid::Uuid;
+
+use crate::provider::{Capability, INSTANCE_ID};
+
+use super::{
+    AnonymousWebSocketSubscriptions, LocalNotificationBus, NotificationBus, NotificationEnvelope, WebSocketUsers,
+};
+use wire::WireEnvelope;
+
+type Connection = tokio_postgres::Connection<Socket, <MakeRustlsConnect as MakeTlsConnect<Socket>>::Stream>;
+
+const CHANNEL: &str = "vaultwarden_bus";
+const LISTEN: &str = "LISTEN vaultwarden_bus";
+const PROBE: &str = "SELECT NOT pg_catalog.pg_is_in_recovery() \
+    AND pg_catalog.current_setting('transaction_read_only') = 'off' \
+    AND EXISTS (SELECT 1 FROM pg_catalog.pg_listening_channels() AS channel WHERE channel = $1)";
+const PUBLISH: &str = "SELECT pg_catalog.pg_notify($1, $2)";
+const PUBLISH_CAPACITY: usize = 64;
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const GAP_INTERVAL: Duration = Duration::from_secs(1);
+const MIN_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+#[allow(dead_code, reason = "pending provider integration")]
+pub(super) enum StartError {
+    InvalidWriterUrl,
+    TlsUnavailable,
+    SubscriptionUnavailable,
+}
+
+#[allow(dead_code, reason = "pending provider integration")]
+pub(super) struct PostgresNotificationBus {
+    publisher: PostgresPublisher,
+    worker: JoinHandle<()>,
+}
+
+#[derive(Clone)]
+struct PostgresPublisher {
+    users: WebSocketUsers,
+    anonymous: AnonymousWebSocketSubscriptions,
+    origin: Uuid,
+    outbound: mpsc::Sender<String>,
+    overflow: Arc<Notify>,
+}
+
+#[allow(dead_code, reason = "pending provider integration")]
+impl PostgresNotificationBus {
+    /// The caller supplies the already verified application writer. This admits no traffic itself.
+    pub(super) async fn start(
+        writer_url: &str,
+        users: WebSocketUsers,
+        anonymous: AnonymousWebSocketSubscriptions,
+    ) -> Result<Self, StartError> {
+        Self::start_with_origin(writer_url, users, anonymous, *INSTANCE_ID).await
+    }
+
+    pub(super) async fn start_with_origin(
+        writer_url: &str,
+        users: WebSocketUsers,
+        anonymous: AnonymousWebSocketSubscriptions,
+        origin: Uuid,
+    ) -> Result<Self, StartError> {
+        let writer = Writer::new(writer_url)?;
+        let (outbound, incoming) = mpsc::channel(PUBLISH_CAPACITY);
+        let (ready, mut readiness) = watch::channel(false);
+        let overflow = Arc::new(Notify::new());
+        let publisher = PostgresPublisher {
+            users,
+            anonymous,
+            origin,
+            outbound,
+            overflow,
+        };
+        let delivery = publisher.clone();
+        let worker = tokio::spawn(async move {
+            tokio::join!(listen(&writer, &delivery, &ready), publish(&writer, origin, incoming, &delivery.overflow),);
+        });
+        let bus = Self {
+            publisher,
+            worker,
+        };
+        if !matches!(timeout(IO_TIMEOUT * 3, readiness.wait_for(|ready| *ready)).await, Ok(Ok(_))) {
+            bus.shutdown().await;
+            return Err(StartError::SubscriptionUnavailable);
+        }
+        Ok(bus)
+    }
+
+    pub(super) async fn shutdown(mut self) {
+        self.worker.abort();
+        drop((&mut self.worker).await);
+    }
+}
+
+impl Drop for PostgresNotificationBus {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+impl NotificationBus for PostgresNotificationBus {
+    fn capabilities(&self) -> &'static [Capability] {
+        self.publisher.capabilities()
+    }
+
+    fn publish(&self, envelope: NotificationEnvelope<'_>) {
+        self.publisher.publish(envelope);
+    }
+}
+
+impl PostgresPublisher {
+    fn local(&self) -> LocalNotificationBus<'_> {
+        LocalNotificationBus {
+            users: &self.users,
+            anonymous: &self.anonymous,
+        }
+    }
+}
+
+impl NotificationBus for PostgresPublisher {
+    fn capabilities(&self) -> &'static [Capability] {
+        &[Capability::Broadcast]
+    }
+
+    fn publish(&self, mut envelope: NotificationEnvelope<'_>) {
+        envelope.origin = self.origin;
+        match self.outbound.try_reserve() {
+            Ok(slot) => slot.send(WireEnvelope::encode(&envelope)),
+            Err(mpsc::error::TrySendError::Full(())) => self.overflow.notify_one(),
+            Err(mpsc::error::TrySendError::Closed(())) => (),
+        }
+        // Keep origin delivery independent of database latency and exclude its listener echo.
+        self.local().publish(envelope);
+    }
+}
+
+struct Writer {
+    config: Config,
+    tls: MakeRustlsConnect,
+}
+
+impl Writer {
+    fn new(url: &str) -> Result<Self, StartError> {
+        if !url.starts_with("postgresql://") && !url.starts_with("postgres://") {
+            return Err(StartError::InvalidWriterUrl);
+        }
+        // The driver's "require" mode uses our connector to verify the certificate and
+        // server name. Keep the other options in the writer URI as supplied.
+        let normalized;
+        let url = if let Some((address, options)) = url.split_once('?') {
+            let options = options
+                .split('&')
+                .map(|option| {
+                    if option == "sslmode=verify-full" {
+                        "sslmode=require"
+                    } else {
+                        option
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            normalized = format!("{address}?{options}");
+            normalized.as_str()
+        } else {
+            url
+        };
+        let mut config: Config = url.parse().map_err(|_| StartError::InvalidWriterUrl)?;
+        if config.get_ssl_mode() != SslMode::Disable {
+            config.ssl_mode(SslMode::Require);
+        }
+        if config.get_target_session_attrs() == TargetSessionAttrs::ReadOnly {
+            return Err(StartError::InvalidWriterUrl);
+        }
+        config.target_session_attrs(TargetSessionAttrs::ReadWrite);
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| StartError::TlsUnavailable)?
+            .with_platform_verifier()
+            .map_err(|_| StartError::TlsUnavailable)?
+            .with_no_client_auth();
+        Ok(Self {
+            config,
+            tls: MakeRustlsConnect::new(tls),
+        })
+    }
+
+    async fn connect(&self, suffix: &str) -> Result<(Client, Connection), ()> {
+        let mut config = self.config.clone();
+        let name = format!("{}-{suffix}", config.get_application_name().unwrap_or("vaultwarden"));
+        config.application_name(&name);
+        timeout(IO_TIMEOUT, config.connect(self.tls.clone())).await.map_err(|_| ())?.map_err(|_| ())
+    }
+}
+
+async fn listen(writer: &Writer, delivery: &PostgresPublisher, ready: &watch::Sender<bool>) {
+    let mut backoff = MIN_BACKOFF;
+    let mut resubscribing = false;
+    loop {
+        if let Ok((client, mut connection)) = writer.connect("bus-listen").await {
+            let mut subscribed = false;
+            let subscription = async {
+                timeout(IO_TIMEOUT, client.batch_execute(LISTEN)).await.map_err(|_| ())?.map_err(|_| ())?;
+                check_subscription(&client).await?;
+                subscribed = true;
+                if resubscribing {
+                    delivery.local().refresh(true);
+                    info!("PostgreSQL notification subscription restored; requested refresh");
+                }
+                ready.send_replace(true);
+                let mut probes = interval(PROBE_INTERVAL);
+                probes.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                probes.tick().await;
+                loop {
+                    probes.tick().await;
+                    if check_subscription(&client).await.is_err() {
+                        return Err::<(), ()>(());
+                    }
+                }
+            };
+            let receive = async {
+                while let Some(Ok(message)) = poll_fn(|cx| connection.poll_message(cx)).await {
+                    if let AsyncMessage::Notification(notification) = message
+                        && notification.channel() == CHANNEL
+                        && *ready.borrow()
+                    {
+                        deliver_received(notification.payload(), delivery);
+                    }
+                    tokio::task::consume_budget().await;
+                }
+            };
+            tokio::select! {
+                _ = subscription => (),
+                () = receive => (),
+            }
+            if subscribed {
+                ready.send_replace(false);
+                warn!("PostgreSQL notification subscription lost");
+                backoff = MIN_BACKOFF;
+                resubscribing = true;
+            }
+        }
+        sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+fn deliver_received(payload: &str, delivery: &PostgresPublisher) {
+    match WireEnvelope::decode(payload) {
+        Some(event) if event.2 != delivery.origin => event.deliver(&delivery.local()),
+        Some(_) => (),
+        None => {
+            warn!("Invalid PostgreSQL notification envelope; requested refresh");
+            delivery.local().refresh(true);
+        }
+    }
+}
+
+async fn check_subscription(client: &Client) -> Result<(), ()> {
+    let row = timeout(IO_TIMEOUT, client.query_one(PROBE, &[&CHANNEL])).await.map_err(|_| ())?.map_err(|_| ())?;
+    if row.get::<_, bool>(0) {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+async fn publish(writer: &Writer, origin: Uuid, mut incoming: mpsc::Receiver<String>, overflow: &Notify) {
+    let mut backoff = MIN_BACKOFF;
+    let mut had_failure = false;
+    let mut next_gap = Instant::now();
+    loop {
+        let mut next = next_publication(origin, &mut incoming, overflow, next_gap).await;
+        if let Ok((client, connection)) = writer.connect("bus-publish").await {
+            let send = async {
+                loop {
+                    let (payload, gap) = &next;
+                    let sent = timeout(IO_TIMEOUT, client.query_one(PUBLISH, &[&CHANNEL, &payload.as_str()])).await;
+                    if !matches!(sent, Ok(Ok(_))) {
+                        break;
+                    }
+                    if *gap {
+                        next_gap = Instant::now() + GAP_INTERVAL;
+                        if had_failure {
+                            info!("PostgreSQL notification publishing restored; broadcast refresh");
+                            had_failure = false;
+                        }
+                    }
+                    backoff = MIN_BACKOFF;
+                    next = next_publication(origin, &mut incoming, overflow, next_gap).await;
+                }
+            };
+            tokio::select! {
+                () = send => (),
+                _ = connection => (),
+            }
+        }
+        if !had_failure {
+            warn!("PostgreSQL notification publication failed; refresh pending");
+            had_failure = true;
+        }
+        // A timed-out NOTIFY may already have committed. Retry only a coalesced gap signal.
+        overflow.notify_one();
+        sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+async fn next_publication(
+    origin: Uuid,
+    incoming: &mut mpsc::Receiver<String>,
+    overflow: &Notify,
+    next_gap: Instant,
+) -> (String, bool) {
+    // A sustained full queue must still drain ordinary hints, and trigger at most
+    // one full-fleet refresh per interval for the loss it signals.
+    let gap = async {
+        if next_gap > Instant::now() {
+            sleep_until(next_gap).await;
+        }
+        overflow.notified().await;
+    };
+    tokio::select! {
+        biased;
+        () = gap => (WireEnvelope::gap(origin), true),
+        payload = incoming.recv() => (payload.expect("the subscription task owns a publisher"), false),
+    }
+}
+
+#[cfg(test)]
+pub(super) use tests::lab_bus;
