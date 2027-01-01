@@ -73,17 +73,29 @@ function messagesOf(events) {
     const sent = events.map(({ kind, sql, connection }) => `${connection} ${kind}${sql ? ` ${sql}` : ""}`);
     const insert = 'INSERT INTO "__diesel_schema_migrations" ("version") VALUES ($1)';
     const restoreSearchPath = "1 execute SELECT set_config('search_path', $1, false)";
-    const description = "read search_path, BEGIN, its up.sql, restore search_path, the INSERT of its version, COMMIT, " +
-        "restore search_path";
+    const description = "BEGIN, take the lock, read which are missing, read search_path, SAVEPOINT, its up.sql, " +
+        "restore search_path, the INSERT of its version, RELEASE, restore search_path, COMMIT";
+    const versions = '"__diesel_schema_migrations"."version"';
+    const select = `SELECT ${versions} FROM "__diesel_schema_migrations" ORDER BY ${versions} DESC`;
+    const start = sent.findIndex((entry) => entry === "1 execute BEGIN");
+    // As they are in the last step, which finds no migration
+    const [lock, create] = [sent[start + 2], sent[start + 3]];
     return foldMigrations(sent, description, ({ sql }, first) => [
-        "1 execute SELECT current_setting('search_path')",
         "1 execute BEGIN",
+        "1 execute SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        lock,
+        create,
+        ...(first ? [`1 prepare ${select}`] : []),
+        `1 execute ${select}`,
+        "1 execute SELECT current_setting('search_path')",
+        "1 execute SAVEPOINT diesel_savepoint_1",
         `1 execute ${sql}`,
         restoreSearchPath,
         ...(first ? [`1 prepare ${insert}`] : []),
         `1 execute ${insert}`,
-        "1 execute COMMIT",
+        "1 execute RELEASE SAVEPOINT diesel_savepoint_1",
         restoreSearchPath,
+        "1 execute COMMIT",
     ]);
 }
 

@@ -30,7 +30,7 @@ use tokio::{
 use crate::{
     CONFIG,
     db::{
-        bootstrap::{LockError, MigrationError},
+        bootstrap::{MigrationError, UnknownMigrations},
         models::{User, UserId},
     },
     error::{Error, MapResult},
@@ -188,9 +188,12 @@ impl DbPool {
     /// The database bootstrap of a standalone server: for the configured database URL, guess its type, run migrations,
     /// create pool, and return it. Each try of `retry_db` starts from the beginning.
     ///
-    /// On PostgreSQL only one server at a time migrates. `convert_credentials` is then part of that, and the others wait
-    /// here, where they neither listen nor run jobs. It isn't called for the other databases.
-    pub fn from_config(convert_credentials: fn(&mut DbConnInner)) -> Result<Self, Error> {
+    /// On PostgreSQL servers take turns with each migration, and with `convert_credentials`. Whoever isn't done waits here,
+    /// where it neither listens nor runs jobs. `convert_credentials` isn't called for the other databases.
+    pub(crate) fn from_config(
+        convert_credentials: fn(&mut DbConnInner),
+        unknown_migrations: UnknownMigrations,
+    ) -> Result<Self, Error> {
         let db_url = CONFIG.database_url();
         let conn_type = DbConnType::from_url(&db_url)?;
 
@@ -205,26 +208,27 @@ impl DbPool {
         // Each round has a connection of its own, which is closed before the next, and before the pool opens its own
         loop {
             let mut conn = bootstrap::connect(&conn_type, &db_url)?;
-            let migrated = bootstrap::exclusively(&mut conn, bootstrap::MIGRATION_WAIT, |conn| {
-                bootstrap::migrate(conn, CONFIG.enable_db_wal())?;
-                if conn_type.serializes_migrations() {
+            let wait = bootstrap::MIGRATION_WAIT;
+            let migrated =
+                bootstrap::migrate(&mut conn, CONFIG.enable_db_wal(), wait, unknown_migrations).and_then(|()| {
+                    if !conn_type.serializes_migrations() {
+                        return Ok(());
+                    }
                     // The conversions get the settings that they have on a connection of the pool
                     DbConnOptions {
                         init_stmts: conn_type.get_init_stmts(),
                     }
-                    .on_acquire(conn)
+                    .on_acquire(&mut conn)
                     .map_err(MigrationError::Settings)?;
-                    convert_credentials(conn);
-                }
-                Ok(())
-            });
+                    bootstrap::exclusively(&mut conn, wait, |conn| {
+                        convert_credentials(conn);
+                        Ok(())
+                    })
+                });
             match migrated {
-                Ok(Ok(())) => break,
-                Ok(Err(MigrationError::Failed(e))) => panic!("Error running migrations: {e}"),
-                Ok(Err(MigrationError::Settings(e))) => {
-                    return Err(Error::new("Failed to run DATABASE_CONN_INIT", e.to_string()));
-                }
-                Ok(Err(MigrationError::Newer(versions))) => {
+                Ok(()) => break,
+                Err(MigrationError::Failed(e)) => panic!("Error running migrations: {e}"),
+                Err(MigrationError::Unknown(versions)) => {
                     error!(
                         "The database has migrations that this version of Vaultwarden doesn't know: {}. They come from a \
                         newer version or from another build. Start that one, or restore a backup from before its update.",
@@ -233,12 +237,15 @@ impl DbPool {
                     // Trying again can't help
                     std::process::exit(12);
                 }
-                Err(LockError::Held(pid)) => warn!(
+                Err(MigrationError::Held(pid)) => warn!(
                     "Another server is still migrating the database (PostgreSQL process {}). This one isn't ready and \
                     keeps waiting",
                     pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string())
                 ),
-                Err(LockError::Unavailable(e)) => return Err(e.into()),
+                Err(MigrationError::Settings(e)) => {
+                    return Err(Error::new("Failed to run DATABASE_CONN_INIT", e.to_string()));
+                }
+                Err(MigrationError::Unavailable(e)) => return Err(e.into()),
             }
         }
 
@@ -657,24 +664,44 @@ mod mysql_migrations {
 
 #[cfg(postgresql)]
 mod postgresql_migrations {
+    use std::time::Duration;
+
     use diesel::{
         migration::{Migration, MigrationSource},
         pg::{Pg, PgConnection},
     };
     use diesel_migrations::{EmbeddedMigrations, MigrationHarness};
 
-    use super::bootstrap::MigrationError;
+    use super::{
+        DbConnInner,
+        bootstrap::{MigrationError, UnknownMigrations, exclusively, postgresql_lock::postgresql},
+    };
 
     pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations/postgresql");
 
     /// Migrations that got another version before any release had them. Only builds from in between applied these.
     const RENAMED: [&str; 2] = ["20210210174254", "20220721200424"];
 
-    /// Does what `run_pending_migrations` does, with the same statements. But that ignores migrations that the database
-    /// has and this build doesn't.
-    pub fn run_migrations(connection: &mut PgConnection) -> Result<(), MigrationError> {
-        let applied = connection.applied_migrations().map_err(|e| MigrationError::Failed(format!("{e:?}")))?;
-        let mut migrations =
+    /// Applies the same migrations in the same order as `run_pending_migrations`. But that reads once which are missing, and
+    /// another server can apply some of them afterwards.
+    pub fn run_migrations(
+        conn: &mut DbConnInner,
+        wait: Duration,
+        unknown_migrations: UnknownMigrations,
+    ) -> Result<(), MigrationError> {
+        let mut has_warned = false;
+        while exclusively(conn, wait, |conn| run_next(postgresql(conn), unknown_migrations, &mut has_warned))? {}
+        Ok(())
+    }
+
+    /// Runs the first migration that is missing. Returns whether there was one.
+    fn run_next(
+        conn: &mut PgConnection,
+        unknown_migrations: UnknownMigrations,
+        has_warned: &mut bool,
+    ) -> Result<bool, MigrationError> {
+        let applied = conn.applied_migrations().map_err(|e| MigrationError::Failed(format!("{e:?}")))?;
+        let migrations =
             MigrationSource::<Pg>::migrations(&MIGRATIONS).map_err(|e| MigrationError::Failed(format!("{e:?}")))?;
 
         let mut unknown: Vec<_> = applied
@@ -683,17 +710,30 @@ mod postgresql_migrations {
             .map(ToString::to_string)
             .filter(|version| !RENAMED.contains(&version.as_str()))
             .collect();
+        unknown.sort_unstable();
         if !unknown.is_empty() {
-            unknown.sort_unstable();
-            return Err(MigrationError::Newer(unknown));
+            if unknown_migrations == UnknownMigrations::Refuse {
+                return Err(MigrationError::Unknown(unknown));
+            }
+            if !*has_warned {
+                warn!(
+                    "The database has migrations that this version of Vaultwarden doesn't know: {}. They come from a \
+                    newer version, from another build, or were applied by hand. This version starts anyway, but it may \
+                    fail or damage data if they changed what it uses",
+                    unknown.join(", ")
+                );
+                *has_warned = true;
+            }
         }
 
-        migrations.retain(|migration| !applied.contains(&migration.name().version()));
-        migrations.sort_unstable_by(|a, b| a.name().version().cmp(&b.name().version()));
-        for migration in migrations {
-            connection.run_migration(&migration).map_err(|e| MigrationError::Failed(format!("{e:?}")))?;
+        let missing = migrations
+            .iter()
+            .filter(|migration| !applied.contains(&migration.name().version()))
+            .min_by(|a, b| a.name().version().cmp(&b.name().version()));
+        if let Some(migration) = missing {
+            conn.run_migration(migration).map_err(|e| MigrationError::Failed(format!("{e:?}")))?;
         }
-        Ok(())
+        Ok(missing.is_some())
     }
 }
 

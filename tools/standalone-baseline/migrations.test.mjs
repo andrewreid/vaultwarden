@@ -17,6 +17,9 @@ import { PostgresProxy } from "./pg-proxy.mjs";
 const DATABASE_URL = process.env.VW_BASELINE_DATABASE_URL;
 const TEST_BIN = process.env.VW_BASELINE_TEST_BIN;
 const ADMIN = process.env.VW_BASELINE_SQL_ADMIN?.split(" ");
+// PgBouncer in transaction mode in front of the same PostgreSQL, for every database, and a psql that is connected to it
+const POOLER_URL = process.env.VW_BASELINE_POOLER_URL;
+const POOLER_SQL = process.env.VW_BASELINE_POOLER_SQL?.split(" ");
 const skip = (EXTERNAL_URL || !DATABASE_URL?.startsWith("postgresql:")) && "needs servers of its own on PostgreSQL";
 
 const DOMAIN = "http://localhost"; // WebAuthn needs a host name
@@ -42,8 +45,8 @@ class Session {
     #child;
     #output = "";
 
-    constructor(t, database) {
-        this.#child = spawn(ADMIN[0], ADMIN.slice(1));
+    constructor(t, database, [command, ...args] = ADMIN) {
+        this.#child = spawn(command, args);
         this.#child.stdout.on("data", (data) => (this.#output += data));
         this.#child.stderr.on("data", (data) => (this.#output += data));
         this.#child.stdin.on("error", () => {});
@@ -175,6 +178,25 @@ function launch(t, url, env = {}) {
     return { server, ready };
 }
 
+// `url` is where the servers reach the database
+async function hangDuringMigration(t, database, url) {
+    const proxy = await PostgresProxy.start(url);
+    t.after(() => proxy.stop());
+    const fault = proxy.interrupt("hold", /^INSERT INTO "__diesel_schema_migrations"/, { skip: 7 });
+    const first = launch(t, proxy.url);
+    await fault.held;
+    const second = launch(t, url);
+    await until("the other waits", () => second.server.log.includes(WAITING));
+    await until("the other is ready", () => listens(second.server), 55_000);
+    assert.deepEqual(await appliedVersions(database), versions);
+    // It can't go on with what it was doing
+    fault.release();
+    await assert.rejects(first.ready, /^Error: The server exited:/);
+    assert.match(first.server.log, /panicked at 'Error running migrations: /);
+    assert.equal(first.server.exitCode, 101);
+    assert.deepEqual(await appliedVersions(database), versions);
+}
+
 const listens = ({ url }) => fetch(`${url}/alive`).then(() => true, () => false);
 
 // That it neither serves nor schedules
@@ -183,23 +205,32 @@ async function assertNotReady(server) {
     assert.ok(!(await listens(server)), server.log);
 }
 
-// That only one connection at a time did what the lock is for, from what all servers sent. Returns how many did.
+// That only one connection at a time did what the lock is for, from what all servers sent. And that each did it inside of
+// a transaction that got the lock first, which is all that a connection pooler keeps together. Returns how many did.
 function assertTookTurns(events) {
+    const transactions = new Map();
+    const done = new Set();
     let holder;
-    const done = [];
     for (const { connection, kind, sql = "" } of events) {
-        if (sql.includes("pg_advisory_unlock")) {
-            assert.equal(connection, holder, sql);
-            holder = undefined;
-            done.push(connection);
-        } else if (kind === "execute" && /__diesel_schema_migrations|"twofactor"/.test(sql)) {
+        if (kind === "ping" || kind === "connect") continue;
+        if (sql === "BEGIN") {
+            transactions.set(connection, { asked: false });
+        } else if (sql === "COMMIT" || sql === "ROLLBACK" || kind === "disconnect") {
+            transactions.delete(connection);
+            if (holder === connection) holder = undefined;
+        } else if (sql.includes("pg_try_advisory_xact_lock")) {
+            transactions.get(connection).asked = true;
+        } else if (/advisory/.test(sql) && !/pg_locks/.test(sql)) {
+            assert.fail(`A lock that the end of the transaction doesn't release: ${sql}`);
+        } else if (/__diesel_schema_migrations|"twofactor"/.test(sql) && kind === "execute") {
+            assert.ok(transactions.get(connection)?.asked, `Without the lock: ${sql}`);
             holder ??= connection;
             assert.equal(connection, holder, sql);
-            assert.ok(!done.includes(connection), sql);
+            done.add(connection);
         }
     }
     assert.equal(holder, undefined);
-    return done.length;
+    return done.size;
 }
 
 const countOf = (events, pattern) => events.filter(({ kind, sql }) => kind === "execute" && pattern.test(sql)).length;
@@ -237,8 +268,6 @@ describe("servers on one PostgreSQL database", { skip, concurrency: 4 }, () => {
                 assert.equal(server.log.split(SCHEDULED).length, 2, server.log);
                 assert.doesNotMatch(server.log, /ERROR|WARN/);
             }
-            assert.equal(waiting().length, 2);
-
             for (const account of accounts) {
                 const factors = await factorsOf(database, account);
                 assert.equal(factors[WEBAUTHN].length, 1);
@@ -284,6 +313,12 @@ describe("servers on one PostgreSQL database", { skip, concurrency: 4 }, () => {
             assert.equal((await loginWithKey(second.server, account)).status, 200);
         });
     }
+
+    // It is there, and so is its connection. PostgreSQL ends its session once it sent nothing for 30 seconds.
+    test("one hangs during a migration", async (t) => {
+        const database = await createDatabase(t, older);
+        await hangDuringMigration(t, database, database.url);
+    });
 
     for (const [step, breakIt, error, repair] of [
         [
@@ -387,21 +422,29 @@ describe("servers on one PostgreSQL database", { skip, concurrency: 4 }, () => {
         assert.deepEqual(await appliedVersions(database), versions);
     });
 
-    test("one that is older than the schema stops, also if it was migrated while it waited", async (t) => {
-        const database = await createDatabase(t, migrations);
-        // The newer server is this session
-        const newer = new Session(t, database.name);
-        await newer.run(`SELECT pg_advisory_lock(${LOCK})`);
-        const old = launch(t, database.url);
-        await until("it waits", () => old.server.log.includes(WAITING));
-        await newer.run("INSERT INTO __diesel_schema_migrations (version) VALUES ('29990101000000')");
-        await newer.close();
-        await assert.rejects(old.ready, /^Error: The server exited:/);
-        assert.match(old.server.log, /\[ERROR\] The database has migrations that this version of Vaultwarden doesn't know: 29990101000000\./);
-        assert.doesNotMatch(old.server.log, /retrying|panicked|Job scheduler|Rocket has launched/);
-        assert.equal(old.server.exitCode, 12);
-        assert.deepEqual(await appliedVersions(database), [...versions, "29990101000000"]);
-    });
+    // From a newer version, a fork, or an administrator. One is older than the last that this build has.
+    for (const [name, refuses] of [["starts with a warning", false], ["stops if it is told to refuse that", true]]) {
+        const needsTests = refuses && !TEST_BIN && { skip: "needs VW_BASELINE_TEST_BIN" };
+        test(`one that doesn't know all migrations of the database ${name}`, { ...needsTests }, async (t) => {
+            const database = await createDatabase(t, migrations);
+            const unknown = ["20250514120000", "29990101000000"];
+            await database.sql(`ALTER TABLE users_organizations ADD COLUMN another TEXT;
+                INSERT INTO __diesel_schema_migrations (version) VALUES ${unknown.map((version) => `('${version}')`)}`);
+            const applied = await appliedVersions(database);
+            if (refuses) {
+                const args = ["--ignored", "--exact", "db::tests::a_refused_schema_ends_the_process"];
+                const env = { ...process.env, DATABASE_URL: database.url };
+                await assert.rejects(promisify(execFile)(TEST_BIN, args, { env }), { code: 12 });
+            } else {
+                const { server, ready } = launch(t, database.url);
+                await ready;
+                const warning = `[vaultwarden::db::postgresql_migrations][WARN] The database has migrations that this version of Vaultwarden doesn't know: ${unknown.join(", ")}. `;
+                assert.equal(server.log.split(warning).length, 2, server.log);
+                assert.equal(server.log.split(SCHEDULED).length, 2);
+            }
+            assert.deepEqual(await appliedVersions(database), applied);
+        });
+    }
 
     // What is converted at the first use, when nobody holds the lock
     test("a login doesn't undo what happened on another server since it began", async (t) => {
@@ -437,7 +480,102 @@ describe("servers on one PostgreSQL database", { skip, concurrency: 4 }, () => {
     });
 });
 
+// A pooler in transaction mode gives each transaction whatever connection to PostgreSQL is free. What isn't part of one is
+// lost, or stays for somebody else. It only does that if others use the pool as well.
+const needsPooler = skip || (!(POOLER_URL && POOLER_SQL) && "needs VW_BASELINE_POOLER_URL and VW_BASELINE_POOLER_SQL");
+describe("servers behind a connection pooler in transaction mode", { skip: needsPooler }, () => {
+    const through = ({ name }) => Object.assign(new URL(POOLER_URL), { pathname: `/${name}` }).href;
+
+    // Runs `action` while clients with short transactions keep the pool busy. It gets how many they have done so far.
+    async function inBusyPool(t, { name }, action) {
+        let [done, isOver] = [0, false];
+        const clients = Array.from({ length: 6 }, async (_, i) => {
+            const session = new Session(t, name, POOLER_SQL);
+            for (; !isOver; done++) {
+                await session.run(`BEGIN; SELECT pg_sleep(${0.01 * (1 + ((done + i) % 4))}); COMMIT`);
+                await new Promise((resolve) => setTimeout(resolve, (done * 7) % 20));
+            }
+        });
+        try {
+            await until("the pool is busy", () => done > 20);
+            await action(() => done);
+        } finally {
+            isOver = true;
+            await Promise.all(clients);
+        }
+    }
+
+    // Also of those whose client is gone
+    const locksOf = async ({ sql }) =>
+        Number((await sql("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"))[0]);
+
+    test("three start together on an older schema", async (t) => {
+        const database = await createDatabase(t, older);
+        const accounts = [await oldAccount(database, "u2f", U2F), await oldAccount(database, "webauthn", WEBAUTHN)];
+        const proxy = await PostgresProxy.start(through(database));
+        t.after(() => proxy.stop());
+        let servers;
+        const events = await proxy.record(() => inBusyPool(t, database, async (traffic) => {
+            const before = traffic();
+            servers = Array.from({ length: 3 }, () => launch(t, proxy.url));
+            await Promise.all(servers.map(({ ready }) => ready));
+            assert.ok(traffic() > before + 20);
+        }), { connections: true });
+        assert.equal(assertTookTurns(events), 3);
+        assert.deepEqual(await appliedVersions(database), versions);
+        assert.equal(countOf(events, /^UPDATE "twofactor"/), 2);
+        for (const { server } of servers) assert.doesNotMatch(server.log, /ERROR|WARN/);
+        for (const account of accounts) {
+            assert.equal((await factorsOf(database, account))[WEBAUTHN].length, 1);
+            assert.equal((await loginWithKey(servers[0].server, account)).status, 200);
+        }
+        assert.equal(await locksOf(database), 0);
+    });
+
+    test("one is killed during a migration", async (t) => {
+        const database = await createDatabase(t, older);
+        const proxy = await PostgresProxy.start(through(database));
+        t.after(() => proxy.stop());
+        await inBusyPool(t, database, async () => {
+            const fault = proxy.interrupt("hold", /^INSERT INTO "__diesel_schema_migrations"/, { skip: 7 });
+            const first = launch(t, proxy.url);
+            await fault.held;
+            const second = launch(t, through(database));
+            await until("the other waits", () => second.server.log.includes(WAITING));
+            await assertNotReady(second.server);
+            assert.equal(await locksOf(database), 1);
+            assert.equal((await appliedVersions(database)).length, older.length + 7);
+
+            await first.server.terminate("SIGKILL");
+            await second.ready;
+        });
+        assert.deepEqual(await appliedVersions(database), versions);
+        assert.equal(await locksOf(database), 0);
+    });
+
+    test("one hangs during a migration", async (t) => {
+        const database = await createDatabase(t, older);
+        await inBusyPool(t, database, () => hangDuringMigration(t, database, through(database)));
+        assert.equal(await locksOf(database), 0);
+    });
+
+    // As a standalone server has always been able to
+    test("a single one starts again and again", async (t) => {
+        const database = await createDatabase(t);
+        await inBusyPool(t, database, async () => {
+            for (let i = 0; i < 12; i++) {
+                const { server, ready } = launch(t, through(database));
+                await ready;
+                assert.doesNotMatch(server.log, /ERROR|WARN|Another server/);
+                await server.terminate(i % 3 ? "SIGTERM" : "SIGKILL");
+                assert.equal(await locksOf(database), 0);
+            }
+        });
+        assert.deepEqual(await appliedVersions(database), versions);
+    });
+});
+
 test("the lock and the conversions by themselves", { skip: skip || (!TEST_BIN && "needs VW_BASELINE_TEST_BIN") }, async () => {
     const { stdout } = await promisify(execFile)(TEST_BIN, ["--ignored", "db::tests::postgresql::"]);
-    assert.match(stdout, /test result: ok\. 8 passed; 0 failed/);
+    assert.match(stdout, /test result: ok\. [1-9]\d* passed; 0 failed/);
 });

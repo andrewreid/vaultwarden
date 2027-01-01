@@ -11,10 +11,10 @@ import { migrate, needsPostgres, startThroughProxy } from "./through-proxy.mjs";
 
 const ENV = { DOMAIN: "http://localhost" }; // WebAuthn needs a host name
 const WEBAUTHN = 7;
+const MAX_TRIES = 20; // As in src/db/models/two_factor.rs
 const secret = { masterPasswordHash: PASSWORD_HASH };
 
-// How a request stores the keys: in place, or the whole row as `TwoFactor::save` does
-const STORES_KEYS = /^UPDATE "twofactor"|^DELETE FROM "twofactor" WHERE .*"user_uuid"/;
+const STORES_KEYS = /^UPDATE "twofactor"/;
 const TAKES_CHALLENGE = /^DELETE FROM "twofactor" WHERE \(?"twofactor"\."uuid" = \$1\)?$/;
 
 // Sends a request and waits until it is about to run a statement that matches `pattern`. Others can then be held as well.
@@ -72,6 +72,12 @@ class Account {
         const { body } = await request(server);
         const twoFactorToken = JSON.stringify(this.keys[name].sign(body.TwoFactorProviders2[WEBAUTHN]));
         return (to = server) => request(to, { twoFactorProvider: WEBAUTHN, twoFactorToken });
+    }
+
+    // Changes the row behind the back of the server, without changing what it says
+    touch() {
+        return this.proxy.query(`UPDATE twofactor SET data = data || ' ' FROM users
+            WHERE users.uuid = user_uuid AND email = '${this.device.account.email}' AND atype = ${WEBAUTHN}`);
     }
 
     // The signatures of each key that the server counted. A registration is the first.
@@ -142,6 +148,19 @@ describe("requests at the same time that change the security keys of an account"
             const release = await hold(other, STORES_KEYS, await account.login(other, "a"));
             const statuses = statusesOf([await (await account.removal("b"))(), await release()]);
             assert.deepEqual({ statuses, counters: await account.counters() }, { statuses: [200, 200], counters: { a: 2 } });
+        });
+
+        // Something else changes the row each time. Only requests of the account itself can, each with a second factor.
+        scenario("a login that never finds the keys as it read them", ["a", "b"], async (account, one, other) => {
+            let release = await hold(other, STORES_KEYS, await account.login(other, "a"));
+            for (let i = 1; i < MAX_TRIES; i++) {
+                await account.touch();
+                release = await hold(other, STORES_KEYS, release);
+            }
+            await account.touch();
+            const { status, body } = await release();
+            assert.deepEqual([status, body.message], [400, "The Webauthn keys of the account kept changing"]);
+            assert.deepEqual(await account.counters(), { a: 1, b: 1 });
         });
 
         // The removal was confirmed for the keys that there were, so it has to be confirmed again

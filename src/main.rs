@@ -544,7 +544,7 @@ fn convert_credentials(conn: &mut db::DbConnInner) {
 }
 
 async fn create_db_pool() -> db::DbPool {
-    let connect = || db::DbPool::from_config(convert_credentials);
+    let connect = || db::DbPool::from_config(convert_credentials, db::bootstrap::UnknownMigrations::Warn);
     match util::retry_db(connect, CONFIG.db_connection_retries()).await {
         Ok(p) => p,
         Err(e) => {

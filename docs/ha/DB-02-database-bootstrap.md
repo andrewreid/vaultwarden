@@ -7,8 +7,8 @@ under the rules of [FND-05](FND-05-provider-rules.md#rel-00-parallel-work-rules)
 **A standalone server does the same as before**, with the same statements, messages, retries and exits. The tests below
 passed on the code before the change, and pass on it with the same expectations.
 
-[DB-03](DB-03-serialized-migrations.md) has since changed the start on **PostgreSQL**: a lock around the migrations, the
-conversions of credentials inside of it, and a refusal of newer schemas. The sections below say where.
+[DB-03](DB-03-serialized-migrations.md) has since changed the start on **PostgreSQL**: a lock around each migration, the
+conversions of credentials under the same lock, and a warning about unknown migrations. The sections below say where.
 
 ## Steps
 
@@ -20,7 +20,7 @@ functions.
 |---|---|---|---|
 | `connect(&DbConnType, url)` | Opens one connection of its own, outside any pool | yes | yes |
 | `verify_deployment(&mut conn, id)` | Compares the [deployment of the database](#identity-of-a-deployment). Only reads | **no** | yes, before anything is migrated |
-| `migrate(&mut conn, sqlite_wal)` | Prepares the connection and runs the missing migrations. Panics if one fails, and on PostgreSQL returns the error. Belongs inside `exclusively`, see [DB-03](DB-03-serialized-migrations.md#mechanism) | yes | yes, on the connection that was verified |
+| `migrate(&mut conn, sqlite_wal, wait, unknown)` | Prepares the connection and runs the missing migrations. Panics if one fails, and on PostgreSQL returns the error. What the last two arguments do is in [DB-03](DB-03-serialized-migrations.md#mechanism) | yes | yes, on the connection that was verified |
 | `DbPool::open(url)` | Opens the pool, without migrating, and sets `ACTIVE_DB_TYPE`. The URL alone decides the backend. Its sizes and times come from `CONFIG` | yes | yes, after the shared policy is active |
 
 `DbPool::from_config` is still the entry point of a standalone server, and `create_db_pool` in `main.rs` its only
@@ -154,8 +154,8 @@ Each test of B has a database of its own, and migrates it first if it needs that
 ## Left to others
 
 - **DB-03**
-  - Done in [DB-03](DB-03-serialized-migrations.md): the lock across the schema migrations **and** the conversions, the
-    check of the schema version, and an error from `migrate` on PostgreSQL.
+  - Done in [DB-03](DB-03-serialized-migrations.md): the lock around each schema migration **and** the conversions, the
+    check for unknown migrations, and an error from `migrate` on PostgreSQL.
   - The [final mechanism for the identity](DB-03-serialized-migrations.md#identity-of-a-deployment) is recommended there,
     for review.
 - **DB-07** Nothing here checks whether the server is the writer, and the pool neither retires connections nor follows a

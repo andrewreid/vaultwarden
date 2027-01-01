@@ -405,7 +405,7 @@ fn schedule_jobs_keeps_the_pool_and_runs_when_it_is_enabled() {
             let (asked, mut kept) = unbounded_channel();
             schedule_jobs(PoolProbe {
                 asked,
-                pool: Some(DbPool::from_config(|_| ()).unwrap()),
+                pool: Some(DbPool::from_config(|_| (), crate::db::bootstrap::UnknownMigrations::Warn).unwrap()),
             });
             assert_ne!(kept.try_recv(), Err(TryRecvError::Disconnected));
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -958,7 +958,7 @@ mod limits {
                 let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
                 runtime.block_on(async {
                     set_default_instrumentation(slow_query).unwrap();
-                    let pool = DbPool::from_config(|_| ()).unwrap();
+                    let pool = DbPool::from_config(|_| (), crate::db::bootstrap::UnknownMigrations::Warn).unwrap();
                     let conn = pool.get().await.unwrap();
                     let mut user = User::new("jobs@example.com", None);
                     user.save(&conn).await.unwrap();
@@ -1011,7 +1011,7 @@ mod limits {
             // DbConn::run needs a runtime with several threads
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
             runtime.block_on(async {
-                let pool = DbPool::from_config(|_| ()).unwrap();
+                let pool = DbPool::from_config(|_| (), crate::db::bootstrap::UnknownMigrations::Warn).unwrap();
                 let conn = pool.get().await.unwrap();
                 let mut user = User::new("jobs@example.com", None);
                 user.save(&conn).await.unwrap();
