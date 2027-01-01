@@ -1,5 +1,6 @@
 /--------------------------------------------------------------------\
 |                        Starting Vaultwarden                        |
+<version>
 |--------------------------------------------------------------------|
 | This is an *unofficial* Bitwarden implementation, DO NOT use the   |
 | official channels to report bugs/features, regardless of client.   |
@@ -19,7 +20,7 @@
 Serde.
 [CAUSE] Error("EOF while parsing a value", line: 1, column: 19)
 
-[vaultwarden::auth][INFO] Private key 'data/rsa_key.pem' created correctly
-[start][INFO] Rocket has launched from http://127.0.0.1:<port>
-[vaultwarden][INFO] Received SIGTERM, initiating graceful shutdown
-[vaultwarden][INFO] Vaultwarden process exited!
+[<time>][vaultwarden::auth][INFO] Private key 'data/rsa_key.pem' created correctly
+[<time>][start][INFO] Rocket has launched from http://127.0.0.1:<port>
+[<time>][vaultwarden][INFO] Received SIGTERM, initiating graceful shutdown
+[<time>][vaultwarden][INFO] Vaultwarden process exited!

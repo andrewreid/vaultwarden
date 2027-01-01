@@ -1,7 +1,7 @@
 //! Capabilities, the process identity and the startup guard shared by the provider boundaries.
 //! See docs/ha/FND-05-provider-rules.md.
 
-use std::{env, fs, sync::LazyLock};
+use std::{env, ffi::OsString, fs, sync::LazyLock};
 
 /// What an implementation guarantees, independent of its topology and health.
 #[allow(dead_code, reason = "pending provider integration")]
@@ -34,6 +34,19 @@ const STANDALONE_INPUTS: [(&str, Option<&str>); 9] = [
     ("VW_HA_POLICY_REVISION", None),
 ];
 
+/// Rejects inputs of the process that aren't valid Unicode.
+/// This has to run before the dotenv file is loaded, which replaces such a value if it has the variable as well.
+pub(crate) fn check_input_encoding() -> Result<(), String> {
+    for (key, _) in STANDALONE_INPUTS {
+        for name in [key, &format!("{key}_FILE")] {
+            if let Some(value) = env::var_os(name) {
+                unicode(name, value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rejects every request for something else than a standalone server, as nothing implements it yet.
 /// The dotenv file has to be loaded. An error names the input, but never contains its value.
 pub(crate) fn check_standalone_inputs() -> Result<(), String> {
@@ -58,17 +71,21 @@ fn read_input(key: &str) -> Result<Option<String>, String> {
     let (source, value) = match (env::var_os(key), env::var_os(&key_file)) {
         (None, None) => return Ok(None),
         (Some(_), Some(_)) => return Err(format!("{key} and {key_file} are both set")),
-        (Some(value), None) => (key, value.into_string().ok()),
+        (Some(value), None) => (key, unicode(key, value)?),
         (None, Some(path)) => {
-            let path = path.into_string().map_err(|_| format!("{key_file} is not valid Unicode"))?;
-            let content = fs::read(path).map_err(|e| format!("{key_file} can't be read: {}", e.kind()))?;
-            (key_file.as_str(), String::from_utf8(content).ok().map(|content| content.trim().to_owned()))
+            let content =
+                fs::read(unicode(&key_file, path)?).map_err(|e| format!("{key_file} can't be read: {}", e.kind()))?;
+            let content = String::from_utf8(content).map_err(|_| format!("{key_file} doesn't contain valid UTF-8"))?;
+            (key_file.as_str(), content.trim().to_owned())
         }
     };
 
-    match value {
-        None => Err(format!("{source} is not valid Unicode")),
-        Some(value) if value.is_empty() => Err(format!("{source} is empty")),
-        value => Ok(value),
+    if value.is_empty() {
+        return Err(format!("{source} is empty"));
     }
+    Ok(Some(value))
+}
+
+fn unicode(name: &str, value: OsString) -> Result<String, String> {
+    value.into_string().map_err(|_| format!("{name} is not valid Unicode"))
 }

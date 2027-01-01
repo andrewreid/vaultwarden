@@ -1,5 +1,6 @@
 /--------------------------------------------------------------------\
 |                        Starting Vaultwarden                        |
+<version>
 |--------------------------------------------------------------------|
 | This is an *unofficial* Bitwarden implementation, DO NOT use the   |
 | official channels to report bugs/features, regardless of client.   |
@@ -10,8 +11,8 @@
 |   https://github.com/dani-garcia/vaultwarden/issues/new            |
 \--------------------------------------------------------------------/
 
-[vaultwarden::auth][INFO] Private key 'data/rsa_key.pem' created correctly
-[vaultwarden][INFO] Job scheduler disabled.
-[start][INFO] Rocket has launched from http://127.0.0.1:<port>
-[vaultwarden][INFO] Received SIGTERM, initiating graceful shutdown
-[vaultwarden][INFO] Vaultwarden process exited!
+[<time>][vaultwarden::auth][INFO] Private key 'data/rsa_key.pem' created correctly
+[<time>][vaultwarden][INFO] Job scheduler disabled.
+[<time>][start][INFO] Rocket has launched from http://127.0.0.1:<port>
+[<time>][vaultwarden][INFO] Received SIGTERM, initiating graceful shutdown
+[<time>][vaultwarden][INFO] Vaultwarden process exited!

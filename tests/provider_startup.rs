@@ -1,8 +1,8 @@
 //! Checks the guard on the provider and HA inputs from the outside, see "FND-05a scope" in
 //! docs/ha/FND-05-provider-rules.md.
 //!
-//! The golden files hold what the binary wrote to stdout before it had the guard. What differs between builds and runs
-//! isn't part of them: timestamps, the port and the lines about the version and about `unsafe_test_mode`.
+//! The golden files hold all that the binary wrote to stdout before it had the guard. Only the version in the banner, the
+//! time of a log line and the port that the server listens on have a placeholder, as they differ between builds or runs.
 
 use std::{
     collections::BTreeMap,
@@ -14,6 +14,9 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+const UNSUPPORTED_JOBS: &str = "VW_PROVIDER_JOBS has an unsupported value, only `local` is supported";
+// The build script passes it to this test as well
+const VERSION: Option<&str> = option_env!("VW_VERSION");
 const INPUTS: [&str; 9] = [
     "VW_PROVIDER_CONFIG",
     "VW_PROVIDER_BUS",
@@ -45,12 +48,16 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new(args: &[&str]) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vaultwarden"));
+        command.args(args);
+        Self::with_command(command)
+    }
+
+    fn with_command(mut command: Command) -> Self {
         let root = env::temp_dir().join(format!("vaultwarden-startup-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("cwd/data")).unwrap();
 
-        let mut command = Command::new(env!("CARGO_BIN_EXE_vaultwarden"));
         command
-            .args(args)
             .current_dir(root.join("cwd"))
             .env_clear()
             .env("ROCKET_ADDRESS", "127.0.0.1")
@@ -86,16 +93,25 @@ impl Fixture {
 
     /// Waits until the process writes `marker` to stdout. Returns the status if it exits without doing so.
     fn wait_for(&mut self, marker: &str) -> Option<ExitStatus> {
+        self.poll(|stdout| stdout.contains(marker))
+    }
+
+    /// Waits until the process exits.
+    fn wait(&mut self) -> ExitStatus {
+        self.poll(|_| false).unwrap()
+    }
+
+    fn poll(&mut self, done: impl Fn(&str) -> bool) -> Option<ExitStatus> {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let status = self.child.as_mut().unwrap().try_wait().unwrap();
-            if self.stream("stdout").contains(marker) {
+            if done(&self.stream("stdout")) {
                 return None;
             }
             if status.is_some() {
                 return status;
             }
-            assert!(Instant::now() < deadline, "{}\n{}", self.stream("stdout"), self.stream("stderr"));
+            assert!(Instant::now() < deadline, "timed out:\n{}\n{}", self.stream("stdout"), self.stream("stderr"));
             sleep(Duration::from_millis(10));
         }
     }
@@ -137,33 +153,44 @@ fn golden(name: &str) -> String {
     fs::read_to_string(path).unwrap().replace("\r\n", "\n")
 }
 
-/// All that a server writes before it loads the config.
-fn banner() -> String {
-    golden("server.stdout").split_inclusive("-/\n\n").next().unwrap().to_owned()
+/// All that a server writes to stdout, as this build does it.
+fn server_golden(name: &str) -> String {
+    let version = VERSION.map_or_else(String::new, |version| format!("|{:^68}|\n", format!("Version {version}")));
+    let mut expected = golden(name).replacen("<version>\n", &version, 1);
+    if cfg!(feature = "unsafe_test_mode") {
+        let warning = "[<time>][vaultwarden][WARN] This build has `unsafe_test_mode`: its test seeder at /test/seeder \
+            creates accounts without any checks. Never use it outside of tests!\n";
+        expected.insert_str(expected.find("[<time>][start]").unwrap(), warning);
+    }
+    expected
 }
 
-/// Leaves out what differs between builds and runs.
-fn stable(stdout: &str) -> String {
-    let mut stable = String::new();
-    for line in stdout.lines() {
-        if line.trim_start_matches(['|', ' ']).starts_with("Version ")
-            || line.contains("This build has `unsafe_test_mode`")
-        {
-            continue;
+/// All that a server writes before it loads the config.
+fn banner() -> String {
+    server_golden("server.stdout").split_inclusive("-/\n\n").next().unwrap().to_owned()
+}
+
+/// Puts the placeholders of the golden files in the place of the time of each log line and the port of the server.
+fn normalize(stdout: &str) -> String {
+    let normalize_line = |line: &str| {
+        let Some(log) = line.split_at_checked(25).and_then(|(time, log)| is_log_time(time).then_some(log)) else {
+            return line.to_owned();
+        };
+        let launched = "[start][INFO] Rocket has launched from http://127.0.0.1:";
+        match log.strip_prefix(launched) {
+            Some(port) if port.parse::<u16>().is_ok() => format!("[<time>]{launched}<port>"),
+            _ => format!("[<time>]{log}"),
         }
-        // Only log lines start with a date
-        let line = match line.split_once("][") {
-            Some((date, log)) if date.starts_with("[2") => format!("[{log}"),
-            _ => line.to_owned(),
-        };
-        let line = match line.split_once("http://127.0.0.1:") {
-            Some((before, _port)) => format!("{before}http://127.0.0.1:<port>"),
-            None => line,
-        };
-        stable.push_str(&line);
-        stable.push('\n');
-    }
-    stable
+    };
+    stdout.split('\n').map(normalize_line).collect::<Vec<_>>().join("\n")
+}
+
+fn is_log_time(time: &str) -> bool {
+    mask_digits(time) == "[0000-00-00 00:00:00.000]"
+}
+
+fn mask_digits(text: &str) -> String {
+    text.replace(|c: char| c.is_ascii_digit(), "0")
 }
 
 /// Checks that an input stops the process before it reads the saved config, touches a store or serves.
@@ -178,7 +205,7 @@ fn assert_rejected(args: &[&str], stdout: &str, reason: &str, configure: impl Fn
     let files = fixture.files();
     let code = fixture.exit_code();
     assert_eq!(fixture.stream("stderr"), format!("Error loading config:\n  {reason}\n\n"));
-    assert_eq!(stable(&fixture.stream("stdout")), stdout, "{reason}");
+    assert_eq!(normalize(&fixture.stream("stdout")), stdout, "{reason}");
     assert_eq!(code, Some(12), "{reason}");
     assert_eq!(fixture.files(), files, "{reason}");
 }
@@ -228,7 +255,7 @@ fn ha_identity_and_revision_are_rejected() {
 #[test]
 fn postgresql_jobs_are_rejected_with_polling_on_and_off() {
     for interval in ["30000", "0"] {
-        assert_server_rejected("VW_PROVIDER_JOBS has an unsupported value, only `local` is supported", |fixture| {
+        assert_server_rejected(UNSUPPORTED_JOBS, |fixture| {
             fixture.command.env("VW_PROVIDER_JOBS", "postgresql").env("JOB_POLL_INTERVAL_MS", interval);
         });
     }
@@ -275,7 +302,7 @@ fn empty_inputs_are_rejected() {
 fn inputs_that_are_not_unicode_are_rejected() {
     for key in INPUTS {
         let key_file = format!("{key}_FILE");
-        assert_server_rejected(&format!("{key_file} is not valid Unicode"), |fixture| {
+        assert_server_rejected(&format!("{key_file} doesn't contain valid UTF-8"), |fixture| {
             fixture.write("input", b"local\xff");
             fixture.command.env(&key_file, "input");
         });
@@ -295,13 +322,105 @@ fn inputs_that_are_not_unicode_are_rejected() {
 #[test]
 fn inputs_from_dotenv_are_rejected() {
     let stdout = banner() + "[INFO] Using environment file `.env` for configuration.\n\n";
-    assert_rejected(&[], &stdout, "VW_PROVIDER_JOBS has an unsupported value, only `local` is supported", |fixture| {
+    assert_rejected(&[], &stdout, UNSUPPORTED_JOBS, |fixture| {
         fixture.write(".env", "VW_PROVIDER_JOBS=postgresql\n");
     });
     assert_rejected(&[], &stdout, "VW_PROVIDER_BUS and VW_PROVIDER_BUS_FILE are both set", |fixture| {
         fixture.write(".env", "VW_PROVIDER_BUS_FILE=input\n");
         fixture.command.env("VW_PROVIDER_BUS", "local");
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn dotenv_does_not_hide_inputs_that_are_not_unicode() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let stdout = banner() + "[INFO] Using environment file `.env` for configuration.\n\n";
+    for (name, dotenv) in
+        [("VW_PROVIDER_JOBS", "VW_PROVIDER_JOBS=local\n"), ("VW_PROVIDER_JOBS_FILE", "VW_PROVIDER_JOBS_FILE=input\n")]
+    {
+        assert_rejected(&[], &stdout, &format!("{name} is not valid Unicode"), |fixture| {
+            fixture.write("input", "local");
+            fixture.write(".env", dotenv);
+            fixture.command.env(name, OsStr::from_bytes(b"postgresql\xff"));
+        });
+
+        // An error of dotenv itself still comes first
+        let mut fixture = Fixture::new(&[]);
+        fixture.command.env("ENV_FILE", "missing").env(name, OsStr::from_bytes(b"postgresql\xff"));
+        assert_eq!(fixture.exit_code(), Some(255));
+        let missing = banner() + "[ERROR] The configured ENV_FILE `missing` was not found!\n\n";
+        assert_eq!(fixture.stream("stdout"), missing);
+        assert_eq!(fixture.stream("stderr"), "");
+    }
+}
+
+#[test]
+fn inputs_are_rejected_when_nobody_reads_stderr() {
+    let mut fixture = Fixture::new(&[]);
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    fixture.command.env("VW_PROVIDER_JOBS", "postgresql").stderr(writer);
+    assert_eq!(fixture.exit_code(), Some(12));
+    assert_eq!(fixture.stream("stdout"), banner());
+}
+
+#[test]
+fn conflict_on_the_dotenv_file_still_panics() {
+    let mut fixture = Fixture::new(&["--version"]);
+    fixture.command.env("ENV_FILE", "a").env("ENV_FILE_FILE", "b").env("VW_PROVIDER_JOBS", "postgresql");
+    let code = fixture.exit_code();
+
+    // The thread ID and the position in the file vary
+    let stderr = fixture.stream("stderr");
+    let (header, message) = stderr.trim_start_matches('\n').split_once(":\n").unwrap();
+    assert!(header.starts_with("thread '<unnamed>' "), "{stderr}");
+    let (_, site) = header.split_once(" panicked at ").unwrap();
+    assert_eq!(mask_digits(site).trim_end_matches(['0', ':']), "src/util.rs", "{stderr}");
+    assert_eq!(
+        message,
+        "You should not define both ENV_FILE and ENV_FILE_FILE!\n\
+        note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+    );
+    // A panic ends the process right away in the profiles with `panic = "abort"`
+    match code {
+        Some(code) => {
+            assert_eq!(code, 12);
+            assert_eq!(fixture.stream("stdout"), "Error loading config:\n  Any { .. }\n\n");
+        }
+        None => assert_eq!(fixture.stream("stdout"), ""),
+    }
+}
+
+#[test]
+fn version_without_inputs() {
+    let mut fixture = Fixture::new(&["--version"]);
+    let files = fixture.files();
+    assert_eq!(fixture.exit_code(), Some(0));
+    let version = VERSION.unwrap_or("(Version info from Git not present)");
+    assert_eq!(fixture.stream("stdout"), format!("Vaultwarden {version}\nWeb-Vault Version file missing\n"));
+    assert_eq!(fixture.stream("stderr"), "");
+    assert_eq!(fixture.files(), files);
+}
+
+#[cfg(sqlite)]
+#[test]
+fn backup_without_inputs() {
+    let mut fixture = Fixture::new(&["backup"]);
+    // SQLite takes an empty file for an empty database
+    fixture.write("data/db.sqlite3", "");
+    let files = fixture.files();
+    assert_eq!(fixture.exit_code(), Some(0));
+
+    let created: Vec<_> = fixture.files().into_keys().filter(|path| !files.contains_key(path)).collect();
+    let [backup] = created.as_slice() else {
+        panic!("{created:?}");
+    };
+    let name = backup.file_name().unwrap().to_str().unwrap();
+    assert_eq!(mask_digits(name), "db_00000000_000000.sqlite0");
+    assert_eq!(fixture.stream("stdout"), format!("Backup to 'data/{name}' was successful\n"));
+    assert_eq!(fixture.stream("stderr"), "");
 }
 
 #[test]
@@ -312,53 +431,82 @@ fn commands_that_load_the_config_reject_inputs() {
         &["--version"]
     };
     for command in commands {
-        assert_rejected(
-            &[command],
-            "",
-            "VW_PROVIDER_JOBS has an unsupported value, only `local` is supported",
-            |fixture| {
-                fixture.command.env("VW_PROVIDER_JOBS", "postgresql");
-            },
-        );
-    }
-}
-
-#[test]
-fn commands_that_do_not_load_the_config_ignore_rejected_inputs() {
-    let commands: &[_] = if cfg!(sqlite) {
-        &[("--help", 0, "USAGE:")]
-    } else {
-        &[("--help", 0, "USAGE:"), ("backup", 1, "Backup failed. ")]
-    };
-    for (command, code, marker) in commands {
-        let [without, with] = [None, Some("postgresql")].map(|jobs| {
-            let mut fixture = Fixture::new(&[command]);
-            fixture.command.envs(jobs.map(|jobs| ("VW_PROVIDER_JOBS", jobs)));
-            (fixture.exit_code(), fixture.stream("stdout"), fixture.stream("stderr"))
+        assert_rejected(&[command], "", UNSUPPORTED_JOBS, |fixture| {
+            fixture.command.env("VW_PROVIDER_JOBS", "postgresql");
         });
-        assert_eq!(with, without);
-        assert_eq!(with.0, Some(*code), "{command}");
-        assert!(with.1.contains(marker), "{}", with.1);
-        assert_eq!(with.2, "", "{command}");
     }
 }
 
 #[test]
-fn hash_ignores_rejected_inputs() {
-    let mut fixture = Fixture::new(&["hash"]);
+fn help_ignores_rejected_inputs() {
+    let mut fixture = Fixture::new(&["--help"]);
     fixture.command.env("VW_PROVIDER_JOBS", "postgresql");
-    // It asks for the password on the terminal, if there is one. In the background it can't take that of the caller.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut fixture.command, 0);
+    assert_eq!(fixture.exit_code(), Some(0));
+    let version = VERSION.unwrap_or("(Version info from Git not present)");
+    assert_eq!(fixture.stream("stdout"), format!("Vaultwarden {version}\n{}\n", golden("help.stdout")));
+    assert_eq!(fixture.stream("stderr"), "");
+}
 
-    fixture.spawn();
-    let status = fixture.wait_for("Generate an Argon2id PHC string using the 'bitwarden' preset:\n");
-    assert_eq!(status, None, "{}", fixture.stream("stderr"));
+#[cfg(not(sqlite))]
+#[test]
+fn backup_without_sqlite_ignores_rejected_inputs() {
+    let mut fixture = Fixture::new(&["backup"]);
+    fixture.command.env("VW_PROVIDER_JOBS", "postgresql");
+    assert_eq!(fixture.exit_code(), Some(1));
+    assert_eq!(
+        fixture.stream("stdout"),
+        "Backup failed. The database type is not SQLite. Backups only works for SQLite databases\n"
+    );
+    assert_eq!(fixture.stream("stderr"), "");
+}
+
+/// Enters a password at both prompts of `hash`, which reads it from a terminal. `script` provides one.
+#[cfg(unix)]
+#[test]
+fn hash_does_not_load_the_config() {
+    use std::io::Write;
+
+    const HASH: &str = r#"exec "$FIXTURE_BINARY" hash >../hash-stdout 2>../hash-stderr"#;
+
+    for (name, value) in [("VW_PROVIDER_JOBS", "postgresql"), ("ENV_FILE", "missing")] {
+        let mut command = Command::new("script");
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            command.args(["-q", "-e", "-c", HASH, "/dev/null"]);
+        } else {
+            command.args(["-q", "/dev/null", "/bin/sh", "-c", HASH]);
+        }
+        let mut fixture = Fixture::with_command(command);
+        fixture.command.env("FIXTURE_BINARY", env!("CARGO_BIN_EXE_vaultwarden")).env(name, value);
+        fixture.command.stdin(Stdio::piped());
+        let files = fixture.files();
+
+        fixture.spawn();
+        for prompt in ["Password: ", "Confirm Password: "] {
+            let status = fixture.wait_for(prompt);
+            assert_eq!(status, None, "{}\n{}", fixture.stream("hash-stdout"), fixture.stream("hash-stderr"));
+            // This stays open, as the end of the input would end the terminal
+            fixture.child.as_mut().unwrap().stdin.as_mut().unwrap().write_all(b"synthetic password\n").unwrap();
+        }
+        assert_eq!(fixture.wait().code(), Some(0), "{name}");
+
+        assert_eq!(fixture.stream("hash-stderr"), "", "{name}");
+        let stdout = fixture.stream("hash-stdout");
+        let [intro, "", "", token, "", duration, ""] = stdout.split('\n').collect::<Vec<_>>()[..] else {
+            panic!("{name}: {stdout}");
+        };
+        assert_eq!(intro, "Generate an Argon2id PHC string using the 'bitwarden' preset:");
+        let token = token.strip_prefix("ADMIN_TOKEN='$argon2id$v=19$m=65540,t=3,p=4$").unwrap();
+        let (salt, hash) = token.strip_suffix('\'').unwrap().split_once('$').unwrap();
+        assert_eq!((salt.len(), hash.len()), (43, 43), "{stdout}");
+        let duration = duration.strip_prefix("Generation of the Argon2id PHC string took: ").unwrap();
+        assert!(duration.ends_with('s') && !duration.contains(' '), "{stdout}");
+        assert_eq!(fixture.files(), files, "{name}");
+    }
 }
 
 #[cfg(sqlite)]
 mod server {
-    use super::{Fixture, golden, stable};
+    use super::{Fixture, normalize, server_golden};
 
     const DEFAULTS: [(&str, &str); 6] = [
         ("VW_PROVIDER_CONFIG", "json"),
@@ -378,20 +526,18 @@ mod server {
         let status = fixture.wait_for("Rocket has launched from http://127.0.0.1:");
         assert_eq!(status, None, "{}\n{}", fixture.stream("stdout"), fixture.stream("stderr"));
 
-        let expected = golden(expected);
+        let expected = server_golden(expected);
         #[cfg(unix)]
         {
             let pid = fixture.child.as_ref().unwrap().id().to_string();
             assert!(std::process::Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
-            fixture.wait_for("Vaultwarden process exited!");
-            let status = fixture.child.as_mut().unwrap().wait().unwrap();
-            assert_eq!(status.code(), Some(0), "{}", fixture.stream("stdout"));
+            assert_eq!(fixture.wait().code(), Some(0), "{}", fixture.stream("stdout"));
         }
         // There is no signal for a graceful shutdown elsewhere
         #[cfg(not(unix))]
         let expected = expected.split_inclusive('\n').take_while(|line| !line.contains("SIGTERM")).collect::<String>();
 
-        assert_eq!(stable(&fixture.stream("stdout")), expected);
+        assert_eq!(normalize(&fixture.stream("stdout")), expected);
         assert_eq!(fixture.stream("stderr"), "");
     }
 
@@ -475,6 +621,9 @@ mod server {
         assert_serves("server-jobs-disabled.stdout", |fixture| {
             fixture.command.env("JOB_POLL_INTERVAL_MS", "0");
         });
-        assert!(golden("server-jobs-disabled.stdout").contains("[vaultwarden][INFO] Job scheduler disabled.\n"));
+        assert!(
+            server_golden("server-jobs-disabled.stdout")
+                .contains("[<time>][vaultwarden][INFO] Job scheduler disabled.\n")
+        );
     }
 }
