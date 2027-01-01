@@ -84,24 +84,46 @@ pub(crate) enum MigrationError {
     Held(Option<i32>),
     /// The database didn't answer before the step began.
     Unavailable(diesel::result::Error),
-    /// The database has these migrations, which this build doesn't know, and `UnknownMigrations::Refuse` was asked for.
+    /// The database has these migrations, which this build doesn't know, and `Incompatible::Refuse` was asked for.
     Unknown(Vec<String>),
+    /// The database has no advisory locks, which it said like this, and `Incompatible::Refuse` was asked for.
+    NoLocks(diesel::result::Error),
     /// What the driver said about the step that failed. Those before it are stored.
     Failed(String),
     /// The migrations are applied, but the connection didn't get the settings that the conversions need.
     Settings(diesel::r2d2::Error),
 }
 
-/// What to do if a PostgreSQL database has migrations that this build doesn't know. They can come from a newer version,
-/// from another build, or from an operator.
+/// What to do if the database speaks the protocol of PostgreSQL, but isn't what servers need to share it: it has migrations
+/// that this build doesn't know, from a newer version, another build or an operator. Or it has no advisory locks.
 #[cfg_attr(not(postgresql), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UnknownMigrations {
-    /// Name them in a warning, and go on. This is what a standalone server does.
+pub(crate) enum Incompatible {
+    /// Say so in a warning, and go on. This is what a standalone server does.
     Warn,
     /// Change nothing. For a server that is managed, see CFG-05 in docs/ha/DB-03-serialized-migrations.md.
     #[allow(dead_code, reason = "pending provider integration")]
     Refuse,
+}
+
+/// How a server takes turns with the others, for all steps of a start.
+#[cfg_attr(not(postgresql), allow(dead_code))]
+pub(crate) struct Turns {
+    /// How long it waits for one.
+    wait: Duration,
+    pub(super) incompatible: Incompatible,
+    /// The database has no locks, and `incompatible` allows that.
+    unserialized: bool,
+}
+
+impl Turns {
+    pub(crate) fn new(wait: Duration, incompatible: Incompatible) -> Self {
+        Self {
+            wait,
+            incompatible,
+            unserialized: false,
+        }
+    }
 }
 
 /// Runs one step while no other server that uses this function can be in its own, on the same database. Everything that
@@ -111,18 +133,19 @@ pub(crate) enum UnknownMigrations {
 /// all, and the lock ends with it. Another server can have done the step since an earlier look, so **it has to read what
 /// is left to do itself**. It runs again if the lock wasn't free, but never twice with the lock.
 ///
-/// The other databases have no lock, there it only runs the step.
+/// The other databases have no lock, there it only runs the step. So it does on one that is only compatible with PostgreSQL
+/// and has no advisory locks, unless `turns` refuses that.
 #[cfg_attr(not(all(postgresql, any(mysql, sqlite))), allow(unused_mut, unused_variables))]
 pub(crate) fn exclusively<T>(
     conn: &mut DbConnInner,
-    wait: Duration,
+    turns: &mut Turns,
     mut step: impl FnMut(&mut DbConnInner) -> Result<T, MigrationError>,
 ) -> Result<T, MigrationError> {
     match conn {
         #[cfg(mysql)]
         DbConnInner::Mysql(_) => step(conn),
         #[cfg(postgresql)]
-        DbConnInner::Postgresql(_) => postgresql_lock::in_turn(conn, wait, step),
+        DbConnInner::Postgresql(_) => postgresql_lock::in_turn(conn, turns, step),
         #[cfg(sqlite)]
         DbConnInner::Sqlite(_) => step(conn),
     }
@@ -140,12 +163,13 @@ pub(super) mod postgresql_lock {
     use diesel::{
         Connection, OptionalExtension, PgConnection, QueryResult, QueryableByName, RunQueryDsl,
         connection::SimpleConnection,
+        pg::sql_state,
         result::Error,
         sql_query,
         sql_types::{BigInt, Bool, Integer},
     };
 
-    use super::{DbConnInner, MigrationError};
+    use super::{DbConnInner, Incompatible, MigrationError, Turns};
 
     /// Applications that share the database share the keys too, so this isn't a small number. `pg_locks` shows it in two
     /// halves, as the class 1987538281 and the object 1735549300.
@@ -186,6 +210,7 @@ pub(super) mod postgresql_lock {
     /// Why a transaction was rolled back.
     enum Rollback {
         Held(Option<i32>),
+        NoLocks(Error),
         Step(MigrationError),
         Database(Error),
     }
@@ -209,16 +234,20 @@ pub(super) mod postgresql_lock {
     /// a statement open all the time, which some migrations can wait for in turn, and a session of a connection pooler.
     pub(crate) fn in_turn<T>(
         conn: &mut DbConnInner,
-        wait: Duration,
+        turns: &mut Turns,
         mut step: impl FnMut(&mut DbConnInner) -> Result<T, MigrationError>,
     ) -> Result<T, MigrationError> {
+        if turns.unserialized {
+            return step(conn);
+        }
+        let wait = turns.wait;
         let started = Instant::now();
         let mut waiting = false;
         loop {
             let mut is_done = false;
             let result = conn.transaction(|conn| {
                 conn.batch_execute(SEE_WHAT_OTHERS_STORED)?;
-                if !try_lock(postgresql(conn))? {
+                if !try_lock(postgresql(conn)).map_err(no_locks_or_error)? {
                     let is_over = started.elapsed() >= wait;
                     return Err(Rollback::Held(if is_over {
                         holder(postgresql(conn))?
@@ -233,6 +262,17 @@ pub(super) mod postgresql_lock {
             match result {
                 Ok(result) => return Ok(result),
                 Err(Rollback::Step(e)) => return Err(e),
+                Err(Rollback::NoLocks(e)) if turns.incompatible == Incompatible::Refuse => {
+                    return Err(MigrationError::NoLocks(e));
+                }
+                Err(Rollback::NoLocks(e)) => {
+                    warn!(
+                        "The database has no advisory locks, so migrations are not serialized: {e}. Never start more than \
+                        one server at a time on it"
+                    );
+                    turns.unserialized = true;
+                    return step(conn);
+                }
                 // The transaction couldn't be committed
                 Err(Rollback::Database(e)) if is_done => return Err(MigrationError::Failed(format!("{e:?}"))),
                 Err(Rollback::Database(e)) => return Err(MigrationError::Unavailable(e)),
@@ -247,6 +287,22 @@ pub(super) mod postgresql_lock {
         }
     }
 
+    /// Only if the database itself says that it doesn't have what was asked for. After any other error it may well have
+    /// locks, and another server can hold one.
+    fn no_locks_or_error(e: Error) -> Rollback {
+        match &e {
+            Error::DatabaseError(_, info)
+                if matches!(
+                    info.sqlstate(),
+                    Some(sql_state::UNDEFINED_FUNCTION | sql_state::FEATURE_NOT_SUPPORTED)
+                ) =>
+            {
+                Rollback::NoLocks(e)
+            }
+            _ => Rollback::Database(e),
+        }
+    }
+
     fn try_lock(conn: &mut PgConnection) -> QueryResult<bool> {
         sql_query(TRY_LOCK).bind::<BigInt, _>(KEY).get_result::<Acquired>(conn).map(|row| row.acquired)
     }
@@ -258,7 +314,7 @@ pub(super) mod postgresql_lock {
 
 /// Runs the migrations that the database doesn't have yet. On SQLite and MySQL it panics if one fails.
 ///
-/// On PostgreSQL each is a step of its own, for which it waits as long as `wait`.
+/// On PostgreSQL each is a step of its own, for which it takes `turns`.
 ///
 /// This changes settings of the connection that requests rely on, so it must not serve any. `sqlite_wal` turns the
 /// write-ahead log of SQLite on, which the database keeps.
@@ -266,15 +322,14 @@ pub(super) mod postgresql_lock {
 pub(crate) fn migrate(
     conn: &mut DbConnInner,
     #[cfg_attr(not(sqlite), allow(unused_variables))] sqlite_wal: bool,
-    wait: Duration,
-    unknown: UnknownMigrations,
+    turns: &mut Turns,
 ) -> Result<(), MigrationError> {
     // The runners are in the parent module, as the source file is part of the message of their panics
     match conn {
         #[cfg(mysql)]
         DbConnInner::Mysql(conn) => super::mysql_migrations::run_migrations(conn),
         #[cfg(postgresql)]
-        DbConnInner::Postgresql(_) => super::postgresql_migrations::run_migrations(conn, wait, unknown)?,
+        DbConnInner::Postgresql(_) => super::postgresql_migrations::run_migrations(conn, turns)?,
         #[cfg(sqlite)]
         DbConnInner::Sqlite(conn) => super::sqlite_migrations::run_migrations(conn, sqlite_wal),
     }

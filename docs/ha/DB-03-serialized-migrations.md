@@ -10,7 +10,8 @@ on top of the steps of [DB-02](DB-02-database-bootstrap.md) and under the rules 
   wait, and do what is left by then. None has jobs or a listener before nothing is left.
 - If a step fails the server stops before its jobs and its listener, and the next one tries it.
 - A step and its lock are one transaction. So nothing stays behind, and it works through a connection pooler.
-- A standalone server names migrations that it doesn't know in a warning, and starts as before.
+- A standalone server names migrations that it doesn't know in a warning, and starts as before. So it does on a database
+  that is only compatible with PostgreSQL and has no advisory locks.
 - SQLite, MySQL and MariaDB have no lock. They stay limited to one server, and start with the same statements as before.
 
 This makes the **start** of several servers safe. It doesn't make it safe to run several standalone servers on one
@@ -176,6 +177,7 @@ On PostgreSQL. "Unready" means: no job, no listener.
 | It hangs, or its host vanishes, during a step | If it comes back, the step fails as with a lost connection | Wait for half a minute longer, or for a minute if that happened during a statement |
 | The database isn't reachable | Retries, then exit 1, as before | The same |
 | The schema has migrations that this version doesn't know | **Warns which, and starts**, as before | A newer one runs |
+| The database has no advisory locks | **Warns, and migrates without a lock**, as before | Nothing keeps them apart, see [below](#databases-without-advisory-locks) |
 | It is newer than the schema, and older servers still run | Migrates | **Keep running**, on a schema they weren't made for. Nothing stops them before CFG-05 and AVL-03 |
 
 ### Unknown migrations
@@ -197,7 +199,7 @@ changed what it uses
 | With a known one applied by hand, without its row | Panics in the migration | The same |
 
 **CFG-05 turns that into a refusal for a managed server**, where an older version on a newer schema must stay unready. The
-code is there: with `UnknownMigrations::Refuse` instead of `Warn` as the argument of `DbPool::from_config`, the server
+code is there: with `Incompatible::Refuse` instead of `Warn` as the argument of `DbPool::from_config`, the server
 changes nothing, names the migrations in an error, and ends with exit code 12, that of FND-05 for incompatible versions.
 Nothing but a test passes it, and no setting does.
 
@@ -207,6 +209,32 @@ Going by the date would overlook a newer schema. Two versions of migrations are 
 `20220721200424`: they were renamed before a release, and only databases of development builds have them.
 
 SQLite, MySQL and MariaDB behave as before, without the warning.
+
+### Databases without advisory locks
+
+Some databases speak the protocol of PostgreSQL and don't have these locks. **A standalone server starts there, as it
+always did**: it runs each migration in a transaction of its own and then the conversions, without the transaction around
+them, and says once per start:
+
+```
+[WARN] The database has no advisory locks, so migrations are not serialized: advisory locks are not yet implemented. Never
+start more than one server at a time on it
+```
+
+Only the database itself can say so, with the SQLSTATE `42883` (undefined function) or `0A000` (feature not supported) as
+the answer to the statement that asks for the lock. After any other error, such as a lost connection, a timeout or a
+missing privilege, it may well have locks that another server holds. Then nothing is migrated, and the failure counts as a
+failed connection: the server retries, and exits with 1 in the end.
+
+With `Incompatible::Refuse`, which **CFG-05 passes for a managed server**, it changes nothing and exits with code 12, as it
+does for unknown migrations.
+
+Tried with the version before DB-03 and with this one, each on an empty database:
+
+| Database | Before | Now |
+|---|---|---|
+| YugabyteDB 2024.1.6, answers `0A000` | Starts, 61 migrations | Warns, and starts, 61 migrations |
+| CockroachDB 25.2, answers `42883` | Panics in its migrations with `NotInTransaction` | Warns, and panics in the same way |
 
 ## Connection poolers
 
@@ -222,8 +250,6 @@ PgBouncer 1.26.2 in transaction mode, while other clients with short transaction
 
 `DATABASE_CONN_INIT` is not part of a transaction. Behind such a pooler it can apply to another connection than it is
 meant for, here as in the pool of the server. That was so before.
-
-Databases that only resemble PostgreSQL and refuse advisory locks are a limit: a server retries there, and then exits.
 
 The lock belongs to one database on one server. A standby and a primary don't share it, and after a failover it is gone.
 A server must only ever migrate the writer, see [DB-07](#left-to-others).
@@ -310,6 +336,19 @@ WHERE l.locktype = 'advisory' AND l.classid = 1987538281 AND l.objid = 173554930
 `SELECT pg_terminate_backend(<pid>);` ends a session if it has to be. That rolls its step back, and the next server does
 it. Behind a pooler `client_addr` is the pooler.
 
+### A database without advisory locks
+
+If a server warns that [migrations are not serialized](#databases-without-advisory-locks):
+
+- **Run a single server on this database.** Before an update stop it, and only then start the new version. With a
+  `Deployment` of Kubernetes that means one replica and `strategy: Recreate`, as a rolling update runs two at a time.
+- Two that start together can run the same migration at the same time. One of them then fails, or both. What is applied is
+  complete, as each migration is still a transaction if the database has those for changes of the schema. Start one
+  server again. If it still fails, [restore](#going-back-to-an-older-version).
+- It has nothing to do with a pooler or a missing privilege. On a real PostgreSQL the warning means that somebody removed
+  the function.
+- For more than one server move to PostgreSQL. A managed server refuses such a database.
+
 ### What not to do
 
 - Don't change `__diesel_schema_migrations` by hand, to skip a migration or to be rid of the warning, except for
@@ -364,6 +403,7 @@ workflow does. `T` are the unit tests in [`two_factor.rs`](../../src/db/models/t
 | A server is killed in a migration, and in a conversion. The next one goes on | M `one is killed during…`, R `a_lost_connection_releases_the_lock` |
 | A migration fails, and a conversion fails. All servers stop with the exit code and message of before, without jobs. One starts once it is repaired | M `all stop if…`, R `a_failed_migration_fails_every_server` |
 | Unknown migrations: a server warns and starts, and refuses only if the code asks for it | M `one that doesn't know all migrations…`, R `unknown_migrations_are_refused_only_if_asked_to` |
+| Without advisory locks a server warns once and starts, and refuses only if the code asks for it. Any other error of the lock lets nothing run | M `one whose database has no advisory locks…`, R `only_a_database_without_locks_is_migrated_without_one` |
 | A login that never finds the keys as it read them is refused | K `a login that never finds the keys…` |
 | Conversions without the lock convert once, and are all or nothing | R `conversions_that_run_together_convert_once`, T |
 | A login doesn't undo a change of another server | M `a login doesn't undo…` |
@@ -428,17 +468,16 @@ Each of these changes of the source was made alone, and makes the named tests fa
 - The [identity](#identity-of-a-deployment).
 - The conversions run before the scheduler on PostgreSQL only. SQLite and MySQL could do the same, for one order
   everywhere. That changes the log of a standalone server.
-- Databases that refuse advisory locks. A standalone server on one of those started before, and doesn't now.
 - MySQL and MariaDB have `GET_LOCK`, which would fit into `exclusively`. It isn't used: no HA profile supports them, and
   their schema changes aren't transactional, so a failed migration can't simply be tried again anyway.
 
 ## Left to others
 
 - **CFG-05**
-  - **Refuse unknown migrations** for a managed server: pass `UnknownMigrations::Refuse`. See
-    [Unknown migrations](#unknown-migrations).
-  - Call `verify_deployment`, then `migrate`, then the conversions inside `exclusively`. Map `Unknown` to exit 12, `Failed`
-    to exit 1, without the text of the driver, and `Held` to waiting unready.
+  - **Refuse unknown migrations and databases without advisory locks** for a managed server: pass `Incompatible::Refuse`.
+    See [Unknown migrations](#unknown-migrations) and [the other](#databases-without-advisory-locks).
+  - Call `verify_deployment`, then `migrate`, then the conversions inside `exclusively`. Map `Unknown` and `NoLocks` to
+    exit 12, `Failed` to exit 1, without the text of the driver, and `Held` to waiting unready.
   - Decide before a migration whether servers of an older version still run, and refuse or fence them. Nothing does yet.
   - A limit on each attempt to connect, which still has none.
 - **JOB-03** Its tables are not for the default schema. FND-05 wants a migration set of its own that is opted into. Run

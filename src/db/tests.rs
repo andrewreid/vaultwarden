@@ -67,7 +67,9 @@ fn assert_bootstraps_without_config(url: &str) {
         DbConnInner::Sqlite(_) => "PRAGMA query_only = ON",
     };
     conn.batch_execute(read_only).unwrap();
-    match catch_unwind(AssertUnwindSafe(|| migrate(&mut conn, false, Duration::ZERO, UnknownMigrations::Refuse))) {
+    match catch_unwind(AssertUnwindSafe(|| {
+        migrate(&mut conn, false, &mut Turns::new(Duration::ZERO, Incompatible::Refuse))
+    })) {
         // With PostgreSQL it is up to the caller how the start ends
         Ok(result) => {
             assert!(conn_type.serializes_migrations());
@@ -122,10 +124,10 @@ fn assert_bootstraps_without_config(url: &str) {
     let count = |conn: &mut DbConnInner| {
         diesel::select(sql::<BigInt>("(SELECT COUNT(*) FROM __diesel_schema_migrations)")).get_result::<i64>(conn)
     };
-    migrate(&mut conn, false, Duration::ZERO, UnknownMigrations::Refuse).unwrap();
+    migrate(&mut conn, false, &mut Turns::new(Duration::ZERO, Incompatible::Refuse)).unwrap();
     let applied = count(&mut conn).unwrap();
     assert!(applied > 50, "{applied}");
-    migrate(&mut conn, false, Duration::ZERO, UnknownMigrations::Refuse).unwrap();
+    migrate(&mut conn, false, &mut Turns::new(Duration::ZERO, Incompatible::Refuse)).unwrap();
     assert_eq!(count(&mut conn), Ok(applied));
 
     // Only the migrations of the others turn the foreign keys off, and there are no accounts here
@@ -143,11 +145,11 @@ fn bootstrap_of_a_database_server_without_config() {
 }
 
 /// No server gets there yet, so it takes this process for one. tools/standalone-baseline/migrations.test.mjs runs it, with a
-/// `DATABASE_URL` whose database has an unknown migration, and looks at the exit code.
+/// `DATABASE_URL` whose database has an unknown migration or no advisory locks, and looks at the exit code.
 #[test]
 #[ignore = "needs a PostgreSQL database at DATABASE_URL, and ends the process"]
 fn a_refused_schema_ends_the_process() {
-    drop(DbPool::from_config(|_| unreachable!(), UnknownMigrations::Refuse));
+    drop(DbPool::from_config(|_| unreachable!(), Incompatible::Refuse));
 }
 
 #[cfg(sqlite)]
@@ -204,7 +206,7 @@ mod sqlite {
             // The write-ahead log is an argument, and the database keeps it
             let mut conn = bootstrap::connect(&DbConnType::Sqlite, url).unwrap();
             assert_eq!(journal_mode(&mut conn), "delete");
-            bootstrap::migrate(&mut conn, true, Duration::ZERO, UnknownMigrations::Refuse).unwrap();
+            bootstrap::migrate(&mut conn, true, &mut Turns::new(Duration::ZERO, Incompatible::Refuse)).unwrap();
             assert_eq!(journal_mode(&mut conn), "wal");
             // Why this connection must not serve requests
             assert_eq!(pragma(&mut conn, "foreign_keys"), 0);
@@ -253,7 +255,7 @@ mod sqlite {
     #[test]
     fn a_new_database_and_the_next_start() {
         isolated(&[], async || {
-            let pool = DbPool::from_config(converts_later, UnknownMigrations::Warn).unwrap();
+            let pool = DbPool::from_config(converts_later, Incompatible::Warn).unwrap();
             assert!(ACTIVE_DB_TYPE.get() == Some(&DbConnType::Sqlite));
 
             let first = applied(&pool).await;
@@ -279,7 +281,7 @@ mod sqlite {
                 })
                 .await;
 
-            let next = DbPool::from_config(converts_later, UnknownMigrations::Warn).unwrap();
+            let next = DbPool::from_config(converts_later, Incompatible::Warn).unwrap();
             assert_eq!(applied(&next).await, first);
         });
     }
@@ -310,7 +312,7 @@ mod sqlite {
     #[test]
     fn defaults_of_the_pool() {
         isolated(&[], async || {
-            let pool = DbPool::from_config(converts_later, UnknownMigrations::Warn).unwrap();
+            let pool = DbPool::from_config(converts_later, Incompatible::Warn).unwrap();
             let inner = pool.pool.as_ref().unwrap();
             assert_eq!((inner.max_size(), inner.min_idle()), (10, Some(2)));
             assert_eq!(inner.idle_timeout(), Some(Duration::from_secs(600)));
@@ -334,7 +336,7 @@ mod sqlite {
             ("ENABLE_DB_WAL", "false"),
         ];
         isolated(&env, async || {
-            let pool = DbPool::from_config(converts_later, UnknownMigrations::Warn).unwrap();
+            let pool = DbPool::from_config(converts_later, Incompatible::Warn).unwrap();
             let inner = pool.pool.as_ref().unwrap();
             assert_eq!((inner.max_size(), inner.min_idle()), (7, Some(3)));
             assert_eq!(inner.idle_timeout(), Some(Duration::from_secs(11)));
@@ -379,13 +381,15 @@ mod postgresql {
     use super::*;
     use crate::db::{
         bootstrap::{
-            UnknownMigrations::{Refuse, Warn},
+            Incompatible::{Refuse, Warn},
             connect, exclusively, migrate, postgresql_lock,
         },
         models::{TwoFactor, TwoFactorType},
     };
 
-    const PATIENT: Duration = Duration::from_secs(60);
+    fn patient(incompatible: Incompatible) -> Turns {
+        Turns::new(Duration::from_secs(60), incompatible)
+    }
 
     /// An empty database of its own on the server of the test run.
     struct Database {
@@ -430,10 +434,11 @@ mod postgresql {
         }
 
         /// What a server does to this database when it starts.
-        fn bootstrap(&self, unknown: UnknownMigrations) -> Result<(), MigrationError> {
+        fn bootstrap(&self, incompatible: Incompatible) -> Result<(), MigrationError> {
             let mut conn = self.connect();
-            migrate(&mut conn, false, PATIENT, unknown)?;
-            exclusively(&mut conn, PATIENT, |conn| {
+            let mut turns = patient(incompatible);
+            migrate(&mut conn, false, &mut turns)?;
+            exclusively(&mut conn, &mut turns, |conn| {
                 TwoFactor::migrate_u2f_to_webauthn(conn).unwrap();
                 TwoFactor::migrate_credential_to_passkey(conn).unwrap();
                 Ok(())
@@ -521,7 +526,7 @@ mod postgresql {
         let isolation = "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET default_transaction_isolation = serializable', \
             current_database()); END $$";
         database.raw().batch_execute(isolation).unwrap();
-        let refused = || exclusively(&mut database.connect(), Duration::ZERO, |_| Ok(()));
+        let refused = || exclusively(&mut database.connect(), &mut Turns::new(Duration::ZERO, Refuse), |_| Ok(()));
         let text = |conn: &mut DbConnInner, query: &str| sql::<Text>(query).get_result::<String>(conn).unwrap();
         let settings = |conn: &mut DbConnInner| {
             [
@@ -537,7 +542,7 @@ mod postgresql {
         let mut conn = database.connect();
         let before = settings(&mut conn);
         assert_eq!(before[0], "serializable");
-        let created = exclusively(&mut conn, PATIENT, |conn| {
+        let created = exclusively(&mut conn, &mut patient(Refuse), |conn| {
             // It sees what others have stored, and PostgreSQL notices if it is gone
             assert_eq!(settings(conn), ["read committed", "30s", "30", "10", "3"]);
             let pid = sql::<Integer>("SELECT pg_backend_pid()").get_result::<i32>(conn).unwrap();
@@ -551,7 +556,7 @@ mod postgresql {
         refused().unwrap();
 
         // If it fails, nothing of it stays
-        let failed: Result<(), _> = exclusively(&mut conn, PATIENT, |conn| {
+        let failed: Result<(), _> = exclusively(&mut conn, &mut patient(Refuse), |conn| {
             conn.batch_execute("DROP TABLE stored").unwrap();
             Err(MigrationError::Failed("synthetic".to_owned()))
         });
@@ -564,11 +569,13 @@ mod postgresql {
     #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
     fn a_server_that_waited_too_long_does_nothing() {
         let database = Database::new();
-        exclusively(&mut database.connect(), PATIENT, |_| {
+        exclusively(&mut database.connect(), &mut patient(Refuse), |_| {
             let started = Instant::now();
-            let result = exclusively(&mut database.connect(), Duration::from_secs(2), |_| -> Result<(), _> {
-                unreachable!("without the lock")
-            });
+            let result = exclusively(
+                &mut database.connect(),
+                &mut Turns::new(Duration::from_secs(2), Refuse),
+                |_| -> Result<(), _> { unreachable!("without the lock") },
+            );
             assert!(matches!(result, Err(MigrationError::Held(Some(_)))));
             assert!((2..10).contains(&started.elapsed().as_secs()), "{:?}", started.elapsed());
             Ok(())
@@ -582,7 +589,7 @@ mod postgresql {
     fn what_is_left_is_read_with_the_lock() {
         let database = Database::at(40);
         scope(|scope| {
-            let waiting = exclusively(&mut database.connect(), PATIENT, |conn| {
+            let waiting = exclusively(&mut database.connect(), &mut patient(Refuse), |conn| {
                 let waiting = scope.spawn(|| database.bootstrap(Refuse));
                 sleep(Duration::from_millis(1500));
                 assert!(!waiting.is_finished());
@@ -601,7 +608,7 @@ mod postgresql {
         let database = Database::at(40);
         scope(|scope| {
             let mut waiting = None;
-            let lost = exclusively(&mut database.connect(), PATIENT, |conn| {
+            let lost = exclusively(&mut database.connect(), &mut patient(Refuse), |conn| {
                 waiting = Some(scope.spawn(|| database.bootstrap(Refuse)));
                 conn.batch_execute("CREATE TABLE half (id TEXT)").unwrap();
                 postgresql_lock::postgresql(conn).run_migration(&migrations()[40]).unwrap();
@@ -647,7 +654,7 @@ mod postgresql {
         let record = "INSERT INTO __diesel_schema_migrations (version) VALUES";
         database.raw().batch_execute(&format!("{record} ('20210210174254'), ('20220721200424')")).unwrap();
         let mut conn = database.connect();
-        let run = migrate(&mut conn, false, PATIENT, Refuse);
+        let run = migrate(&mut conn, false, &mut patient(Refuse));
         run.unwrap();
 
         // One of these is older than the last that this build has. One that it has is missing.
@@ -670,6 +677,53 @@ mod postgresql {
 
         database.bootstrap(Warn).unwrap();
         assert_eq!(database.applied(), [before, vec![last]].concat());
+    }
+
+    /// As a database without advisory locks says it, either because it has no such function or because it has one that only
+    /// fails. After other errors it may have locks, so nothing may run.
+    #[test]
+    #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+    fn only_a_database_without_locks_is_migrated_without_one() {
+        let fails_with = |code: &str| {
+            format!(
+                "CREATE FUNCTION pg_catalog.pg_try_advisory_xact_lock(key bigint) RETURNS boolean LANGUAGE plpgsql AS \
+                $$ BEGIN RAISE 'synthetic' USING ERRCODE = '{code}'; END $$"
+            )
+        };
+        let ends = "CREATE FUNCTION pg_catalog.pg_try_advisory_xact_lock(key bigint) RETURNS boolean LANGUAGE sql AS \
+            'SELECT pg_terminate_backend(pg_backend_pid())'";
+        for (name, replacement, has_locks) in [
+            ("no function", "SELECT".to_owned(), false),
+            ("not supported", fails_with("0A000"), false),
+            // The message of the first, with another code
+            (
+                "misleading",
+                fails_with("XX000").replace("synthetic", "function pg_try_advisory_xact_lock(bigint) does not exist"),
+                true,
+            ),
+            ("a connection that is lost", ends.to_owned(), true),
+            ("a failed connection", fails_with("08006"), true),
+            ("no privilege", fails_with("42501"), true),
+            ("a timeout", fails_with("57014"), true),
+        ] {
+            let database = Database::at(40);
+            let rename = "ALTER FUNCTION pg_catalog.pg_try_advisory_xact_lock(bigint) RENAME TO no_advisory_lock";
+            database.raw().batch_execute(rename).unwrap();
+            database.raw().batch_execute(&replacement).unwrap();
+            let before = database.applied();
+
+            let refused = database.bootstrap(Refuse);
+            let result = database.bootstrap(Warn);
+            if has_locks {
+                assert!(matches!(refused, Err(MigrationError::Unavailable(_))), "{name}: {refused:?}");
+                assert!(matches!(result, Err(MigrationError::Unavailable(_))), "{name}: {result:?}");
+                assert_eq!(database.applied(), before, "{name}");
+            } else {
+                assert!(matches!(refused, Err(MigrationError::NoLocks(_))), "{name}: {refused:?}");
+                result.unwrap();
+                assert_eq!(database.applied(), versions(), "{name}");
+            }
+        }
     }
 
     /// Even without the lock the conversions don't get in each other's way, nor in that of a server that is running.

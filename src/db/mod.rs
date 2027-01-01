@@ -30,7 +30,7 @@ use tokio::{
 use crate::{
     CONFIG,
     db::{
-        bootstrap::{MigrationError, UnknownMigrations},
+        bootstrap::{Incompatible, MigrationError, Turns},
         models::{User, UserId},
     },
     error::{Error, MapResult},
@@ -192,7 +192,7 @@ impl DbPool {
     /// where it neither listens nor runs jobs. `convert_credentials` isn't called for the other databases.
     pub(crate) fn from_config(
         convert_credentials: fn(&mut DbConnInner),
-        unknown_migrations: UnknownMigrations,
+        incompatible: Incompatible,
     ) -> Result<Self, Error> {
         let db_url = CONFIG.database_url();
         let conn_type = DbConnType::from_url(&db_url)?;
@@ -205,26 +205,25 @@ impl DbPool {
             drop(diesel::connection::set_default_instrumentation(query_logger::simple_logger));
         }
 
+        let mut turns = Turns::new(bootstrap::MIGRATION_WAIT, incompatible);
         // Each round has a connection of its own, which is closed before the next, and before the pool opens its own
         loop {
             let mut conn = bootstrap::connect(&conn_type, &db_url)?;
-            let wait = bootstrap::MIGRATION_WAIT;
-            let migrated =
-                bootstrap::migrate(&mut conn, CONFIG.enable_db_wal(), wait, unknown_migrations).and_then(|()| {
-                    if !conn_type.serializes_migrations() {
-                        return Ok(());
-                    }
-                    // The conversions get the settings that they have on a connection of the pool
-                    DbConnOptions {
-                        init_stmts: conn_type.get_init_stmts(),
-                    }
-                    .on_acquire(&mut conn)
-                    .map_err(MigrationError::Settings)?;
-                    bootstrap::exclusively(&mut conn, wait, |conn| {
-                        convert_credentials(conn);
-                        Ok(())
-                    })
-                });
+            let migrated = bootstrap::migrate(&mut conn, CONFIG.enable_db_wal(), &mut turns).and_then(|()| {
+                if !conn_type.serializes_migrations() {
+                    return Ok(());
+                }
+                // The conversions get the settings that they have on a connection of the pool
+                DbConnOptions {
+                    init_stmts: conn_type.get_init_stmts(),
+                }
+                .on_acquire(&mut conn)
+                .map_err(MigrationError::Settings)?;
+                bootstrap::exclusively(&mut conn, &mut turns, |conn| {
+                    convert_credentials(conn);
+                    Ok(())
+                })
+            });
             match migrated {
                 Ok(()) => break,
                 Err(MigrationError::Failed(e)) => panic!("Error running migrations: {e}"),
@@ -235,6 +234,10 @@ impl DbPool {
                         versions.join(", ")
                     );
                     // Trying again can't help
+                    std::process::exit(12);
+                }
+                Err(MigrationError::NoLocks(e)) => {
+                    error!("The database has no advisory locks, which servers need to share it: {e}");
                     std::process::exit(12);
                 }
                 Err(MigrationError::Held(pid)) => warn!(
@@ -664,8 +667,6 @@ mod mysql_migrations {
 
 #[cfg(postgresql)]
 mod postgresql_migrations {
-    use std::time::Duration;
-
     use diesel::{
         migration::{Migration, MigrationSource},
         pg::{Pg, PgConnection},
@@ -674,7 +675,7 @@ mod postgresql_migrations {
 
     use super::{
         DbConnInner,
-        bootstrap::{MigrationError, UnknownMigrations, exclusively, postgresql_lock::postgresql},
+        bootstrap::{Incompatible, MigrationError, Turns, exclusively, postgresql_lock::postgresql},
     };
 
     pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations/postgresql");
@@ -684,20 +685,17 @@ mod postgresql_migrations {
 
     /// Applies the same migrations in the same order as `run_pending_migrations`. But that reads once which are missing, and
     /// another server can apply some of them afterwards.
-    pub fn run_migrations(
-        conn: &mut DbConnInner,
-        wait: Duration,
-        unknown_migrations: UnknownMigrations,
-    ) -> Result<(), MigrationError> {
+    pub fn run_migrations(conn: &mut DbConnInner, turns: &mut Turns) -> Result<(), MigrationError> {
+        let incompatible = turns.incompatible;
         let mut has_warned = false;
-        while exclusively(conn, wait, |conn| run_next(postgresql(conn), unknown_migrations, &mut has_warned))? {}
+        while exclusively(conn, turns, |conn| run_next(postgresql(conn), incompatible, &mut has_warned))? {}
         Ok(())
     }
 
     /// Runs the first migration that is missing. Returns whether there was one.
     fn run_next(
         conn: &mut PgConnection,
-        unknown_migrations: UnknownMigrations,
+        incompatible: Incompatible,
         has_warned: &mut bool,
     ) -> Result<bool, MigrationError> {
         let applied = conn.applied_migrations().map_err(|e| MigrationError::Failed(format!("{e:?}")))?;
@@ -712,7 +710,7 @@ mod postgresql_migrations {
             .collect();
         unknown.sort_unstable();
         if !unknown.is_empty() {
-            if unknown_migrations == UnknownMigrations::Refuse {
+            if incompatible == Incompatible::Refuse {
                 return Err(MigrationError::Unknown(unknown));
             }
             if !*has_warned {

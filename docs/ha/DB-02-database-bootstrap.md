@@ -20,7 +20,7 @@ functions.
 |---|---|---|---|
 | `connect(&DbConnType, url)` | Opens one connection of its own, outside any pool | yes | yes |
 | `verify_deployment(&mut conn, id)` | Compares the [deployment of the database](#identity-of-a-deployment). Only reads | **no** | yes, before anything is migrated |
-| `migrate(&mut conn, sqlite_wal, wait, unknown)` | Prepares the connection and runs the missing migrations. Panics if one fails, and on PostgreSQL returns the error. What the last two arguments do is in [DB-03](DB-03-serialized-migrations.md#mechanism) | yes | yes, on the connection that was verified |
+| `migrate(&mut conn, sqlite_wal, &mut turns)` | Prepares the connection and runs the missing migrations. Panics if one fails, and on PostgreSQL returns the error. What the last argument does is in [DB-03](DB-03-serialized-migrations.md#mechanism) | yes | yes, on the connection that was verified |
 | `DbPool::open(url)` | Opens the pool, without migrating, and sets `ACTIVE_DB_TYPE`. The URL alone decides the backend. Its sizes and times come from `CONFIG` | yes | yes, after the shared policy is active |
 
 `DbPool::from_config` is still the entry point of a standalone server, and `create_db_pool` in `main.rs` its only

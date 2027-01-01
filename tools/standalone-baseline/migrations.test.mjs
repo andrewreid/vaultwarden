@@ -449,6 +449,34 @@ describe("servers on one PostgreSQL database", { skip, concurrency: 4 }, () => {
         });
     }
 
+    // Databases that are only compatible with PostgreSQL can lack the function, here because it has another name
+    for (const [name, refuses] of [["starts with a warning", false], ["stops if it is told to refuse that", true]]) {
+        const needsTests = refuses && !TEST_BIN && { skip: "needs VW_BASELINE_TEST_BIN" };
+        test(`one whose database has no advisory locks ${name}`, { ...needsTests }, async (t) => {
+            const database = await createDatabase(t, older);
+            const accounts = [await oldAccount(database, "first", U2F), await oldAccount(database, "second", WEBAUTHN)];
+            await database.sql("ALTER FUNCTION pg_catalog.pg_try_advisory_xact_lock(bigint) RENAME TO no_advisory_lock");
+            if (refuses) {
+                const args = ["--ignored", "--exact", "db::tests::a_refused_schema_ends_the_process"];
+                const env = { ...process.env, DATABASE_URL: database.url };
+                await assert.rejects(promisify(execFile)(TEST_BIN, args, { env }), { code: 12 });
+                assert.deepEqual(await appliedVersions(database), older.map(({ version }) => version));
+                return;
+            }
+            // Also a second time, when nothing is missing
+            for (let start = 0; start < 2; start++) {
+                const { server, ready } = launch(t, database.url);
+                await ready;
+                const warning = "[vaultwarden::db::bootstrap::postgresql_lock][WARN] The database has no advisory locks, so migrations are not serialized: ";
+                assert.equal(server.log.split(warning).length, 2, server.log);
+                assert.equal(server.log.split(SCHEDULED).length, 2);
+                assert.deepEqual(await appliedVersions(database), versions);
+                for (const account of accounts) assert.equal((await loginWithKey(server, account)).status, 200);
+                await server.stop();
+            }
+        });
+    }
+
     // What is converted at the first use, when nobody holds the lock
     test("a login doesn't undo what happened on another server since it began", async (t) => {
         const database = await createDatabase(t, older);
