@@ -110,7 +110,7 @@ if [[ -z "${VW_BASELINE_URL:-}" ]]; then
       VW_BASELINE_SQL_CLIENT+=" ${backend} --user=$(setting USER) --password=$(setting PASSWORD) --batch --skip-column-names $(setting DATABASE)"
     fi
     export VW_BASELINE_SQL_CLIENT
-    # The same as a user that can create databases, which that of PostgreSQL is already. See bootstrap.test.mjs.
+    # The same as a user that can create databases, which that of PostgreSQL is already. See database.mjs.
     VW_BASELINE_SQL_ADMIN="${VW_BASELINE_SQL_CLIENT/"--user=$(setting USER) --password=$(setting PASSWORD)"/--user=root --password=$(setting ROOT_PASSWORD)}"
     export VW_BASELINE_SQL_ADMIN
   fi
