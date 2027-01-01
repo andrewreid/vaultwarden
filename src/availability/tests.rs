@@ -1,5 +1,5 @@
 //! Compares the operations with docs/ha/AVL-01-operation-matrix.md and runs its vectors.
-//! The expectations for a lost key come from the document, not from the tables under test.
+//! The expectations come from the document or are written out here, never from the tables under test.
 
 use std::{cell::Cell, collections::BTreeSet};
 
@@ -11,24 +11,59 @@ const OPERATIONS: &str = "| Row | Operation and reason | Required in D | S | N |
 const BRANCHES: &str = "| Branch ID | Selector | Keys | On loss |";
 const KEYS: &str = "| Key | True only on this evidence | On loss |";
 const MODES: &str = "| ID | State | Entry and exit |";
-const VECTOR_TABLE: &str = "| Vector ID | Missing keys or transition | Expected cells |";
+const COMPOSITIONS: &str = "| Operation | Protected actions | Password | One-time code | Without this proof |";
+const VECTOR_TABLE: &str = "| Vector ID | Missing keys or transition | Snapshots | Expected cells |";
 
-/// The cells of all tables with this header.
-fn table(header: &str) -> Vec<Vec<&'static str>> {
-    let mut rows = Vec::new();
+/// Every table of the document in order. An unknown one could be an operation table that nothing compares.
+const TABLES: [&str; 15] = [
+    MODES,
+    KEYS,
+    OPERATIONS,
+    OPERATIONS,
+    OPERATIONS,
+    OPERATIONS,
+    BRANCHES,
+    COMPOSITIONS,
+    BRANCHES,
+    // Sources and observations, which aren't compared
+    "| File | Declarations | Line to row |",
+    "| Read or check | Effect and source |",
+    "| Read or check | Effect and source |",
+    "| Client key | Effect of the outcome |",
+    "| Scope | S today and evidence | Target owner |",
+    VECTOR_TABLE,
+];
+
+struct Table {
+    header: &'static str,
+    rows: Vec<Vec<&'static str>>,
+}
+
+fn tables() -> Vec<Table> {
+    let mut tables: Vec<Table> = Vec::new();
     let mut inside = false;
-    for line in MATRIX.lines() {
-        if line == header {
-            inside = true;
-        } else if !line.starts_with('|') {
+    for line in MATRIX.lines().map(str::trim) {
+        if !line.starts_with('|') {
             inside = false;
-        } else if inside && !line.starts_with("| ---") {
+        } else if !inside {
+            inside = true;
+            tables.push(Table {
+                header: line,
+                rows: Vec::new(),
+            });
+        } else if !line.starts_with("| ---") {
+            let table = tables.last_mut().unwrap();
             let row: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
-            assert_eq!(row.len(), header.matches('|').count() - 1, "{line}");
-            rows.push(row);
+            assert_eq!(row.len(), table.header.matches('|').count() - 1, "{line}");
+            table.rows.push(row);
         }
     }
-    rows
+    tables
+}
+
+/// The rows of all tables with this header.
+fn table(header: &str) -> Vec<Vec<&'static str>> {
+    tables().into_iter().filter(|table| table.header == header).flat_map(|table| table.rows).collect()
 }
 
 fn key(name: &str) -> Key {
@@ -39,8 +74,28 @@ fn keys(names: &str) -> Keys {
     Keys::of(&names.split_whitespace().map(key).collect::<Vec<_>>())
 }
 
+fn only(key: Key) -> Keys {
+    Keys::of(&[key])
+}
+
+fn operations() -> impl Iterator<Item = Operation> {
+    TABLE.iter().map(|(operation, _)| *operation)
+}
+
 fn operation(id: &str) -> Operation {
-    Operation::ALL.iter().copied().find(|op| op.id() == id).unwrap_or_else(|| panic!("unknown operation {id}"))
+    let unresolved = Row::ALL.iter().map(|row| Operation::Unresolved(*row));
+    operations().chain(unresolved).find(|op| op.id() == id).unwrap_or_else(|| panic!("unknown operation {id}"))
+}
+
+/// The operation with this proof, if it is one of the four that have a choice.
+fn with_proof(operation: Operation, proof: Proof) -> Option<Operation> {
+    match operation {
+        Operation::Account(_) => Some(Operation::Account(proof)),
+        Operation::OrgLocal(_) => Some(Operation::OrgLocal(proof)),
+        Operation::ADel(_) => Some(Operation::ADel(proof)),
+        Operation::UserDel(_) => Some(Operation::UserDel(proof)),
+        _ => None,
+    }
 }
 
 fn word(outcome: Outcome) -> &'static str {
@@ -66,13 +121,42 @@ fn letter(mode: Mode) -> &'static str {
     }
 }
 
+const STANDINGS: [Standing; 4] = [Standing::Fenced, Standing::Ungranted, Standing::Granted, Standing::Admitted];
+
+fn without(standing: Standing, missing: Keys) -> Evidence {
+    Evidence::new(standing, Keys::ALL.without(missing), &[])
+}
+
+/// An admitted replica that lacks these keys.
+fn lost(names: &str) -> Evidence {
+    without(Standing::Admitted, keys(names))
+}
+
+fn decide(id: &str, evidence: &Evidence) -> &'static str {
+    word(Verified.evaluate(operation(id), &[], evidence))
+}
+
+/// Every set of these keys.
+fn subsets(of: Keys) -> impl Iterator<Item = Keys> {
+    let members: Vec<_> = Key::ALL.into_iter().filter(|key| of.contains(only(*key))).collect();
+    (0_u32..1 << members.len()).map(move |bits| {
+        let chosen: Vec<_> = (0..members.len()).filter(|i| bits & (1 << i) != 0).map(|i| members[i]).collect();
+        Keys::of(&chosen)
+    })
+}
+
+/// Every set of up to this many keys, whether they matter to an operation or not.
+fn losses(up_to: u32) -> Vec<Keys> {
+    (0_u32..1 << Key::ALL.len()).filter(|bits| bits.count_ones() <= up_to).map(Keys).collect()
+}
+
 /// An operation as the document has it, with the words of its cells.
 struct Documented {
     id: String,
+    selector: Option<&'static str>,
+    required: &'static str,
     all: Keys,
     any: Keys,
-    /// The requirements if they aren't keys.
-    literal: Option<&'static str>,
     standalone: &'static str,
     online: &'static str,
     degraded: &'static str,
@@ -83,32 +167,49 @@ struct Documented {
 }
 
 impl Documented {
-    fn needs_nothing(&self) -> bool {
-        self.all == Keys::default() && self.any == Keys::default()
+    fn lacks_requirement(&self, gone: Keys) -> bool {
+        self.all.intersects(gone) || (!self.any.is_empty() && gone.contains(self.any))
     }
 
-    /// The expected word on an admitted replica that has lost only this key.
-    fn without(&self, lost: Key) -> &'static str {
-        let gone = match lost {
-            Key::A | Key::T => return self.isolated,
-            Key::K | Key::C => return self.recovering,
-            Key::Q => keys("Q W"),
-            _ => Keys::of(&[lost]),
+    /// The exact word that the rules of the document lead to, for the operation with these steps.
+    fn expected(&self, steps: &[&Self], standing: Standing, lost: Keys) -> &'static str {
+        const GRANT: Keys = Keys::of(&[Key::A, Key::T]);
+        const GATE: Keys = Keys::of(&[Key::A, Key::T, Key::K, Key::C]);
+        const SOCKET: Keys = Keys::of(&[Key::Q, Key::H, Key::B, Key::W]);
+        const DELIVERY: Keys = Keys::of(&[Key::B, Key::W]);
+
+        let gone = if lost.contains(only(Key::Q)) {
+            Keys(lost.0 | only(Key::W).0)
+        } else {
+            lost
         };
-        // Rule 4
-        match self.id.as_str() {
-            "HUB.keep" | "ANON.keep" if keys("Q H B W").intersects(gone) => return "degraded",
-            "HUB.open" | "ANON.open" if matches!(lost, Key::B | Key::W) => return "degraded",
-            _ => {}
+        let holder = matches!(standing, Standing::Granted | Standing::Admitted);
+        if standing == Standing::Fenced || (holder && gone.intersects(GRANT)) {
+            return self.isolated;
         }
-        // Rule 3
+        if standing != Standing::Admitted || gone.intersects(GATE) {
+            return self.recovering;
+        }
         if self.degraded != "check" {
-            self.degraded
-        } else if self.all.intersects(gone) || (!self.any.is_empty() && gone.contains(self.any)) {
+            return self.degraded;
+        }
+        // An operation that is never offered can't be a step that succeeds
+        let missing = self.lacks_requirement(gone)
+            || steps.iter().any(|step| step.lacks_requirement(gone) || step.degraded == "unsupported");
+        let open = ["HUB.open", "ANON.open"].contains(&self.id.as_str());
+        if self.is_kept() && (missing || gone.intersects(SOCKET)) {
+            "degraded"
+        } else if missing {
             self.on_loss
+        } else if open && gone.intersects(DELIVERY) {
+            "degraded"
         } else {
             self.online
         }
+    }
+
+    fn is_kept(&self) -> bool {
+        ["HUB.keep", "ANON.keep"].contains(&self.id.as_str())
     }
 }
 
@@ -120,33 +221,31 @@ fn documented() -> Vec<Documented> {
         let [id, _, required, standalone, online, degraded, isolated, recovering, offline, _] = row[..] else {
             unreachable!()
         };
-        let mut add = |id: &str, required: &'static str, on_loss: &'static str| {
-            let literal = ["0", "excluded", "report"].contains(&required).then_some(required);
+        let mut add = |id: &str, selector, required: &'static str, on_loss| {
             let (all, any) = match required.split_once(" (") {
-                _ if literal.is_some() => ("", String::new()),
+                _ if ["0", "excluded", "report"].contains(&required) => ("", String::new()),
                 Some((all, any)) => (all, any.strip_suffix(')').unwrap().replace(" or ", " ")),
                 None => (required, String::new()),
             };
-            // Rule 4 has the exception for established connections
-            let keep = matches!(id, "HUB.keep" | "ANON.keep");
+            // The exception for established connections in `rule.sockets`
+            let close = |cell| {
+                if matches!(id, "HUB.keep" | "ANON.keep") {
+                    "close"
+                } else {
+                    cell
+                }
+            };
             operations.push(Documented {
                 id: id.to_owned(),
+                selector,
+                required,
                 all: keys(all),
                 any: keys(&any),
-                literal,
                 standalone,
                 online,
                 degraded,
-                isolated: if keep {
-                    "close"
-                } else {
-                    isolated
-                },
-                recovering: if keep {
-                    "close"
-                } else {
-                    recovering
-                },
+                isolated: close(isolated),
+                recovering: close(recovering),
                 offline,
                 on_loss,
             });
@@ -154,74 +253,51 @@ fn documented() -> Vec<Documented> {
 
         if required == "branch" {
             let prefix = format!("{id}.");
-            let count = operations_of(&branches, &prefix).map(|b| add(b[0], b[2], b[3])).count();
-            assert!(count > 1, "{id} has {count} branches");
+            let own: Vec<_> = branches.iter().filter(|branch| branch[0].starts_with(&prefix)).collect();
+            assert!(own.len() > 1, "{id} has {} branches", own.len());
+            for branch in own {
+                add(branch[0], Some(branch[1]), branch[2], branch[3]);
+            }
         } else {
-            // Rule 3 derives the outcome from the kind of row, which shows in the cell of an unadmitted replica
-            add(id, required, isolated);
+            // `rule.check` derives the outcome from the kind of row, which shows in the cell of an unadmitted replica
+            add(id, None, required, isolated);
         }
     }
     operations
 }
 
-fn operations_of<'a>(
-    branches: &'a [Vec<&'static str>],
-    prefix: &'a str,
-) -> impl Iterator<Item = &'a Vec<&'static str>> {
-    branches.iter().filter(move |branch| branch[0].starts_with(prefix))
-}
-
-/// An admitted replica that lacks these keys.
-fn lost(names: &str) -> Evidence {
-    Evidence {
-        standing: Standing::Admitted,
-        verified: Keys::ALL.without(keys(names)),
-        disabled: Keys::default(),
-        missed_pull: false,
-        lost_peer: false,
-    }
-}
-
-fn standing(standing: Standing, missing: &str) -> Evidence {
-    Evidence {
-        standing,
-        ..lost(missing)
-    }
-}
-
-fn decide(id: &str, evidence: &Evidence) -> &'static str {
-    word(Verified.evaluate(operation(id), &[], evidence))
-}
-
-/// Every set of these keys.
-fn subsets(of: Keys) -> impl Iterator<Item = Keys> {
-    let members: Vec<_> = Key::ALL.into_iter().filter(|key| of.contains(Keys::of(&[*key]))).collect();
-    (0_u32..1 << members.len()).map(move |bits| {
-        let chosen: Vec<_> = (0..members.len()).filter(|i| bits & (1 << i) != 0).map(|i| members[i]).collect();
-        Keys::of(&chosen)
-    })
-}
-
-const STANDINGS: [Standing; 4] = [Standing::Fenced, Standing::Ungranted, Standing::Granted, Standing::Admitted];
-
-/// Every standing with every set of the keys that can matter to the operation. It has the other ones.
-fn relevant_evidence(operation: Operation) -> impl Iterator<Item = Evidence> {
-    let Case {
-        all,
-        any,
-        ..
-    } = operation.case();
-    let irrelevant = Keys::ALL.without(keys("A T K C Q W V B H")).without(all).without(any);
-    subsets(Keys::ALL.without(irrelevant)).flat_map(|missing| {
-        STANDINGS.map(|standing| Evidence {
-            standing,
-            verified: Keys::ALL.without(missing),
-            ..lost("")
-        })
-    })
+/// The documented operations next to those under test.
+fn compared() -> Vec<(Documented, Operation)> {
+    let documented = documented();
+    let ids: Vec<_> = documented.iter().map(|doc| doc.id.as_str()).collect();
+    assert_eq!(ids, operations().map(Operation::id).collect::<Vec<_>>());
+    documented.into_iter().zip(operations()).collect()
 }
 
 // The document and the tables
+
+#[test]
+fn the_document_has_the_known_structure() {
+    assert_eq!(tables().iter().map(|table| table.header).collect::<Vec<_>>(), TABLES);
+
+    let decision_table = MATRIX.split("\n## ").find(|section| section.starts_with("Decision table")).unwrap();
+    let rules: Vec<_> = decision_table
+        .lines()
+        .filter(|line| line.starts_with(|c: char| c.is_ascii_digit()))
+        .map(|line| line.splitn(3, "**").take(2).collect::<String>())
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            "1. `rule.standalone` Standalone",
+            "2. `rule.column` Read the column.",
+            "3. `rule.check` Resolve `check` in D.",
+            "4. `rule.sockets` Sockets.",
+            "5. `rule.effect` Choose by effect before dispatch.",
+            "6. `rule.protocol` Protocol checks remain mandatory.",
+        ]
+    );
+}
 
 #[test]
 fn keys_and_modes_match_the_document() {
@@ -231,83 +307,108 @@ fn keys_and_modes_match_the_document() {
         assert_eq!(key as usize, position, "{key:?} is missing from or misplaced in Key::ALL");
     }
 
-    let documented: BTreeSet<_> = table(MODES).iter().map(|row| (row[0], row[1])).collect();
-    let mut implemented: BTreeSet<_> = [
-        (Mode::Online, "Online"),
-        (Mode::Degraded, "Degraded"),
-        (Mode::Isolated, "Isolated"),
-        (Mode::Recovering, "Recovering"),
-    ]
-    .map(|(mode, name)| (letter(mode), name))
-    .into();
-    implemented.insert(("O", "Offline"));
-    assert_eq!(documented, implemented);
+    let documented: Vec<_> = table(MODES).iter().map(|row| (row[0], row[1])).collect();
+    assert_eq!(
+        documented,
+        [
+            ("O", "Offline"),
+            (letter(Mode::Isolated), "Isolated"),
+            (letter(Mode::Recovering), "Recovering"),
+            (letter(Mode::Degraded), "Degraded"),
+            (letter(Mode::Online), "Online"),
+        ]
+    );
 }
 
 #[test]
 fn operations_match_the_document() {
-    let documented = documented();
-
-    let ids: Vec<_> = documented.iter().map(|doc| doc.id.as_str()).collect();
-    let implemented: Vec<_> = Operation::ALL.iter().map(|op| op.id()).collect();
-    assert_eq!(ids, implemented);
-
-    for (doc, op) in documented.iter().zip(Operation::ALL) {
+    for ((doc, op), (_, selector)) in compared().iter().zip(TABLE) {
         let id = op.id();
         let case = op.case();
-        assert_eq!(format!("{op:?}").to_uppercase(), id.replace('.', "").to_uppercase());
+        let name = format!("{op:?}");
+        assert_eq!(name.split('(').next().unwrap().to_uppercase(), id.replace('.', "").to_uppercase());
+        assert_eq!(doc.selector, *selector, "selector of {id}");
         assert_eq!((case.all, case.any), (doc.all, doc.any), "requirements of {id}");
 
-        // Nothing is lost, but the replica is in each of its modes
-        let degraded = Evidence {
-            lost_peer: true,
-            ..lost("")
+        // The cells for N, D, I and R, and the loss of a key
+        let cells = match case.class {
+            Class::Request | Class::Upgrade => ["allow", "check", "temp_error", "temp_error", "temp_error"],
+            Class::Socket => ["allow", "check", "close", "close", "Use socket rule"],
+            Class::Effect => ["allow", "check", "skip", "skip", "skip"],
+            Class::Job => ["run", "check", "defer", "defer", "defer"],
+            Class::Managed => ["unsupported", "unsupported", "temp_error", "temp_error", "temp_error"],
+            Class::Excluded => ["unsupported"; 5],
+            Class::Liveness => ["allow"; 5],
+            Class::Readiness => ["report"; 5],
         };
+        assert_eq!([doc.online, doc.degraded, doc.isolated, doc.recovering, doc.on_loss], cells, "{id}");
+        if doc.all.is_empty() && doc.any.is_empty() {
+            let literal = match case.class {
+                Class::Managed | Class::Excluded => "excluded",
+                Class::Readiness => "report",
+                _ => "0",
+            };
+            assert_eq!(doc.required, literal, "{id}");
+        }
+
+        // Nothing is lost, but the replica is in each of its modes
         for (evidence, mode, expected) in [
             (lost(""), Mode::Online, doc.online),
-            (
-                degraded,
-                Mode::Degraded,
-                if doc.degraded == "check" {
-                    doc.online
-                } else {
-                    doc.degraded
-                },
-            ),
-            (standing(Standing::Fenced, ""), Mode::Isolated, doc.isolated),
-            (standing(Standing::Ungranted, "A"), Mode::Recovering, doc.recovering),
+            (lost("").with_lost_peer(), Mode::Degraded, doc.online),
+            (without(Standing::Fenced, keys("")), Mode::Isolated, doc.isolated),
+            (without(Standing::Ungranted, keys("A")), Mode::Recovering, doc.recovering),
         ] {
             assert_eq!(evidence.mode(), mode);
             assert_eq!(decide(id, &evidence), expected, "AVL01.{id}.{}", letter(mode));
         }
 
-        // Without keys the document says why, and a `check` has something to check unless it needs nothing
-        match doc.literal {
-            Some("excluded") => assert_eq!(doc.online, "unsupported", "{id}"),
-            Some("report") => assert_eq!(doc.online, "report", "{id}"),
-            Some(_) => assert_eq!(doc.online, "allow", "{id}"),
-            None => assert!(doc.degraded == "check" && !doc.needs_nothing(), "{id}"),
-        }
-        assert_eq!(doc.offline, "unreachable", "{id}");
+        // Not decisions of the policy
         let absent = ["BUS", "LIVE", "READY"].contains(&id);
-        assert_eq!(
-            doc.standalone,
-            if absent {
-                "absent"
-            } else {
-                "legacy"
-            },
-            "{id}"
-        );
+        let standalone = if absent {
+            "absent"
+        } else {
+            "legacy"
+        };
+        assert_eq!((doc.standalone, doc.offline), (standalone, "unreachable"), "{id}");
     }
 
     // No branch of an unknown row, and the totals that the document states
     let rows = table(OPERATIONS);
     let conditional = rows.iter().filter(|row| row[2] == "branch").count();
     let branches = table(BRANCHES).len();
-    assert_eq!((rows.len(), conditional, branches, documented.len()), (74, 23, 58, 109));
-    assert_eq!(rows.len() - conditional + branches, documented.len());
+    assert_eq!((rows.len(), conditional, branches, TABLE.len()), (74, 23, 58, 109));
+    assert_eq!(rows.len() - conditional + branches, TABLE.len());
     assert!(MATRIX.contains("The 74 rows give 370 HA cells and 74 standalone controls. Expanding 23 conditional rows into 58 branches gives 109 distinct operation cases, or 436 local HA decisions across N, D, I and R before injecting faults."));
+}
+
+#[test]
+fn compositions_match_the_document() {
+    let mut documented = BTreeSet::new();
+    for row in table(COMPOSITIONS) {
+        let [id, _, password, code, _] = row[..] else {
+            unreachable!()
+        };
+        documented.insert(id);
+        let operation = operation(id);
+        for (cell, proof) in [(password, Proof::Password), (code, Proof::OneTimeCode)] {
+            assert_eq!(cell, format!("{id} + {}", proof.step().unwrap().id()));
+            assert!(with_proof(operation, proof).is_some(), "{id} has no choice of a proof");
+        }
+    }
+    let implemented = operations().filter(|op| with_proof(*op, Proof::Password).is_some()).map(Operation::id).collect();
+    assert_eq!(documented, implemented);
+
+    // Every conditional row can be unresolved, except the hubs, where a connection is either new or established
+    let rows: BTreeSet<_> = table(OPERATIONS)
+        .iter()
+        .filter(|row| row[2] == "branch" && !["HUB", "ANON"].contains(&row[0]))
+        .map(|row| (format!("{}.unresolved", row[0]), row[6]))
+        .collect();
+    let implemented = Row::ALL
+        .iter()
+        .map(|row| (row.case().id.to_owned(), decide(row.case().id, &lost("").with_lost_peer())))
+        .collect();
+    assert_eq!(rows, implemented);
 }
 
 // The vectors
@@ -315,44 +416,16 @@ fn operations_match_the_document() {
 struct Vector {
     id: &'static str,
     condition: &'static str,
-    /// Every situation that the condition describes.
-    evidence: fn() -> Vec<Evidence>,
+    /// The situations to run, in the notation of the document.
+    snapshots: &'static str,
     expected: &'static [(&'static str, Outcome)],
 }
 
-/// A missed pull at an offset in nanoseconds from the cutoff, which each of the two deadlines sets and both at once.
-fn around_cutoff(standing: Standing, offset: i64) -> Vec<Evidence> {
-    let cutoff = Duration::from_mins(10);
-    let now = Duration::from_nanos(cutoff.as_nanos().try_into().map(|ns: u64| ns.strict_add_signed(offset)).unwrap());
-    let later = Duration::from_secs(1);
-    let max_age = Duration::from_mins(3);
-
-    [(cutoff, cutoff + later), (cutoff + later, cutoff), (cutoff, cutoff)]
-        .map(|(expires, too_old)| {
-            let age = PolicyAge {
-                expires,
-                last_verified: too_old.checked_sub(max_age).unwrap(),
-                max_age,
-                activation_guaranteed: true,
-            };
-            Evidence {
-                standing,
-                missed_pull: true,
-                ..lost(if age.is_current(now) {
-                    ""
-                } else {
-                    "C"
-                })
-            }
-        })
-        .into()
-}
-
-const VECTORS: [Vector; 29] = [
+const VECTORS: [Vector; 32] = [
     Vector {
         id: "bus",
         condition: "B",
-        evidence: || vec![lost("B")],
+        snapshots: "admitted -B",
         expected: &[
             ("EDIT.D SHARED.D SYNC.D LOCAL.D PUSH.D POLL.D ABYTES.D SBYTES.D", Outcome::Allow),
             ("BUS.D", Outcome::Skip),
@@ -363,7 +436,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "provider",
         condition: "P",
-        evidence: || vec![lost("P")],
+        snapshots: "admitted -P",
         expected: &[
             (
                 "LOGIN.factor.D DEVICE.plain.D PASSKEY.normal.D PERSONAL.normal.D ORGKEY.D CHAL.passkey.D REFRESH.D SYNC.D CALLBACK.D",
@@ -375,7 +448,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "factor",
         condition: "F",
-        evidence: || vec![lost("F")],
+        snapshots: "admitted -F",
         expected: &[
             ("LOGIN.factor.D DEVICE.factor.D SSO.factor.D PASSKEY.normal.D MFA.prove.D", Outcome::TempError),
             ("LOGIN.plain.D DEVICE.plain.D SSO.plain.D PERSONAL.normal.D", Outcome::Allow),
@@ -384,7 +457,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "mail",
         condition: "M",
-        evidence: || vec![lost("M")],
+        snapshots: "admitted -M",
         expected: &[
             (
                 "LOGIN.mail.D LOGIN.both.D MFA.issue.D RECOVER.D EMERGENCY.mail.D INVITE.mail.D INVITE.cleanup.D",
@@ -402,7 +475,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "session-mail",
         condition: "M",
-        evidence: || vec![lost("M")],
+        snapshots: "admitted -M",
         expected: &[
             ("DEVICE.mail.D DEVICE.both.D PASSKEY.mail.D PERSONAL.mail.D SSO.mail.D SSO.both.D", Outcome::TempError),
             ("DEVICE.factor.D PERSONAL.normal.D SSO.factor.D", Outcome::Allow),
@@ -411,7 +484,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "account-mail",
         condition: "M",
-        evidence: || vec![lost("M")],
+        snapshots: "admitted -M",
         expected: &[
             ("REGISTER.mail.D MAIL.send.D", Outcome::TempError),
             ("REGISTER.local.D REGISTER.enroll.D MAIL.local.D PROOF.verify.D", Outcome::Allow),
@@ -420,7 +493,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "enrollment",
         condition: "F",
-        evidence: || vec![lost("F")],
+        snapshots: "admitted -F",
         expected: &[
             ("REGISTER.enroll.D PROOF.verify.D FACTOR.verify.D", Outcome::TempError),
             ("REGISTER.local.D PROOF.password.D FACTOR.remove.D", Outcome::Allow),
@@ -429,7 +502,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "removal",
         condition: "M",
-        evidence: || vec![lost("M")],
+        snapshots: "admitted -M",
         expected: &[
             ("ORG.local.D FACTOR.remove.D ADMIN.local.D USERDEL.D EMERGENCY.local.D", Outcome::Allow),
             ("ORG.mail.D FACTOR.issue.D ADMIN.mail.D RECIPIENT.issue.D", Outcome::TempError),
@@ -438,7 +511,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "relay",
         condition: "L",
-        evidence: || vec![lost("L")],
+        snapshots: "admitted -L",
         expected: &[
             ("RELAY.remote.D", Outcome::TempError),
             ("PUSH.D", Outcome::Skip),
@@ -448,7 +521,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "blocked",
         condition: "W only",
-        evidence: || vec![lost("W")],
+        snapshots: "admitted -W",
         expected: &[
             ("SYNC.D POLL.D ABYTES.D SBYTES.D ICON.fill.D", Outcome::Allow),
             ("HUB.open.D ANON.keep.D", Outcome::Degraded),
@@ -460,8 +533,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "pool",
         condition: "Q with V",
-        // Losing Q loses W as well, even if the evidence still claims W
-        evidence: || vec![lost("Q"), lost("Q W")],
+        snapshots: "admitted -Q, admitted -Q -W",
         expected: &[
             ("ALIVE.D SYNC.D HUB.open.D ANON.open.D", Outcome::TempError),
             ("HUB.keep.D ANON.keep.D", Outcome::Degraded),
@@ -472,19 +544,19 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "binding",
         condition: "Q and V",
-        evidence: || vec![lost("Q V")],
+        snapshots: "admitted -Q -V",
         expected: &[("ABYTES.D SBYTES.D", Outcome::TempError)],
     },
     Vector {
         id: "mapping",
         condition: "B and V, Q verifies the exact grant version",
-        evidence: || vec![lost("B V")],
+        snapshots: "admitted -B -V",
         expected: &[("ABYTES.D SBYTES.D", Outcome::Allow)],
     },
     Vector {
         id: "local-hub",
         condition: "H for both hubs",
-        evidence: || vec![lost("H")],
+        snapshots: "admitted -H",
         expected: &[
             ("HUB.open.D ANON.open.D", Outcome::TempError),
             ("HUB.keep.D ANON.keep.D", Outcome::Degraded),
@@ -495,13 +567,13 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "scratch",
         condition: "U",
-        evidence: || vec![lost("U")],
+        snapshots: "admitted -U",
         expected: &[("AUP.D SUP.D", Outcome::TempError), ("ARES.D SRES.D ABYTES.D SBYTES.D", Outcome::Allow)],
     },
     Vector {
         id: "auxiliary",
         condition: "X for each tested path",
-        evidence: || vec![lost("X")],
+        snapshots: "admitted -X",
         expected: &[
             ("ICON.fill.D ICON.read.D ICON.redirect.D WEB.D BREACH.remote.D", Outcome::TempError),
             ("BREACH.manual.D SYNC.D", Outcome::Allow),
@@ -510,7 +582,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "attachment-copy",
         condition: "AW",
-        evidence: || vec![lost("AW")],
+        snapshots: "admitted -AW",
         expected: &[
             ("ARES.D AUP.D ADEL.D USERDEL.D INVITE.cleanup.D", Outcome::TempError),
             ("JT.D", Outcome::Defer),
@@ -520,13 +592,13 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "attachment-read",
         condition: "AR",
-        evidence: || vec![lost("AR")],
+        snapshots: "admitted -AR",
         expected: &[("AGRANT.D ABYTES.D AUP.D", Outcome::TempError), ("ARES.D SBYTES.D", Outcome::Allow)],
     },
     Vector {
         id: "send-copy",
         condition: "SW",
-        evidence: || vec![lost("SW")],
+        snapshots: "admitted -SW",
         expected: &[
             ("SRES.D SUP.D SDEL.D USERDEL.D", Outcome::TempError),
             ("JP.D", Outcome::Defer),
@@ -536,7 +608,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "combined",
         condition: "B, SW and SR",
-        evidence: || vec![lost("B SW SR")],
+        snapshots: "admitted -B -SW -SR",
         expected: &[
             ("EDIT.D META.D AGRANT.D", Outcome::Allow),
             ("SGRANT.D SBYTES.D", Outcome::TempError),
@@ -547,8 +619,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "claim",
         condition: "J, including stale generation",
-        // The job store verifies the generation, a stale one is a missing key here
-        evidence: || vec![lost("J")],
+        snapshots: "admitted -J",
         expected: &[
             ("JP.D JT.D JM.D JA.D JR.mail.D JC.D", Outcome::Defer),
             ("NOTICE.worker.D", Outcome::Skip),
@@ -558,24 +629,19 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "peer",
         condition: "Peer lost, copies and other keys intact",
-        evidence: || {
-            vec![Evidence {
-                lost_peer: true,
-                ..lost("")
-            }]
-        },
+        snapshots: "admitted peer",
         expected: &[("EDIT.D SYNC.D", Outcome::Allow), ("JC.D", Outcome::Run)],
     },
     Vector {
         id: "before",
         condition: "Missed pull, just before cutoff under A3",
-        evidence: || around_cutoff(Standing::Admitted, -1),
+        snapshots: "admitted pull before:expiry, admitted pull before:age, admitted pull before:tie",
         expected: &[("SYNC.D LOGIN.plain.D EDIT.D", Outcome::Allow), ("JP.D", Outcome::Run)],
     },
     Vector {
         id: "cutoff",
         condition: "At cutoff, C fails",
-        evidence: || around_cutoff(Standing::Admitted, 0),
+        snapshots: "admitted pull at:expiry, admitted pull at:age, admitted pull at:tie",
         expected: &[
             ("SYNC.R LOGIN.plain.R EDIT.R", Outcome::TempError),
             ("JP.R", Outcome::Defer),
@@ -585,12 +651,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "after",
         condition: "After cutoff without re-entry, even on restart",
-        evidence: || {
-            [Standing::Admitted, Standing::Granted, Standing::Ungranted]
-                .into_iter()
-                .flat_map(|standing| around_cutoff(standing, 1))
-                .collect()
-        },
+        snapshots: "admitted pull after:expiry, admitted pull after:age, admitted pull after:tie, granted pull after:expiry, granted pull after:age, granted pull after:tie, ungranted pull after:expiry, ungranted pull after:age, ungranted pull after:tie",
         expected: &[
             ("SYNC.R LOGIN.plain.R EDIT.R", Outcome::TempError),
             ("JP.R", Outcome::Defer),
@@ -600,22 +661,13 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "superseded",
         condition: "Before cutoff but A3 no longer assured",
-        evidence: || {
-            let age = PolicyAge {
-                expires: Duration::from_mins(2),
-                last_verified: Duration::ZERO,
-                max_age: Duration::from_mins(2),
-                activation_guaranteed: false,
-            };
-            assert!(!age.is_current(Duration::from_mins(1)));
-            vec![lost("C")]
-        },
+        snapshots: "admitted before:tie unassured",
         expected: &[("SYNC.R", Outcome::TempError), ("JC.R", Outcome::Defer)],
     },
     Vector {
         id: "identity",
         condition: "K fails while in D, immediately enter R",
-        evidence: || vec![lost("K"), lost("K B")],
+        snapshots: "admitted -K, admitted -K -B",
         expected: &[
             ("SYNC.R ADMIN.local.R ALIVE.R", Outcome::TempError),
             ("ANON.keep.R", Outcome::Close),
@@ -627,18 +679,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "isolation",
         condition: "A lost or T unbounded on a grant holder",
-        evidence: || {
-            vec![
-                lost("A"),
-                lost("T"),
-                standing(Standing::Granted, "A"),
-                standing(Standing::Granted, "T"),
-                // The fence outlives the loss, and wins over the reasons for recovery
-                standing(Standing::Fenced, ""),
-                standing(Standing::Fenced, "K C"),
-                lost("A K C"),
-            ]
-        },
+        snapshots: "admitted -A, admitted -T, granted -A, granted -T, fenced, fenced -K -C, admitted -A -K -C, admitted -A -F -X",
         expected: &[
             ("SYNC.I ABYTES.I ADMIN.local.I ALIVE.I", Outcome::TempError),
             ("HUB.keep.I ANON.keep.I", Outcome::Close),
@@ -651,7 +692,7 @@ const VECTORS: [Vector; 29] = [
     Vector {
         id: "standby",
         condition: "Never granted, no positive fence",
-        evidence: || vec![standing(Standing::Ungranted, "A"), standing(Standing::Ungranted, "A T")],
+        snapshots: "ungranted -A, ungranted -A -T",
         expected: &[
             ("ALIVE.R", Outcome::TempError),
             ("LIVE.R", Outcome::Allow),
@@ -659,27 +700,175 @@ const VECTORS: [Vector; 29] = [
             ("JC.R", Outcome::Defer),
         ],
     },
+    Vector {
+        id: "unresolved",
+        condition: "Peer lost, branch or proof unknown, all keys intact",
+        snapshots: "admitted peer",
+        expected: &[
+            (
+                "LOGIN.unresolved.D DEVICE.unresolved.D SSO.unresolved.D PASSKEY.unresolved.D PERSONAL.unresolved.D MFA.unresolved.D INVITE.unresolved.D USERDEL+PROOF.unresolved.D",
+                Outcome::TempError,
+            ),
+            ("JR.unresolved.D", Outcome::Defer),
+            ("NOTICE.unresolved.D", Outcome::Skip),
+            ("USERDEL+PROOF.verify.D", Outcome::Allow),
+        ],
+    },
+    Vector {
+        id: "later-code",
+        condition: "F, needed by a step",
+        snapshots: "admitted -F",
+        expected: &[
+            (
+                "ACCOUNT+PROOF.verify.D USERDEL+READ+PROOF.verify.D USERDEL+PROOF.verify+READ.D ADEL+PROOF.verify.D ORG.local+PROOF.verify.D",
+                Outcome::TempError,
+            ),
+            (
+                "ACCOUNT+PROOF.password.D USERDEL+READ+PROOF.password.D ADEL+PROOF.password.D ORG.local+PROOF.password.D",
+                Outcome::Allow,
+            ),
+        ],
+    },
+    Vector {
+        id: "later-mail",
+        condition: "M, needed by a step",
+        snapshots: "admitted -M",
+        expected: &[
+            ("SSO.factor+READ+MFA.issue.D SSO.factor+MFA.issue+READ.D", Outcome::TempError),
+            ("SSO.factor+READ+MFA.prove.D USERDEL+READ+PROOF.verify.D", Outcome::Allow),
+        ],
+    },
 ];
 
-fn vector(id: &str) -> &'static Vector {
-    VECTORS.iter().find(|vector| vector.id == id).unwrap_or_else(|| panic!("unknown vector {id}"))
+/// A time before, at or after the cutoff, which one of the two deadlines sets or both at once.
+fn policy_age(time: &str, assured: bool) -> (PolicyAge, Duration) {
+    let cutoff = Duration::from_mins(10);
+    let later = cutoff + Duration::from_secs(1);
+    let max_age = Duration::from_mins(3);
+    let instant = Duration::from_nanos(1);
+
+    let (position, deadline) = time.split_once(':').unwrap();
+    let (expires, too_old) = match deadline {
+        "expiry" => (cutoff, later),
+        "age" => (later, cutoff),
+        "tie" => (cutoff, cutoff),
+        _ => panic!("unknown deadline {deadline}"),
+    };
+    let now = match position {
+        "before" => cutoff.checked_sub(instant).unwrap(),
+        "at" => cutoff,
+        "after" => cutoff + instant,
+        _ => panic!("unknown time {position}"),
+    };
+    let age = PolicyAge {
+        expires,
+        last_verified: too_old.checked_sub(max_age).unwrap(),
+        max_age,
+        activation_guaranteed: assured,
+    };
+    (age, now)
 }
 
-/// Runs a vector and returns how many outcomes it has.
-fn run_vector(policy: &impl AvailabilityPolicy, vector: &Vector) -> usize {
+/// Builds the evidence that a snapshot describes, and checks that it is what the snapshot says.
+fn snapshot(text: &str) -> Evidence {
+    let (standing, facts) = text.split_once(' ').unwrap_or((text, ""));
+    let standing = match standing {
+        "admitted" => Standing::Admitted,
+        "granted" => Standing::Granted,
+        "ungranted" => Standing::Ungranted,
+        "fenced" => Standing::Fenced,
+        _ => panic!("unknown standing in {text:?}"),
+    };
+    let facts: Vec<_> = facts.split_whitespace().collect();
+    let mut missing: BTreeSet<_> = facts.iter().filter_map(|fact| fact.strip_prefix('-')).collect();
+    let (pull, peer) = (facts.contains(&"pull"), facts.contains(&"peer"));
+    let time = facts.iter().find(|fact| fact.contains(':'));
+    let assured = !facts.contains(&"unassured");
+    let words = [pull, peer, time.is_some(), !assured].into_iter().filter(|word| *word).count();
+    assert_eq!(missing.len() + words, facts.len(), "unknown or repeated fact in {text:?}");
+
+    let mut evidence = without(standing, keys(&Vec::from_iter(missing.iter().copied()).join(" ")));
+    if peer {
+        evidence = evidence.with_lost_peer();
+    }
+    if let Some(time) = time {
+        let (age, now) = policy_age(time, assured);
+        evidence = if pull {
+            evidence.with_missed_pull(&age, now)
+        } else {
+            evidence.with_policy_age(&age, now)
+        };
+    }
+
+    // What follows from the facts
+    if missing.contains("Q") {
+        missing.insert("W");
+    }
+    if time.is_some_and(|time| !time.starts_with("before") || !assured) {
+        missing.insert("C");
+    }
+    let mut expected = names(Keys::ALL);
+    expected.retain(|key| !missing.contains(key.as_str()));
+    assert_eq!(names(evidence.held), expected, "{text:?}");
+    assert_eq!(
+        (evidence.standing, evidence.missed_pull, evidence.lost_peer, evidence.unused),
+        (standing, pull, peer, Keys::default()),
+        "{text:?}"
+    );
+    evidence
+}
+
+fn names(keys: Keys) -> BTreeSet<String> {
+    Key::ALL.into_iter().filter(|key| keys.contains(only(*key))).map(|key| format!("{key:?}")).collect()
+}
+
+/// The calls that a cell such as `USERDEL+READ+PROOF.verify` stands for. A proof belongs to the operation if that has the
+/// choice. The same as a mere step has to have the same outcome.
+fn calls(cell: &str) -> Vec<(Operation, Vec<Operation>)> {
+    let mut parts = cell.split('+').map(operation);
+    let outer = parts.next().unwrap();
+    let steps: Vec<_> = parts.collect();
+    let mut calls = vec![(outer, steps.clone())];
+    for (i, step) in steps.iter().enumerate() {
+        let proof = match step.id() {
+            "PROOF.password" => Proof::Password,
+            "PROOF.verify" => Proof::OneTimeCode,
+            "PROOF.unresolved" => Proof::Unresolved,
+            _ => continue,
+        };
+        let mut others = steps.clone();
+        others.remove(i);
+        calls.push((with_proof(outer, proof).unwrap(), others));
+    }
+    calls
+}
+
+/// Runs a vector and returns how many outcomes it has, and how many decisions these took.
+fn run_vector(policy: &impl AvailabilityPolicy, vector: &Vector) -> (usize, usize) {
+    let snapshots: Vec<_> = vector.snapshots.split(", ").map(snapshot).collect();
     let mut outcomes = 0;
+    let mut decisions = 0;
     for (cells, expected) in vector.expected {
         for cell in cells.split(' ') {
-            let (id, mode) = cell.rsplit_once('.').unwrap();
-            for evidence in (vector.evidence)() {
+            let (ids, mode) = cell.rsplit_once('.').unwrap();
+            let before = decisions;
+            for evidence in &snapshots {
                 let name = format!("AVL01.case.{} AVL01.{cell} with {evidence:?}", vector.id);
                 assert_eq!(letter(evidence.mode()), mode, "{name}");
-                assert_eq!(policy.evaluate(operation(id), &[], &evidence), *expected, "{name}");
+                for (operation, steps) in calls(ids) {
+                    assert_eq!(policy.evaluate(operation, &steps, evidence), *expected, "{name}");
+                }
+                decisions += 1;
             }
+            assert_ne!(decisions, before, "AVL01.case.{} AVL01.{cell} has no evidence", vector.id);
             outcomes += 1;
         }
     }
-    outcomes
+    (outcomes, decisions)
+}
+
+fn run_named(id: &str) {
+    run_vector(&Verified, VECTORS.iter().find(|vector| vector.id == id).unwrap());
 }
 
 #[test]
@@ -688,45 +877,111 @@ fn vectors_match_the_document() {
     assert_eq!(documented.len(), VECTORS.len());
 
     for (row, vector) in documented.iter().zip(&VECTORS) {
-        assert_eq!((row[0], row[1]), (vector.id, vector.condition));
+        // The whole cell, so that nothing in it is overlooked
         let expected: Vec<_> =
-            row[2].split('`').skip(1).step_by(2).map(|group| group.split_once(" = ").unwrap()).collect();
-        let implemented: Vec<_> = vector.expected.iter().map(|(cells, outcome)| (*cells, word(*outcome))).collect();
-        assert_eq!(expected, implemented, "AVL01.case.{}", vector.id);
+            vector.expected.iter().map(|(cells, outcome)| format!("`{cells} = {}`", word(*outcome))).collect();
+        let snapshots = format!("`{}`", vector.snapshots);
+        assert_eq!(row[..], [vector.id, vector.condition, &snapshots, &expected.join(", ")]);
+
+        // While admitted, a snapshot only loses what the condition names
+        let named: BTreeSet<_> = vector.condition.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+        for snapshot in vector.snapshots.split(", ").filter(|_| vector.expected[0].0.rsplit('.').next() == Some("D")) {
+            for key in snapshot.split(' ').filter_map(|fact| fact.strip_prefix('-')) {
+                assert!(named.contains(key) || (key == "W" && named.contains("Q")), "{} loses {key}", vector.id);
+            }
+        }
     }
 }
 
 #[test]
 fn every_vector_has_its_outcomes() {
-    let outcomes: usize = VECTORS.iter().map(|vector| run_vector(&Verified, vector)).sum();
-    assert_eq!(outcomes, 216);
+    let (mut outcomes, mut decisions) = (0, 0);
+    for vector in &VECTORS {
+        let counts = run_vector(&Verified, vector);
+        outcomes += counts.0;
+        decisions += counts.1;
+    }
+    assert_eq!((outcomes, decisions), (240, 388));
 }
 
-// Dependencies that fail on their own
+// Dependencies that fail
 
-/// Loses each key alone for each operation, whether it needs the key or not.
+/// Loses every one, two and three keys for each operation and standing, whether the operation needs them or not.
 #[test]
-fn each_key_fails_alone() {
-    for doc in documented() {
-        for lost_key in Key::ALL {
-            let evidence = lost(&format!("{lost_key:?}"));
-            let name = format!("AVL01.{}.{}.{lost_key:?}", doc.id, letter(evidence.mode()));
-            // V doesn't impair a replica that has Q
-            let mode = match lost_key {
-                Key::A | Key::T => Mode::Isolated,
-                Key::K | Key::C => Mode::Recovering,
-                Key::V => Mode::Online,
-                _ => Mode::Degraded,
-            };
-            assert_eq!(evidence.mode(), mode, "{name}");
-            assert_eq!(decide(&doc.id, &evidence), doc.without(lost_key), "{name}");
+fn each_loss_has_its_exact_outcome() {
+    let losses = losses(3);
+    assert_eq!(losses.len(), 1 + 20 + 190 + 1140);
 
-            // Every key that the document requires is a veto
-            if doc.all.contains(Keys::of(&[lost_key])) {
-                assert!(!Verified.evaluate(operation(&doc.id), &[], &evidence).admits(), "{name}");
+    for (doc, op) in compared() {
+        for standing in STANDINGS {
+            for loss in &losses {
+                let outcome = Verified.evaluate(op, &[], &without(standing, *loss));
+                let expected = doc.expected(&[], standing, *loss);
+                assert_eq!(word(outcome), expected, "{} {standing:?} without {loss:?}", doc.id);
             }
         }
     }
+}
+
+/// Two or more keys at once, with outcomes that don't come from the document.
+#[test]
+fn combined_losses() {
+    for (ids, lost_keys, expected) in [
+        ("NOTICE.worker", "J M", "skip"),
+        ("NOTICE.worker", "W J M", "skip"),
+        ("NOTICE.request", "B M", "skip"),
+        ("PUSH", "B L", "skip"),
+        ("LOCAL BUS", "B H", "skip"),
+        ("LOCAL PUSH", "B M", "allow"),
+        ("JM JR.mail", "J M", "defer"),
+        ("JP JT", "AW SW", "defer"),
+        ("JA JR.local JC", "B M", "run"),
+        ("EMERGENCY.reject EDIT SHARED ORG.local FACTOR.remove ADMIN.local", "B M", "allow"),
+        ("EMERGENCY.reject EDIT ACCOUNT REFRESH", "P F", "allow"),
+        ("EDIT ROTATE IMPORT SEND", "AW SW", "allow"),
+        ("EMERGENCY.mail RECOVER", "B M", "temp_error"),
+        ("LOGIN.plain PERSONAL.normal ORGKEY", "F P", "allow"),
+        ("LOGIN.plain DEVICE.plain", "B M", "allow"),
+        ("LOGIN.factor DEVICE.both PASSKEY.normal SSO.factor", "F P", "temp_error"),
+        ("LOGIN.both SSO.both", "F M", "temp_error"),
+        ("SYNC READ", "W B", "allow"),
+        ("SYNC EDIT", "Q M", "temp_error"),
+        ("ABYTES", "W V", "allow"),
+        ("ABYTES SBYTES", "Q V", "temp_error"),
+        ("ABYTES", "AR Q", "temp_error"),
+        ("SBYTES", "AR Q", "allow"),
+        ("HUB.open ANON.open", "B W", "degraded"),
+        ("HUB.open ANON.open", "B H", "temp_error"),
+        ("HUB.open ANON.open", "M L", "allow"),
+        ("HUB.keep ANON.keep", "Q H", "degraded"),
+        ("HUB.keep ANON.keep", "M L", "allow"),
+        ("USERDEL", "B M", "allow"),
+        ("USERDEL", "AW SW", "temp_error"),
+    ] {
+        for id in ids.split(' ') {
+            assert_eq!(decide(id, &lost(lost_keys)), expected, "{id} without {lost_keys}");
+        }
+    }
+
+    for id in ["ACCOUNT", "ORG.local", "ADEL", "USERDEL"] {
+        for lost_keys in ["F P", "F M", "F B", "F X", "F J L"] {
+            for (call, steps) in calls(&format!("{id}+PROOF.verify")) {
+                let outcome = Verified.evaluate(call, &steps, &lost(lost_keys));
+                assert_eq!(outcome, Outcome::TempError, "{call:?} {steps:?} without {lost_keys}");
+            }
+            for (call, steps) in calls(&format!("{id}+PROOF.password")) {
+                let outcome = Verified.evaluate(call, &steps, &lost(lost_keys));
+                assert_eq!(outcome, Outcome::Allow, "{call:?} {steps:?} without {lost_keys}");
+            }
+        }
+    }
+
+    // Further losses don't turn isolation into recovery
+    for lost_keys in ["A F X", "T F X", "A K C", "A T K C Q W AR SR V AW SW U B H P F M L J X"] {
+        assert_eq!(lost(lost_keys).mode(), Mode::Isolated, "{lost_keys}");
+        assert_eq!(decide("HUB.keep", &lost(lost_keys)), "close", "{lost_keys}");
+    }
+    assert_eq!(without(Standing::Fenced, keys("F X")).mode(), Mode::Isolated);
 }
 
 /// The rows that no vector of AVL-01 names, with outcomes that don't come from the document.
@@ -736,13 +991,14 @@ fn rows_without_a_vector() {
     const WRITES: [&str; 7] = ["REQUEST", "ROTATE", "COMPOUND", "IMPORT", "EVENTS", "SEND", "TEXT"];
     const UNSUPPORTED: [&str; 3] = ["CONFIG", "BACKUP", "TEST"];
 
+    // As a step alone it would have no outcome of its own
     let named: BTreeSet<_> = VECTORS
         .iter()
         .flat_map(|vector| vector.expected)
         .flat_map(|(cells, _)| cells.split(' '))
-        .map(|cell| cell.rsplit_once('.').unwrap().0)
+        .map(|cell| cell.rsplit_once('.').unwrap().0.split('+').next().unwrap())
         .collect();
-    let unnamed: BTreeSet<_> = Operation::ALL.iter().map(|op| op.id()).filter(|id| !named.contains(id)).collect();
+    let unnamed: BTreeSet<_> = operations().map(Operation::id).filter(|id| !named.contains(id)).collect();
     let covered = READS.into_iter().chain(WRITES).chain(UNSUPPORTED).chain(["INFO"]).collect();
     assert_eq!(unnamed, covered);
 
@@ -772,58 +1028,114 @@ fn rows_without_a_vector() {
     }
 }
 
-// Steps that an operation can't succeed without, rule 5 of AVL-01
+// Selectors, proofs and steps
 
 #[test]
-fn proof_with_a_code_needs_the_factor_state() {
-    // Session reset, account deletion, purge and organization deletion, all of which accept a one-time code
-    for id in ["ACCOUNT", "USERDEL", "ADEL", "ORG.local"] {
-        for proof in [Operation::ProofVerify, Operation::FactorVerify] {
-            let with_code = |missing| word(Verified.evaluate(operation(id), &[proof], &lost(missing)));
-            assert_eq!(with_code("F"), "temp_error", "{id} with {proof:?}");
-            assert_eq!(with_code("W"), "temp_error", "{id} with {proof:?}");
-            for independent in ["", "M", "B", "P", "L", "J", "B P M L J"] {
-                assert_eq!(with_code(independent), "allow", "{id} with {proof:?} and without {independent}");
+fn facts_select_the_login_branch() {
+    use Fact::{NotRequired, Required, Unresolved};
+
+    for (factor, mail, branch) in [
+        (NotRequired, NotRequired, "plain"),
+        (Required, NotRequired, "factor"),
+        (NotRequired, Required, "mail"),
+        (Required, Required, "both"),
+        (Unresolved, NotRequired, "unresolved"),
+        (Unresolved, Required, "unresolved"),
+        (Unresolved, Unresolved, "unresolved"),
+        (NotRequired, Unresolved, "unresolved"),
+        (Required, Unresolved, "unresolved"),
+    ] {
+        assert_eq!(Operation::login(factor, mail).id(), format!("LOGIN.{branch}"));
+        assert_eq!(Operation::device(factor, mail).id(), format!("DEVICE.{branch}"));
+        assert_eq!(Operation::sso(factor, mail).id(), format!("SSO.{branch}"));
+    }
+    for (mail, branch) in [(NotRequired, "normal"), (Required, "mail"), (Unresolved, "unresolved")] {
+        assert_eq!(Operation::passkey(mail).id(), format!("PASSKEY.{branch}"));
+        assert_eq!(Operation::personal(mail).id(), format!("PERSONAL.{branch}"));
+    }
+
+    // A lookup that failed isn't the answer that nothing is required
+    assert_eq!([Ok(true), Ok(false), Err("timeout")].map(Fact::from), [Required, NotRequired, Unresolved]);
+}
+
+#[test]
+fn an_unknown_branch_is_always_refused() {
+    for row in Row::ALL {
+        for standing in STANDINGS {
+            for loss in losses(1) {
+                let outcome = Verified.evaluate(Operation::Unresolved(*row), &[], &without(standing, loss));
+                let expected = match row {
+                    Row::Jr => Outcome::Defer,
+                    Row::Notice => Outcome::Skip,
+                    _ => Outcome::TempError,
+                };
+                assert_eq!(outcome, expected, "{row:?} {standing:?} without {loss:?}");
             }
         }
-        // The password proves the same without a factor
-        let with_password = Verified.evaluate(operation(id), &[Operation::ProofPassword], &lost("F"));
-        assert_eq!(word(with_password), "allow", "{id}");
-        assert_eq!(decide(id, &lost("F")), "allow", "{id}");
+    }
+    for operation in [Operation::Account, Operation::OrgLocal, Operation::ADel, Operation::UserDel] {
+        let outcome = Verified.evaluate(operation(Proof::Unresolved), &[], &lost(""));
+        assert_eq!(outcome, Outcome::TempError, "{:?}", operation(Proof::Unresolved));
     }
 }
 
 #[test]
-fn a_step_adds_its_requirements() {
-    let keyless = |op: &Operation| op.case().all.is_empty();
+fn a_code_needs_the_factor_state() {
+    for operation in [Operation::Account, Operation::OrgLocal, Operation::ADel, Operation::UserDel] {
+        let decide = |proof, missing| word(Verified.evaluate(operation(proof), &[], &lost(missing)));
+        let id = operation(Proof::OneTimeCode).id();
+        assert_eq!(decide(Proof::OneTimeCode, "F"), "temp_error", "{id}");
+        for proof in [Proof::Password, Proof::NotRequired] {
+            assert_eq!(decide(proof, "F"), "allow", "{id} with {proof:?}");
+        }
+        for proof in [Proof::OneTimeCode, Proof::Password, Proof::NotRequired] {
+            assert_eq!(decide(proof, "W"), "temp_error", "{id} with {proof:?}");
+            assert_eq!(decide(proof, "B P M L J"), "allow", "{id} with {proof:?}");
+        }
+    }
+}
 
-    for outer in Operation::ALL {
-        for step in Operation::ALL {
-            for lost_key in Key::ALL {
-                let evidence = lost(&format!("{lost_key:?}"));
-                let alone = Verified.evaluate(*outer, &[], &evidence);
-                let step_alone = Verified.evaluate(*step, &[], &evidence);
-                let together = Verified.evaluate(*outer, &[*step], &evidence);
-                let name = format!("{} with {} and without {lost_key:?}", outer.id(), step.id());
+/// Every pair of an operation and a step, and a harmless step before or after the one that matters.
+#[test]
+fn every_step_counts_in_any_order() {
+    let compared = compared();
+    let (harmless_doc, harmless) = compared.iter().find(|(doc, _)| doc.id == "INFO").unwrap();
+    let mut losses = losses(1);
+    losses.extend(["F P", "F M", "B M", "J M", "Q V", "F X"].map(keys));
 
-                if step_alone.admits() {
-                    assert_eq!(together, alone, "{name}");
-                } else if !keyless(outer) {
-                    assert!(!together.admits(), "{name}");
-                }
-                // A connection stays, and the probes always answer
-                if keyless(outer) && alone.admits() && !matches!(outer, Operation::Info) {
-                    assert!(together.admits(), "{name}");
+    for (outer_doc, outer) in &compared {
+        for (step_doc, step) in &compared {
+            for loss in &losses {
+                let evidence = without(Standing::Admitted, *loss);
+                let expected = outer_doc.expected(&[step_doc, harmless_doc], Standing::Admitted, *loss);
+                for steps in [&[*step][..], &[*harmless, *step], &[*step, *harmless]] {
+                    let outcome = word(Verified.evaluate(*outer, steps, &evidence));
+                    assert_eq!(outcome, expected, "{outer:?} with {steps:?} without {loss:?}");
                 }
             }
         }
     }
+}
 
-    // A login with its challenge, and any of several steps
-    let login = [Operation::ProofPassword, Operation::MfaProve];
-    assert_eq!(Verified.evaluate(Operation::LoginFactor, &login, &lost("F")), Outcome::TempError);
-    assert_eq!(Verified.evaluate(Operation::LoginFactor, &login, &lost("B P M")), Outcome::Allow);
-    assert_eq!(Verified.evaluate(Operation::Shared, &[Operation::Compound], &lost("W")), Outcome::TempError);
+/// A step that fails refuses what it is part of, whether others succeed before or after it.
+#[test]
+fn a_later_step_that_fails_refuses_the_operation() {
+    let sso = Operation::sso(Fact::Required, Fact::NotRequired);
+    let user_deletion = Operation::UserDel(Proof::NotRequired);
+    for (operation, failing, missing) in [
+        (sso, Operation::MfaIssue, "M"),
+        (sso, Operation::MfaProve, "F"),
+        (user_deletion, Operation::ProofVerify, "F"),
+        (user_deletion, Operation::Unresolved(Row::Proof), ""),
+        (Operation::Shared, Operation::ARes, "AW"),
+    ] {
+        for steps in [[Operation::Read, failing], [failing, Operation::Read]] {
+            let outcome = Verified.evaluate(operation, &steps, &lost(missing));
+            assert_eq!(outcome, Outcome::TempError, "{operation:?} with {steps:?} without {missing}");
+        }
+    }
+    let proven = [Operation::Read, Operation::MfaProve];
+    assert_eq!(Verified.evaluate(sso, &proven, &lost("M")), Outcome::Allow);
 }
 
 // The three rules of AVL-02
@@ -831,17 +1143,16 @@ fn a_step_adds_its_requirements() {
 /// `AVL01.case.bus` and `AVL01.case.combined`
 #[test]
 fn bus_outage_permits_durable_writes() {
-    run_vector(&Verified, vector("bus"));
-    run_vector(&Verified, vector("combined"));
+    run_named("bus");
+    run_named("combined");
 
     for id in ["EDIT", "SHARED", "COMPOUND", "IMPORT", "ROTATE", "ACCOUNT", "ORG.local", "SEND", "AUP", "REFRESH"] {
         assert_eq!(decide(id, &lost("B")), "allow", "{id}");
     }
     // Only the remote hint itself is lost, and the hubs say that they can miss one
-    let affected: Vec<_> = Operation::ALL
-        .iter()
-        .filter(|op| Verified.evaluate(**op, &[], &lost("B")) != Verified.evaluate(**op, &[], &lost("")))
-        .map(|op| op.id())
+    let affected: Vec<_> = operations()
+        .filter(|op| Verified.evaluate(*op, &[], &lost("B")) != Verified.evaluate(*op, &[], &lost("")))
+        .map(Operation::id)
         .collect();
     assert_eq!(affected, ["HUB.open", "HUB.keep", "ANON.open", "ANON.keep", "BUS"]);
 }
@@ -849,14 +1160,13 @@ fn bus_outage_permits_durable_writes() {
 /// `AVL01.case.provider`
 #[test]
 fn identity_provider_outage_preserves_native_use() {
-    run_vector(&Verified, vector("provider"));
+    run_named("provider");
 
-    let refused: Vec<_> = Operation::ALL
-        .iter()
-        .filter(|op| !Verified.evaluate(**op, &[], &lost("P")).admits() && op.case().all.contains(keys("W")))
-        .map(|op| op.id())
+    let affected: Vec<_> = operations()
+        .filter(|op| Verified.evaluate(*op, &[], &lost("P")) != Verified.evaluate(*op, &[], &lost("")))
+        .map(Operation::id)
         .collect();
-    assert_eq!(refused, ["CHAL.sso", "START", "SSO.plain", "SSO.factor", "SSO.mail", "SSO.both", "FEDERATED"]);
+    assert_eq!(affected, ["CHAL.sso", "START", "SSO.plain", "SSO.factor", "SSO.mail", "SSO.both", "FEDERATED"]);
 
     // The outage doesn't replace a factor either
     assert_eq!(decide("LOGIN.factor", &lost("P F")), "temp_error");
@@ -865,11 +1175,13 @@ fn identity_provider_outage_preserves_native_use() {
 /// `AVL01.case.factor`, `AVL01.case.mail` and `AVL01.case.enrollment`
 #[test]
 fn missing_required_factor_blocks_the_login() {
-    for id in ["factor", "mail", "enrollment"] {
-        run_vector(&Verified, vector(id));
+    for id in ["factor", "mail", "enrollment", "unresolved", "later-code", "later-mail"] {
+        run_named(id);
     }
 
+    // Written out, as a list from the tables would forget an operation that lost its requirement
     for id in [
+        "CHAL.passkey",
         "LOGIN.factor",
         "LOGIN.both",
         "DEVICE.factor",
@@ -880,11 +1192,14 @@ fn missing_required_factor_blocks_the_login() {
         "SSO.both",
         "MFA.issue",
         "MFA.prove",
+        "REGISTER.enroll",
+        "PROOF.verify",
+        "FACTOR.issue",
+        "FACTOR.verify",
     ] {
-        for evidence in relevant_evidence(operation(id)) {
-            if !evidence.verified.contains(keys("F")) {
-                assert_ne!(decide(id, &evidence), "allow", "{id} with {evidence:?}");
-            }
+        for others in subsets(keys("A K Q W V B H P M L J X")) {
+            let evidence = without(Standing::Admitted, Keys(others.0 | only(Key::F).0));
+            assert_eq!(decide(id, &evidence), "temp_error", "{id} without F and {others:?}");
         }
     }
     // The code can be sent by mail only, but one that was sent before is still good
@@ -894,29 +1209,45 @@ fn missing_required_factor_blocks_the_login() {
 
 // Properties of the whole table
 
-/// A client logs out and can erase its data on these responses.
+/// A client logs out and can erase its data on 401, 403 and `invalid_grant`, which is a 400.
 #[test]
 fn no_outage_looks_like_a_rejection() {
-    for op in Operation::ALL {
-        let never_offered = ["CONFIG", "BACKUP", "TEST"].contains(&op.id());
-        for evidence in relevant_evidence(*op) {
-            let outcome = Verified.evaluate(*op, &[], &evidence);
-            match outcome.status().map(|status| status.code) {
-                None | Some(503) => {}
-                // Terminal because of the deployment, not because of an outage. None of these issues a token.
-                Some(400) => assert!(never_offered, "{} with {evidence:?}", op.id()),
-                status => panic!("{} has status {status:?} with {evidence:?}", op.id()),
-            }
-        }
+    for (outcome, status) in [
+        (Outcome::Allow, None),
+        (Outcome::Run, None),
+        (Outcome::Report, None),
+        (Outcome::Degraded, None),
+        (Outcome::TempError, Some(503)),
+        (Outcome::Unsupported, Some(400)),
+        (Outcome::Defer, None),
+        (Outcome::Skip, None),
+        (Outcome::Close, None),
+    ] {
+        assert_eq!(outcome.status().map(|status| status.code), status, "{outcome:?}");
     }
-    assert_eq!(Outcome::TempError.status(), Some(Status::ServiceUnavailable));
+
+    // Terminal because of the deployment, not because of an outage. None of these issues a token.
+    let unsupported: BTreeSet<_> = operations()
+        .filter(|op| {
+            STANDINGS.iter().any(|standing| {
+                losses(2).iter().any(|loss| {
+                    Verified.evaluate(*op, &[], &without(*standing, *loss)).status() == Some(Status::BadRequest)
+                })
+            })
+        })
+        .map(Operation::id)
+        .collect();
+    assert_eq!(unsupported, BTreeSet::from(["CONFIG", "BACKUP", "TEST"]));
 }
 
 /// Nothing that removes or denies access waits for mail. Recovery replaces access and has to announce it.
 #[test]
 fn only_new_access_and_notices_need_mail() {
-    let needs_mail: Vec<_> =
-        Operation::ALL.iter().filter(|op| op.case().all.contains(keys("M"))).map(|op| op.id()).collect();
+    let needs_mail: Vec<_> = documented()
+        .into_iter()
+        .filter(|doc| decide(&doc.id, &lost("M")) != decide(&doc.id, &lost("")))
+        .map(|doc| doc.id)
+        .collect();
     assert_eq!(
         needs_mail,
         [
@@ -972,98 +1303,94 @@ fn only_new_access_and_notices_need_mail() {
 /// Compares the mode with the entry conditions of AVL-01, each of which stands on its own here.
 #[test]
 fn modes_are_mutually_exclusive() {
-    let check = |evidence: &Evidence| {
-        let has = |names| evidence.verified.without(evidence.disabled).contains(keys(names));
-        let fenced = evidence.standing == Standing::Fenced;
-        let holder = matches!(evidence.standing, Standing::Granted | Standing::Admitted);
-        let admitted = evidence.standing == Standing::Admitted;
-        let gated = has("A T K C");
-        let impaired = Key::ALL.into_iter().any(|key| {
-            let key = Keys::of(&[key]);
-            key != keys("V") && !evidence.verified.contains(key) && !evidence.disabled.contains(key)
-        });
-        let condition = impaired || evidence.missed_pull || evidence.lost_peer;
+    const GRANT: Keys = Keys::of(&[Key::A, Key::T]);
+    const GATE: Keys = Keys::of(&[Key::A, Key::T, Key::K, Key::C]);
 
-        let applies = [
-            (Mode::Isolated, fenced || (holder && !has("A T"))),
-            (Mode::Recovering, !fenced && ((!admitted && (!holder || has("A T"))) || (has("A T") && !gated))),
-            (Mode::Degraded, admitted && gated && condition),
-            (Mode::Online, admitted && gated && !condition),
-        ];
-        let modes: Vec<_> = applies.iter().filter(|(_, applies)| *applies).map(|(mode, _)| *mode).collect();
-        assert_eq!(modes, [evidence.mode()], "{evidence:?}");
-    };
-
-    let disabled = ["", "P", "M L", "V"].map(keys);
-    for missing in subsets(keys("A T K C Q W V B AW M L")) {
+    let unused: [&[Feature]; 4] = [&[], &[Feature::Sso], &[Feature::Mail, Feature::Push], &[Feature::Jobs]];
+    for missing in losses(4) {
         for standing in STANDINGS {
-            for disabled in disabled {
-                for (missed_pull, lost_peer) in [(false, false), (true, false), (false, true), (true, true)] {
-                    check(&Evidence {
-                        standing,
-                        verified: Keys::ALL.without(missing),
-                        disabled,
-                        missed_pull,
-                        lost_peer,
-                    });
-                }
+            for unused in unused {
+                let evidence = Evidence::new(standing, Keys::ALL.without(missing), unused);
+                let fenced = standing == Standing::Fenced;
+                let holder = matches!(standing, Standing::Granted | Standing::Admitted);
+                let admitted = standing == Standing::Admitted;
+                let bounded = !missing.intersects(GRANT);
+                let gated = !missing.intersects(GATE);
+                let features = Keys::of(&unused.iter().map(|feature| feature.key()).collect::<Vec<_>>());
+                let impaired = !missing.without(features).without(only(Key::V)).is_empty();
+
+                let applies = [
+                    (Mode::Isolated, fenced || (holder && !bounded)),
+                    (Mode::Recovering, standing == Standing::Ungranted || (holder && bounded && !(admitted && gated))),
+                    (Mode::Degraded, admitted && gated && impaired),
+                    (Mode::Online, admitted && gated && !impaired),
+                ];
+                let modes: Vec<_> = applies.iter().filter(|(_, applies)| *applies).map(|(mode, _)| *mode).collect();
+                assert_eq!(modes, [evidence.mode()], "{evidence:?}");
+
+                // A lost peer only matters to a replica that is online
+                let peer = match evidence.mode() {
+                    Mode::Online => Mode::Degraded,
+                    mode => mode,
+                };
+                assert_eq!(evidence.with_lost_peer().mode(), peer, "{evidence:?}");
             }
         }
     }
 
     // The outcomes alone can't tell these two apart, but only one of them has to wait for a release
-    assert_eq!(standing(Standing::Fenced, "").mode(), Mode::Isolated);
-    assert_eq!(standing(Standing::Granted, "").mode(), Mode::Recovering);
+    assert_eq!(without(Standing::Fenced, keys("")).mode(), Mode::Isolated);
+    assert_eq!(without(Standing::Granted, keys("")).mode(), Mode::Recovering);
 }
 
-/// Covers every combination that can matter. An operation is admitted exactly if the replica serves and nothing is missing.
-#[test]
-fn decisions_are_total_and_deterministic() {
-    for op in Operation::ALL {
-        let Case {
-            all,
-            any,
-            ..
-        } = op.case();
-        for evidence in relevant_evidence(*op) {
-            let outcome = Verified.evaluate(*op, &[], &evidence);
-            assert_eq!(outcome, Verified.evaluate(*op, &[], &evidence.clone()));
+// Evidence
 
-            let serving = matches!(evidence.mode(), Mode::Online | Mode::Degraded);
-            let verified = evidence.verified;
-            let complete = verified.contains(all)
-                && (any.is_empty() || verified.intersects(any))
-                && (verified.contains(keys("Q")) || !all.contains(keys("W")));
-            let keyless = all.is_empty() && any.is_empty();
-            if outcome.admits() && !keyless {
-                assert!(serving && complete, "{} with {evidence:?}", op.id());
-            }
-            if serving && complete && !["CONFIG", "BACKUP", "TEST"].contains(&op.id()) {
-                assert!(outcome.admits(), "{} with {evidence:?}", op.id());
-            }
+#[test]
+fn an_unused_feature_neither_impairs_nor_permits() {
+    for (feature, key, operation) in [
+        (Feature::Sso, "P", "START"),
+        (Feature::Mail, "M", "ADMIN.mail"),
+        (Feature::Push, "L", "RELAY.remote"),
+        (Feature::Jobs, "J", "JC"),
+        (Feature::WebSocket, "H", "HUB.open"),
+    ] {
+        // Whether its key is verified or not
+        for evidence in [
+            Evidence::new(Standing::Admitted, Keys::ALL.without(keys(key)), &[feature]),
+            Evidence::new(Standing::Admitted, Keys::ALL, &[feature]),
+        ] {
+            assert_eq!(evidence.mode(), Mode::Online, "{feature:?}");
+            assert_eq!(decide("EDIT", &evidence), "allow", "{feature:?}");
+            // Choosing this operation is a mistake of the caller
+            assert!(!Verified.evaluate(self::operation(operation), &[], &evidence).admits(), "{feature:?}");
         }
     }
 }
 
-// Features that the deployment doesn't use
-
 #[test]
-fn a_disabled_feature_neither_impairs_nor_permits() {
-    let without_push = Evidence {
-        disabled: keys("L"),
-        ..lost("L")
+fn a_policy_age_needs_a_consistent_clock() {
+    let minute = Duration::from_mins(1);
+    let age = PolicyAge {
+        expires: minute * 10,
+        last_verified: minute * 5,
+        max_age: minute * 3,
+        activation_guaranteed: true,
     };
-    assert_eq!(without_push.mode(), Mode::Online);
-    assert_eq!(decide("RELAY.local", &without_push), "allow");
-    // Choosing this branch is a mistake of the caller
-    assert_eq!(decide("RELAY.remote", &without_push), "temp_error");
+    for (now, current) in [(0, false), (4, false), (5, true), (7, true), (8, false), (10, false)] {
+        assert_eq!(age.is_current(minute * now), current, "after {now} minutes");
+    }
+    // The age alone never makes up for a release that isn't verified
+    assert_eq!(lost("C").with_policy_age(&age, minute * 5).mode(), Mode::Recovering);
+    assert_eq!(lost("").with_policy_age(&age, minute * 5).mode(), Mode::Online);
+    assert_eq!(lost("").with_missed_pull(&age, minute * 5).mode(), Mode::Degraded);
+    assert_eq!(lost("").with_missed_pull(&age, minute * 4).mode(), Mode::Recovering);
 
-    // A contradiction isn't evidence
-    let contradictory = Evidence {
-        disabled: keys("L"),
-        ..lost("")
+    let endless = PolicyAge {
+        max_age: Duration::MAX,
+        ..age
     };
-    assert_eq!(decide("RELAY.remote", &contradictory), "temp_error");
+    assert!(endless.is_current(minute * 9));
+    assert!(!endless.is_current(minute * 10));
 }
 
 // Standalone
@@ -1088,11 +1415,11 @@ fn standalone_consults_no_policy() {
     let observations = Cell::new(0);
     let observe = || {
         observations.set(observations.get() + 1);
-        standing(Standing::Ungranted, "A T K C Q W AR SR V AW SW U B H P F M L J X")
+        without(Standing::Ungranted, keys("A T K C Q W AR SR V AW SW U B H P F M L J X"))
     };
 
     let run_all = |availability: &Availability<Counting<'_>>| {
-        Operation::ALL.iter().filter_map(|op| availability.decide(*op, &[Operation::ProofVerify], observe)).count()
+        operations().filter_map(|op| availability.decide(op, &[Operation::ProofVerify], observe)).count()
     };
 
     assert_eq!(run_all(&Availability::default()), 0);

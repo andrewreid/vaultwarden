@@ -160,6 +160,51 @@ impl Class {
     }
 }
 
+/// A selector that decides which branch of a login applies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Fact {
+    Required,
+    /// Established from trusted state. A failed lookup is `Unresolved`.
+    NotRequired,
+    Unresolved,
+}
+
+impl<E> From<Result<bool, E>> for Fact {
+    fn from(required: Result<bool, E>) -> Self {
+        match required {
+            Ok(true) => Self::Required,
+            Ok(false) => Self::NotRequired,
+            Err(_) => Self::Unresolved,
+        }
+    }
+}
+
+/// Shows that a branch was selected by facts. Only this module can create it, so that no caller names a login
+/// without a factor by itself, see `Operation::login` and those after it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Resolved(());
+
+/// How the user proves that they may do one of the actions that accept a password or a one-time code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Proof {
+    /// This action has no such proof, like a change of the profile or the deletion of a user by an admin.
+    NotRequired,
+    Password,
+    OneTimeCode,
+    Unresolved,
+}
+
+impl Proof {
+    const fn step(self) -> Option<Operation> {
+        match self {
+            Self::NotRequired => None,
+            Self::Password => Some(Operation::ProofPassword),
+            Self::OneTimeCode => Some(Operation::ProofVerify),
+            Self::Unresolved => Some(Operation::Unresolved(Row::Proof)),
+        }
+    }
+}
+
 /// The requirements of an operation: every key in `all`, and one of those in `any` unless it is empty.
 struct Case {
     id: &'static str,
@@ -169,75 +214,136 @@ struct Case {
 }
 
 macro_rules! operations {
-    ($($name:ident = $id:literal $class:ident [$($all:ident)*] $(any [$($any:ident)*])?;)*) => {
+    ($(
+        $name:ident $(($choice:ident))? = $id:literal $class:ident [$($all:ident)*] $(any [$($any:ident)*])?
+        $(when $selector:literal)?;
+    )*) => {
         /// A row of AVL-01, or a branch of a row that has them. The caller selects the branch from trusted state.
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub(crate) enum Operation {
-            $($name,)*
+            $($(#[doc = $selector])? $name $(($choice))?,)*
+            /// The row is known, but its branch can't be determined. This is always refused.
+            Unresolved(Row),
         }
 
         impl Operation {
-            pub(crate) const ALL: &[Self] = &[$(Self::$name,)*];
-
             const fn case(self) -> Case {
                 match self {
-                    $(Self::$name => Case {
+                    $(Self::$name { .. } => Case {
                         id: $id,
                         class: Class::$class,
                         all: Keys::of(&[$(Key::$all,)*]),
                         any: Keys::of(&[$($(Key::$any,)*)?]),
                     },)*
+                    Self::Unresolved(row) => row.case(),
                 }
             }
         }
+
+        /// Every operation with its selector, without a proof where it has a choice.
+        #[cfg(test)]
+        const TABLE: &[(Operation, Option<&str>)] = &[$((
+            Operation::$name $(($choice::TABLE))?,
+            selector(&[$($selector)?]),
+        ),)*];
     };
+}
+
+#[cfg(test)]
+const fn selector(selector: &[&'static str]) -> Option<&'static str> {
+    match selector {
+        [selector] => Some(*selector),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+impl Resolved {
+    const TABLE: Self = Self(());
+}
+
+#[cfg(test)]
+impl Proof {
+    const TABLE: Self = Self::NotRequired;
 }
 
 // In the order of AVL-01, to compare them side by side.
 operations! {
     // Identity and accounts
     Pre = "PRE" Request [Q];
-    ChalPasskey = "CHAL.passkey" Request [W F];
-    ChalSso = "CHAL.sso" Request [W P];
-    LoginPlain = "LOGIN.plain" Request [W];
-    LoginFactor = "LOGIN.factor" Request [W F];
-    LoginMail = "LOGIN.mail" Request [W M];
-    LoginBoth = "LOGIN.both" Request [W F M];
-    DevicePlain = "DEVICE.plain" Request [W];
-    DeviceFactor = "DEVICE.factor" Request [W F];
-    DeviceMail = "DEVICE.mail" Request [W M];
-    DeviceBoth = "DEVICE.both" Request [W F M];
-    PasskeyNormal = "PASSKEY.normal" Request [W F];
-    PasskeyMail = "PASSKEY.mail" Request [W F M];
-    PersonalNormal = "PERSONAL.normal" Request [W];
-    PersonalMail = "PERSONAL.mail" Request [W M];
+    ChalPasskey = "CHAL.passkey" Request [W F]
+        when "Passkey assertion options";
+    ChalSso = "CHAL.sso" Request [W P]
+        when "SSO prevalidation";
+    LoginPlain(Resolved) = "LOGIN.plain" Request [W]
+        when "Neither factor nor mail";
+    LoginFactor(Resolved) = "LOGIN.factor" Request [W F]
+        when "Factor only";
+    LoginMail(Resolved) = "LOGIN.mail" Request [W M]
+        when "Mail only";
+    LoginBoth(Resolved) = "LOGIN.both" Request [W F M]
+        when "Factor and mail";
+    DevicePlain(Resolved) = "DEVICE.plain" Request [W]
+        when "Neither factor nor mail";
+    DeviceFactor(Resolved) = "DEVICE.factor" Request [W F]
+        when "Factor only";
+    DeviceMail(Resolved) = "DEVICE.mail" Request [W M]
+        when "Mail only";
+    DeviceBoth(Resolved) = "DEVICE.both" Request [W F M]
+        when "Factor and mail";
+    PasskeyNormal(Resolved) = "PASSKEY.normal" Request [W F]
+        when "No required device mail";
+    PasskeyMail(Resolved) = "PASSKEY.mail" Request [W F M]
+        when "Required device mail";
+    PersonalNormal(Resolved) = "PERSONAL.normal" Request [W]
+        when "No required device mail";
+    PersonalMail(Resolved) = "PERSONAL.mail" Request [W M]
+        when "Required device mail";
     OrgKey = "ORGKEY" Request [W];
     Start = "START" Request [W P];
     Callback = "CALLBACK" Request [W];
-    SsoPlain = "SSO.plain" Request [W P];
-    SsoFactor = "SSO.factor" Request [W P F];
-    SsoMail = "SSO.mail" Request [W P M];
-    SsoBoth = "SSO.both" Request [W P F M];
-    MfaIssue = "MFA.issue" Request [W F M];
-    MfaProve = "MFA.prove" Request [W F];
+    SsoPlain(Resolved) = "SSO.plain" Request [W P]
+        when "Neither factor nor mail";
+    SsoFactor(Resolved) = "SSO.factor" Request [W P F]
+        when "Factor only";
+    SsoMail(Resolved) = "SSO.mail" Request [W P M]
+        when "Mail only";
+    SsoBoth(Resolved) = "SSO.both" Request [W P F M]
+        when "Factor and mail";
+    MfaIssue = "MFA.issue" Request [W F M]
+        when "Send email login code";
+    MfaProve = "MFA.prove" Request [W F]
+        when "All other prompts or checks, including a previously issued email code";
     Refresh = "REFRESH" Request [W];
     Federated = "FEDERATED" Request [W P];
     Request = "REQUEST" Request [W];
     Poll = "POLL" Request [Q];
-    RegisterMail = "REGISTER.mail" Request [W M];
-    RegisterEnroll = "REGISTER.enroll" Request [W F];
-    RegisterLocal = "REGISTER.local" Request [W];
-    MailSend = "MAIL.send" Request [W M];
-    MailLocal = "MAIL.local" Request [W];
-    ProofVerify = "PROOF.verify" Request [W F];
-    ProofPassword = "PROOF.password" Request [W];
-    FactorIssue = "FACTOR.issue" Request [W F M];
-    FactorVerify = "FACTOR.verify" Request [W F];
-    FactorRemove = "FACTOR.remove" Request [W];
-    Account = "ACCOUNT" Request [W];
+    RegisterMail = "REGISTER.mail" Request [W M]
+        when "Mail-enabled verification request with signup verification, or mail-enabled initial password or JIT completion";
+    RegisterEnroll = "REGISTER.enroll" Request [W F]
+        when "Registration finish with mandatory factor activation";
+    RegisterLocal = "REGISTER.local" Request [W]
+        when "All other registration paths, including finish with only optional welcome mail";
+    MailSend = "MAIL.send" Request [W M]
+        when "Mail-enabled address change token, verification, deletion link, hint or protected OTP request";
+    MailLocal = "MAIL.local" Request [W]
+        when "Intentionally local address token or displayed hint with mail disabled";
+    ProofVerify = "PROOF.verify" Request [W F]
+        when "Protected OTP validation or passkey options with either proof method";
+    ProofPassword = "PROOF.password" Request [W]
+        when "Other protected lookups with password, including standalone password check";
+    FactorIssue = "FACTOR.issue" Request [W F M]
+        when "Send enrollment email code";
+    FactorVerify = "FACTOR.verify" Request [W F]
+        when "All other challenge generation, activation, credential creation or update, or credential deletion with protected OTP";
+    FactorRemove = "FACTOR.remove" Request [W]
+        when "Disable or delete with independently valid management token or password";
+    Account(Proof) = "ACCOUNT" Request [W];
     Rotate = "ROTATE" Request [W];
-    RelayRemote = "RELAY.remote" Request [W L];
-    RelayLocal = "RELAY.local" Request [W];
+    RelayRemote = "RELAY.remote" Request [W L]
+        when "Enabled push registration on a push device with nonempty token, or enabled clear with stored relay ID";
+    RelayLocal = "RELAY.local" Request [W]
+        when "All other accepted registration or clearing paths, including a configured no-op";
 
     // Data and administration
     Sync = "SYNC" Request [Q];
@@ -246,30 +352,43 @@ operations! {
     Compound = "COMPOUND" Request [W];
     Shared = "SHARED" Request [W];
     Import = "IMPORT" Request [W];
-    OrgMail = "ORG.mail" Request [W M];
-    OrgLocal = "ORG.local" Request [W];
-    InviteMixed = "INVITE.mixed" Request [W];
-    InviteCleanup = "INVITE.cleanup" Request [W M AW SW];
-    InviteMail = "INVITE.mail" Request [W M];
-    InviteLocal = "INVITE.local" Request [W];
+    OrgMail = "ORG.mail" Request [W M]
+        when "Mail enabled and reinvite, accept or confirm, including bulk variants";
+    OrgLocal(Proof) = "ORG.local" Request [W]
+        when "Every other ORG action, including revoke, leave, demote, remove and policy enforcement";
+    InviteMixed = "INVITE.mixed" Request [W]
+        when "Directory import combines access removal with mailed invitations, under the post-commit rule below";
+    InviteCleanup = "INVITE.cleanup" Request [W M AW SW]
+        when "Mailed invitation with possible new-user deletion on failure";
+    InviteMail = "INVITE.mail" Request [W M]
+        when "Mailed invitation with account cascade excluded through commit";
+    InviteLocal = "INVITE.local" Request [W]
+        when "No mailed invitations, including directory revocation or overwrite alone";
     Recover = "RECOVER" Request [W M];
     Contact = "CONTACT" Request [W];
     View = "VIEW" Request [Q];
-    EmergencyReject = "EMERGENCY.reject" Request [W];
-    EmergencyMail = "EMERGENCY.mail" Request [W M];
-    EmergencyLocal = "EMERGENCY.local" Request [W];
+    EmergencyReject = "EMERGENCY.reject" Request [W]
+        when "Reject initiated or approved recovery, with or without mail";
+    EmergencyMail = "EMERGENCY.mail" Request [W M]
+        when "Mail enabled and invite, reinvite, accept, confirm, initiate or approve";
+    EmergencyLocal = "EMERGENCY.local" Request [W]
+        when "Edit, remove, takeover password change, or any remaining non-mail transition except rejection";
     Events = "EVENTS" Request [W];
     AdminRead = "ADMINREAD" Request [Q];
-    AdminMail = "ADMIN.mail" Request [W M];
-    AdminLocal = "ADMIN.local" Request [W];
+    AdminMail = "ADMIN.mail" Request [W M]
+        when "Mail-enabled invite, resend or SMTP test";
+    AdminLocal = "ADMIN.local" Request [W]
+        when "All other ADMIN actions, including disable, deauthorize, remove factor or unlink";
     Config = "CONFIG" Managed [];
     Backup = "BACKUP" Managed [];
     Test = "TEST" Excluded [];
 
     // Files and Sends
     Send = "SEND" Request [W];
-    RecipientIssue = "RECIPIENT.issue" Request [W M];
-    RecipientCheck = "RECIPIENT.check" Request [W];
+    RecipientIssue = "RECIPIENT.issue" Request [W M]
+        when "Send recipient needs a fresh email code issued";
+    RecipientCheck = "RECIPIENT.check" Request [W]
+        when "Other Send token paths, including password, checking an existing code or waiting within resend suppression";
     Text = "TEXT" Request [W];
     Meta = "META" Request [W];
     ARes = "ARES" Request [W AW];
@@ -280,43 +399,182 @@ operations! {
     SGrant = "SGRANT" Request [W SR];
     ABytes = "ABYTES" Request [AR] any [Q V];
     SBytes = "SBYTES" Request [SR] any [Q V];
-    ADel = "ADEL" Request [W AW];
+    ADel(Proof) = "ADEL" Request [W AW];
     SDel = "SDEL" Request [W SW];
-    UserDel = "USERDEL" Request [W AW SW];
+    UserDel(Proof) = "USERDEL" Request [W AW SW];
 
     // Delivery, jobs and service endpoints
-    HubOpen = "HUB.open" Upgrade [Q H];
-    HubKeep = "HUB.keep" Socket [];
-    AnonOpen = "ANON.open" Upgrade [Q H];
-    AnonKeep = "ANON.keep" Socket [];
+    HubOpen = "HUB.open" Upgrade [Q H]
+        when "New authenticated upgrade";
+    HubKeep = "HUB.keep" Socket []
+        when "Existing authenticated transport";
+    AnonOpen = "ANON.open" Upgrade [Q H]
+        when "New anonymous upgrade";
+    AnonKeep = "ANON.keep" Socket []
+        when "Existing anonymous transport";
     Local = "LOCAL" Effect [W H];
     Bus = "BUS" Effect [W B];
     Push = "PUSH" Effect [W L];
-    NoticeRequest = "NOTICE.request" Effect [W M];
-    NoticeWorker = "NOTICE.worker" Effect [W J M];
+    NoticeRequest = "NOTICE.request" Effect [W M]
+        when "Optional notice from a request";
+    NoticeWorker = "NOTICE.worker" Effect [W J M]
+        when "Optional notice from a worker with current claim";
     Jp = "JP" Job [W J SW];
     Jt = "JT" Job [W J AW];
     Jm = "JM" Job [W J M];
     Ja = "JA" Job [W J];
-    JrMail = "JR.mail" Job [W J M];
-    JrLocal = "JR.local" Job [W J];
+    JrMail = "JR.mail" Job [W J M]
+        when "Reminder job with mail enabled";
+    JrLocal = "JR.local" Job [W J]
+        when "Reminder date handling with mail intentionally disabled";
     Jc = "JC" Job [W J];
     Alive = "ALIVE" Request [Q];
     Live = "LIVE" Liveness [];
     Ready = "READY" Readiness [];
     Info = "INFO" Request [];
     Web = "WEB" Request [X];
-    IconRedirect = "ICON.redirect" Request [X];
-    IconRead = "ICON.read" Request [X];
-    IconFill = "ICON.fill" Request [X];
-    BreachRemote = "BREACH.remote" Request [Q X];
-    BreachManual = "BREACH.manual" Request [Q];
+    IconRedirect = "ICON.redirect" Request [X]
+        when "External handler, X checks redirect configuration";
+    IconRead = "ICON.read" Request [X]
+        when "Internal hit or definitive local miss without cache changes, X checks cache read";
+    IconFill = "ICON.fill" Request [X]
+        when "Any internal fetch, fill or removal, X checks the selected fetch and cache operations";
+    BreachRemote = "BREACH.remote" Request [Q X]
+        when "HIBP API key configured";
+    BreachManual = "BREACH.manual" Request [Q]
+        when "No HIBP key configured";
+}
+
+/// The rows with branches, to refuse one of which the branch is unknown.
+/// The hubs aren't here, as a connection is known to be new or established.
+macro_rules! rows {
+    ($($name:ident = $id:literal $class:ident;)*) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(crate) enum Row {
+            $($name,)*
+        }
+
+        impl Row {
+            #[cfg(test)]
+            const ALL: &[Self] = &[$(Self::$name,)*];
+
+            const fn case(self) -> Case {
+                let (id, class) = match self {
+                    $(Self::$name => ($id, Class::$class),)*
+                };
+                Case {
+                    id,
+                    class,
+                    all: Keys::of(&[]),
+                    any: Keys::of(&[]),
+                }
+            }
+        }
+    };
+}
+
+rows! {
+    Chal = "CHAL.unresolved" Request;
+    Login = "LOGIN.unresolved" Request;
+    Device = "DEVICE.unresolved" Request;
+    Passkey = "PASSKEY.unresolved" Request;
+    Personal = "PERSONAL.unresolved" Request;
+    Sso = "SSO.unresolved" Request;
+    Mfa = "MFA.unresolved" Request;
+    Register = "REGISTER.unresolved" Request;
+    Mail = "MAIL.unresolved" Request;
+    Proof = "PROOF.unresolved" Request;
+    Factor = "FACTOR.unresolved" Request;
+    Relay = "RELAY.unresolved" Request;
+    Org = "ORG.unresolved" Request;
+    Invite = "INVITE.unresolved" Request;
+    Emergency = "EMERGENCY.unresolved" Request;
+    Admin = "ADMIN.unresolved" Request;
+    Recipient = "RECIPIENT.unresolved" Request;
+    Notice = "NOTICE.unresolved" Effect;
+    Jr = "JR.unresolved" Job;
+    Icon = "ICON.unresolved" Request;
+    Breach = "BREACH.unresolved" Request;
 }
 
 impl Operation {
     /// The ID in AVL-01 without its `AVL01.` prefix.
     pub(crate) const fn id(self) -> &'static str {
         self.case().id
+    }
+
+    /// A password login. `device_mail` is the mail that a session for a new device can require.
+    pub(crate) const fn login(factor: Fact, device_mail: Fact) -> Self {
+        const BRANCHES: [Operation; 4] = [
+            Operation::LoginPlain(Resolved(())),
+            Operation::LoginFactor(Resolved(())),
+            Operation::LoginMail(Resolved(())),
+            Operation::LoginBoth(Resolved(())),
+        ];
+        Self::select(Row::Login, factor, device_mail, BRANCHES)
+    }
+
+    /// A login that another device approved.
+    pub(crate) const fn device(factor: Fact, device_mail: Fact) -> Self {
+        const BRANCHES: [Operation; 4] = [
+            Operation::DevicePlain(Resolved(())),
+            Operation::DeviceFactor(Resolved(())),
+            Operation::DeviceMail(Resolved(())),
+            Operation::DeviceBoth(Resolved(())),
+        ];
+        Self::select(Row::Device, factor, device_mail, BRANCHES)
+    }
+
+    /// An SSO login. `mail` also covers a changed address at the provider.
+    pub(crate) const fn sso(factor: Fact, mail: Fact) -> Self {
+        const BRANCHES: [Operation; 4] = [
+            Operation::SsoPlain(Resolved(())),
+            Operation::SsoFactor(Resolved(())),
+            Operation::SsoMail(Resolved(())),
+            Operation::SsoBoth(Resolved(())),
+        ];
+        Self::select(Row::Sso, factor, mail, BRANCHES)
+    }
+
+    /// A passkey login, which always needs the factor state.
+    pub(crate) const fn passkey(device_mail: Fact) -> Self {
+        match device_mail {
+            Fact::NotRequired => Self::PasskeyNormal(Resolved(())),
+            Fact::Required => Self::PasskeyMail(Resolved(())),
+            Fact::Unresolved => Self::Unresolved(Row::Passkey),
+        }
+    }
+
+    /// A login with a personal API key, which has no factor.
+    pub(crate) const fn personal(device_mail: Fact) -> Self {
+        match device_mail {
+            Fact::NotRequired => Self::PersonalNormal(Resolved(())),
+            Fact::Required => Self::PersonalMail(Resolved(())),
+            Fact::Unresolved => Self::Unresolved(Row::Personal),
+        }
+    }
+
+    const fn select(row: Row, factor: Fact, mail: Fact, [plain, with_factor, with_mail, with_both]: [Self; 4]) -> Self {
+        match (factor, mail) {
+            (Fact::Unresolved, _) | (_, Fact::Unresolved) => Self::Unresolved(row),
+            (Fact::NotRequired, Fact::NotRequired) => plain,
+            (Fact::Required, Fact::NotRequired) => with_factor,
+            (Fact::NotRequired, Fact::Required) => with_mail,
+            (Fact::Required, Fact::Required) => with_both,
+        }
+    }
+
+    /// Whether these keys are all that the operation and its proof need.
+    fn is_satisfied(self, held: Keys) -> bool {
+        let case = self.case();
+        let proof = match self {
+            Self::Unresolved(_) => return false,
+            Self::Account(proof) | Self::OrgLocal(proof) | Self::ADel(proof) | Self::UserDel(proof) => proof.step(),
+            _ => None,
+        };
+        held.contains(case.all)
+            && (case.any.is_empty() || held.intersects(case.any))
+            && proof.is_none_or(|proof| proof.is_satisfied(held))
     }
 }
 
@@ -381,28 +639,86 @@ pub(crate) enum Mode {
     Recovering,
 }
 
+/// Something that a deployment or a replica can be configured without. Nothing else can be, as every profile needs it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Feature {
+    /// `SSO_ENABLED`
+    Sso,
+    /// An SMTP server or `USE_SENDMAIL`
+    Mail,
+    /// `PUSH_ENABLED`
+    Push,
+    /// `JOB_POLL_INTERVAL_MS`, which is 0 on a replica that leaves the jobs to others
+    Jobs,
+    /// `ENABLE_WEBSOCKET`
+    WebSocket,
+}
+
+impl Feature {
+    const fn key(self) -> Key {
+        match self {
+            Self::Sso => Key::P,
+            Self::Mail => Key::M,
+            Self::Push => Key::L,
+            Self::Jobs => Key::J,
+            Self::WebSocket => Key::H,
+        }
+    }
+}
+
 /// What a replica knows at the moment of a decision.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Evidence {
-    pub(crate) standing: Standing,
-    pub(crate) verified: Keys,
-    /// Keys of features that the deployment doesn't use. Their absence doesn't impair the replica,
-    /// but they aren't verified either, so an operation that needs one is still refused.
-    pub(crate) disabled: Keys,
-    /// The last policy pull failed, while `C` is still verified.
-    pub(crate) missed_pull: bool,
-    /// An admitted peer is gone.
-    pub(crate) lost_peer: bool,
+    standing: Standing,
+    held: Keys,
+    unused: Keys,
+    missed_pull: bool,
+    lost_peer: bool,
 }
 
 impl Evidence {
-    /// The verified keys without those that other evidence contradicts.
-    const fn held(&self) -> Keys {
-        let held = self.verified.without(self.disabled);
-        if held.contains(Keys::of(&[Key::Q])) {
-            held
-        } else {
-            held.without(Keys::of(&[Key::W]))
+    /// Takes the keys that are verified. What contradicts other evidence doesn't count: `W` without `Q`, and the key of
+    /// an unused feature. Such a key doesn't impair the replica, but an operation that needs it is still refused.
+    pub(crate) fn new(standing: Standing, verified: Keys, unused: &[Feature]) -> Self {
+        let unused = Keys::of(&unused.iter().map(|feature| feature.key()).collect::<Vec<_>>());
+        let held = verified.without(unused);
+        Self {
+            standing,
+            held: if held.contains(Keys::of(&[Key::Q])) {
+                held
+            } else {
+                held.without(Keys::of(&[Key::W]))
+            },
+            unused,
+            missed_pull: false,
+            lost_peer: false,
+        }
+    }
+
+    /// The last pull of a distributed policy failed. Without a current age this loses `C`, whatever was verified before.
+    pub(crate) fn with_missed_pull(self, age: &PolicyAge, now: Duration) -> Self {
+        Self {
+            missed_pull: true,
+            ..self.with_policy_age(age, now)
+        }
+    }
+
+    pub(crate) fn with_policy_age(self, age: &PolicyAge, now: Duration) -> Self {
+        Self {
+            held: if age.is_current(now) {
+                self.held
+            } else {
+                self.held.without(Keys::of(&[Key::C]))
+            },
+            ..self
+        }
+    }
+
+    /// An admitted peer is gone.
+    pub(crate) const fn with_lost_peer(self) -> Self {
+        Self {
+            lost_peer: true,
+            ..self
         }
     }
 
@@ -411,7 +727,7 @@ impl Evidence {
         const BOUNDED_GRANT: Keys = Keys::of(&[Key::A, Key::T]);
         const ADMISSION: Keys = Keys::of(&[Key::A, Key::T, Key::K, Key::C]);
 
-        let held = self.held();
+        let held = self.held;
         let lost_grant = match self.standing {
             Standing::Fenced => true,
             Standing::Ungranted => false,
@@ -425,7 +741,7 @@ impl Evidence {
         }
 
         // `V` only replaces `Q`
-        let impaired = !held.contains(Keys::ALL.without(self.disabled).without(Keys::of(&[Key::V])));
+        let impaired = !held.contains(Keys::ALL.without(self.unused).without(Keys::of(&[Key::V])));
         if impaired || self.missed_pull || self.lost_peer {
             return Mode::Degraded;
         }
@@ -445,17 +761,20 @@ pub(crate) struct PolicyAge {
 }
 
 impl PolicyAge {
-    /// Whether the age permits `C` at this time. It no longer does at the cutoff itself.
+    /// Whether the age permits `C` at this time. It no longer does at the cutoff itself, nor if the policy was verified in
+    /// the future, as then the times aren't of one clock.
     pub(crate) fn is_current(&self, now: Duration) -> bool {
-        self.activation_guaranteed && now < self.expires.min(self.last_verified.saturating_add(self.max_age))
+        self.activation_guaranteed
+            && self.last_verified <= now
+            && now < self.expires.min(self.last_verified.saturating_add(self.max_age))
     }
 }
 
 pub(crate) trait AvailabilityPolicy {
     fn capabilities(&self) -> &'static [Capability];
 
-    /// Decides about an operation together with the steps that it can't succeed without, such as the proof with
-    /// a one-time code for deleting an account. Optional notices aren't such steps, they have their own decision.
+    /// Decides about an operation together with the other steps that it can't succeed without, in any order. The proof
+    /// is part of the operation. Optional notices aren't steps, they have their own decision.
     fn evaluate(&self, operation: Operation, steps: &[Operation], evidence: &Evidence) -> Outcome;
 }
 
@@ -471,23 +790,18 @@ impl AvailabilityPolicy for Verified {
         const DELIVERY: Keys = Keys::of(&[Key::B, Key::W]);
         const SOCKET: Keys = Keys::of(&[Key::Q, Key::H, Key::B, Key::W]);
 
-        let Case {
-            class,
-            all,
-            any,
-            ..
-        } = operation.case();
-
+        let class = operation.case().class;
         if matches!(evidence.mode(), Mode::Isolated | Mode::Recovering) {
             return class.refused();
         }
 
-        let held = evidence.held();
-        let lacks_requirement = !held.contains(all)
-            || (!any.is_empty() && !held.intersects(any))
-            || steps.iter().any(|step| !self.evaluate(*step, &[], evidence).admits());
+        let held = evidence.held;
+        let lacks_requirement =
+            !operation.is_satisfied(held) || steps.iter().any(|step| !self.evaluate(*step, &[], evidence).admits());
 
         match class {
+            // These don't depend on anything else
+            Class::Managed | Class::Excluded | Class::Liveness | Class::Readiness => class.admitted(),
             // An established connection outlives the outage
             Class::Socket if lacks_requirement || !held.contains(SOCKET) => Outcome::Degraded,
             _ if lacks_requirement => class.refused(),

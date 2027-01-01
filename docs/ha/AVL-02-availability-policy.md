@@ -16,9 +16,10 @@ The policy is in [`src/availability.rs`](../../src/availability.rs), its tests i
 | Part | What it is |
 |---|---|
 | `Key`, `Keys` | The 20 evidence keys of AVL-01 under the same names, and a set of them |
-| `Operation` | The 109 operations: 51 rows without branches and 58 branches of the other 23. Each has its ID, its class and the keys that it needs |
+| `Operation` | The 109 operations: 51 rows without branches and 58 branches of the other 23. Each has its ID, its class, the keys that it needs and, as its documentation, the selector of its branch. Also `Unresolved` for a row whose branch is unknown |
+| `Fact`, `Proof` | What a caller has to state about a login or a protected action, see [below](#facts-and-proofs) |
 | `Class` | The kind of work, which determines the words in the columns N, I and R and on the loss of a key |
-| `Evidence` | What the replica knows at this moment. `mode()` derives the mode from it |
+| `Evidence`, `Feature` | What the replica knows at this moment. `mode()` derives the mode from it. Its fields are private, so it is consistent once it exists |
 | `PolicyAge` | Whether the age of a distributed policy still permits `C` |
 | `Outcome` | The words of AVL-01, whether they admit the operation, and the status that AVL-01 proposes for them |
 | `AvailabilityPolicy`, `Verified` | The interface, and the policy of AVL-01 |
@@ -30,26 +31,51 @@ The policy is in [`src/availability.rs`](../../src/availability.rs), its tests i
 
 | Input | Meaning |
 |---|---|
-| `operation` | The row or branch. The caller selects a branch from trusted state, never from a lookup that failed |
-| `steps` | What the operation can't succeed without, such as the proof with a one-time code. Empty for most |
+| `operation` | The row or branch, with its proof if it has the choice. The caller selects a branch from trusted state, never from a lookup that failed |
+| `steps` | What else the operation can't succeed without, in any order. Empty for most |
 | `standing` | `Fenced`, `Ungranted`, `Granted` or `Admitted`. The observer keeps `Fenced` until the explicit release |
-| `verified` | The keys that hold. Unknown, expired, contradictory or wrongly scoped evidence is left out |
-| `disabled` | Keys of features that the deployment doesn't use. They don't make the replica degraded, and don't count as verified |
-| `missed_pull`, `lost_peer` | Make the replica degraded without taking a key |
+| `verified` | The keys that hold. Unknown, expired or wrongly scoped evidence is left out. `Evidence::new` drops `W` without `Q` |
+| `unused` | Features that the deployment or replica is configured without: SSO, mail, push, jobs and WebSocket. No other key can be left out, as every profile needs it. An unused one doesn't make the replica degraded, and doesn't count as verified |
+| `with_missed_pull`, `with_lost_peer` | Make the replica degraded without taking a key |
+| `PolicyAge` | Takes `C` at the cutoff, without the guarantee of A3, and if the last verification is later than now |
 
 No number that depends on C1 to C13 is in the code. Intervals, leases, copies and deadlines are behind the keys, and
 `PolicyAge` takes the allowed age as a parameter.
 
+### Facts and proofs
+
+A caller can't leave out what it doesn't know. This is checked when it is compiled, not by the policy:
+
+```rust
+Operation::login(factor: Fact, device_mail: Fact)  // also device, sso, passkey(mail), personal(mail)
+Operation::UserDel(Proof)                          // also Account, OrgLocal and ADel
+Operation::Unresolved(Row)                         // any other row whose branch is unknown
+
+enum Fact { Required, NotRequired, Unresolved }    // From<Result<bool, E>>, where an error is Unresolved
+enum Proof { NotRequired, Password, OneTimeCode, Unresolved }
+```
+
+- **Logins.** `LoginPlain` and the other branches of LOGIN, DEVICE, SSO, PASSKEY and PERSONAL hold a `Resolved`, which
+  only this module can create. So the only way to a login without a factor is to state that none is required. One
+  unresolved fact makes the whole login unresolved.
+- **Protected actions.** ACCOUNT, ORG.local, ADEL and USERDEL have actions that accept a password or a one-time code. There
+  is no such operation without a `Proof`. Its requirements are those of PROOF.password or PROOF.verify, so a code needs
+  `F`. `NotRequired` is for their other actions, such as the change of a profile or the deletion of a user by an admin.
+- **Unresolved** is refused whatever the evidence is: `temp_error`, or `defer` for JR and `skip` for NOTICE. The hubs don't
+  have it, as a connection is known to be new or established.
+
 ### The decision, in order
 
 1. **Mode.** The first that applies: isolated with a fence, or if a holder of a grant lacks `A` or `T`. Recovering
-   if not admitted, or without `A`, `T`, `K` or `C`. Degraded if another key that isn't disabled is missing, except
+   if not admitted, or without `A`, `T`, `K` or `C`. Degraded if another key is missing that isn't of an unused feature, except
    `V`, or after a missed pull or the loss of a peer. Else online. The loss of `Q` takes `W` with it.
 2. **Isolated or recovering:** the word of that column.
-3. **An established connection:** `degraded` if `Q`, `H`, `B` or `W` or a step is missing. It isn't closed.
-4. **A missing requirement**, of the operation or a step: `temp_error`, `defer` or `skip`, by class.
-5. **A new connection** without `B` or `W`: `degraded`.
-6. Else the word of the column N.
+3. **Liveness, readiness and what isn't offered:** the word of the column N. They need nothing.
+4. **An established connection:** `degraded` if `Q`, `H`, `B` or `W` or a step is missing. It isn't closed.
+5. **A missing requirement**, of the operation, its proof or any step, or an unknown branch: `temp_error`, `defer` or `skip`,
+   by class.
+6. **A new connection** without `B` or `W`: `degraded`.
+7. Else the word of the column N.
 
 ## Standalone
 
@@ -61,34 +87,44 @@ counts both, with every dependency lost: 0 for each of the 109 operations, and 1
 
 ## Comparison with AVL-01
 
-The tests parse the document itself. A table or a header that they don't recognize fails on the number of rows.
+The tests parse the document itself, and know each of its tables by its header. Another one fails.
 
 | Of the document | Compared with |
 |---|---|
-| Keys and modes | `Key::ALL` in order, and `Mode` |
-| 74 rows and 58 branches | IDs in order, the required keys including `Q or V`, and the outcome in N, D, I and R. Columns S and O are checked for their words, as they aren't decisions |
-| "On loss" of each branch | The outcome when each required key is lost alone. Rows without branches take it from the kind of row, by rule 3 |
-| 29 vectors | Condition and expected outcomes, word by word. Then each of the 216 outcomes is evaluated, for every situation that the condition describes |
+| Keys and modes | `Key::ALL` and `Mode`, each in order |
+| 74 rows and 58 branches | IDs in order, the selector, the required keys including `Q or V`, and the words in N, D, I, R and on loss. Columns S and O are checked for their words, as they aren't decisions |
+| Rules | The order of their IDs |
+| Protected-proof compositions | The operations that take a `Proof`, and the operation that each proof stands for |
+| 32 vectors | Every cell in full: condition, snapshots and expected outcomes. The snapshots are then built from that same text, and each of the 240 outcomes is evaluated for each of its snapshots, 388 decisions in all. An outcome without a snapshot fails |
 | Totals | 74 rows, 23 with branches, 109 operations and 436 decisions |
 
-**Prose isn't compared.** That includes the selectors of the branches, what makes a key true, and the numbered rules. A
-change to these has to be carried over by hand.
+**Other prose isn't compared.** That includes what makes a key true and the text of the rules. A change to it has to be
+carried over by hand. `build.yml` also runs for a change to the matrix alone.
+
+For this, AVL-01 got IDs for its rules, a column with the snapshots of each vector, the section on
+[protected-proof compositions](AVL-01-operation-matrix.md#protected-proof-compositions) and the vectors `unresolved`,
+`later-code` and `later-mail`. None of its decisions changed, and its 216 other outcomes are the same.
 
 ## Tests
 
 | Test | Covers |
 |---|---|
-| `each_key_fails_alone` | 109 operations by 20 keys, needed or not. The expectation is computed from the document |
+| `each_loss_has_its_exact_outcome` | 109 operations in 4 standings, without any one, two or three of the 20 keys, needed or not. The expected word is computed from the document |
+| `combined_losses` | Two and more keys at once, with outcomes written out |
 | `rows_without_a_vector` | The 15 rows that no vector names, among them IMPORT, ROTATE, COMPOUND, REQUEST, VIEW and TEXT, with outcomes written out |
-| `proof_with_a_code_needs_the_factor_state` | ACCOUNT, USERDEL, ADEL and ORG.local with a one-time code need `F`, with a password they don't. None needs mail |
-| `a_step_adds_its_requirements` | Every pair of operations with each key lost |
+| `facts_select_the_login_branch` | Every combination of facts, and that a failed lookup isn't an answer |
+| `an_unknown_branch_is_always_refused` | Every row that can be unresolved, and every protected action with an unresolved proof |
+| `a_code_needs_the_factor_state` | The four protected operations with each proof. None needs mail |
+| `every_step_counts_in_any_order` | Every pair of an operation and a step, with a harmless step before or after it |
+| `a_later_step_that_fails_refuses_the_operation` | The same for the cases that matter most, with outcomes written out |
 | `bus_outage_permits_durable_writes` | `AVL01.case.bus`, `AVL01.case.combined`. Only the hubs and BUS notice the outage |
 | `identity_provider_outage_preserves_native_use` | `AVL01.case.provider`. Exactly the seven operations that use the provider are refused |
-| `missing_required_factor_blocks_the_login` | `AVL01.case.factor`, `AVL01.case.mail`, `AVL01.case.enrollment`, and every login that needs a factor with everything else failing as well |
-| `no_outage_looks_like_a_rejection` | No evidence leads to 401 or 403. 400, which `invalid_grant` needs, is only for CONFIG, BACKUP and TEST, which are never offered |
+| `missing_required_factor_blocks_the_login` | `AVL01.case.factor`, `AVL01.case.mail`, `AVL01.case.enrollment`, and the three new vectors. Also the 15 operations that need a factor, listed by hand, with everything else failing as well |
+| `no_outage_looks_like_a_rejection` | The status of each outcome. No outage leads to 401 or 403. 400, which `invalid_grant` needs, is only for CONFIG, BACKUP and TEST, which are never offered |
 | `only_new_access_and_notices_need_mail` | The complete list of operations that need `M`. The only one that replaces access is RECOVER, the exception of AVL-01 |
-| `modes_are_mutually_exclusive` | The entry conditions of the four modes, written independently. Exactly one holds |
-| `decisions_are_total_and_deterministic` | Every combination of standing and relevant keys. Admitted exactly if the replica serves and nothing is missing |
+| `modes_are_mutually_exclusive` | The entry conditions of the four modes, written independently, without up to four keys. Exactly one holds |
+| `an_unused_feature_neither_impairs_nor_permits` | Each of the five features |
+| `a_policy_age_needs_a_consistent_clock` | Both deadlines, and a verification in the future |
 
 ### Changes that the tests have to notice
 
@@ -98,20 +134,33 @@ Each was made on its own. Without a change all tests pass.
 |---|---|
 | A job that lacks a key is skipped, not deferred | `operations_match_the_document` |
 | INVITE.cleanup doesn't need `AW` | `operations_match_the_document` |
-| A new connection checks `B` and `W` before `Q` and `H` | `every_vector_has_its_outcomes` |
+| A new connection checks `B` and `W` before `Q` and `H` | `combined_losses` |
 | EMERGENCY.reject needs `M` | `only_new_access_and_notices_need_mail` |
 | EDIT needs `B` | `bus_outage_permits_durable_writes` |
 | LOGIN.plain needs `P` | `identity_provider_outage_preserves_native_use` |
-| SSO.factor doesn't need `F` | `missing_required_factor_blocks_the_login` |
-| An isolated replica is recovering | `modes_are_mutually_exclusive` |
+| SSO.factor or DEVICE.both doesn't need `F` | `missing_required_factor_blocks_the_login` |
+| An unresolved login is one without a factor, or a failed lookup means that none is required | `facts_select_the_login_branch` |
+| An unresolved proof is none, or a code has the requirements of a password | `missing_required_factor_blocks_the_login` |
+| ADEL ignores its proof | `a_code_needs_the_factor_state` |
+| Only the first or only the last step counts | `a_later_step_that_fails_refuses_the_operation` |
+| ORG.local ignores its proof, or a step, without `F` and `P` | `combined_losses` |
+| NOTICE.worker defers without `J` and `M` | `combined_losses` |
+| EMERGENCY.reject or EDIT is refused without `B` and `M` | `combined_losses` |
+| An isolated replica is recovering, always or only without `F` and `X` | `modes_are_mutually_exclusive` |
 | Recovering is checked before isolated | `modes_are_mutually_exclusive` |
-| ABYTES always needs `Q` | `every_vector_has_its_outcomes` |
-| Steps are ignored | `proof_with_a_code_needs_the_factor_state` |
-| `temp_error` is 401 | `no_outage_looks_like_a_rejection` |
-| `W` holds without `Q` | `decisions_are_total_and_deterministic` |
-| The policy is still valid at the cutoff | `every_vector_has_its_outcomes` |
+| ABYTES always needs `Q` | `each_loss_has_its_exact_outcome` |
+| `temp_error` is 401, or `unsupported` is 503 | `no_outage_looks_like_a_rejection` |
+| `W` holds without `Q` | `combined_losses` |
+| The policy is still valid at the cutoff, or if verified in the future | `a_policy_age_needs_a_consistent_clock` |
+| A feature stands for `Q` | `an_unused_feature_neither_impairs_nor_permits` |
 | Standalone collects evidence | `standalone_consults_no_policy` |
-| In the document: a requirement, the loss of a branch, a cell, a vector, a removed row, an added branch | `operations_match_the_document`, `each_key_fails_alone` or `vectors_match_the_document` |
+| A vector has no snapshot | `every_vector_has_its_outcomes` |
+| A vector loses another key as well, in its text or only when it is run | `vectors_match_the_document`, `every_vector_has_its_outcomes` |
+| In the document: a requirement, selector, cell or loss, a removed row or an added branch | `operations_match_the_document` |
+| In the document: a vector's outcome or snapshot, or a cell outside of the quotes | `vectors_match_the_document` |
+| In the document: two rules swapped, or a table with another header | `the_document_has_the_known_structure` |
+| In the document: a mode twice | `keys_and_modes_match_the_document` |
+| In the document: another proof in a composition | `compositions_match_the_document` |
 
 ## Where AVL-01 leaves room
 
@@ -119,33 +168,36 @@ No contradiction was found. These are readings, none of which changes an outcome
 
 | AVL-01 | Reading here |
 |---|---|
-| Rule 3 resolves requirements in D only, and N is `allow` | They are checked in N as well. Online means that nothing is missing, so this only matters if the caller names an operation of a disabled feature. It is then refused |
+| Rule 3 resolves requirements in D only, and N is `allow` | They are checked in N as well. Online means that nothing is missing, so this only matters if the caller names an operation of an unused feature. It is then refused |
 | "Disabled features stay disabled", without saying what their keys are | They are neither verified nor a reason for D |
 | The absence of `V` "does not impair service" while `Q` holds | It alone leaves the replica online |
 | I and R have the same outcome in every row | Kept. Only the mode tells them apart, so whoever acts on a decision has to look at it: only isolation waits for a release |
-| ACCOUNT, USERDEL, ADEL and ORG.local don't list `F`, though some of their actions accept a one-time code. No vector has this | Rule 5 covers it, with PROOF.verify as a step. A caller that omits the step gets a decision that is too permissive |
+| ACCOUNT, USERDEL, ADEL and ORG.local didn't say that some of their actions accept a one-time code, which needs `F` | Rule 5 covers it. AVL-01 now lists the compositions, and the types here demand the proof |
 | Rule 5 doesn't say which word a refused step leads to | That of the operation, not of the step |
+| The unresolved selector has "the missing-key result", without an ID | `unresolved` in place of the branch, now in AVL-01 as well |
 
 ## For the next packages
 
 - **AVL-03** removes `#[cfg(test)]`, puts a scoped `allow(dead_code)` on what is still unused, and supplies `Evidence`. It
   has to latch `Fenced`, and to leave out what it can't verify.
 - **CFG-05** constructs `Availability` from the selector. `Standalone` is its default.
-- **AVL-04** enforces the decisions, at admission and again at use, and only then declares `PerOperation`. It passes the
-  steps. A notice is never a step, as it would then block what it is about: evaluate NOTICE after the commit.
+- **AVL-04** enforces the decisions, at admission and again at use, and only then declares `PerOperation`. It states the
+  facts and proofs and passes the steps. A notice is never a step, as it would then block what it is about: evaluate
+  NOTICE after the commit.
 - **AVL-05** and **CFG-09** supply `PolicyAge`. All of its times have to be of one trusted clock that a restart doesn't reset.
 - **Not decisions of this policy**, though AVL-01 asks for tests of them: that a wrong factor keeps its normal rejection and
   SSO-only restrictions survive (IAM-04), that a confirmed revocation closes a socket in any mode (IAM-05, AVL-04), that a
   stale scan can't approve a rejected recovery (JOB-05), and that a superseded worker can't resume (JOB-04).
-- **CI** doesn't run the Rust tests for a change to `docs/` alone, as the paths in `.github/workflows/build.yml` don't include
-  it. Such a change to AVL-01 shows up in the next build. Adding `docs/ha/AVL-01-operation-matrix.md` to both lists closes that.
+- **FND-01 and FND-05** say that only verified Read and existing Bytes remain while commits are blocked. That is older than
+  AVL-01, which also admits a new socket as `degraded` while `Q` and `H` hold. Their wording should be clarified to allow
+  that. This package doesn't edit them.
 
 ## Acceptance criteria
 
 | Criterion | Evidence |
 |---|---|
 | Existing standalone fixtures pass with default behavior | [Results](#results), with fixtures and snapshots unchanged |
-| Table tests cover independently failing dependencies | `each_key_fails_alone`, `rows_without_a_vector`, `every_vector_has_its_outcomes` |
+| Table tests cover independently failing dependencies | `each_loss_has_its_exact_outcome`, `combined_losses`, `rows_without_a_vector`, `every_vector_has_its_outcomes` |
 | A bus outage permits durable writes | `bus_outage_permits_durable_writes` |
 | An unavailable IdP preserves permitted native use | `identity_provider_outage_preserves_native_use` |
 | Missing required MFA blocks the affected login | `missing_required_factor_blocks_the_login` |
@@ -156,8 +208,10 @@ On macOS 27.3 (arm64) with Rust 1.100.1 and a `dev` build of `sqlite,mysql,postg
 
 | Suite | Passed | Failed | Skipped |
 |---|---|---|---|
-| `cargo test`, unit tests, 18 of them for the policy | 123 | 0 | 0 |
+| `cargo test`, unit tests, 24 of them for the policy | 144 | 0 | 0 |
 | `cargo test`, startup fixtures of FND-05a | 23 | 0 | 0 |
 | Standalone baseline on SQLite | 72 | 0 | 4 |
 
-The skipped fixtures are opt-in, need Linux or need another database. CI also runs the baseline on the other databases.
+The skipped fixtures are opt-in, need Linux or need another database. The baseline
+ran before CFG-02 and BUS-02 were merged into this change, whose server is otherwise that of `main`. CI runs it on every
+database.
