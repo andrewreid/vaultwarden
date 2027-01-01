@@ -172,8 +172,8 @@ and new.
 | MySQL 9.7.4 | 30 passed |
 | PostgreSQL 18.7 | 30 passed |
 
-The counts include subtests. With the fixtures of FIL-01 merged, 42 passed on SQLite and 40 on PostgreSQL. The others are
-skipped there by FIL-01. The fixtures add about 45 seconds per database.
+The counts include subtests. With the fixtures of FIL-01 and NET-01
+merged, 42 passed on SQLite and 40 on PostgreSQL. Those two skip 2 and 4 of their own. The fixtures add about 45 seconds per database.
 
 A test that is ended early, by its own timeout or by a signal, now also removes the data folders of its servers.
 
