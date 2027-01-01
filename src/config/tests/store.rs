@@ -11,7 +11,7 @@ use crate::{
 };
 
 #[derive(Default)]
-struct InMemoryConfigStore {
+pub(super) struct InMemoryConfigStore {
     saved: Mutex<Option<ConfigBuilder>>,
 }
 
@@ -76,7 +76,7 @@ async fn in_memory_config_store_contract() {
     config_store_contract(&InMemoryConfigStore::default(), &[]).await;
 }
 
-fn json_file_fixture() -> (FixtureDir, PathBuf, JsonFileConfigStore) {
+pub(super) fn json_file_fixture() -> (FixtureDir, PathBuf, JsonFileConfigStore) {
     let root =
         env::temp_dir().canonicalize().unwrap().join(format!("vaultwarden-config-store-{}", crate::util::get_uuid()));
     fs::create_dir(&root).unwrap();

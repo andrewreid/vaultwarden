@@ -16,9 +16,9 @@ pub(crate) trait ConfigStore: Send + Sync {
 | Moved code | Before (`1b54d2de`) | After |
 | --- | --- | --- |
 | Parent and file name resolution | [src/config.rs:33](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L33) | [src/config/store.rs:32](../../src/config/store.rs#L32) |
-| Read, parse, missing-file handling and success notice | [src/config.rs:287](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L287) | [src/config/store.rs:48](../../src/config/store.rs#L48) |
+| Read, parse, missing-file handling and success notice | [src/config.rs:287](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L287) | [src/config/store.rs:44](../../src/config/store.rs#L44) |
 | Status type | [src/config.rs:1628](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L1628) | [src/config/store.rs:6](../../src/config/store.rs#L6) |
-| OpenDAL write and delete | [src/config.rs:1722](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L1722), [src/config.rs:1794](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L1794) | [src/config/store.rs:68](../../src/config/store.rs#L68), [src/config/store.rs:74](../../src/config/store.rs#L74) |
+| OpenDAL write and delete | [src/config.rs:1722](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L1722), [src/config.rs:1794](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L1794) | [src/config/store.rs:64](../../src/config/store.rs#L64), [src/config/store.rs:70](../../src/config/store.rs#L70) |
 
 | Preserved behavior | Evidence |
 | --- | --- |
