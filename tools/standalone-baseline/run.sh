@@ -55,6 +55,15 @@ if [[ -z "${VW_BASELINE_URL:-}" ]]; then
     address="$(compose port "${service}" "${port}")"
     VW_BASELINE_DATABASE_URL="${scheme}://$(setting USER):$(setting PASSWORD)@${address}/$(setting "DB|DATABASE")"
     export VW_BASELINE_DATABASE_URL
+
+    # For the fixtures that change a row directly, see database.mjs
+    VW_BASELINE_SQL_CLIENT="docker exec --interactive $(compose ps --quiet "${service}")"
+    if [[ "${backend}" == postgresql ]]; then
+      VW_BASELINE_SQL_CLIENT+=" psql --username=$(setting USER) --dbname=$(setting DB) --quiet --no-align --tuples-only --set=ON_ERROR_STOP=1"
+    else
+      VW_BASELINE_SQL_CLIENT+=" ${backend} --user=$(setting USER) --password=$(setting PASSWORD) --batch --skip-column-names $(setting DATABASE)"
+    fi
+    export VW_BASELINE_SQL_CLIENT
   fi
 fi
 

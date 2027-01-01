@@ -1,0 +1,36 @@
+{
+  "reminders": [
+    {
+      "to": "reminder-takeover@baseline.example",
+      "subject": "Emergency access request by bob is pending",
+      "text": "bob has a pending emergency access request to Takeover your account. You may login on the web vault (<url>) and manually approve or reject this request.\n\nIf you do nothing, the request will automatically be approved after 1 day(s).\n\n===\nGithub: https://github.com/dani-garcia/vaultwarden"
+    },
+    {
+      "to": "reminder-view@baseline.example",
+      "subject": "Emergency access request by bob is pending",
+      "text": "bob has a pending emergency access request to View your account. You may login on the web vault (<url>) and manually approve or reject this request.\n\nIf you do nothing, the request will automatically be approved after 1 day(s).\n\n===\nGithub: https://github.com/dani-garcia/vaultwarden"
+    }
+  ],
+  "grants": [
+    {
+      "to": "bob@baseline.example",
+      "subject": "Emergency access request for past-takeover approved",
+      "text": "past-takeover has approved your emergency access request. You may now login on the web vault (<url>) and access their account.\n\n===\nGithub: https://github.com/dani-garcia/vaultwarden"
+    },
+    {
+      "to": "bob@baseline.example",
+      "subject": "Emergency access request for past-view approved",
+      "text": "past-view has approved your emergency access request. You may now login on the web vault (<url>) and access their account.\n\n===\nGithub: https://github.com/dani-garcia/vaultwarden"
+    },
+    {
+      "to": "past-takeover@baseline.example",
+      "subject": "Emergency access request by bob granted",
+      "text": "bob has been granted emergency access to Takeover your account. You may login on the web vault (<url>) and manually revoke this request.\n\n===\nGithub: https://github.com/dani-garcia/vaultwarden"
+    },
+    {
+      "to": "past-view@baseline.example",
+      "subject": "Emergency access request by bob granted",
+      "text": "bob has been granted emergency access to View your account. You may login on the web vault (<url>) and manually revoke this request.\n\n===\nGithub: https://github.com/dani-garcia/vaultwarden"
+    }
+  ]
+}

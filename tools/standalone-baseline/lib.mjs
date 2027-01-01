@@ -84,6 +84,10 @@ export class Server {
     #child;
     #dataFolder;
 
+    get dataFolder() {
+        return this.#dataFolder;
+    }
+
     // Starts a server on an empty data folder. `env` adds to or replaces the baseline configuration.
     static async start(env = {}) {
         const server = new Server();

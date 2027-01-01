@@ -64,7 +64,7 @@ tests below.
 
 That a job ran shows in the log. It is the only thing that all jobs have in common and that is visible from the outside,
 so those fixtures compare one complete log message per job, and have to follow when such a message changes. The effect
-of a job is only checked for the Send purge. JOB-01 is to cover the others.
+of a job is only checked for the Send purge here. [JOB-01](JOB-01-schedule-inventory.md) checks them all.
 
 ### Default schedules
 
