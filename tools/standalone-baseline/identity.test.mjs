@@ -592,6 +592,60 @@ test("the personal API key", async (t) => {
     steps.matches(t, "api-key");
 });
 
+test("native login and refresh with SSO disabled and no identity provider", ownServer, async () => {
+    const env = { SSO_ENABLED: "false", SSO_ONLY: "true", SSO_AUTHORITY: "http://127.0.0.1:1" };
+    await withServer(env, async (_own, recorder) => {
+        const alice = await signUp(recorder, "alice");
+        const { id } = await alice.ok("GET", "/api/accounts/profile");
+        const signedIn = await login(alice);
+        assert.equal(signedIn.status, 200);
+        const access = claims(signedIn.body.access_token);
+        assert.equal(access.sub, id);
+        assert.deepEqual(access.amr, ["Application"]);
+        assert.deepEqual(access.scope, ["api", "offline_access"]);
+        assert.equal(claims(signedIn.body.refresh_token).sub, "password");
+
+        const renewed = await alice.tokenRequest({ grant_type: "refresh_token", client_id: "web", refresh_token: signedIn.body.refresh_token });
+        assert.equal(renewed.status, 200);
+        assert.equal(claims(renewed.body.refresh_token).sub, "password");
+        assert.equal(claims(renewed.body.access_token).sub, id);
+        await usable(alice, renewed);
+
+        const unavailable = await alice.tokenRequest({ grant_type: "authorization_code" });
+        assert.equal(unavailable.status, 400);
+        assert.equal(unavailable.body.message, "SSO sign-in is not available");
+    });
+});
+
+test("the organization API key issues an organization token without a device", async () => {
+    const recorder = new Recorder(await server());
+    const alice = await signUp(recorder, "alice");
+    const { id: orgId } = await createOrganization(alice);
+    const { apiKey } = await alice.ok("POST", `/api/organizations/${orgId}/api-key`, secret);
+    const clientId = `organization.${orgId}`;
+    const withKey = (client_secret) => alice.tokenRequest({
+        grant_type: "client_credentials",
+        client_id: clientId,
+        client_secret,
+        scope: "api.organization",
+    });
+    const { status, body } = await withKey(apiKey);
+    assert.equal(status, 200);
+    const { access_token, ...response } = body;
+    assert.deepEqual(response, { expires_in: 3600, token_type: "Bearer", scope: "api.organization" });
+    const token = claims(access_token);
+    assert.equal(token.client_id, clientId);
+    assert.equal(token.client_sub, orgId);
+    assert.deepEqual(token.scope, ["api.organization"]);
+    assert.equal(token.exp - token.nbf, response.expires_in);
+    assert.equal((await alice.call("POST", "/api/public/organization/import", {
+        groups: [], members: [], overwriteExisting: false,
+    }, { token: access_token })).status, 200);
+    const refused = await withKey("wrong");
+    assert.equal(refused.status, 400);
+    assert.equal(refused.body.message, "Incorrect client_secret");
+});
+
 test("login with device, from request to login", async (t) => {
     const recorder = new Recorder(await server());
     const steps = new Steps(recorder);
@@ -625,7 +679,9 @@ test("login with device, from request to login", async (t) => {
     steps.add("response again", await response(), approval);
     steps.add("login with a wrong access code", await login(phone, withRequest(id, "wrong")));
     steps.add("login with the master password as the access code", await login(phone, withRequest(id, PASSWORD_HASH)));
-    steps.add("login", await login(phone, withRequest(id)));
+    const approvedLogin = await login(phone, withRequest(id));
+    steps.add("login", approvedLogin);
+    assert.equal(claims(approvedLogin.body.refresh_token).sub, "password");
     steps.add("login again", await login(phone, withRequest(id)));
     steps.add("response after the login", await response(), approval);
 
@@ -770,7 +826,9 @@ test("login with a passkey", ownServer, async (t) => {
         const { body: first } = await passkeyOptions(recorder);
         const answer = authenticator.sign(first.options);
         steps.note("lifetime of the challenge in seconds", claims(first.token).exp - claims(first.token).nbf);
-        steps.add("login, with a second factor on the account", await passkeyLogin(laptop, first.token, answer), remembered);
+        const loggedIn = await passkeyLogin(laptop, first.token, answer);
+        steps.add("login, with a second factor on the account", loggedIn, remembered);
+        assert.equal(claims(loggedIn.body.refresh_token).sub, "webauthn");
         steps.add("the same answer again", await passkeyLogin(laptop, first.token, answer));
         const stranger = new Authenticator(env.DOMAIN);
         stranger.register({ user: { id: Buffer.alloc(16, 1).toString("base64url") }, challenge: "" });
