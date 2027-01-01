@@ -60,12 +60,27 @@ export function parseAppleService(base, overlay, settings, { service, prefix, po
         assert.ok(words.length && words.every((word) => typeof word === "string" && word.length));
         assert.ok(mode === "CMD" || (mode === "CMD-SHELL" && words.length === 1), "expected CMD or CMD-SHELL");
         const command = mode === "CMD" ? words : ["/bin/sh", "-c", words[0].replaceAll("$$", "$")];
-        // Pass only the selected image's fixture variables. The rest of test.env configures other services.
-        const environment = Object.entries(settings).filter(([name]) => name.startsWith(`${prefix}_`));
-        assert.ok(environment.some(([name]) => name === `${prefix}_USER`), "missing database environment");
-        for (const [name, value] of environment) {
-            assert.ok(/^[A-Z0-9_]+$/.test(name) && !/[\r\n$]/.test(value), `unsupported value for ${name}`);
+        // Compose loads every assignment from test.env. Its current expansion syntax uses only
+        // ${NAME} and ${NAME:-default}; reject other forms on Apple so newer fixtures cannot drift.
+        const expanded = new Map();
+        const resolving = new Set();
+        function expand(name) {
+            if (expanded.has(name)) return expanded.get(name);
+            assert.ok(!resolving.has(name), `cyclic environment reference at ${name}`);
+            assert.match(name, /^[A-Z0-9_]+$/);
+            resolving.add(name);
+            const value = settings[name].replace(/\$\{([A-Z0-9_]+)(?::-(.*?))?\}/g, (_, key, fallback) => {
+                const previous = process.env[key] ?? (key !== name && Object.hasOwn(settings, key) ? expand(key) : undefined);
+                assert.ok(previous !== undefined || fallback !== undefined, `unknown variable ${key} in ${name}`);
+                return fallback === undefined ? previous : previous || fallback;
+            });
+            assert.ok(!/[\r\n$]/.test(value), `unsupported value for ${name}`);
+            resolving.delete(name);
+            expanded.set(name, value);
+            return value;
         }
+        const environment = Object.keys(settings).map((name) => [name, expand(name)]);
+        assert.ok(expanded.has(`${prefix}_USER`), "missing database environment");
         return { image: fields.get("image"), environment, command, port };
     } catch (error) {
         throw new Error(`Cannot read ${service} from the Compose fixtures for Apple container: ${error.message}`, { cause: error });

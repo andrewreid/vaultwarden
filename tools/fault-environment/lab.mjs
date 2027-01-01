@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { createDatabase, selectRuntime } from "../standalone-baseline/container-runtime.mjs";
+import { createDatabase, selectRuntime, tcpReady, withReadinessLogs } from "../standalone-baseline/container-runtime.mjs";
 import { databases, readSettings } from "../standalone-baseline/database-service.mjs";
 import { Recorder, Server, until } from "../standalone-baseline/lib.mjs";
 import { Ledger } from "./ledger.mjs";
@@ -69,7 +69,7 @@ class Postgres {
         const address = await this.runtime.address();
         assert.match(address, /^127\.0\.0\.1:\d+$/);
         this.#endpoint.forwardTo(Number(address.split(":")[1]));
-        await this.ready();
+        await withReadinessLogs(() => this.ready(), this.runtime.logs, this.#startup.signal);
     }
 
     url(replica) {
@@ -78,6 +78,10 @@ class Postgres {
         url.password = POSTGRES_PASSWORD;
         url.search = new URLSearchParams({ application_name: `vw-${replica}`, connect_timeout: "2" });
         return url.toString();
+    }
+
+    answersNewConnection() {
+        return tcpReady(this.#endpoint.port, true);
     }
 
     async ready() {
@@ -104,7 +108,9 @@ class Postgres {
         this.#endpoint.forwardTo(undefined);
         return this.#control("stop", async () => {
             await this.runtime.stop();
-            return { exitCode: await this.runtime.exitCode() };
+            const exitCode = await this.runtime.exitCode();
+            assert.equal(exitCode, 0, "PostgreSQL stopped gracefully");
+            return { exitCode };
         });
     }
 
@@ -128,12 +134,14 @@ class Postgres {
     }
 
     async #setPaused(paused) {
-        if (this.runtime.pause) {
-            await (paused ? this.runtime.pause() : this.runtime.resume());
+        // Cleanup must resume a partially applied freeze even if the runtime reports an error.
+        if (paused) {
+            this.#paused = true;
+            await this.runtime.pause();
         } else {
-            this.#endpoint.setPaused(paused);
+            await this.runtime.resume();
+            this.#paused = false;
         }
-        this.#paused = paused;
     }
 
     pause() {

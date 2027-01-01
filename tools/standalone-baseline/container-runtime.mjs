@@ -6,21 +6,43 @@ import { appleService, fixtureEnv, manifest, override, playwright } from "./data
 
 const loopback = "127.0.0.1";
 
-export function selectRuntime({ env = process.env, platform = process.platform, status = appleStatus } = {}) {
-    const requested = env.VW_CONTAINER_RUNTIME;
-    if (requested !== undefined) {
-        if (requested === "docker" || requested === "apple") return requested;
-        throw new Error("VW_CONTAINER_RUNTIME must be docker or apple");
-    }
-    return platform === "darwin" && status(env) ? "apple" : "docker";
+export function selectRuntime({ env = process.env, platform = process.platform, checkApple = requireApple } = {}) {
+    const runtime = env.VW_CONTAINER_RUNTIME ?? (platform === "darwin" ? "apple" : "docker");
+    if (runtime === "apple") checkApple(env);
+    else if (runtime !== "docker") throw new Error("VW_CONTAINER_RUNTIME must be docker or apple");
+    return runtime;
 }
 
-function appleStatus(env) {
-    const result = spawnSync("container", ["system", "status", "--format", "json"], { env, timeout: 2_000, encoding: "utf8" });
+function requireApple(env) {
+    const result = spawnSync("container", ["system", "status", "--format", "json"], { env, timeout: 2_000, killSignal: "SIGKILL", encoding: "utf8" });
+    const fail = (reason) => { throw new Error(`Apple container: ${reason}. Set VW_CONTAINER_RUNTIME=docker to use Docker explicitly.`); };
+    if (result.error?.code === "ENOENT") fail("container CLI is missing from PATH");
+    if (result.error?.code === "ETIMEDOUT") fail("system status timed out after 2 seconds");
+    if (result.error || result.status !== 0) {
+        fail(result.error?.message || result.stderr.trim() || `system status exited with ${result.signal ?? result.status}`);
+    }
+    let status;
     try {
-        return result.status === 0 && JSON.parse(result.stdout).status === "running";
+        ({ status } = JSON.parse(result.stdout));
     } catch {
-        return false;
+        fail("system status did not return valid JSON");
+    }
+    if (status !== "running") fail(`system status is ${status ?? "unknown"}. Run container system start`);
+}
+
+export async function withReadinessLogs(ready, logs, signal) {
+    try {
+        return await ready();
+    } catch (error) {
+        if (!signal?.aborted) {
+            try {
+                const output = await logs();
+                if (output) console.error(output);
+            } catch (logError) {
+                console.error(`Could not read database container logs: ${logError.stderr?.trim() || logError.message}`);
+            }
+        }
+        throw error;
     }
 }
 
@@ -49,7 +71,7 @@ async function freePort() {
     return port;
 }
 
-function tcpReady(port, postgres) {
+export function tcpReady(port, postgres) {
     return new Promise((resolve) => {
         const socket = connect(port, loopback);
         const finish = (ready) => { socket.destroy(); resolve(ready); };
@@ -122,6 +144,16 @@ export function createDatabase(runtime, project, database, { fault = false, diag
         }
     }
 
+    const retryDiagnostic = (error) => diagnostic("postgres-cleanup-retry", { error: error.message });
+    const retryCleanup = (description, check) => poll(description, async () => {
+        try {
+            return await check();
+        } catch (error) {
+            retryDiagnostic(error);
+            return false;
+        }
+    }, 15_000);
+
     if (runtime === "docker") {
         if (!env.DOCKER_HOST && !env.DOCKER_CONTEXT) {
             const context = spawnSync("docker", ["context", "show"], { env, encoding: "utf8" });
@@ -134,9 +166,14 @@ export function createDatabase(runtime, project, database, { fault = false, diag
             "--file", manifest, "--file", override, "--env-file", fixtureEnv, "--profile", "playwright", ...args], options);
         const resources = () => Promise.all([["ps", "-aq"], ["network", "ls", "-q"], ["volume", "ls", "-q"]].map((args) =>
             command([...args, "--filter", `label=com.docker.compose.project=${project}`], { timeout: 5_000 })));
+        const logs = () => compose(["logs", "--no-color", "--tail", "100", service], { timeout: 5_000 });
         return {
-            start: (cancel) => compose(["up", "--detach", ...(fault ? [] : ["--wait"]), service],
-                { timeout: fault ? startupTimeout : 0, cancel, stderr: !fault, stdout: !fault }),
+            start(cancel) {
+                const up = () => compose(["up", "--detach", ...(fault ? [] : ["--wait"]), service],
+                    { timeout: fault ? startupTimeout : 0, cancel, stderr: !fault, stdout: !fault });
+                return withReadinessLogs(up, logs, cancel);
+            },
+            logs,
             address: () => compose(["port", service, String(database.port)]),
             sqlClient: async () => ["docker", "exec", "--interactive", await compose(["ps", "--quiet", service])],
             exec: (envArgs, args, timeout) => compose(["exec", "-T", ...envArgs, service, ...args], { timeout }),
@@ -160,14 +197,14 @@ export function createDatabase(runtime, project, database, { fault = false, diag
                         console.error(`${error.message}; retrying project cleanup`);
                     }
                 }
-                await poll(`Compose project ${project} to have no resources`, async () => {
+                await retryCleanup(`Compose project ${project} to have no resources`, async () => {
                     try {
                         await compose(["down", "--timeout", "5", "--volumes", "--remove-orphans"], { timeout: 8_000 });
                     } catch (error) {
-                        diagnostic("postgres-cleanup-retry", { error: error.message });
+                        retryDiagnostic(error);
                     }
                     return (await resources()).every((result) => result === "");
-                }, 15_000);
+                });
             },
             resources,
         };
@@ -180,12 +217,11 @@ export function createDatabase(runtime, project, database, { fault = false, diag
     const resources = async () => JSON.parse(await command(["ls", "--all", "--format", "json"], { timeout: 5_000 }))
         .filter(({ id }) => id === project).map(({ id }) => id);
     const remove = async () => {
-        await poll(`Apple container ${project} to be removed`, async () => {
+        await retryCleanup(`Apple container ${project} to be removed`, async () => {
             if (!(await resources()).length) return true;
-            await command(["rm", "--force", project], { timeout: 8_000 }).catch((error) =>
-                diagnostic("postgres-cleanup-retry", { error: error.message }));
+            await command(["rm", "--force", project], { timeout: 8_000 }).catch(retryDiagnostic);
             return !(await resources()).length;
-        }, 15_000);
+        });
     };
 
     const startAttached = async () => {
@@ -196,12 +232,18 @@ export function createDatabase(runtime, project, database, { fault = false, diag
         void attached.result.then((exit) => { result = { ...exit, stderr: errorOutput }; },
             (error) => { result = { stderr: error.message }; });
         await poll("Apple PostgreSQL container to start", async () => {
-            if (result) throw Object.assign(new Error(`container start failed: ${result.stderr || result.code}`), result);
+            if (result) {
+                if (result.signal) throw new Error(`Attached Apple start client was killed by ${result.signal}`);
+                throw Object.assign(new Error(`container start failed: ${result.stderr || result.code}`), result);
+            }
             return await inspect() === "running";
         }, startupTimeout);
     };
 
     const exec = (envArgs, args, timeout) => command(["exec", ...envArgs, project, ...args], { timeout });
+    const logs = () => command(["logs", "--tail", "100", project], { timeout: 5_000 });
+    const signalInit = (signal) => command(["kill", "--signal", signal, project]);
+    const signalProcesses = (signal) => exec([], ["sh", "-c", `kill -${signal} -1`]);
     return {
         async start(cancel) {
             const config = appleService(database);
@@ -223,25 +265,36 @@ export function createDatabase(runtime, project, database, { fault = false, diag
                     await remove();
                 }
             }
-            await poll(`${service} health check and TCP listener`, async () => {
+            await withReadinessLogs(() => poll(`${service} health check and TCP listener`, async () => {
                 try {
                     await exec([], config.command, 2_000);
                     return await tcpReady(port, database.prefix === "POSTGRES");
                 } catch {
                     return false;
                 }
-            }, 45_000, cancel);
+            }, 45_000, cancel), logs, cancel);
         },
+        logs,
         address: () => `${loopback}:${port}`,
         sqlClient: () => ["container", "exec", "--interactive", project],
         exec,
         stop: () => command(["stop", "--time", "5", project]),
-        kill: () => command(["kill", "--signal", "KILL", project]),
+        kill: () => signalInit("KILL"),
         restart: startAttached,
+        async pause() {
+            // Stop the postmaster before freezing its workers, so it cannot accept or fork another one.
+            await signalInit("STOP");
+            await signalProcesses("STOP");
+        },
+        async resume() {
+            await signalProcesses("CONT");
+            await signalInit("CONT");
+        },
         async exitCode() {
             const exit = await poll("the attached Apple start client to exit", () => result, 8_000);
-            assert.equal(await inspect(), "stopped");
+            if (exit.signal) throw new Error(`Attached Apple start client was killed by ${exit.signal}`);
             assert.equal(typeof exit.code, "number", exit.stderr);
+            assert.equal(await inspect(), "stopped");
             return exit.code;
         },
         async close() {

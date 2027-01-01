@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { Hub, PASSWORD_HASH, Recorder, encrypted, until } from "../standalone-baseline/lib.mjs";
 import { Lab } from "./lab.mjs";
@@ -575,14 +576,33 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
 
     await drill("session termination, read-only PostgreSQL and process pause/resume", async () => {
         const ledger = lab.ledger("read-only");
+        await lab.db.sql("CREATE TABLE freeze_witness (id integer PRIMARY KEY)");
+        assert.equal(await lab.db.answersNewConnection(), true);
+        const writer = lab.db.sql("INSERT INTO freeze_witness SELECT 1 FROM pg_sleep(4) RETURNING id",
+            { application: "freeze-writer", timeout: 16_000 });
+        // Attach a rejection handler before probing the session. Keep its actual result for the recovery check.
+        const outcome = writer.then((value) => ({ value }), (error) => ({ error }));
+        await until("the write has reached PostgreSQL and is waiting in pg_sleep", async () =>
+            await lab.db.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'freeze-writer' AND wait_event = 'PgSleep'") === "1");
         await lab.db.pause();
         try {
-            const answers = await Promise.allSettled(["A", "B"].map((replica) =>
-                lab.call(replica, "GET", "/api/sync", { ...auth, signal: AbortSignal.timeout(600) })));
+            const [answers, observer, completion] = await Promise.all([
+                Promise.allSettled(["A", "B"].map((replica) =>
+                    lab.call(replica, "GET", "/api/sync", { ...auth, signal: AbortSignal.timeout(600) }))),
+                lab.db.answersNewConnection(),
+                Promise.race([outcome, delay(5_000, "paused")]),
+            ]);
             assert.ok(answers.every((answer) => answer.status === "rejected"), "paused database stalls both existing pools");
+            assert.equal(observer, false, "new observer receives no PostgreSQL response during the freeze");
+            assert.equal(completion, "paused", "the in-flight write must stay pending beyond its unpaused delay");
         } finally {
             await lab.db.resume();
         }
+        assert.equal(await writer, "1");
+        assert.equal(await lab.db.sql("SELECT id FROM freeze_witness"), "1");
+        assert.equal(await lab.db.answersNewConnection(), true);
+        lab.event("postgres-freeze-observed", { writerPendingDuringPause: true, observerAnsweredDuringPause: false,
+            writerCommittedAfterResume: true });
         const severed = Number(await lab.db.terminateSessions());
         assert.ok(severed >= 2);
         await lab.db.readOnly(true);

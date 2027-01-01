@@ -1,12 +1,16 @@
 // A delayed startup client creates the resource after the interrupt. Teardown must wait for it on either runtime.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { until } from "../lib.mjs";
+
+const exec = promisify(execFile);
+const run = join(import.meta.dirname, "../run.sh");
 
 const fake = `#!${process.execPath}
 const { appendFileSync, existsSync, rmSync, writeFileSync } = require("node:fs");
@@ -15,7 +19,10 @@ const directory = process.env.RUNTIME_TEST_DIRECTORY;
 const path = (file) => join(directory, file);
 const args = process.argv.slice(2);
 const log = (entry) => appendFileSync(path("trace"), entry + "\\n");
-if (args.includes("up") || args[0] === "run") {
+if (args[0] === "system") {
+    console.log(JSON.stringify({ status: process.env.RUNTIME_TEST_SYSTEM ?? "running" }));
+} else if (args.includes("up") || args[0] === "run") {
+    if (process.env.RUNTIME_TEST_FAIL) process.exit(23);
     writeFileSync(path("pid"), String(process.pid));
     const timer = setInterval(() => {
         if (!existsSync(path("go"))) return;
@@ -25,6 +32,10 @@ if (args.includes("up") || args[0] === "run") {
         log("created");
     }, 20);
 } else if (args[0] === "ls") {
+    if (!existsSync(path("listing-failed"))) {
+        writeFileSync(path("listing-failed"), "");
+        process.exit(12);
+    }
     console.log(JSON.stringify(existsSync(path("resource")) ? [{ id: require("node:fs").readFileSync(path("resource"), "utf8") }] : []));
 } else if (args.includes("down") || args[0] === "rm") {
     if (existsSync(path("resource"))) log("removed");
@@ -43,7 +54,7 @@ for (const runtime of ["docker", "apple"]) {
                 mkdirSync(tmp);
                 const executable = join(directory, runtime === "docker" ? "docker" : "container");
                 writeFileSync(executable, fake, { mode: 0o755 });
-                const child = spawn(join(import.meta.dirname, "../run.sh"), ["postgresql"], {
+                const child = spawn(run, ["postgresql"], {
                     detached: true, stdio: ["ignore", "ignore", "pipe"],
                     env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, TMPDIR: tmp,
                         VW_BASELINE_URL: "", VW_BASELINE_BIN: "/unused", VW_BASELINE_DEADLINE_SECONDS: "15",
@@ -76,4 +87,39 @@ for (const runtime of ["docker", "apple"]) {
             });
         }
     }
+}
+
+test("Apple runtime reports a stopped system and propagates a nonzero database startup exit", async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "vw-cli-failure-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(join(directory, "container"), fake, { mode: 0o755 });
+    const env = { ...process.env, PATH: `${directory}:${process.env.PATH}`, TMPDIR: directory,
+        VW_BASELINE_URL: "", VW_BASELINE_BIN: "/unused", VW_CONTAINER_RUNTIME: "apple",
+        RUNTIME_TEST_FAIL: "1", RUNTIME_TEST_DIRECTORY: directory };
+    for (const [status, code] of [["stopped", 2], ["running", 23]]) {
+        await assert.rejects(exec(run, ["postgresql"], { env: { ...env, RUNTIME_TEST_SYSTEM: status }, timeout: 5_000 }),
+            (error) => error.code === code && (status !== "stopped" || error.stderr.includes("system status is stopped")));
+    }
+    assert.deepEqual(readdirSync(directory).sort(), ["container", "listing-failed"]);
+});
+
+for (const [fixture, code] of [["throw new Error('fixture failed');", 1], ["setInterval(() => {}, 100);", 124]]) {
+    test(`baseline preserves runner exit ${code}`, async (t) => {
+        const directory = mkdtempSync(join(tmpdir(), "vw-runner-exit-"));
+        t.after(() => rmSync(directory, { recursive: true, force: true }));
+        for (const file of ["baseline.mjs", "container-runtime.mjs", "database-service.mjs"]) {
+            copyFileSync(join(import.meta.dirname, "..", file), join(directory, file));
+        }
+        writeFileSync(join(directory, "probe.test.mjs"), fixture);
+        const env = { ...process.env, TMPDIR: directory, VW_BASELINE_BIN: "/unused", VW_BASELINE_URL: "",
+            VW_BASELINE_FILE_STORAGE: "", VW_BASELINE_DEADLINE_SECONDS: code === 124 ? "1" : "10" };
+        delete env.NODE_TEST_CONTEXT;
+        const { stdout, stderr, code: failure } = await exec(process.execPath, [join(directory, "baseline.mjs"), "sqlite"], {
+            env, timeout: 5_000,
+        }).catch((error) => error);
+        assert.equal(failure, code, stdout + stderr);
+        if (code === 124) assert.match(stderr, /did not finish within 1 seconds/);
+        else assert.match(stdout, /fixture failed/);
+        assert.ok(readdirSync(directory).every((file) => !file.startsWith("vw-baseline-run-")));
+    });
 }

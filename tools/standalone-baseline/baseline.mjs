@@ -50,17 +50,20 @@ async function run(executable, args, options) {
 }
 
 async function baseline() {
+    const external = process.env.VW_BASELINE_URL;
+    const database = external ? undefined : databases[backend];
     let runtime;
-    try {
-        runtime = selectRuntime();
-    } catch (error) {
-        console.error(error.message);
-        return 2;
+    if (database) {
+        try {
+            runtime = selectRuntime();
+        } catch (error) {
+            console.error(error.message);
+            return 2;
+        }
+        console.error(`Container runtime: ${runtime}`);
     }
-    console.error(`Container runtime: ${runtime}`);
     scratch = mkdtempSync(join(tmpdir(), "vw-baseline-run-"));
 
-    const external = process.env.VW_BASELINE_URL;
     const s3 = process.env.VW_BASELINE_FILE_STORAGE === "s3";
     if (!external && !process.env.VW_BASELINE_BIN) {
         const target = process.env.CARGO_TARGET_DIR || join(root, "target");
@@ -71,14 +74,13 @@ async function baseline() {
         process.env.VW_BASELINE_BIN = join(targetDir, "debug/vaultwarden");
     }
 
-    const database = databases[backend];
     timer = setTimeout(() => {
         if (active && (active.child.exitCode !== null || active.child.signalCode !== null)) return;
         console.error(`The database startup and tests did not finish within ${deadline} seconds (VW_BASELINE_DEADLINE_SECONDS)`);
         interrupt(124);
     }, Number(deadline) * 1_000);
 
-    if (!external && database) {
+    if (database) {
         const project = `vw-baseline-${process.pid}-${randomBytes(4).toString("hex")}`;
         db = createDatabase(runtime, project, database);
         // Startup is in its own group. On cancellation, let the in-flight create finish before down/rm.
