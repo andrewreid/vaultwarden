@@ -1,0 +1,503 @@
+[
+  {
+    "name": "alice first",
+    "request": "POST /api/folders",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "<uuid:1>",
+      "name": "2.xUi0ufbl47YjUr5oKJ3hIw==|Da4tcQ4EnJvILZ09qGq/0JjimlhvB1yucZjW3YodZ9E=|vndAyycUJFQwpY+3Mgy5KySbhU0eZN7oOf1fFXqrSGs=",
+      "object": "folder",
+      "revisionDate": "<date>"
+    }
+  },
+  {
+    "name": "alice first",
+    "request": "PUT /api/folders/<uuid:1>",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "<uuid:1>",
+      "name": "2.OU8Oh0ZkIbxN+T+y/I7PfQ==|iLzCc2G5m1AWNzgNtnX2qupe3z0wl5ZwFejva1xM+6s=|huD7Iwlm9yxL9GQHmNokeHOSFMepRJw9QIw1L2b+B/I=",
+      "object": "folder",
+      "revisionDate": "<date>"
+    }
+  },
+  {
+    "name": "alice first",
+    "request": "POST /api/ciphers",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "archivedDate": null,
+      "attachments": null,
+      "bankAccount": null,
+      "card": null,
+      "collectionIds": [],
+      "creationDate": "<date>",
+      "deletedDate": null,
+      "driversLicense": null,
+      "edit": true,
+      "favorite": false,
+      "fields": null,
+      "folderId": "<uuid:1>",
+      "id": "<uuid:2>",
+      "identity": null,
+      "key": null,
+      "login": {
+        "password": "2.Qq/TuigI934WSjZE3DgFlQ==|PxOJ2H6cLwhFQCnHtlMDHjWSpMnG9zUs8K7s7Vwat+0=|0ilPI9Z941MNPlMEBH2NzO9kvDqQnqxLOw7dnFWSzE0=",
+        "totp": null,
+        "uri": null,
+        "uris": null,
+        "username": "2.cljOumzKaJqy9OUGP1xs/Q==|S2ESGa353H9jMJ9I4xDtVmhS22ZaRD/haw/ddRgyW0g=|0b25THHZZCT+19tMctfsM975S6zYrjH0+afHZl7EeIU="
+      },
+      "name": "2.ZMv8lwgHPcQxrP8oNeOFUw==|OvNVrrpxT5B3WRQ56YwLouUCRfpOl8ucYLdEgmEhMN0=|18FM+ourPW3bTRTUdahDLKzMcpKLThbnRprYYMwwLTk=",
+      "notes": null,
+      "object": "cipherDetails",
+      "organizationId": null,
+      "organizationUseTotp": true,
+      "passport": null,
+      "passwordHistory": null,
+      "permissions": {
+        "delete": true,
+        "restore": true
+      },
+      "reprompt": 0,
+      "revisionDate": "<date>",
+      "secureNote": null,
+      "sshKey": null,
+      "type": 1,
+      "viewPassword": true
+    }
+  },
+  {
+    "name": "alice first",
+    "request": "PUT /api/ciphers/<uuid:2>",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "archivedDate": null,
+      "attachments": null,
+      "bankAccount": null,
+      "card": null,
+      "collectionIds": [],
+      "creationDate": "<date>",
+      "deletedDate": null,
+      "driversLicense": null,
+      "edit": true,
+      "favorite": true,
+      "fields": null,
+      "folderId": "<uuid:1>",
+      "id": "<uuid:2>",
+      "identity": null,
+      "key": null,
+      "login": {
+        "password": "2.ODZdERSJaG3HemhVRPuyUw==|GMQUBbSbTa+uMq9UGjEa3mQnOGjcNxHLd91r15BA1Bo=|UvAyl9WI1rvOMfJrVXKYdbyId2OT2pe7jN+hurI6F9I=",
+        "totp": null,
+        "uri": null,
+        "uris": null,
+        "username": "2.Mde15B2xU5oLzyAsUSkeKw==|CBmYM+eU+TCFLBZ70lSJ4K3yxeNjKczv1t45KxM6eu0=|w3IHM+u/DVKied+4a52IceSoZtWM+y1HBIur1NuWIII="
+      },
+      "name": "2.LsxzXuq3VHOimMLaPcgyJA==|NfQVJSURrHK6dm2xarAcfC4fM/zfjqJIBLPsWLds5Zg=|F9j8JKgz4XyK/UOWS9Dq/gLzNNPLaZ713BnUWlxIdf8=",
+      "notes": null,
+      "object": "cipherDetails",
+      "organizationId": null,
+      "organizationUseTotp": true,
+      "passport": null,
+      "passwordHistory": null,
+      "permissions": {
+        "delete": true,
+        "restore": true
+      },
+      "reprompt": 0,
+      "revisionDate": "<date>",
+      "secureNote": null,
+      "sshKey": null,
+      "type": 1,
+      "viewPassword": true
+    }
+  },
+  {
+    "name": "alice first",
+    "request": "PUT /api/ciphers/<uuid:2>",
+    "status": 400,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "The client copy of this cipher is out of date. Resync the client and try again.",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "The client copy of this cipher is out of date. Resync the client and try again.",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "The client copy of this cipher is out of date. Resync the client and try again."
+        ]
+      }
+    }
+  },
+  {
+    "name": "alice second",
+    "request": "GET /api/sync?excludeDomains=true",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "ciphers": [
+        {
+          "archivedDate": null,
+          "attachments": null,
+          "bankAccount": null,
+          "card": null,
+          "collectionIds": [],
+          "creationDate": "<date>",
+          "deletedDate": null,
+          "driversLicense": null,
+          "edit": true,
+          "favorite": true,
+          "fields": null,
+          "folderId": "<uuid:1>",
+          "id": "<uuid:2>",
+          "identity": null,
+          "key": null,
+          "login": {
+            "password": "2.ODZdERSJaG3HemhVRPuyUw==|GMQUBbSbTa+uMq9UGjEa3mQnOGjcNxHLd91r15BA1Bo=|UvAyl9WI1rvOMfJrVXKYdbyId2OT2pe7jN+hurI6F9I=",
+            "totp": null,
+            "uri": null,
+            "uris": null,
+            "username": "2.Mde15B2xU5oLzyAsUSkeKw==|CBmYM+eU+TCFLBZ70lSJ4K3yxeNjKczv1t45KxM6eu0=|w3IHM+u/DVKied+4a52IceSoZtWM+y1HBIur1NuWIII="
+          },
+          "name": "2.LsxzXuq3VHOimMLaPcgyJA==|NfQVJSURrHK6dm2xarAcfC4fM/zfjqJIBLPsWLds5Zg=|F9j8JKgz4XyK/UOWS9Dq/gLzNNPLaZ713BnUWlxIdf8=",
+          "notes": null,
+          "object": "cipherDetails",
+          "organizationId": null,
+          "organizationUseTotp": true,
+          "passport": null,
+          "passwordHistory": null,
+          "permissions": {
+            "delete": true,
+            "restore": true
+          },
+          "reprompt": 0,
+          "revisionDate": "<date>",
+          "secureNote": null,
+          "sshKey": null,
+          "type": 1,
+          "viewPassword": true
+        }
+      ],
+      "collections": [],
+      "domains": null,
+      "folders": [
+        {
+          "id": "<uuid:1>",
+          "name": "2.OU8Oh0ZkIbxN+T+y/I7PfQ==|iLzCc2G5m1AWNzgNtnX2qupe3z0wl5ZwFejva1xM+6s=|huD7Iwlm9yxL9GQHmNokeHOSFMepRJw9QIw1L2b+B/I=",
+          "object": "folder",
+          "revisionDate": "<date>"
+        }
+      ],
+      "object": "sync",
+      "policies": [],
+      "policiesNew": [],
+      "profile": {
+        "_status": 0,
+        "accountKeys": {
+          "object": "privateKeys",
+          "publicKeyEncryptionKeyPair": {
+            "object": "publicKeyEncryptionKeyPair",
+            "publicKey": "c3ludGhldGljIHB1YmxpYyBrZXk=",
+            "signedPublicKey": null,
+            "wrappedPrivateKey": "2.uCMP8i+n+nEqEU6PZjUi7A==|sTOEGIptC7ujEqecA8IKLxNqOLZ9RdUv+dyJkHtVnfQ=|lKmzE3dLXuTVXjNrVNnaPOffjwmoLYUpxCHp3JTn99E="
+          },
+          "securityState": null,
+          "signatureKeyPair": null
+        },
+        "avatarColor": null,
+        "creationDate": "<date>",
+        "culture": "en-US",
+        "email": "alice@baseline.example",
+        "emailVerified": true,
+        "forcePasswordReset": false,
+        "id": "<uuid:3>",
+        "key": "2.CDwcAVzj8t/KIGVnD/7b2A==|niR61FLzaKkg+Ej5MAkyz17yMl2v6F0/9CxwoIQ2Yx4=|pSLGL2O8JmHY7TEFqHYyp+Uy8RRqr1jTVXbPan0tuKw=",
+        "name": "alice",
+        "object": "profile",
+        "organizations": [],
+        "organizationsNew": [],
+        "premium": true,
+        "premiumFromOrganization": false,
+        "privateKey": "2.uCMP8i+n+nEqEU6PZjUi7A==|sTOEGIptC7ujEqecA8IKLxNqOLZ9RdUv+dyJkHtVnfQ=|lKmzE3dLXuTVXjNrVNnaPOffjwmoLYUpxCHp3JTn99E=",
+        "providerOrganizations": [],
+        "providers": [],
+        "securityStamp": "<uuid:4>",
+        "twoFactorEnabled": false,
+        "usesKeyConnector": false
+      },
+      "sends": [],
+      "userDecryption": {
+        "hasMasterPassword": true,
+        "masterPasswordUnlock": {
+          "containedKeyId": null,
+          "kdf": {
+            "iterations": 600000,
+            "kdfType": 0,
+            "memory": null,
+            "parallelism": null
+          },
+          "masterKeyEncryptedUserKey": "2.CDwcAVzj8t/KIGVnD/7b2A==|niR61FLzaKkg+Ej5MAkyz17yMl2v6F0/9CxwoIQ2Yx4=|pSLGL2O8JmHY7TEFqHYyp+Uy8RRqr1jTVXbPan0tuKw=",
+          "masterKeyWrappedUserKey": "2.CDwcAVzj8t/KIGVnD/7b2A==|niR61FLzaKkg+Ej5MAkyz17yMl2v6F0/9CxwoIQ2Yx4=|pSLGL2O8JmHY7TEFqHYyp+Uy8RRqr1jTVXbPan0tuKw=",
+          "salt": "alice@baseline.example"
+        },
+        "object": "userDecryptionOptions"
+      }
+    }
+  },
+  {
+    "name": "alice first",
+    "request": "PUT /api/ciphers/<uuid:2>/delete",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
+    "body": ""
+  },
+  {
+    "name": "alice second",
+    "request": "GET /api/ciphers/<uuid:2>",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "archivedDate": null,
+      "attachments": null,
+      "bankAccount": null,
+      "card": null,
+      "collectionIds": [],
+      "creationDate": "<date>",
+      "deletedDate": "<date>",
+      "driversLicense": null,
+      "edit": true,
+      "favorite": true,
+      "fields": null,
+      "folderId": "<uuid:1>",
+      "id": "<uuid:2>",
+      "identity": null,
+      "key": null,
+      "login": {
+        "password": "2.ODZdERSJaG3HemhVRPuyUw==|GMQUBbSbTa+uMq9UGjEa3mQnOGjcNxHLd91r15BA1Bo=|UvAyl9WI1rvOMfJrVXKYdbyId2OT2pe7jN+hurI6F9I=",
+        "totp": null,
+        "uri": null,
+        "uris": null,
+        "username": "2.Mde15B2xU5oLzyAsUSkeKw==|CBmYM+eU+TCFLBZ70lSJ4K3yxeNjKczv1t45KxM6eu0=|w3IHM+u/DVKied+4a52IceSoZtWM+y1HBIur1NuWIII="
+      },
+      "name": "2.LsxzXuq3VHOimMLaPcgyJA==|NfQVJSURrHK6dm2xarAcfC4fM/zfjqJIBLPsWLds5Zg=|F9j8JKgz4XyK/UOWS9Dq/gLzNNPLaZ713BnUWlxIdf8=",
+      "notes": null,
+      "object": "cipherDetails",
+      "organizationId": null,
+      "organizationUseTotp": true,
+      "passport": null,
+      "passwordHistory": null,
+      "permissions": {
+        "delete": true,
+        "restore": true
+      },
+      "reprompt": 0,
+      "revisionDate": "<date>",
+      "secureNote": null,
+      "sshKey": null,
+      "type": 1,
+      "viewPassword": true
+    }
+  },
+  {
+    "name": "alice first",
+    "request": "PUT /api/ciphers/<uuid:2>/restore",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "archivedDate": null,
+      "attachments": null,
+      "bankAccount": null,
+      "card": null,
+      "collectionIds": [],
+      "creationDate": "<date>",
+      "deletedDate": null,
+      "driversLicense": null,
+      "edit": true,
+      "favorite": true,
+      "fields": null,
+      "folderId": "<uuid:1>",
+      "id": "<uuid:2>",
+      "identity": null,
+      "key": null,
+      "login": {
+        "password": "2.ODZdERSJaG3HemhVRPuyUw==|GMQUBbSbTa+uMq9UGjEa3mQnOGjcNxHLd91r15BA1Bo=|UvAyl9WI1rvOMfJrVXKYdbyId2OT2pe7jN+hurI6F9I=",
+        "totp": null,
+        "uri": null,
+        "uris": null,
+        "username": "2.Mde15B2xU5oLzyAsUSkeKw==|CBmYM+eU+TCFLBZ70lSJ4K3yxeNjKczv1t45KxM6eu0=|w3IHM+u/DVKied+4a52IceSoZtWM+y1HBIur1NuWIII="
+      },
+      "name": "2.LsxzXuq3VHOimMLaPcgyJA==|NfQVJSURrHK6dm2xarAcfC4fM/zfjqJIBLPsWLds5Zg=|F9j8JKgz4XyK/UOWS9Dq/gLzNNPLaZ713BnUWlxIdf8=",
+      "notes": null,
+      "object": "cipherDetails",
+      "organizationId": null,
+      "organizationUseTotp": true,
+      "passport": null,
+      "passwordHistory": null,
+      "permissions": {
+        "delete": true,
+        "restore": true
+      },
+      "reprompt": 0,
+      "revisionDate": "<date>",
+      "secureNote": null,
+      "sshKey": null,
+      "type": 1,
+      "viewPassword": true
+    }
+  },
+  {
+    "name": "alice first",
+    "request": "DELETE /api/folders/<uuid:1>",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
+    "body": ""
+  },
+  {
+    "name": "alice first",
+    "request": "DELETE /api/ciphers/<uuid:2>",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
+    "body": ""
+  },
+  {
+    "name": "alice second",
+    "request": "GET /api/ciphers/<uuid:2>",
+    "status": 400,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Cipher doesn't exist",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Cipher doesn't exist",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Cipher doesn't exist"
+        ]
+      }
+    }
+  },
+  {
+    "name": "alice second",
+    "request": "GET /api/sync?excludeDomains=true",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "ciphers": [],
+      "collections": [],
+      "domains": null,
+      "folders": [],
+      "object": "sync",
+      "policies": [],
+      "policiesNew": [],
+      "profile": {
+        "_status": 0,
+        "accountKeys": {
+          "object": "privateKeys",
+          "publicKeyEncryptionKeyPair": {
+            "object": "publicKeyEncryptionKeyPair",
+            "publicKey": "c3ludGhldGljIHB1YmxpYyBrZXk=",
+            "signedPublicKey": null,
+            "wrappedPrivateKey": "2.uCMP8i+n+nEqEU6PZjUi7A==|sTOEGIptC7ujEqecA8IKLxNqOLZ9RdUv+dyJkHtVnfQ=|lKmzE3dLXuTVXjNrVNnaPOffjwmoLYUpxCHp3JTn99E="
+          },
+          "securityState": null,
+          "signatureKeyPair": null
+        },
+        "avatarColor": null,
+        "creationDate": "<date>",
+        "culture": "en-US",
+        "email": "alice@baseline.example",
+        "emailVerified": true,
+        "forcePasswordReset": false,
+        "id": "<uuid:3>",
+        "key": "2.CDwcAVzj8t/KIGVnD/7b2A==|niR61FLzaKkg+Ej5MAkyz17yMl2v6F0/9CxwoIQ2Yx4=|pSLGL2O8JmHY7TEFqHYyp+Uy8RRqr1jTVXbPan0tuKw=",
+        "name": "alice",
+        "object": "profile",
+        "organizations": [],
+        "organizationsNew": [],
+        "premium": true,
+        "premiumFromOrganization": false,
+        "privateKey": "2.uCMP8i+n+nEqEU6PZjUi7A==|sTOEGIptC7ujEqecA8IKLxNqOLZ9RdUv+dyJkHtVnfQ=|lKmzE3dLXuTVXjNrVNnaPOffjwmoLYUpxCHp3JTn99E=",
+        "providerOrganizations": [],
+        "providers": [],
+        "securityStamp": "<uuid:4>",
+        "twoFactorEnabled": false,
+        "usesKeyConnector": false
+      },
+      "sends": [],
+      "userDecryption": {
+        "hasMasterPassword": true,
+        "masterPasswordUnlock": {
+          "containedKeyId": null,
+          "kdf": {
+            "iterations": 600000,
+            "kdfType": 0,
+            "memory": null,
+            "parallelism": null
+          },
+          "masterKeyEncryptedUserKey": "2.CDwcAVzj8t/KIGVnD/7b2A==|niR61FLzaKkg+Ej5MAkyz17yMl2v6F0/9CxwoIQ2Yx4=|pSLGL2O8JmHY7TEFqHYyp+Uy8RRqr1jTVXbPan0tuKw=",
+          "masterKeyWrappedUserKey": "2.CDwcAVzj8t/KIGVnD/7b2A==|niR61FLzaKkg+Ej5MAkyz17yMl2v6F0/9CxwoIQ2Yx4=|pSLGL2O8JmHY7TEFqHYyp+Uy8RRqr1jTVXbPan0tuKw=",
+          "salt": "alice@baseline.example"
+        },
+        "object": "userDecryptionOptions"
+      }
+    }
+  }
+]

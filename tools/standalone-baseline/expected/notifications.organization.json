@@ -1,0 +1,105 @@
+[
+  {
+    "change": "alice first: POST /api/organizations 200",
+    "messages": []
+  },
+  {
+    "change": "alice first: POST /api/organizations/<uuid:1>/users/invite 200",
+    "messages": []
+  },
+  {
+    "change": "alice first: POST /api/organizations/<uuid:1>/users/<uuid:2>/confirm 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": null,
+            "Payload": {
+              "Date": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 6
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: POST /api/ciphers/create 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:4>",
+            "Payload": {
+              "CollectionIds": [
+                "<uuid:5>"
+              ],
+              "Id": "<uuid:6>",
+              "OrganizationId": "<uuid:1>",
+              "RevisionDate": "<date>",
+              "UserId": null
+            },
+            "Type": 1
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: PUT /api/ciphers/<uuid:6> 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:4>",
+            "Payload": {
+              "CollectionIds": null,
+              "Id": "<uuid:6>",
+              "OrganizationId": "<uuid:1>",
+              "RevisionDate": "<date>",
+              "UserId": null
+            },
+            "Type": 0
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: DELETE /api/ciphers/<uuid:6> 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:4>",
+            "Payload": {
+              "CollectionIds": null,
+              "Id": "<uuid:6>",
+              "OrganizationId": "<uuid:1>",
+              "RevisionDate": "<date>",
+              "UserId": null
+            },
+            "Type": 2
+          }
+        ]
+      ]
+    ]
+  }
+]

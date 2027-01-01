@@ -1,0 +1,77 @@
+[
+  {
+    "name": "anyone",
+    "request": "GET /alive",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": "<date>"
+  },
+  {
+    "name": "anyone",
+    "request": "GET /api/config",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "communication": null,
+      "environment": {
+        "api": "<url>/api",
+        "cloudRegion": null,
+        "fillAssistRules": "https://fillassist.bitwarden.com",
+        "identity": "<url>/identity",
+        "notifications": "<url>/notifications",
+        "sso": "",
+        "vault": "<url>"
+      },
+      "featureStates": {
+        "pm-19148-innovation-archive": true
+      },
+      "gitHash": "<gitHash>",
+      "object": "config",
+      "push": {
+        "pushTechnology": 0,
+        "vapidPublicKey": null
+      },
+      "server": {
+        "name": "Vaultwarden",
+        "url": "https://github.com/dani-garcia/vaultwarden"
+      },
+      "settings": {
+        "disableUserRegistration": false,
+        "suppressOnboardingInterstitials": false
+      },
+      "version": "2026.6.0"
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "GET /api/no-such-route",
+    "status": 404,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "code": 404,
+        "description": "The requested resource could not be found.",
+        "reason": "Not Found"
+      }
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "GET /api/sync",
+    "status": 401,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "text/html; charset=utf-8"
+    },
+    "body": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"utf-8\">\n    <meta name=\"color-scheme\" content=\"light dark\">\n    <title>401 Unauthorized</title>\n</head>\n<body align=\"center\">\n    <div role=\"main\" align=\"center\">\n        <h1>401: Unauthorized</h1>\n        <p>The request requires user authentication.</p>\n        <hr />\n    </div>\n    <div role=\"contentinfo\" align=\"center\">\n        <small>Rocket</small>\n    </div>\n</body>\n</html>"
+  }
+]

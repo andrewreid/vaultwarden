@@ -1,0 +1,187 @@
+{
+  "calls": [
+    {
+      "name": "anyone",
+      "request": "POST /api/auth-requests",
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      },
+      "body": {
+        "creationDate": "<date>",
+        "id": "<uuid:1>",
+        "key": null,
+        "masterPasswordHash": null,
+        "object": "auth-request",
+        "origin": "<url>",
+        "publicKey": "a2V5",
+        "requestApproved": false,
+        "requestDeviceIdentifier": "<uuid:2>",
+        "requestDeviceType": "Chrome",
+        "requestDeviceTypeValue": 9,
+        "requestIpAddress": "<address>",
+        "responseDate": null
+      }
+    },
+    {
+      "name": "alice first",
+      "request": "GET /api/auth-requests/pending",
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      },
+      "body": {
+        "continuationToken": null,
+        "data": [
+          {
+            "creationDate": "<date>",
+            "id": "<uuid:1>",
+            "key": null,
+            "masterPasswordHash": null,
+            "object": "auth-request",
+            "origin": "<url>",
+            "publicKey": "a2V5",
+            "requestApproved": false,
+            "requestDeviceIdentifier": "<uuid:2>",
+            "requestDeviceType": "Chrome",
+            "requestDeviceTypeValue": 9,
+            "requestIpAddress": "<address>",
+            "responseDate": null
+          }
+        ],
+        "object": "list"
+      }
+    },
+    {
+      "name": "alice first",
+      "request": "PUT /api/auth-requests/<uuid:1>",
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      },
+      "body": {
+        "creationDate": "<date>",
+        "id": "<uuid:1>",
+        "key": "2.Z/WONHXmwakF1HsohvO5Sw==|ur2GUIjWcy1Zeksly//x6PaLyd6TFTdaduyRXPCnE7k=|+B+kLhaybpifydNO1OA3dkASg710QmdtPWlZj3Uhn/o=",
+        "masterPasswordHash": null,
+        "object": "auth-request",
+        "origin": "<url>",
+        "publicKey": "a2V5",
+        "requestApproved": true,
+        "requestDeviceIdentifier": "<uuid:2>",
+        "requestDeviceType": "Chrome",
+        "requestDeviceTypeValue": 9,
+        "requestIpAddress": "<address>",
+        "responseDate": "<date>"
+      }
+    },
+    {
+      "name": "anyone",
+      "request": "GET /api/auth-requests/<uuid:1>/response?code=wrong",
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      },
+      "body": {
+        "error": "",
+        "errorModel": {
+          "message": "AuthRequest doesn't exist",
+          "object": "error"
+        },
+        "error_description": "",
+        "exceptionMessage": null,
+        "exceptionStackTrace": null,
+        "innerExceptionMessage": null,
+        "message": "AuthRequest doesn't exist",
+        "object": "error",
+        "validationErrors": {
+          "": [
+            "AuthRequest doesn't exist"
+          ]
+        }
+      }
+    },
+    {
+      "name": "anyone",
+      "request": "GET /api/auth-requests/<uuid:1>/response?code=synthetic%20code",
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      },
+      "body": {
+        "creationDate": "<date>",
+        "id": "<uuid:1>",
+        "key": "2.Z/WONHXmwakF1HsohvO5Sw==|ur2GUIjWcy1Zeksly//x6PaLyd6TFTdaduyRXPCnE7k=|+B+kLhaybpifydNO1OA3dkASg710QmdtPWlZj3Uhn/o=",
+        "masterPasswordHash": null,
+        "object": "auth-request",
+        "origin": "<url>",
+        "publicKey": "a2V5",
+        "requestApproved": true,
+        "requestDeviceIdentifier": "<uuid:2>",
+        "requestDeviceType": "Chrome",
+        "requestDeviceTypeValue": 9,
+        "requestIpAddress": "<address>",
+        "responseDate": "<date>"
+      }
+    }
+  ],
+  "messages": {
+    "to the account": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:2>",
+            "Payload": {
+              "Id": "<uuid:1>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 15
+          }
+        ]
+      ],
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:4>",
+            "Payload": {
+              "Id": "<uuid:1>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 16
+          }
+        ]
+      ]
+    ],
+    "to the anonymous hub": [
+      [
+        1,
+        {},
+        null,
+        "AuthRequestResponseRecieved",
+        [
+          {
+            "Payload": {
+              "Id": "<uuid:1>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 16,
+            "UserId": "<uuid:3>"
+          }
+        ]
+      ]
+    ]
+  }
+}

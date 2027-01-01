@@ -1,0 +1,7 @@
+{
+  "handshake": "{}\u001e",
+  "hub with a token": 101,
+  "hub without a token": 401,
+  "hub with an invalid token": 401,
+  "anonymous hub": 101
+}
