@@ -112,7 +112,7 @@ pub(crate) enum UnknownMigrations {
 /// is left to do itself**. It runs again if the lock wasn't free, but never twice with the lock.
 ///
 /// The other databases have no lock, there it only runs the step.
-#[cfg_attr(not(postgresql), allow(unused_mut, unused_variables))]
+#[cfg_attr(not(all(postgresql, any(mysql, sqlite))), allow(unused_mut, unused_variables))]
 pub(crate) fn exclusively<T>(
     conn: &mut DbConnInner,
     wait: Duration,

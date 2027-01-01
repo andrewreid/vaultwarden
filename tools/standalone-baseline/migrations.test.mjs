@@ -426,7 +426,8 @@ describe("servers on one PostgreSQL database", { skip, concurrency: 4 }, () => {
     for (const [name, refuses] of [["starts with a warning", false], ["stops if it is told to refuse that", true]]) {
         const needsTests = refuses && !TEST_BIN && { skip: "needs VW_BASELINE_TEST_BIN" };
         test(`one that doesn't know all migrations of the database ${name}`, { ...needsTests }, async (t) => {
-            const database = await createDatabase(t, migrations);
+            // More than one is missing, as the warning comes only once
+            const database = await createDatabase(t, older);
             const unknown = ["20250514120000", "29990101000000"];
             await database.sql(`ALTER TABLE users_organizations ADD COLUMN another TEXT;
                 INSERT INTO __diesel_schema_migrations (version) VALUES ${unknown.map((version) => `('${version}')`)}`);
@@ -435,14 +436,16 @@ describe("servers on one PostgreSQL database", { skip, concurrency: 4 }, () => {
                 const args = ["--ignored", "--exact", "db::tests::a_refused_schema_ends_the_process"];
                 const env = { ...process.env, DATABASE_URL: database.url };
                 await assert.rejects(promisify(execFile)(TEST_BIN, args, { env }), { code: 12 });
+                assert.deepEqual(await appliedVersions(database), applied);
             } else {
                 const { server, ready } = launch(t, database.url);
                 await ready;
                 const warning = `[vaultwarden::db::postgresql_migrations][WARN] The database has migrations that this version of Vaultwarden doesn't know: ${unknown.join(", ")}. `;
                 assert.equal(server.log.split(warning).length, 2, server.log);
                 assert.equal(server.log.split(SCHEDULED).length, 2);
+                const all = (await appliedVersions(database)).filter((version) => !unknown.includes(version));
+                assert.equal(all.length, migrations.length);
             }
-            assert.deepEqual(await appliedVersions(database), applied);
         });
     }
 

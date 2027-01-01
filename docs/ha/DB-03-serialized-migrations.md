@@ -388,11 +388,41 @@ front of the PostgreSQL of the baseline, and set:
 
 ### Mutations
 
-Each of these changes of the source was made alone, and makes the named tests fail:
+Each of these changes of the source was made alone, and makes the named tests fail. `P` are the tests
+[behind a pooler](#behind-a-pooler), which ran for two of them:
 
 | Change | Fails |
 |---|---|
-MUTATIONS
+| The lock is not taken: a refusal counts as granted | R `a_failed_migration_fails_every_server`, `a_server_that_waited_too_long_does_nothing` and 3 more; M `all stop if a conversion fails, and start once it is repaired`, `all stop if a migration fails, and start once it is repaired` and 5 more |
+| The step runs after the transaction that has the lock | R `a_failed_migration_fails_every_server`, `a_lost_connection_releases_the_lock` and 4 more; M `all stop if a conversion fails, and start once it is repaired`, `one is killed during a migration` and 3 more; P `one is killed during a migration`, `three start together on an older schema` |
+| The conversions run without the lock | M `one is killed during the conversions`, `that start together on an empty database` and 1 more |
+| What is left is read once, before the lock | R `servers_that_start_together_migrate_once_and_in_order`, `unknown_migrations_are_refused_only_if_asked_to`; M `all stop if a conversion fails, and start once it is repaired`, `one that doesn't know all migrations of the database starts with a warning` and 3 more |
+| The jobs are scheduled before the conversions, which are then without the lock | M `all stop if a conversion fails, and start once it is repaired`, `one is killed during the conversions` and 2 more |
+| A failed migration is only logged | M `all stop if a migration fails, and start once it is repaired` |
+| The lock is for the session and not for the transaction | R `a_step_is_a_transaction_with_the_lock`, `unknown_migrations_are_refused_only_if_asked_to`; M `that start together on an empty database`, `that start together on an older schema`; P `a single one starts again and again`, `one is killed during a migration` and 1 more |
+| The end of a round counts as having the lock | R `a_server_that_waited_too_long_does_nothing`, `a_step_is_a_transaction_with_the_lock`; M `one waits for longer than a round` |
+| An unknown migration is not refused where the code asks for it | R `unknown_migrations_are_refused_only_if_asked_to`; M `one that doesn't know all migrations of the database stops if it is told to refuse that` |
+| An unknown migration counts only if it is later than all known ones | R `unknown_migrations_are_refused_only_if_asked_to`; M `one that doesn't know all migrations of the database starts with a warning` |
+| An account with U2F keys is converted without a transaction | T `a_conversion_is_all_or_nothing` |
+| A conversion replaces the row without comparing it | R `conversions_that_run_together_convert_once`; T `data_is_only_replaced_if_it_is_unchanged`; M `a U2F key that changes while it is converted`, `a WebAuthn key that changes while it is converted`; K `a key is added while another logs in, on 1 server`, `a key is added while another logs in, on 2 servers` and 12 more |
+| The end of a round counts as a failed connection, so that retries run out | M `one waits for longer than a round` |
+| A login writes the whole row after it compared it | M `a login doesn't undo what happened on another server since it began`; K `a key is added while another logs in, on 1 server`, `a key is added while another logs in, on 2 servers` and 12 more |
+| A login counts as stored although the row has changed | M `a login doesn't undo what happened on another server since it began`; K `a key is added while another logs in, on 1 server`, `a key is added while another logs in, on 2 servers` and 16 more |
+| A count that equals the stored one is accepted | K `one signature sent twice, on 1 server`, `one signature sent twice, on 2 servers` |
+| A login that starts over brings a removed key back | M `a login doesn't undo what happened on another server since it began`; K `a login while another key is removed, on 1 server`, `a login while another key is removed, on 2 servers` and 2 more |
+| The count is not compared with the stored one | K `one signature sent twice, on 1 server`, `one signature sent twice, on 2 servers` and 2 more |
+| A passkey conversion that found another row counts as complete | M `a WebAuthn key that changes while it is converted` |
+| A U2F conversion that found another row counts as complete | M `a U2F key that changes while it is converted` |
+| The last key is removed without comparing the row | K `the last key is removed while another is added, on 1 server`, `the last key is removed while another is added, on 2 servers` |
+| The conversions have no `DATABASE_CONN_INIT` | M `the conversions have the settings of DATABASE_CONN_INIT, and the migrations don't` |
+| The transaction has the isolation level of the database | R `a_step_is_a_transaction_with_the_lock` |
+| A server that hangs keeps the lock | R `a_step_is_a_transaction_with_the_lock`; M `one hangs during a migration` |
+| A setting of the step stays on the connection | R `a_step_is_a_transaction_with_the_lock` |
+| A commit that fails counts as a failed connection | R `a_lost_connection_releases_the_lock` |
+| A standalone server refuses unknown migrations | M `one that doesn't know all migrations of the database starts with a warning` |
+| A login gives up after 21 tries and not 20 | K `a login that never finds the keys as it read them, on 1 server`, `a login that never finds the keys as it read them, on 2 servers` |
+| The warning about unknown migrations comes at each step | M `one that doesn't know all migrations of the database starts with a warning` |
+
 ## For the review
 
 - The [identity](#identity-of-a-deployment).
