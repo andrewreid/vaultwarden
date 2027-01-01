@@ -27,22 +27,31 @@ use super::{
 
 // Compare at the column, under the UPDATE's row lock. Truncate the old value before adding
 // a millisecond so legacy fractional timestamps also advance on the wire.
-macro_rules! revision_at {
-    (postgresql, $now:expr) => {
+#[cfg(postgresql)]
+macro_rules! postgresql_revision_at {
+    ($now:expr) => {
         diesel::dsl::sql::<diesel::sql_types::Timestamp>(
             "GREATEST(date_trunc('milliseconds', users.updated_at) + INTERVAL '1 millisecond', ",
         )
         .bind::<diesel::sql_types::Timestamp, _>($now)
         .sql(")")
     };
-    (mysql, $now:expr) => {
+}
+
+#[cfg(mysql)]
+macro_rules! mysql_revision_at {
+    ($now:expr) => {
         diesel::dsl::sql::<diesel::sql_types::Timestamp>(
             "GREATEST(TIMESTAMPADD(MICROSECOND, 1000 - MOD(MICROSECOND(users.updated_at), 1000), users.updated_at), ",
         )
         .bind::<diesel::sql_types::Timestamp, _>($now)
         .sql(")")
     };
-    (sqlite, $now:expr) => {
+}
+
+#[cfg(sqlite)]
+macro_rules! sqlite_revision_at {
+    ($now:expr) => {
         diesel::dsl::sql::<diesel::sql_types::Timestamp>(
             "max(strftime('%Y-%m-%d %H:%M:%f', substr(users.updated_at, 1, 23), '+0.001 seconds'), \
              strftime('%Y-%m-%d %H:%M:%f', substr(",
@@ -525,7 +534,7 @@ impl User {
                     .values(&*self)
                     .on_conflict(diesel::dsl::DuplicatedKeys)
                     .do_update()
-                    .set((&*self, users::updated_at.eq(revision_at!(mysql, now))))
+                    .set((&*self, users::updated_at.eq(mysql_revision_at!(now))))
                     .execute(conn)
                     .map_res("Error saving user")
             }
@@ -534,7 +543,7 @@ impl User {
                     .values(&*self)
                     .on_conflict(users::uuid)
                     .do_update()
-                    .set((&*self, users::updated_at.eq(revision_at!(postgresql, now))))
+                    .set((&*self, users::updated_at.eq(postgresql_revision_at!(now))))
                     .execute(conn)
                     .map_res("Error saving user")
             }
@@ -543,7 +552,7 @@ impl User {
                     .values(&*self)
                     .on_conflict(users::uuid)
                     .do_update()
-                    .set((&*self, users::updated_at.eq(revision_at!(sqlite, now))))
+                    .set((&*self, users::updated_at.eq(sqlite_revision_at!(now))))
                     .execute(conn)
                     .map_res("Error saving user")
             }
@@ -559,7 +568,7 @@ impl User {
 
             let now = Utc::now().naive_utc();
             macro_rules! upgrade {
-                ($conn:ident, $backend:ident) => {
+                ($conn:ident, $revision_at:ident) => {
                     diesel::update(
                         users::table
                             .filter(users::uuid.eq(&self.uuid))
@@ -567,7 +576,7 @@ impl User {
                             .filter(users::password_hash.eq(old_hash)),
                     )
                     .set((
-                        users::updated_at.eq(revision_at!($backend, now)),
+                        users::updated_at.eq($revision_at!(now)),
                         users::password_iterations.eq(&self.password_iterations),
                         users::password_hash.eq(&self.password_hash),
                     ))
@@ -576,9 +585,9 @@ impl User {
                 };
             }
             db_run! { conn:
-                mysql { upgrade!(conn, mysql) }
-                postgresql { upgrade!(conn, postgresql) }
-                sqlite { upgrade!(conn, sqlite) }
+                mysql { upgrade!(conn, mysql_revision_at) }
+                postgresql { upgrade!(conn, postgresql_revision_at) }
+                sqlite { upgrade!(conn, sqlite_revision_at) }
             }
         } else {
             Ok(())
@@ -699,7 +708,7 @@ impl User {
                 for batch in uuids.chunks(500) {
                     let () = retry(|| {
                         diesel::update(users::table.filter(users::uuid.eq_any(batch)))
-                            .set(users::updated_at.eq(revision_at!(sqlite, now)))
+                            .set(users::updated_at.eq(sqlite_revision_at!(now)))
                             .execute(conn)
                     }, tries).map_res("Error updating user revisions")?;
                 }
