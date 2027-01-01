@@ -2,7 +2,10 @@ use data_encoding::BASE32;
 use rocket::{Route, serde::json::Json};
 
 use crate::{
-    api::{EmptyResult, JsonResult, PasswordOrOtpData, core::log_user_event, core::two_factor::generate_recover_code},
+    api::{
+        ApiResult, EmptyResult, JsonResult, PasswordOrOtpData, core::log_user_event,
+        core::two_factor::generate_recover_code,
+    },
     auth::{ClientIp, Headers, two_factor},
     crypto,
     db::{
@@ -95,7 +98,7 @@ pub async fn validate_totp_code_str(
     secret: &str,
     ip: &ClientIp,
     conn: &DbConn,
-) -> EmptyResult {
+) -> ApiResult<i64> {
     if !totp_code.chars().all(char::is_numeric) {
         err!("TOTP code is not a number");
     }
@@ -109,7 +112,7 @@ pub async fn validate_totp_code(
     secret: &str,
     ip: &ClientIp,
     conn: &DbConn,
-) -> EmptyResult {
+) -> ApiResult<i64> {
     use totp_lite::{Sha1, totp_custom};
 
     let Ok(decoded_secret) = BASE32.decode(secret.as_bytes()) else {
@@ -148,7 +151,7 @@ pub async fn validate_totp_code(
             // This will also save a newly created twofactor if the code is correct.
             twofactor.last_used = time_step;
             twofactor.save(conn).await?;
-            return Ok(());
+            return Ok((time_step + steps + 1) * 30);
         } else if generated == totp_code && time_step <= twofactor.last_used {
             warn!("This TOTP or a TOTP code within {steps} steps back or forward has already been used!");
             err!(

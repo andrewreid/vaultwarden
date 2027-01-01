@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 
 import { Authenticator, Mailbox, SigningKey, claims, totpCodes } from "./authenticators.mjs";
+import { insert, sql } from "./database.mjs";
 import {
     EXTERNAL_URL,
     Hub,
@@ -107,6 +108,11 @@ async function login(device, extra = {}) {
 const second = (provider, code, extra) => ({ twoFactorProvider: provider, twoFactorToken: code, ...extra });
 const remembered = ({ TwoFactorToken }) => ({ "remembers the device": Boolean(TwoFactorToken) });
 const profile = (device) => device.call("GET", "/api/accounts/profile");
+
+function assertRefused({ status, body }, message) {
+    assert.equal(status, 400);
+    assert.equal(body.message, message);
+}
 
 async function enableTotp(device) {
     const { authenticator, userVerificationToken } = await device.ok("POST", "/api/two-factor/get-authenticator", secret);
@@ -246,6 +252,44 @@ test("TOTP codes and remembered devices", async (t) => {
     steps.add("the remember token after all sessions were ended", await login(laptop, forgotten));
     steps.matches(t, "totp");
 });
+
+test("remembered-device proof is tied to its account, device, stored token and setting", ownServer, () =>
+    withFolder(async (folder) => {
+        const key = new SigningKey();
+        const env = { RSA_KEY_FILENAME: join(folder, "key") };
+        writeFileSync(join(folder, "key.pem"), key.pem);
+        await withServer(env, async (own, recorder) => {
+            const alice = await signUp(recorder, "alice");
+            const { id } = await alice.ok("GET", "/api/accounts/profile");
+            const [code] = await enableTotp(alice);
+            const { body } = await login(alice, second(PROVIDER.authenticator, code, { twoFactorRemember: 1 }));
+            const token = body.TwoFactorToken;
+            const store = (value) => sql(own,
+                `UPDATE devices SET twofactor_remember = '${value}' WHERE uuid = '${alice.id}' AND user_uuid = '${id}'`);
+            const use = (value) => login(alice, second(PROVIDER.remember, value));
+            const expectPrompt = ({ status, body }) => {
+                assert.equal(status, 400);
+                assert.equal(body.error, "invalid_grant");
+                assert.ok(body.TwoFactorProviders2);
+            };
+            assert.equal((await use(token)).status, 200);
+
+            for (const field of ["sub", "user_uuid"]) {
+                const mismatched = key.reissue(token, { [field]: crypto.randomUUID() });
+                await store(mismatched);
+                expectPrompt(await use(mismatched));
+            }
+            const replacement = key.reissue(token, { exp: claims(token).exp + 1 });
+            await store(replacement);
+            assert.equal((await use(replacement)).status, 200);
+            expectPrompt(await use(token));
+
+            await store(token);
+            await own.restart({ ...env, DISABLE_2FA_REMEMBER: "true" });
+            expectPrompt(await use(token));
+        });
+    }),
+);
 
 test("the recovery code", async (t) => {
     const recorder = new Recorder(await server());
@@ -566,30 +610,104 @@ test("the personal API key", async (t) => {
     const { apiKey } = await alice.ok("POST", "/api/accounts/api-key", secret);
     await enableTotp(alice);
     const cli = recorder.device(alice.account, "cli");
-    const withKey = (client_id, client_secret) =>
-        cli.tokenRequest({
-            grant_type: "client_credentials",
-            client_id,
-            client_secret,
-            scope: "api",
-            deviceType: "8",
-            deviceIdentifier: cli.id,
-            deviceName: cli.name,
-        });
+    const withKey = (userId, key) => personalKeyLogin(cli, userId, key);
     // There is no refresh token among the fields of the answer, so all that it gives is the access token
     const withToken = ({ body }) => cli.call("GET", "/api/accounts/profile", undefined, { token: body.access_token });
     const whose = (body) => ({ "the same account": body.id === id });
-    const first = await withKey(`user.${id}`, apiKey);
+    const first = await withKey(id, apiKey);
     steps.add("the key, with a second factor on the account", first);
     steps.add("API with its token", await withToken(first), whose);
-    steps.add("a wrong key", await withKey(`user.${id}`, "wrong"));
-    steps.add("an unknown account", await withKey(`user.${crypto.randomUUID()}`, apiKey));
+    steps.add("a wrong key", await withKey(id, "wrong"));
+    steps.add("an unknown account", await withKey(crypto.randomUUID(), apiKey));
     await alice.ok("POST", "/api/accounts/security-stamp", secret);
     steps.add("API with its token after all sessions were ended", await withToken(first), whose);
-    const next = await withKey(`user.${id}`, apiKey);
+    const next = await withKey(id, apiKey);
     steps.add("the key after all sessions were ended", next);
     steps.add("API with the new token", await withToken(next), whose);
     steps.matches(t, "api-key");
+});
+
+const personalKeyLogin = (device, id, apiKey) => device.tokenRequest({
+    grant_type: "client_credentials",
+    client_id: `user.${id}`,
+    client_secret: apiKey,
+    scope: "api",
+    deviceType: "8",
+    deviceIdentifier: device.id,
+    deviceName: device.name,
+});
+
+test("required new-device mail blocks personal API-key login when delivery fails", ownServer, async () => {
+    const mailbox = await Mailbox.open();
+    try {
+        await withServer({ ...mailbox.env, REQUIRE_DEVICE_EMAIL: "true" }, async (_own, recorder) => {
+            const alice = await signUp(recorder, "alice");
+            const { id } = await alice.ok("GET", "/api/accounts/profile");
+            const { apiKey } = await alice.ok("POST", "/api/accounts/api-key", secret);
+            assert.equal((await personalKeyLogin(recorder.device(alice.account, "cli"), id, apiKey)).status, 200);
+            mailbox.refuseMail();
+            assertRefused(
+                await personalKeyLogin(recorder.device(alice.account, "another CLI"), id, apiKey),
+                "Could not send login notification email. Please contact your administrator.",
+            );
+        });
+    } finally {
+        mailbox.close();
+    }
+});
+
+test("native login and refresh with SSO disabled and no identity provider", ownServer, async () => {
+    const env = { SSO_ENABLED: "false", SSO_ONLY: "true", SSO_AUTHORITY: "http://127.0.0.1:1" };
+    await withServer(env, async (_own, recorder) => {
+        const alice = await signUp(recorder, "alice");
+        const { id } = await alice.ok("GET", "/api/accounts/profile");
+        const signedIn = await login(alice);
+        assert.equal(signedIn.status, 200);
+        const access = claims(signedIn.body.access_token);
+        assert.equal(access.sub, id);
+        assert.deepEqual(access.amr, ["Application"]);
+        assert.deepEqual(access.scope, ["api", "offline_access"]);
+        assert.equal(claims(signedIn.body.refresh_token).sub, "password");
+
+        const renewed = await alice.tokenRequest({ grant_type: "refresh_token", client_id: "web", refresh_token: signedIn.body.refresh_token });
+        assert.equal(renewed.status, 200);
+        assert.equal(claims(renewed.body.refresh_token).sub, "password");
+        assert.equal(claims(renewed.body.access_token).sub, id);
+        await usable(alice, renewed);
+
+        const unavailable = await alice.tokenRequest({ grant_type: "authorization_code" });
+        assert.equal(unavailable.status, 400);
+        assert.equal(unavailable.body.message, "SSO sign-in is not available");
+    });
+});
+
+test("the organization API key issues an organization token without a device", async () => {
+    const recorder = new Recorder(await server());
+    const alice = await signUp(recorder, "alice");
+    const { id: orgId } = await createOrganization(alice);
+    const { apiKey } = await alice.ok("POST", `/api/organizations/${orgId}/api-key`, secret);
+    const clientId = `organization.${orgId}`;
+    const withKey = (client_secret) => alice.tokenRequest({
+        grant_type: "client_credentials",
+        client_id: clientId,
+        client_secret,
+        scope: "api.organization",
+    });
+    const { status, body } = await withKey(apiKey);
+    assert.equal(status, 200);
+    const { access_token, ...response } = body;
+    assert.deepEqual(response, { expires_in: 3600, token_type: "Bearer", scope: "api.organization" });
+    const token = claims(access_token);
+    assert.equal(token.client_id, clientId);
+    assert.equal(token.client_sub, orgId);
+    assert.deepEqual(token.scope, ["api.organization"]);
+    assert.equal(token.exp - token.nbf, response.expires_in);
+    assert.equal((await alice.call("POST", "/api/public/organization/import", {
+        groups: [], members: [], overwriteExisting: false,
+    }, { token: access_token })).status, 200);
+    const refused = await withKey("wrong");
+    assert.equal(refused.status, 400);
+    assert.equal(refused.body.message, "Incorrect client_secret");
 });
 
 test("login with device, from request to login", async (t) => {
@@ -625,7 +743,9 @@ test("login with device, from request to login", async (t) => {
     steps.add("response again", await response(), approval);
     steps.add("login with a wrong access code", await login(phone, withRequest(id, "wrong")));
     steps.add("login with the master password as the access code", await login(phone, withRequest(id, PASSWORD_HASH)));
-    steps.add("login", await login(phone, withRequest(id)));
+    const approvedLogin = await login(phone, withRequest(id));
+    steps.add("login", approvedLogin);
+    assert.equal(claims(approvedLogin.body.refresh_token).sub, "password");
     steps.add("login again", await login(phone, withRequest(id)));
     steps.add("response after the login", await response(), approval);
 
@@ -648,6 +768,14 @@ test("login with device, from request to login", async (t) => {
     steps.matches(t, "auth-request");
 });
 
+async function enableEmailFactor(device, mailbox) {
+    const { email } = device.account;
+    const { userVerificationToken } = await device.ok("POST", "/api/two-factor/get-email", secret);
+    await device.ok("POST", "/api/two-factor/send-email", { email, userVerificationToken });
+    const token = await mailbox.code(email);
+    await device.ok("PUT", "/api/two-factor/email", { email, token, userVerificationToken });
+}
+
 test("codes by email", ownServer, async (t) => {
     const mailbox = await Mailbox.open();
     try {
@@ -655,10 +783,7 @@ test("codes by email", ownServer, async (t) => {
             const steps = new Steps(recorder);
             const alice = await signUp(recorder, "alice");
             const { email } = alice.account;
-            const { userVerificationToken } = await alice.ok("POST", "/api/two-factor/get-email", secret);
-            await alice.ok("POST", "/api/two-factor/send-email", { email, userVerificationToken });
-            const token = await mailbox.code(email);
-            await alice.ok("PUT", "/api/two-factor/email", { email, token, userVerificationToken });
+            await enableEmailFactor(alice, mailbox);
 
             const laptop = recorder.device(alice.account, "laptop");
             const send = async () => {
@@ -693,6 +818,28 @@ test("codes by email", ownServer, async (t) => {
             await own.restart(mailbox.env);
             steps.add("a code from before a restart", await withCode(kept.code), remembered);
             steps.matches(t, "email");
+        });
+    } finally {
+        mailbox.close();
+    }
+});
+
+test("email second factor rejects an expired code", ownServer, async () => {
+    const mailbox = await Mailbox.open();
+    try {
+        await withServer(mailbox.env, async (own, recorder) => {
+            const alice = await signUp(recorder, "alice");
+            const { id } = await alice.ok("GET", "/api/accounts/profile");
+            await enableEmailFactor(alice, mailbox);
+            const device = recorder.device(alice.account, "second");
+            const { email } = alice.account;
+            await device.ok("POST", "/api/two-factor/send-email-login", { email, deviceIdentifier: device.id, ...secret });
+            const code = await mailbox.code(email);
+            const where = `WHERE user_uuid = '${id}' AND atype = ${PROVIDER.email}`;
+            const [stored] = await sql(own, `SELECT data FROM twofactor ${where}`);
+            const aged = { ...JSON.parse(stored), token_sent: 1 };
+            await sql(own, `UPDATE twofactor SET data = '${JSON.stringify(aged)}' ${where}`);
+            assertRefused(await login(device, second(PROVIDER.email, code)), "Token has expired");
         });
     } finally {
         mailbox.close();
@@ -750,13 +897,71 @@ const passkeyLogin = async (device, token, deviceResponse) =>
         deviceName: device.name,
     }));
 
-async function createPasskey(device, origin) {
+async function createPasskey(device, origin, prf) {
     const authenticator = new Authenticator(origin);
     const { options, token } = await device.ok("POST", "/api/webauthn/attestation-options", secret);
     const deviceResponse = authenticator.register(options);
-    await device.ok("POST", "/api/webauthn", { deviceResponse, name: "synthetic", token, supportsPrf: false });
+    await device.ok("POST", "/api/webauthn", { deviceResponse, name: "synthetic", token, supportsPrf: Boolean(prf), ...prf });
     return authenticator;
 }
+
+async function tryPasskey(device, authenticator) {
+    const { body: challenge } = await passkeyOptions(device.recorder);
+    return passkeyLogin(device, challenge.token, authenticator.sign(challenge.options));
+}
+
+test("a disabled account cannot use its passkey or personal API key", ownServer, () =>
+    withServer({ DOMAIN: "http://localhost" }, async (_own, recorder) => {
+        const alice = await signUp(recorder, "alice");
+        const { id } = await alice.ok("GET", "/api/accounts/profile");
+        const authenticator = await createPasskey(alice, "http://localhost");
+        const { apiKey } = await alice.ok("POST", "/api/accounts/api-key", secret);
+        assert.equal((await admin(recorder, id, "disable")).status, 200);
+        const device = recorder.device(alice.account, "second");
+        assertRefused(await tryPasskey(device, authenticator), "This user has been disabled");
+        assertRefused(await personalKeyLogin(device, id, apiKey), "This user has been disabled (API key login)");
+    }),
+);
+
+test("required email verification blocks password and passkey login", ownServer, async () => {
+    const env = { DOMAIN: "http://localhost" };
+    const mailbox = await Mailbox.open();
+    try {
+        await withServer(env, async (own, recorder) => {
+            const alice = await signUp(recorder, "alice");
+            const { id } = await alice.ok("GET", "/api/accounts/profile");
+            const authenticator = await createPasskey(alice, env.DOMAIN);
+            await sql(own, `UPDATE users SET verified_at = NULL WHERE uuid = '${id}'`);
+            await own.restart({ ...env, ...mailbox.env, SIGNUPS_VERIFY: "true" });
+            const device = recorder.device(alice.account, "second");
+            const message = "Please verify your email before trying again.";
+            assertRefused(await login(device), message);
+            assertRefused(await tryPasskey(device, authenticator), message);
+        });
+    } finally {
+        mailbox.close();
+    }
+});
+
+test("password and passkey login enforce the organization two-step policy", ownServer, () =>
+    withServer({ DOMAIN: "http://localhost" }, async (own, recorder) => {
+        const owner = await signUp(recorder, "owner");
+        const alice = await signUp(recorder, "alice");
+        const bob = await signUp(recorder, "bob");
+        const authenticator = await createPasskey(bob, "http://localhost");
+        const { id: org } = await createOrganization(owner);
+        const members = await joinOrganization(owner, org, [], [alice, bob]);
+        const statuses = () => sql(own,
+            `SELECT status FROM users_organizations WHERE uuid IN ('${members.join("','")}') ORDER BY status`);
+        assert.deepEqual(await statuses(), ["2", "2"]);
+        // Seed a confirmed membership left over from before the policy was enabled, for each grant.
+        await insert(own, "org_policies", { uuid: crypto.randomUUID(), org_uuid: org, atype: 0, enabled: true, data: "null" });
+        assert.equal((await login(recorder.device(alice.account, "second"))).status, 200);
+        assert.deepEqual(await statuses(), ["-126", "2"]);
+        assert.equal((await tryPasskey(recorder.device(bob.account, "second"), authenticator)).status, 200);
+        assert.deepEqual(await statuses(), ["-126", "-126"]);
+    }),
+);
 
 test("login with a passkey", ownServer, async (t) => {
     const env = { DOMAIN: "http://localhost" };
@@ -770,7 +975,9 @@ test("login with a passkey", ownServer, async (t) => {
         const { body: first } = await passkeyOptions(recorder);
         const answer = authenticator.sign(first.options);
         steps.note("lifetime of the challenge in seconds", claims(first.token).exp - claims(first.token).nbf);
-        steps.add("login, with a second factor on the account", await passkeyLogin(laptop, first.token, answer), remembered);
+        const loggedIn = await passkeyLogin(laptop, first.token, answer);
+        steps.add("login, with a second factor on the account", loggedIn, remembered);
+        assert.equal(claims(loggedIn.body.refresh_token).sub, "webauthn");
         steps.add("the same answer again", await passkeyLogin(laptop, first.token, answer));
         const stranger = new Authenticator(env.DOMAIN);
         stranger.register({ user: { id: Buffer.alloc(16, 1).toString("base64url") }, challenge: "" });
@@ -789,6 +996,30 @@ test("login with a passkey", ownServer, async (t) => {
         await own.restart(env);
         steps.add("a challenge from before a restart", await use(kept), remembered);
         steps.matches(t, "passkey");
+    });
+});
+
+test("passkey login returns the credential's PRF unlock data", ownServer, async () => {
+    const env = { DOMAIN: "http://localhost" };
+    await withServer(env, async (_own, recorder) => {
+        const alice = await signUp(recorder, "alice");
+        const prf = {
+            encryptedUserKey: `4.${Buffer.from("PRF user key").toString("base64")}`,
+            encryptedPublicKey: encrypted("PRF public key"),
+            encryptedPrivateKey: encrypted("PRF private key"),
+        };
+        const authenticator = await createPasskey(alice, env.DOMAIN, prf);
+        const { body: challenge } = await passkeyOptions(recorder);
+        const assertion = authenticator.sign(challenge.options);
+        const laptop = recorder.device(alice.account, "laptop");
+        const { status, body } = await passkeyLogin(laptop, challenge.token, assertion);
+        assert.equal(status, 200);
+        assert.deepEqual(body.UserDecryptionOptions.WebAuthnPrfOption, {
+            CredentialId: assertion.id,
+            EncryptedPrivateKey: prf.encryptedPrivateKey,
+            EncryptedUserKey: prf.encryptedUserKey,
+            Transports: [],
+        });
     });
 });
 
