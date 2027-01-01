@@ -506,6 +506,9 @@ fn hash_does_not_load_the_config() {
 
 #[cfg(sqlite)]
 mod server {
+    #[cfg(unix)]
+    use std::process::Command;
+
     use super::{Fixture, normalize, server_golden};
 
     const DEFAULTS: [(&str, &str); 6] = [
@@ -520,6 +523,14 @@ mod server {
     /// Starts a server, stops it once it serves and checks all that it wrote.
     #[track_caller]
     fn assert_serves(expected: &str, configure: impl FnOnce(&mut Fixture)) {
+        #[cfg(unix)]
+        let mut fixture = {
+            // It can serve before it handles signals. Until then it ignores SIGTERM, as it inherits that from the shell.
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", r#"trap "" TERM; exec "$0""#, env!("CARGO_BIN_EXE_vaultwarden")]);
+            Fixture::with_command(command)
+        };
+        #[cfg(not(unix))]
         let mut fixture = Fixture::new(&[]);
         configure(&mut fixture);
         fixture.spawn();
@@ -530,7 +541,13 @@ mod server {
         #[cfg(unix)]
         {
             let pid = fixture.child.as_ref().unwrap().id().to_string();
-            assert!(std::process::Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+            fixture.poll(|stdout| {
+                let received = stdout.contains("Received SIGTERM");
+                if !received {
+                    Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+                }
+                received
+            });
             assert_eq!(fixture.wait().code(), Some(0), "{}", fixture.stream("stdout"));
         }
         // There is no signal for a graceful shutdown elsewhere
