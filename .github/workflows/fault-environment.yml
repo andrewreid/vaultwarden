@@ -66,6 +66,10 @@ jobs:
           VW_FAULT_STORAGE: s3
         run: tools/fault-environment/run.sh
 
+      - name: Authentication state across replicas
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: tools/fault-environment/run.sh auth-state
+
       - name: Interrupt Compose startup
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |

@@ -1,9 +1,18 @@
 #!/usr/bin/env bash
 # Run isolated two-replica fault scenarios. See docs/ha/FND-04-fault-environment.md.
+#
+# Usage: tools/fault-environment/run.sh [<suite>]
+# The suite is `scenarios` (FND-04, the default) or `auth-state` (docs/ha/IAM-03-authentication-state-store.md).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "${here}/../.." && pwd)"
+suite="${1:-scenarios}"
+
+if [[ ! "${suite}" =~ ^(scenarios|auth-state)$ ]]; then
+  echo "Usage: $0 [scenarios|auth-state]" >&2
+  exit 2
+fi
 
 if [[ "$(uname -s)" != Linux ]]; then
   echo "Run in Linux (a Linux VM with Docker also works). Push TLS trust is scoped to the server processes via SSL_CERT_FILE." >&2
@@ -29,4 +38,4 @@ if [[ -z "${VW_BASELINE_BIN:-}" ]]; then
   export VW_BASELINE_BIN="${target_dir}/debug/vaultwarden"
 fi
 
-exec node "${here}/scenarios.mjs"
+exec node "${here}/${suite}.mjs"
