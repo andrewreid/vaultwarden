@@ -399,6 +399,7 @@ export class Lab {
             const safe = [
                 "Rocket has launched", "Purging sends", "Can't connect to database", "Error creating database pool",
                 "Error acquiring connection", "Error retrieving connection from pool", "Timeout waiting for database connection",
+                "Unauthorized Error: Error getting DB",
                 "Received SIGTERM", "Received SIGINT",
             ].find((prefix) => message.startsWith(prefix));
             return safe ? [`${time} ${level} ${safe}`] : [];
