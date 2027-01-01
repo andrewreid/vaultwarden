@@ -8,6 +8,7 @@ use super::{Config, ConfigFileStatus};
 
 mod admin;
 mod s3;
+mod store;
 
 const CHILD: &str = "VAULTWARDEN_CONFIG_FIXTURE_CHILD";
 
