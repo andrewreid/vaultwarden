@@ -20,14 +20,18 @@ pub struct Archive {
 
 impl Archive {
     // Returns the date the specified cipher was archived
-    pub async fn get_archived_at(cipher_uuid: &CipherId, user_uuid: &UserId, conn: &DbConn) -> Option<NaiveDateTime> {
+    pub async fn get_archived_at(
+        cipher_uuid: &CipherId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> QueryResult<Option<NaiveDateTime>> {
         conn.run(move |conn| {
             archives::table
                 .filter(archives::cipher_uuid.eq(cipher_uuid))
                 .filter(archives::user_uuid.eq(user_uuid))
                 .select(archives::archived_at)
                 .first::<NaiveDateTime>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
@@ -113,13 +117,12 @@ impl Archive {
 
     /// Return a vec with (cipher_uuid, archived_at)
     /// This is used during a full sync so we only need one query for all archive matches
-    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<(CipherId, NaiveDateTime)> {
+    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<(CipherId, NaiveDateTime)>> {
         conn.run(move |conn| {
             archives::table
                 .filter(archives::user_uuid.eq(user_uuid))
                 .select((archives::cipher_uuid, archives::archived_at))
                 .load::<(CipherId, NaiveDateTime)>(conn)
-                .unwrap_or_default()
         })
         .await
     }

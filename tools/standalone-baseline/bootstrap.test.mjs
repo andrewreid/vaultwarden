@@ -20,7 +20,9 @@ const DATABASE_URL = process.env.VW_BASELINE_DATABASE_URL;
 const TEST_BIN = process.env.VW_BASELINE_TEST_BIN;
 const backend = DATABASE_URL?.startsWith("postgresql:") ? "postgresql" : "mysql";
 // The command line client of the database, as a user that can create databases. Set by run.sh.
-const ADMIN = process.env.VW_BASELINE_SQL_ADMIN?.split(" ");
+const ADMIN = process.env.VW_BASELINE_SQL_ADMIN_ARGS
+    ? JSON.parse(process.env.VW_BASELINE_SQL_ADMIN_ARGS)
+    : process.env.VW_BASELINE_SQL_ADMIN?.split(" ");
 const options = { skip: (EXTERNAL_URL || !DATABASE_URL) && "needs a server of its own on a database server" };
 
 const ENV = {
@@ -245,5 +247,12 @@ test("steps without the config", { skip: options.skip || (!TEST_BIN && "needs VW
     const env = { ICON_CACHE_TTL: "not-a-number", DATABASE_URL: "oracle://host/db" };
     const database = { VW_BASELINE_DATABASE_URL: await emptyDatabase(t) };
     const { stdout } = await promisify(execFile)(TEST_BIN, args, { env: { ...process.env, ...env, ...database } });
+    assert.match(stdout, /1 passed; 0 failed/);
+});
+
+test("pool of a deployment", { skip: postgresql.skip || (!TEST_BIN && "needs VW_BASELINE_TEST_BIN") }, async (t) => {
+    const args = ["--ignored", "--exact", "db::tests::pool_of_a_deployment::each_new_connection_is_checked"];
+    const env = { ...process.env, VW_BASELINE_DATABASE_URL: await emptyDatabase(t) };
+    const { stdout } = await promisify(execFile)(TEST_BIN, args, { env });
     assert.match(stdout, /1 passed; 0 failed/);
 });

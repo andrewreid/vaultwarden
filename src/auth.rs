@@ -15,12 +15,14 @@ use std::{
 
 use aws_lc_rs::hmac;
 use chrono::{DateTime, TimeDelta, Utc};
+use diesel::QueryResult;
 use ipnet::IpNet;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, errors::ErrorKind};
 use num_traits::FromPrimitive;
 use serde::{de::DeserializeOwned, ser::Serialize};
 
 use rocket::{
+    http::Status,
     outcome::try_outcome,
     request::{FromRequest, Outcome, Request},
 };
@@ -664,6 +666,21 @@ impl<'r> FromRequest<'r> for ClientHeaders {
     }
 }
 
+pub(crate) async fn auth_conn(request: &Request<'_>) -> Outcome<DbConn, &'static str> {
+    DbConn::from_request(request).await.map_error(|(status, ())| (status, "Error getting DB"))
+}
+
+pub(crate) fn auth_lookup<T>(result: QueryResult<T>) -> Outcome<T, &'static str> {
+    match result {
+        Ok(value) => Outcome::Success(value),
+        Err(err) => {
+            let err = Error::auth_storage(err);
+            error!(target: "auth", "Authentication database query failed: {err:?}");
+            Outcome::Error((Status::new(err.get_code()), "Authentication database query failed"))
+        }
+    }
+}
+
 pub struct Headers {
     pub host: String,
     pub device: Device,
@@ -702,15 +719,15 @@ impl<'r> FromRequest<'r> for Headers {
         let device_id = claims.device;
         let user_id = claims.sub;
 
-        let Outcome::Success(conn) = DbConn::from_request(request).await else {
-            err_handler!("Error getting DB")
-        };
+        let conn = try_outcome!(auth_conn(request).await);
 
-        let Some(device) = Device::find_by_uuid_and_user(&device_id, &user_id, &conn).await else {
+        let Some(device) =
+            try_outcome!(auth_lookup(Device::try_find_by_uuid_and_user(&device_id, &user_id, &conn).await))
+        else {
             err_handler!("Invalid device id")
         };
 
-        let Some(user) = User::find_by_uuid(&user_id, &conn).await else {
+        let Some(user) = try_outcome!(auth_lookup(User::try_find_by_uuid(&user_id, &conn).await)) else {
             err_handler!("Device has no user associated")
         };
 
@@ -792,7 +809,7 @@ impl<'r> FromRequest<'r> for OrgIdGuard {
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
         match get_org_id(request) {
             Some(_) => Outcome::Success(Self),
-            None => Outcome::Forward(rocket::http::Status::NotFound),
+            None => Outcome::Forward(Status::NotFound),
         }
     }
 }
@@ -809,12 +826,12 @@ impl<'r> FromRequest<'r> for OrgHeaders {
 
         match url_org_id {
             Some(org_id) if uuid::Uuid::parse_str(&org_id).is_ok() => {
-                let Outcome::Success(conn) = DbConn::from_request(request).await else {
-                    err_handler!("Error getting DB")
-                };
+                let conn = try_outcome!(auth_conn(request).await);
 
                 let user = headers.user;
-                let Some(membership) = Membership::find_by_user_and_org(&user.uuid, &org_id, &conn).await else {
+                let Some(membership) =
+                    try_outcome!(auth_lookup(Membership::try_find_by_user_and_org(&user.uuid, &org_id, &conn).await))
+                else {
                     err_handler!("The current user isn't member of the organization");
                 };
 
@@ -911,7 +928,7 @@ macro_rules! permission_headers {
                     })
                 } else {
                     error!(target: "auth", "The current user is missing the permission for this endpoint");
-                    Outcome::Error((rocket::http::Status::$denied, "You don't have permission to call this endpoint"))
+                    Outcome::Error((Status::$denied, "You don't have permission to call this endpoint"))
                 }
             }
         }
@@ -985,21 +1002,26 @@ pub enum CollectionAction {
 /// Edit any collection, and read them also with Delete any collection. Deleting needs Delete any collection: the
 /// clients are told collection deletion is limited, so the manage option on a collection is no permission to delete
 /// it. Neither the role nor any `access_all` counts as the manage option below Manager.
-pub async fn member_may(action: CollectionAction, member: &Membership, col_id: &CollectionId, conn: &DbConn) -> bool {
+pub async fn member_may(
+    action: CollectionAction,
+    member: &Membership,
+    col_id: &CollectionId,
+    conn: &DbConn,
+) -> QueryResult<bool> {
     if !member.has_status(MembershipStatus::Confirmed)
-        || Collection::find_by_uuid_and_org(col_id, &member.org_uuid, conn).await.is_none()
+        || Collection::try_find_by_uuid_and_org(col_id, &member.org_uuid, conn).await?.is_none()
     {
-        return false;
+        return Ok(false);
     }
     if member.atype >= MembershipType::Manager {
-        return Collection::is_coll_manageable_by_user(col_id, &member.user_uuid, conn).await;
+        return Collection::try_is_coll_manageable_by_user(col_id, &member.user_uuid, conn).await;
     }
     // A User's access to all collections only extends their own vault and manages no collection. As long as they have
     // it, the manage option doesn't count for them either, like in `is_collection_manager()`.
     if member.has_full_access() {
-        return false;
+        return Ok(false);
     }
-    match action {
+    Ok(match action {
         CollectionAction::Delete => member.has_custom_permission(CustomPermission::DeleteAnyCollection),
         CollectionAction::Edit if member.can_edit_any_collection() => true,
         // Individual access details may be read with Manage users. The separate /users route follows
@@ -1007,11 +1029,11 @@ pub async fn member_may(action: CollectionAction, member: &Membership, col_id: &
         CollectionAction::Read if member.can_view_all_collection_access_details() => true,
         CollectionAction::ReadAccess if member.can_view_all_collections() => true,
         CollectionAction::Edit | CollectionAction::Read | CollectionAction::ReadAccess => {
-            Collection::find_explicitly_manageable_by_user(&member.org_uuid, &member.user_uuid, conn)
-                .await
+            Collection::try_find_explicitly_manageable_by_user(&member.org_uuid, &member.user_uuid, conn)
+                .await?
                 .contains(col_id)
         }
-    }
+    })
 }
 
 /// Checks a collection route for the collection provided via the <col_id>/collections/collectionId: the confirmed
@@ -1025,14 +1047,12 @@ async fn collection_headers(request: &Request<'_>, action: CollectionAction) -> 
     let Some(col_id) = get_col_id(request) else {
         err_handler!("Error getting the collection id")
     };
-    let Outcome::Success(conn) = DbConn::from_request(request).await else {
-        err_handler!("Error getting DB")
-    };
+    let conn = try_outcome!(auth_conn(request).await);
 
-    if !member_may(action, &headers.membership, &col_id, &conn).await {
+    if !try_outcome!(auth_lookup(member_may(action, &headers.membership, &col_id, &conn).await)) {
         // NotFound as in Bitwarden, the web vault logs the user out on a 401
         error!(target: "auth", "Collection not found. The current user isn't a manager for this collection");
-        return Outcome::Error((rocket::http::Status::NotFound, "Collection not found"));
+        return Outcome::Error((Status::NotFound, "Collection not found"));
     }
     Outcome::Success(headers)
 }
@@ -1102,10 +1122,12 @@ collection_headers!(
 /// Whether `member` is let into the ManagerHeadersLoose routes by managing a collection, like in Bitwarden. A User's
 /// access to all collections only extends their own vault, so it never lets them in: these routes would take it for
 /// the organization-wide access of an Admin.
-async fn is_collection_manager(member: &Membership, conn: &DbConn) -> bool {
-    member.has_status(MembershipStatus::Confirmed)
+async fn is_collection_manager(member: &Membership, conn: &DbConn) -> QueryResult<bool> {
+    Ok(member.has_status(MembershipStatus::Confirmed)
         && !member.has_full_access()
-        && Collection::has_manageable_collection_by_user(&member.org_uuid, &member.user_uuid, conn).await
+        && !Collection::try_find_explicitly_manageable_by_user(&member.org_uuid, &member.user_uuid, conn)
+            .await?
+            .is_empty())
 }
 
 /// The ManagerHeadersLoose is used when you at least need to be a Manager,
@@ -1129,10 +1151,8 @@ impl<'r> FromRequest<'r> for ManagerHeadersLoose {
         let allowed = headers.is_confirmed_and_manager()
             || headers.is_confirmed_and_custom()
             || (headers.membership_status == MembershipStatus::Confirmed && {
-                let Outcome::Success(conn) = DbConn::from_request(request).await else {
-                    err_handler!("Error getting DB")
-                };
-                is_collection_manager(&headers.membership, &conn).await
+                let conn = try_outcome!(auth_conn(request).await);
+                try_outcome!(auth_lookup(is_collection_manager(&headers.membership, &conn).await))
             });
         if allowed {
             Outcome::Success(Self {
@@ -1169,7 +1189,7 @@ impl CollectionDeleteHeaders {
             if uuid::Uuid::parse_str(col_id.as_ref()).is_err() {
                 err!("Collection Id is malformed!");
             }
-            if !member_may(CollectionAction::Delete, &h.membership, col_id, conn).await {
+            if !member_may(CollectionAction::Delete, &h.membership, col_id, conn).await.map_err(Error::auth_storage)? {
                 err!("Collection not found", "The current user isn't a manager for this collection")
             }
         }
@@ -1591,14 +1611,14 @@ pub(crate) async fn verify_refresh(ip: &ClientIp, refresh_token: &str, conn: &Db
     };
 
     // Get device by refresh token
-    let Some(mut device) = Device::find_by_refresh_token(&refresh_claims.device_token, conn).await else {
+    let Some(mut device) = Device::find_by_refresh_token(&refresh_claims.device_token, conn).await? else {
         err!("Invalid refresh token")
     };
 
     // Save to update `updated_at`.
     device.save(true, conn).await?;
 
-    let Some(user) = User::find_by_uuid(&device.user_uuid, conn).await else {
+    let Some(user) = User::try_find_by_uuid(&device.user_uuid, conn).await? else {
         err!("Impossible to find user")
     };
 
@@ -1690,11 +1710,11 @@ mod tests {
                 member.status = status;
 
                 assert_eq!(
-                    member_may(CollectionAction::Read, &member, &collection.uuid, &conn).await,
+                    member_may(CollectionAction::Read, &member, &collection.uuid, &conn).await.unwrap(),
                     enabled && status == 2
                 );
-                assert!(!member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
-                assert!(!member_may(CollectionAction::ReadAccess, &member, &collection.uuid, &conn).await);
+                assert!(!member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await.unwrap());
+                assert!(!member_may(CollectionAction::ReadAccess, &member, &collection.uuid, &conn).await.unwrap());
             }
         });
     }

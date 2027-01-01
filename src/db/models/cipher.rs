@@ -18,7 +18,7 @@ use crate::{
             groups_users, users_collections, users_organizations,
         },
     },
-    error::MapResult,
+    error::{Error, MapResult},
     util::{LowerCase, convert_json_key_lcase_first},
 };
 use macros::UuidFromParam;
@@ -219,17 +219,12 @@ impl Cipher {
         cipher_sync_data: Option<&CipherSyncData>,
         sync_type: CipherSyncType,
         conn: &DbConn,
-    ) -> Result<Value, crate::Error> {
+    ) -> Result<Value, Error> {
         self.to_json_scoped(host, user_uuid, cipher_sync_data, sync_type, CipherAccessScope::User, conn).await
     }
 
     /// [`Cipher::to_json`] for an administrative route, telling what the member may do with the cipher there.
-    pub async fn to_json_org_admin(
-        &self,
-        host: &str,
-        user_uuid: &UserId,
-        conn: &DbConn,
-    ) -> Result<Value, crate::Error> {
+    pub async fn to_json_org_admin(&self, host: &str, user_uuid: &UserId, conn: &DbConn) -> Result<Value, Error> {
         self.to_json_scoped(host, user_uuid, None, CipherSyncType::User, CipherAccessScope::OrganizationAdmin, conn)
             .await
     }
@@ -239,7 +234,7 @@ impl Cipher {
         host: &str,
         user_uuid: &UserId,
         conn: &DbConn,
-    ) -> Result<Value, crate::Error> {
+    ) -> Result<Value, Error> {
         self.to_json_scoped(
             host,
             user_uuid,
@@ -259,7 +254,7 @@ impl Cipher {
         sync_type: CipherSyncType,
         scope: CipherAccessScope,
         conn: &DbConn,
-    ) -> Result<Value, crate::Error> {
+    ) -> Result<Value, Error> {
         use crate::util::{format_date, validate_and_format_date};
 
         // Parsed once, since `data` can be large and this runs for every cipher in a sync
@@ -278,7 +273,7 @@ impl Cipher {
                 attachments_json = Value::Array(attachments_json_vec);
             }
         } else {
-            let attachments = Attachment::find_by_cipher(&self.uuid, conn).await;
+            let attachments = Attachment::try_find_by_cipher(&self.uuid, conn).await.map_err(Error::auth_storage)?;
             if !attachments.is_empty() {
                 let mut attachments_json_vec = vec![];
                 for attachment in attachments {
@@ -368,7 +363,7 @@ impl Cipher {
             cipher_sync_data.cipher_collections.get(&self.uuid).map_or_default(Cow::from)
         } else if scope == CipherAccessScope::User {
             // Like the sync and upstream's CollectionCipher_ReadByUserIdCipherId, the read only ones as well
-            Cow::from(self.get_accessible_collections(user_uuid.clone(), conn).await)
+            Cow::from(self.try_get_accessible_collections(user_uuid.clone(), conn).await.map_err(Error::auth_storage)?)
         } else {
             Cow::from(self.get_admin_collections(user_uuid.clone(), scope, conn).await)
         };
@@ -422,17 +417,20 @@ impl Cipher {
             json_object["folderId"] = json!(if let Some(cipher_sync_data) = cipher_sync_data {
                 cipher_sync_data.cipher_folders.get(&self.uuid).cloned()
             } else {
-                self.get_folder_uuid(user_uuid, conn).await
+                self.get_folder_uuid(user_uuid, conn).await.map_err(Error::auth_storage)?
             });
             json_object["favorite"] = json!(if let Some(cipher_sync_data) = cipher_sync_data {
                 cipher_sync_data.cipher_favorites.contains(&self.uuid)
             } else {
-                self.is_favorite(user_uuid, conn).await
+                Favorite::try_is_favorite(&self.uuid, user_uuid, conn).await.map_err(Error::auth_storage)?
             });
             json_object["archivedDate"] = json!(if let Some(cipher_sync_data) = cipher_sync_data {
                 cipher_sync_data.cipher_archives.get(&self.uuid).map_or(Value::Null, |d| Value::String(format_date(d)))
             } else {
-                self.get_archived_at(user_uuid, conn).await.map_or(Value::Null, |d| Value::String(format_date(&d)))
+                Archive::get_archived_at(&self.uuid, user_uuid, conn)
+                    .await
+                    .map_err(Error::auth_storage)?
+                    .map_or(Value::Null, |d| Value::String(format_date(&d)))
             });
             // These values are true by default, but can be false if the
             // cipher belongs to a collection or group where the org owner has enabled
@@ -724,7 +722,7 @@ impl Cipher {
         user_uuid: &UserId,
         conn: &DbConn,
     ) -> EmptyResult {
-        match (self.get_folder_uuid(user_uuid, conn).await, folder_uuid) {
+        match (self.get_folder_uuid(user_uuid, conn).await.map_err(Error::auth_storage)?, folder_uuid) {
             // No changes
             (None, None) => Ok(()),
             (Some(ref old_folder), Some(ref new_folder)) if old_folder == new_folder => Ok(()),
@@ -1015,9 +1013,6 @@ impl Cipher {
     }
 
     // Returns whether this cipher is a favorite of the specified user.
-    pub async fn is_favorite(&self, user_uuid: &UserId, conn: &DbConn) -> bool {
-        Favorite::is_favorite(&self.uuid, user_uuid, conn).await
-    }
 
     // Sets whether this cipher is a favorite of the specified user.
     pub async fn set_favorite(&self, favorite: Option<bool>, user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
@@ -1025,10 +1020,6 @@ impl Cipher {
             None => Ok(()), // No change requested.
             Some(status) => Favorite::set_favorite(status, &self.uuid, user_uuid, conn).await,
         }
-    }
-
-    pub async fn get_archived_at(&self, user_uuid: &UserId, conn: &DbConn) -> Option<NaiveDateTime> {
-        Archive::get_archived_at(&self.uuid, user_uuid, conn).await
     }
 
     pub async fn set_archived_at(&self, archived_at: NaiveDateTime, user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
@@ -1039,7 +1030,7 @@ impl Cipher {
         Archive::delete_by_cipher(user_uuid, &self.uuid, conn).await
     }
 
-    pub async fn get_folder_uuid(&self, user_uuid: &UserId, conn: &DbConn) -> Option<FolderId> {
+    async fn get_folder_uuid(&self, user_uuid: &UserId, conn: &DbConn) -> QueryResult<Option<FolderId>> {
         conn.run(move |conn| {
             folders_ciphers::table
                 .inner_join(folders::table)
@@ -1047,13 +1038,17 @@ impl Cipher {
                 .filter(folders_ciphers::cipher_uuid.eq(&self.uuid))
                 .select(folders_ciphers::folder_uuid)
                 .first::<FolderId>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
 
     pub async fn find_by_uuid(uuid: &CipherId, conn: &DbConn) -> Option<Self> {
-        conn.run(move |conn| ciphers::table.filter(ciphers::uuid.eq(uuid)).first::<Self>(conn).ok()).await
+        Self::try_find_by_uuid(uuid, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_uuid(uuid: &CipherId, conn: &DbConn) -> QueryResult<Option<Self>> {
+        conn.run(move |conn| ciphers::table.filter(ciphers::uuid.eq(uuid)).first::<Self>(conn).optional()).await
     }
 
     pub async fn find_by_uuid_and_org(
@@ -1089,6 +1084,15 @@ impl Cipher {
         cipher_uuids: &Vec<CipherId>,
         conn: &DbConn,
     ) -> Vec<Self> {
+        Self::try_find_by_user(user_uuid, visible_only, cipher_uuids, conn).await.expect("Error loading ciphers")
+    }
+
+    pub(crate) async fn try_find_by_user(
+        user_uuid: &UserId,
+        visible_only: bool,
+        cipher_uuids: &Vec<CipherId>,
+        conn: &DbConn,
+    ) -> QueryResult<Vec<Self>> {
         // access_all and admin rights don't reach the items stored only in another member's My Items collection
         if CONFIG.org_groups_enabled() {
             conn.run(move |conn| {
@@ -1141,7 +1145,7 @@ impl Cipher {
                     query = query.filter(ciphers::uuid.eq_any(cipher_uuids));
                 }
 
-                query.select(ciphers::all_columns).distinct().load::<Self>(conn).expect("Error loading ciphers")
+                query.select(ciphers::all_columns).distinct().load::<Self>(conn)
             })
             .await
         } else {
@@ -1179,7 +1183,7 @@ impl Cipher {
                     query = query.filter(ciphers::uuid.eq_any(cipher_uuids));
                 }
 
-                query.select(ciphers::all_columns).distinct().load::<Self>(conn).expect("Error loading ciphers")
+                query.select(ciphers::all_columns).distinct().load::<Self>(conn)
             })
             .await
         }
@@ -1188,6 +1192,10 @@ impl Cipher {
     // Find all ciphers visible to the specified user.
     pub async fn find_by_user_visible(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
         Self::find_by_user(user_uuid, true, &vec![], conn).await
+    }
+
+    pub(crate) async fn try_find_by_user_visible(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
+        Self::try_find_by_user(user_uuid, true, &vec![], conn).await
     }
 
     pub async fn find_by_user_and_ciphers(
@@ -1354,11 +1362,15 @@ impl Cipher {
     /// sync, and upstream's `GetManyByUserIdCipherIdAsync`. Unlike `get_collections()`, whose callers need the
     /// writable assignments.
     pub async fn get_accessible_collections(&self, user_uuid: UserId, conn: &DbConn) -> Vec<CollectionId> {
-        Self::get_collections_with_cipher_by_user(user_uuid, Some(self.uuid.clone()), conn)
-            .await
+        self.try_get_accessible_collections(user_uuid, conn).await.unwrap_or_default()
+    }
+
+    async fn try_get_accessible_collections(&self, user_uuid: UserId, conn: &DbConn) -> QueryResult<Vec<CollectionId>> {
+        Ok(Self::get_collections_with_cipher_by_user(user_uuid, Some(self.uuid.clone()), conn)
+            .await?
             .into_iter()
             .map(|(_, collection_uuid)| collection_uuid)
-            .collect()
+            .collect())
     }
 
     pub async fn get_admin_collections(
@@ -1466,7 +1478,7 @@ impl Cipher {
         user_uuid: UserId,
         cipher_uuid: Option<CipherId>,
         conn: &DbConn,
-    ) -> Vec<(CipherId, CollectionId)> {
+    ) -> QueryResult<Vec<(CipherId, CollectionId)>> {
         let groups_enabled = CONFIG.org_groups_enabled();
         conn.run(move |conn| {
             let mut query = ciphers_collections::table
@@ -1518,11 +1530,7 @@ impl Cipher {
             if let Some(cipher_uuid) = cipher_uuid {
                 query = query.filter(ciphers_collections::cipher_uuid.eq(cipher_uuid));
             }
-            query
-                .select(ciphers_collections::all_columns)
-                .distinct()
-                .load::<(CipherId, CollectionId)>(conn)
-                .unwrap_or_default()
+            query.select(ciphers_collections::all_columns).distinct().load::<(CipherId, CollectionId)>(conn)
         })
         .await
     }
@@ -1531,14 +1539,13 @@ impl Cipher {
     pub async fn get_collections_with_cipher_by_organization(
         org_uuid: &OrganizationId,
         conn: &DbConn,
-    ) -> Vec<(CipherId, CollectionId)> {
+    ) -> QueryResult<Vec<(CipherId, CollectionId)>> {
         conn.run(move |conn| {
             ciphers_collections::table
                 .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
                 .filter(collections::org_uuid.eq(org_uuid))
                 .select(ciphers_collections::all_columns)
                 .load::<(CipherId, CollectionId)>(conn)
-                .unwrap_or_default()
         })
         .await
     }
@@ -1560,6 +1567,7 @@ impl Cipher {
         let in_collections: HashSet<CipherId> =
             Self::get_collections_with_cipher_by_organization(&member.org_uuid, conn)
                 .await
+                .unwrap_or_default()
                 .into_iter()
                 .map(|(cipher, _)| cipher)
                 .collect();
@@ -1613,11 +1621,11 @@ mod tests {
             cipher.save(&conn).await.unwrap();
             cipher.set_archived_at(Utc::now().naive_utc(), &user.uuid, &conn).await.unwrap();
 
-            assert_eq!(Archive::find_by_user(&user.uuid, &conn).await.len(), 1);
+            assert_eq!(Archive::find_by_user(&user.uuid, &conn).await.unwrap().len(), 1);
 
             cipher.delete(&conn).await.unwrap();
 
-            assert_eq!(Archive::find_by_user(&user.uuid, &conn).await, Vec::new());
+            assert_eq!(Archive::find_by_user(&user.uuid, &conn).await.unwrap(), Vec::new());
         });
     }
 }

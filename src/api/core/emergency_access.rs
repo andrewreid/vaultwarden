@@ -51,7 +51,7 @@ pub fn routes() -> Vec<Route> {
 // region get
 
 #[get("/emergency-access/trusted")]
-async fn get_contacts(headers: Headers, conn: DbConn) -> Json<Value> {
+async fn get_contacts(headers: Headers, conn: DbConn) -> JsonResult {
     let emergency_access_list = if CONFIG.emergency_access_allowed() {
         EmergencyAccess::find_all_by_grantor_uuid(&headers.user.uuid, &conn).await
     } else {
@@ -59,16 +59,16 @@ async fn get_contacts(headers: Headers, conn: DbConn) -> Json<Value> {
     };
     let mut emergency_access_list_json = Vec::with_capacity(emergency_access_list.len());
     for ea in emergency_access_list {
-        if let Some(grantee) = ea.to_json_grantee_details(&conn).await {
+        if let Some(grantee) = ea.to_json_grantee_details(&conn).await? {
             emergency_access_list_json.push(grantee);
         }
     }
 
-    Json(json!({
+    Ok(Json(json!({
       "data": emergency_access_list_json,
       "object": "list",
       "continuationToken": null
-    }))
+    })))
 }
 
 #[get("/emergency-access/granted")]
@@ -98,7 +98,7 @@ async fn get_emergency_access(emer_id: EmergencyAccessId, headers: Headers, conn
         EmergencyAccess::find_by_uuid_and_grantor_uuid(&emer_id, &headers.user.uuid, &conn).await
     {
         Ok(Json(
-            emergency_access.to_json_grantee_details(&conn).await.expect("Grantee user should exist but does not!"),
+            emergency_access.to_json_grantee_details(&conn).await?.expect("Grantee user should exist but does not!"),
         ))
     } else {
         err!("Emergency access not valid.")
@@ -595,7 +595,7 @@ async fn view_emergency_access(emer_id: EmergencyAccessId, headers: Headers, con
     }
 
     let ciphers = Cipher::find_owned_by_user(&emergency_access.grantor_uuid, &conn).await;
-    let cipher_sync_data = CipherSyncData::new(&emergency_access.grantor_uuid, CipherSyncType::User, &conn).await;
+    let cipher_sync_data = CipherSyncData::new(&emergency_access.grantor_uuid, CipherSyncType::User, &conn).await?;
 
     let mut ciphers_json = Vec::with_capacity(ciphers.len());
     for c in ciphers {

@@ -229,13 +229,12 @@ impl Attachment {
     }
 
     pub async fn find_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) -> Vec<Self> {
-        conn.run(move |conn| {
-            attachments::table
-                .filter(attachments::cipher_uuid.eq(cipher_uuid))
-                .load::<Self>(conn)
-                .expect("Error loading attachments")
-        })
-        .await
+        Self::try_find_by_cipher(cipher_uuid, conn).await.expect("Error loading attachments")
+    }
+
+    pub(crate) async fn try_find_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) -> QueryResult<Vec<Self>> {
+        conn.run(move |conn| attachments::table.filter(attachments::cipher_uuid.eq(cipher_uuid)).load::<Self>(conn))
+            .await
     }
 
     pub async fn size_by_user(user_uuid: &UserId, conn: &DbConn) -> i64 {
@@ -333,7 +332,7 @@ impl Attachment {
         user_uuid: &UserId,
         org_uuids: &Vec<OrganizationId>,
         conn: &DbConn,
-    ) -> Vec<Self> {
+    ) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             attachments::table
                 .left_join(ciphers::table.on(ciphers::uuid.eq(attachments::cipher_uuid)))
@@ -341,7 +340,6 @@ impl Attachment {
                 .or_filter(ciphers::organization_uuid.eq_any(org_uuids))
                 .select(attachments::all_columns)
                 .load::<Self>(conn)
-                .expect("Error loading attachments")
         })
         .await
     }

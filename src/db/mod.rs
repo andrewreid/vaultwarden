@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use bootstrap::{LibpqUrl, WriterUrl};
 use diesel::{
     RunQueryDsl,
     connection::SimpleConnection,
@@ -61,19 +62,47 @@ pub enum DbConnInner {
 
 /// Custom connection manager that implements manual connection establishment
 pub struct DbConnManager {
-    database_url: String,
+    database: Database,
+}
+
+enum Database {
+    /// That of a standalone server, with the URL as it is configured
+    Standalone(String),
+    /// That of a deployment. The pool logs and returns the errors that it gets, so none of them is from the driver, which
+    /// can name the host and the user.
+    Deployment(LibpqUrl),
+}
+
+/// An error for the pool with a text of our own.
+fn pool_error(text: &impl ToString) -> diesel::r2d2::Error {
+    diesel::r2d2::Error::ConnectionError(diesel::ConnectionError::BadConnection(text.to_string()))
 }
 
 impl DbConnManager {
     pub fn new(database_url: &str) -> Self {
         Self {
-            database_url: database_url.to_owned(),
+            database: Database::Standalone(database_url.to_owned()),
+        }
+    }
+
+    fn conn_type(&self) -> Result<DbConnType, Error> {
+        match &self.database {
+            Database::Standalone(url) => DbConnType::from_url(url),
+            Database::Deployment(url) => url.conn_type(),
         }
     }
 
     fn establish_connection(&self) -> Result<DbConnInner, diesel::r2d2::Error> {
-        match DbConnType::from_url(&self.database_url) {
-            Ok(conn_type) => Ok(bootstrap::connect(&conn_type, &self.database_url)?),
+        let url = match &self.database {
+            Database::Standalone(url) => url,
+            Database::Deployment(url) => {
+                return url
+                    .connect()
+                    .map_err(|_| pool_error(&"the database can't be reached or refused the connection"));
+            }
+        };
+        match DbConnType::from_url(url) {
+            Ok(conn_type) => Ok(bootstrap::connect(&conn_type, url)?),
             Err(e) => Err(diesel::r2d2::Error::ConnectionError(diesel::ConnectionError::InvalidConnectionUrl(
                 format!("Unable to estabilsh a connection: {e:?}"),
             ))),
@@ -91,7 +120,10 @@ impl diesel::r2d2::ManageConnection for DbConnManager {
 
     fn is_valid(&self, conn: &mut Self::Connection) -> Result<(), Self::Error> {
         use diesel::r2d2::R2D2Connection;
-        conn.ping().map_err(diesel::r2d2::Error::QueryError)
+        conn.ping().map_err(|e| match self.database {
+            Database::Standalone(_) => diesel::r2d2::Error::QueryError(e),
+            Database::Deployment(_) => pool_error(&"the connection to the database was lost"),
+        })
     }
 
     fn has_broken(&self, conn: &mut Self::Connection) -> bool {
@@ -212,6 +244,25 @@ impl CustomizeConnection<DbConnInner, diesel::r2d2::Error> for DbConnOptions {
     }
 }
 
+/// What the pool does with each new connection. It drops one that fails here, and tries again.
+#[derive(Debug)]
+struct PoolConnOptions {
+    /// The deployment that the database has to belong to. A standalone server has none, and then nothing is asked.
+    deployment_id: Option<String>,
+    options: DbConnOptions,
+}
+
+impl CustomizeConnection<DbConnInner, diesel::r2d2::Error> for PoolConnOptions {
+    fn on_acquire(&self, conn: &mut DbConnInner) -> Result<(), diesel::r2d2::Error> {
+        let Some(deployment_id) = &self.deployment_id else {
+            return self.options.on_acquire(conn);
+        };
+        // First, as the statements of the options aren't meant for the database of another deployment
+        bootstrap::verify_deployment(conn, deployment_id).map_err(|e| pool_error(&e))?;
+        self.options.on_acquire(conn).map_err(|_| pool_error(&"DATABASE_CONN_INIT failed"))
+    }
+}
+
 #[derive(Clone)]
 pub struct DbPool {
     // This is an 'Option' so that we can drop the pool in a 'spawn_blocking'.
@@ -284,16 +335,32 @@ impl DbPool {
     /// Opens the configured number of connections to a database that is already migrated. The URL alone decides which
     /// backend that is, and with it the initial statements and the active type.
     pub(crate) fn open(db_url: &str) -> Result<Self, Error> {
-        let conn_type = DbConnType::from_url(db_url)?;
+        Self::open_with(DbConnManager::new(db_url), None)
+    }
+
+    /// The same for an independent bootstrap. Each new connection is only used if its database belongs to the deployment.
+    #[allow(dead_code, reason = "pending provider integration")]
+    pub(crate) fn open_deployment(writer: &WriterUrl, deployment_id: &str) -> Result<Self, Error> {
+        let limit = Duration::from_secs(u64::from(CONFIG.database_timeout()));
+        let manager = DbConnManager {
+            database: Database::Deployment(writer.for_libpq(limit)),
+        };
+        Self::open_with(manager, Some(deployment_id.to_owned()))
+    }
+
+    fn open_with(manager: DbConnManager, deployment_id: Option<String>) -> Result<Self, Error> {
+        let conn_type = manager.conn_type()?;
         let max_conns = CONFIG.database_max_conns();
-        let manager = DbConnManager::new(db_url);
         let pool = Pool::builder()
             .max_size(max_conns)
             .min_idle(Some(CONFIG.database_min_conns()))
             .idle_timeout(Some(Duration::from_secs(u64::from(CONFIG.database_idle_timeout()))))
             .connection_timeout(Duration::from_secs(u64::from(CONFIG.database_timeout())))
-            .connection_customizer(Box::new(DbConnOptions {
-                init_stmts: conn_type.get_init_stmts(),
+            .connection_customizer(Box::new(PoolConnOptions {
+                deployment_id,
+                options: DbConnOptions {
+                    init_stmts: conn_type.get_init_stmts(),
+                },
             }))
             .build(manager)
             .map_res("Failed to create pool")?;
@@ -1243,8 +1310,11 @@ pub mod test_db {
                 member.status = status;
                 member.save(&conn).await.unwrap();
                 let allowed = status == 2 && crate::CONFIG.org_groups_enabled();
-                assert_eq!(member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await, allowed);
-                let sync = CipherSyncData::new(&user.uuid, CipherSyncType::User, &conn).await;
+                assert_eq!(
+                    member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await.unwrap(),
+                    allowed
+                );
+                let sync = CipherSyncData::new(&user.uuid, CipherSyncType::User, &conn).await.unwrap();
                 for cached in [None, Some(&sync)] {
                     assert_eq!(
                         cipher
@@ -1258,7 +1328,7 @@ pub mod test_db {
             member.status = 2;
             member.save(&conn).await.unwrap();
             CollectionUser::save(&user.uuid, &collection.uuid, false, false, true, &conn).await.unwrap();
-            assert!(member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
+            assert!(member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await.unwrap());
         });
     }
 }

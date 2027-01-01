@@ -143,27 +143,30 @@ impl WebauthnCredential {
     }
 
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_by_user(user_uuid, conn).await.expect("Error loading passkeys")
+    }
+
+    pub(crate) async fn try_find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             webauthn_credentials::table
                 .filter(webauthn_credentials::user_uuid.eq(user_uuid))
                 .order(webauthn_credentials::created_at)
                 .load::<Self>(conn)
-                .expect("Error loading passkeys")
         })
         .await
     }
 
-    pub async fn find_by_user_and_credential_id(
+    pub(crate) async fn find_by_user_and_credential_id(
         user_uuid: &UserId,
         credential_id: &str,
         conn: &DbConn,
-    ) -> Option<Self> {
+    ) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
             webauthn_credentials::table
                 .filter(webauthn_credentials::user_uuid.eq(user_uuid))
                 .filter(webauthn_credentials::credential_id.eq(credential_id))
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
@@ -314,6 +317,7 @@ mod tests {
             let stored = async || {
                 WebauthnCredential::find_by_user_and_credential_id(&user.uuid, &credential.credential_id, &conn)
                     .await
+                    .unwrap()
                     .unwrap()
             };
 

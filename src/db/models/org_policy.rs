@@ -6,12 +6,12 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, core::two_factor},
+    api::{ApiResult, EmptyResult, core::two_factor},
     db::{
         DbConn,
         schema::{org_policies, users_organizations},
     },
-    error::MapResult,
+    error::{Error, MapResult},
     util::format_date,
 };
 
@@ -219,6 +219,10 @@ impl OrgPolicy {
     }
 
     pub async fn find_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_confirmed_by_user(user_uuid, conn).await.expect("Error loading org_policy")
+    }
+
+    pub(crate) async fn try_find_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             org_policies::table
                 .inner_join(
@@ -229,12 +233,11 @@ impl OrgPolicy {
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                 .select(org_policies::all_columns)
                 .load::<Self>(conn)
-                .expect("Error loading org_policy")
         })
         .await
     }
 
-    pub async fn find_accepted_and_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+    pub async fn find_accepted_and_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             org_policies::table
                 .inner_join(
@@ -249,7 +252,6 @@ impl OrgPolicy {
                 )
                 .select(org_policies::all_columns)
                 .load::<Self>(conn)
-                .expect("Error loading org_policy")
         })
         .await
     }
@@ -259,12 +261,20 @@ impl OrgPolicy {
         policy_type: OrgPolicyType,
         conn: &DbConn,
     ) -> Option<Self> {
+        Self::try_find_by_org_and_type(org_uuid, policy_type, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_org_and_type(
+        org_uuid: &OrganizationId,
+        policy_type: OrgPolicyType,
+        conn: &DbConn,
+    ) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
             org_policies::table
                 .filter(org_policies::org_uuid.eq(org_uuid))
                 .filter(org_policies::atype.eq(policy_type as i32))
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
@@ -283,6 +293,16 @@ impl OrgPolicy {
         policy_type: OrgPolicyType,
         conn: &DbConn,
     ) -> Vec<Self> {
+        Self::try_find_accepted_and_confirmed_by_user_and_active_policy(user_uuid, policy_type, conn)
+            .await
+            .expect("Error loading org_policy")
+    }
+
+    pub(crate) async fn try_find_accepted_and_confirmed_by_user_and_active_policy(
+        user_uuid: &UserId,
+        policy_type: OrgPolicyType,
+        conn: &DbConn,
+    ) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             org_policies::table
                 .inner_join(
@@ -296,7 +316,6 @@ impl OrgPolicy {
                 .filter(org_policies::enabled.eq(true))
                 .select(org_policies::all_columns)
                 .load::<Self>(conn)
-                .expect("Error loading org_policy")
         })
         .await
     }
@@ -309,20 +328,25 @@ impl OrgPolicy {
         policy_type: OrgPolicyType,
         exclude_org_uuid: Option<&OrganizationId>,
         conn: &DbConn,
-    ) -> bool {
-        for policy in Self::find_accepted_and_confirmed_by_user_and_active_policy(user_uuid, policy_type, conn).await {
+    ) -> ApiResult<bool> {
+        for policy in Self::try_find_accepted_and_confirmed_by_user_and_active_policy(user_uuid, policy_type, conn)
+            .await
+            .map_err(Error::auth_storage)?
+        {
             // Check if we need to skip this organization.
             if exclude_org_uuid.is_some_and(|u| u == &policy.org_uuid) {
                 continue;
             }
 
-            if let Some(user) = Membership::find_confirmed_by_user_and_org(user_uuid, &policy.org_uuid, conn).await
+            if let Some(user) = Membership::try_find_confirmed_by_user_and_org(user_uuid, &policy.org_uuid, conn)
+                .await
+                .map_err(Error::auth_storage)?
                 && user.atype < MembershipType::Admin
             {
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     pub async fn check_user_allowed(m: &Membership, action: &str, conn: &DbConn) -> EmptyResult {
@@ -332,15 +356,17 @@ impl OrgPolicy {
         }
 
         // Check if the user is part of another Organization with SingleOrg activated
-        if Self::is_applicable_to_user(&m.user_uuid, OrgPolicyType::SingleOrg, Some(&m.org_uuid), conn).await {
+        if Self::is_applicable_to_user(&m.user_uuid, OrgPolicyType::SingleOrg, Some(&m.org_uuid), conn).await? {
             err!(format!("Cannot {} because another organization policy forbids it (membership {})", action, m.uuid));
         }
 
         if m.atype < MembershipType::Admin {
             // Enforce TwoFactor/TwoStep login
-            if let Some(p) = Self::find_by_org_and_type(&m.org_uuid, OrgPolicyType::TwoFactorAuthentication, conn).await
+            if let Some(p) = Self::try_find_by_org_and_type(&m.org_uuid, OrgPolicyType::TwoFactorAuthentication, conn)
+                .await
+                .map_err(Error::auth_storage)?
                 && p.enabled
-                && TwoFactor::find_by_user(&m.user_uuid, conn).await.is_empty()
+                && TwoFactor::try_find_by_user(&m.user_uuid, conn).await.map_err(Error::auth_storage)?.is_empty()
             {
                 if CONFIG.email_2fa_auto_fallback() {
                     two_factor::email::find_and_activate_email_2fa(&m.user_uuid, conn).await?;
@@ -349,15 +375,21 @@ impl OrgPolicy {
                 }
             }
 
-            if let Some(p) = Self::find_by_org_and_type(&m.org_uuid, OrgPolicyType::SingleOrg, conn).await
+            if let Some(p) = Self::try_find_by_org_and_type(&m.org_uuid, OrgPolicyType::SingleOrg, conn)
+                .await
+                .map_err(Error::auth_storage)?
                 && p.enabled
             {
                 // Joining, confirming and restoring count memberships revoked elsewhere too, as in Bitwarden. Bitwarden
                 // does not check a modification at all, so that keeps counting only the active ones.
                 let other_memberships = if action == "modify" {
-                    Membership::count_accepted_and_confirmed_by_user(&m.user_uuid, &m.org_uuid, conn).await
+                    Membership::count_accepted_and_confirmed_by_user(&m.user_uuid, &m.org_uuid, conn)
+                        .await
+                        .map_err(Error::auth_storage)?
                 } else {
-                    Membership::count_accepted_confirmed_or_revoked_by_user(&m.user_uuid, &m.org_uuid, conn).await
+                    Membership::count_accepted_confirmed_or_revoked_by_user(&m.user_uuid, &m.org_uuid, conn)
+                        .await
+                        .map_err(Error::auth_storage)?
                 };
                 if other_memberships > 0 {
                     err!(format!(

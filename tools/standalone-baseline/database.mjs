@@ -2,13 +2,16 @@
 
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { until } from "./lib.mjs";
 
 // The command line client of the database, which takes statements on stdin and prints bare values. Set by run.sh.
-const CLIENT = process.env.VW_BASELINE_SQL_CLIENT?.split(" ");
+const CLIENT = process.env.VW_BASELINE_SQL_CLIENT_ARGS
+    ? JSON.parse(process.env.VW_BASELINE_SQL_CLIENT_ARGS)
+    : process.env.VW_BASELINE_SQL_CLIENT?.split(" ");
 
 // Runs one statement and returns the first column of its rows, as strings. The values have to be trusted.
 export async function sql(server, statement) {
@@ -20,9 +23,13 @@ export async function sql(server, statement) {
             database.close();
         }
     }
-    if (!CLIENT) throw new Error("VW_BASELINE_SQL_CLIENT isn't set, see run.sh");
+    return query(CLIENT, statement);
+}
+
+async function query(client, statement) {
+    if (!client) throw new Error("No SQL client is configured for the fixture database");
     const output = await new Promise((resolve, reject) => {
-        const child = execFile(CLIENT[0], CLIENT.slice(1), { timeout: 15_000 }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
+        const child = execFile(client[0], client.slice(1), { timeout: 15_000 }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
         child.stdin.end(`${statement};\n`);
     });
     return output.split("\n").filter(Boolean);
@@ -54,6 +61,7 @@ export async function withInnoDbRowLock(statement, action, { commit = false } = 
         const timer = setTimeout(() => client.kill("SIGKILL"), 5_000);
         const code = await closed.finally(() => clearTimeout(timer));
         if (completed) assert.equal(code, 0, stderr);
+import { randomBytes } from "node:crypto";
     }
 }
 

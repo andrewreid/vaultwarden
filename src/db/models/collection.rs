@@ -293,6 +293,10 @@ impl Collection {
     }
 
     pub async fn find_by_user_uuid(user_uuid: UserId, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_by_user_uuid(user_uuid, conn).await.expect("Error loading collections")
+    }
+
+    pub(crate) async fn try_find_by_user_uuid(user_uuid: UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         if CONFIG.org_groups_enabled() {
             conn.run(move |conn| {
                 collections::table
@@ -341,7 +345,6 @@ impl Collection {
                     .select(collections::all_columns)
                     .distinct()
                     .load::<Self>(conn)
-                    .expect("Error loading collections")
             })
             .await
         } else {
@@ -366,7 +369,6 @@ impl Collection {
                     .select(collections::all_columns)
                     .distinct()
                     .load::<Self>(conn)
-                    .expect("Error loading collections")
             })
             .await
         }
@@ -402,13 +404,21 @@ impl Collection {
     }
 
     pub async fn find_by_uuid_and_org(uuid: &CollectionId, org_uuid: &OrganizationId, conn: &DbConn) -> Option<Self> {
+        Self::try_find_by_uuid_and_org(uuid, org_uuid, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_uuid_and_org(
+        uuid: &CollectionId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
             collections::table
                 .filter(collections::uuid.eq(uuid))
                 .filter(collections::org_uuid.eq(org_uuid))
                 .select(collections::all_columns)
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
@@ -806,6 +816,14 @@ impl Collection {
     }
 
     pub async fn is_coll_manageable_by_user(uuid: &CollectionId, user_uuid: &UserId, conn: &DbConn) -> bool {
+        Self::try_is_coll_manageable_by_user(uuid, user_uuid, conn).await.unwrap_or_default()
+    }
+
+    pub(crate) async fn try_is_coll_manageable_by_user(
+        uuid: &CollectionId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> QueryResult<bool> {
         let uuid = uuid.to_string();
         let user_uuid = user_uuid.to_string();
         let groups_enabled = CONFIG.org_groups_enabled();
@@ -858,9 +876,7 @@ impl Collection {
                 )
                 .count()
                 .first::<i64>(conn)
-                .ok()
-                .unwrap_or(0)
-                != 0
+                .map(|count| count != 0)
         })
         .await
     }
@@ -886,6 +902,14 @@ impl Collection {
         user_uuid: &UserId,
         conn: &DbConn,
     ) -> Vec<CollectionId> {
+        Self::try_find_explicitly_manageable_by_user(org_uuid, user_uuid, conn).await.unwrap_or_default()
+    }
+
+    pub(crate) async fn try_find_explicitly_manageable_by_user(
+        org_uuid: &OrganizationId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> QueryResult<Vec<CollectionId>> {
         let org_uuid = org_uuid.to_string();
         let user_uuid = user_uuid.to_string();
         let groups_enabled = CONFIG.org_groups_enabled();
@@ -921,7 +945,6 @@ impl Collection {
                 .select(collections::uuid)
                 .distinct()
                 .load::<CollectionId>(conn)
-                .unwrap_or_default()
         })
         .await
     }
@@ -1090,6 +1113,10 @@ impl CollectionUser {
 
     // Only returns the collections of organizations the user is a confirmed member of
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_by_user(user_uuid, conn).await.expect("Error loading users_collections")
+    }
+
+    pub(crate) async fn try_find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             users_collections::table
                 .inner_join(collections::table.on(collections::uuid.eq(users_collections::collection_uuid)))
@@ -1102,7 +1129,6 @@ impl CollectionUser {
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                 .select(users_collections::all_columns)
                 .load::<Self>(conn)
-                .expect("Error loading users_collections")
         })
         .await
     }
@@ -1273,21 +1299,27 @@ impl CollectionCipher {
 
     /// The organizations' ciphers that are in My Items collections only.
     pub async fn find_my_items_only_by_orgs(org_uuids: Vec<OrganizationId>, conn: &DbConn) -> HashSet<CipherId> {
+        Self::try_find_my_items_only_by_orgs(org_uuids, conn).await.expect("Error loading My Items ciphers")
+    }
+
+    pub(crate) async fn try_find_my_items_only_by_orgs(
+        org_uuids: Vec<OrganizationId>,
+        conn: &DbConn,
+    ) -> QueryResult<HashSet<CipherId>> {
         if org_uuids.is_empty() {
-            return HashSet::new();
+            return Ok(HashSet::new());
         }
         conn.run(move |conn| {
-            ciphers_collections::table
+            Ok(ciphers_collections::table
                 .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
                 .filter(collections::org_uuid.eq_any(org_uuids))
                 .group_by(ciphers_collections::cipher_uuid)
                 .select((ciphers_collections::cipher_uuid, count(collections::default_user_uuid), count_star()))
-                .load::<(CipherId, i64, i64)>(conn)
-                .expect("Error loading My Items ciphers")
+                .load::<(CipherId, i64, i64)>(conn)?
                 .into_iter()
                 .filter(|(_, in_my_items, in_total)| in_my_items == in_total)
                 .map(|(cipher_uuid, _, _)| cipher_uuid)
-                .collect()
+                .collect())
         })
         .await
     }

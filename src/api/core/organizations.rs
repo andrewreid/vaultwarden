@@ -27,6 +27,7 @@ use crate::{
             SendOptionsPolicyData, TwoFactor, TwoFactorType, User, UserId, custom_roles_enabled,
         },
     },
+    error::Error,
     mail,
     sso::FAKE_SSO_IDENTIFIER,
     util::{NumberOrString, convert_json_key_lcase_first, is_valid_enc_string},
@@ -210,7 +211,7 @@ async fn create_organization(headers: Headers, data: Json<OrgData>, conn: DbConn
     if !CONFIG.is_org_creation_allowed(&headers.user.email) {
         err!("User not allowed to create organizations")
     }
-    if OrgPolicy::is_applicable_to_user(&headers.user.uuid, OrgPolicyType::SingleOrg, None, &conn).await {
+    if OrgPolicy::is_applicable_to_user(&headers.user.uuid, OrgPolicyType::SingleOrg, None, &conn).await? {
         err!(
             "You may not create an organization. You belong to an organization which has a policy that prohibits you from being a member of any other organization."
         )
@@ -647,7 +648,9 @@ async fn post_bulk_access_collections(
             err_code!("One or more collections not found.", Status::NotFound.code)
         };
 
-        let manageable = member_may(CollectionAction::Edit, &headers.membership, &collection.uuid, &conn).await
+        let manageable = member_may(CollectionAction::Edit, &headers.membership, &collection.uuid, &conn)
+            .await
+            .map_err(Error::auth_storage)?
             || (headers.membership.has_custom_permission(CustomPermission::ManageUsers)
                 && headers.membership.has_custom_permission(CustomPermission::ManageGroups));
         if !manageable {
@@ -801,7 +804,7 @@ async fn saved_collection_json(
     conn: DbConn,
 ) -> JsonResult {
     if let Some(member) = Membership::find_confirmed_by_user_and_org(&headers.user.uuid, &org_id, &conn).await
-        && member_may(CollectionAction::Read, &member, &collection.uuid, &conn).await
+        && member_may(CollectionAction::Read, &member, &collection.uuid, &conn).await.map_err(Error::auth_storage)?
     {
         let headers = CollectionReadHeaders {
             host: headers.host,
@@ -1032,7 +1035,7 @@ async fn get_org_details_impl(
     include_member_items: bool,
     only_in: Option<&HashSet<CollectionId>>,
     conn: &DbConn,
-) -> Result<Value, crate::Error> {
+) -> Result<Value, Error> {
     let mut ciphers = Cipher::find_by_org(org_id, conn).await;
     if !include_member_items {
         // Like upstream, leave out the items that are only in the members' My Items collections
@@ -1040,10 +1043,12 @@ async fn get_org_details_impl(
         ciphers.retain(|c| !my_items_only.contains(&c.uuid));
     }
     let my_items = CollectionCipher::find_my_items_by_org(org_id, conn).await;
-    let mut cipher_sync_data = CipherSyncData::new(user_id, CipherSyncType::Organization, conn).await;
+    let mut cipher_sync_data = CipherSyncData::new(user_id, CipherSyncType::Organization, conn).await?;
     // Every cipher of the organization is listed, so list every collection of them too. The My Items ones are
     // sorted out below.
-    for (cipher_id, collection_id) in Cipher::get_collections_with_cipher_by_organization(org_id, conn).await {
+    for (cipher_id, collection_id) in
+        Cipher::get_collections_with_cipher_by_organization(org_id, conn).await.map_err(Error::auth_storage)?
+    {
         cipher_sync_data.cipher_collections.entry(cipher_id).or_default().push(collection_id);
     }
     if let Some(only_in) = only_in {
@@ -1086,7 +1091,7 @@ async fn get_assigned_org_details(data: OrgIdData, headers: Headers, conn: DbCon
     let (assigned, unassigned) = Cipher::find_assigned_to_member(&member, &conn).await;
     let mut ciphers_json = Vec::with_capacity(assigned.len() + unassigned.len());
     // The ciphers of the member's own vault, as they are there
-    let cipher_sync_data = CipherSyncData::new(&headers.user.uuid, CipherSyncType::User, &conn).await;
+    let cipher_sync_data = CipherSyncData::new(&headers.user.uuid, CipherSyncType::User, &conn).await?;
     for cipher in assigned {
         ciphers_json.push(
             cipher
@@ -2402,7 +2407,7 @@ mod org_import_tests {
                     usize::from(success && role == MembershipType::Custom)
                 );
                 assert_eq!(
-                    Cipher::get_collections_with_cipher_by_organization(&org.uuid, &conn).await.len(),
+                    Cipher::get_collections_with_cipher_by_organization(&org.uuid, &conn).await.unwrap().len(),
                     usize::from(success && case != "export")
                 );
             }
@@ -2716,14 +2721,17 @@ async fn put_policy(
     }
     validate_policy_data(pol_type_enum, data.data.as_ref())?;
 
-    let current_policy = OrgPolicy::find_by_org_and_type(&org_id, pol_type_enum, &conn).await;
+    let current_policy =
+        OrgPolicy::try_find_by_org_and_type(&org_id, pol_type_enum, &conn).await.map_err(Error::auth_storage)?;
     let is_currently_enabled = current_policy.as_ref().is_some_and(|policy| policy.enabled);
 
     // Fill Assist depends on Single Organization. Match Bitwarden's dependency checks by only checking when the
     // policy changes state.
     if pol_type_enum == OrgPolicyType::FillAssist && data.enabled && !is_currently_enabled {
-        let single_org_policy_enabled =
-            OrgPolicy::find_by_org_and_type(&org_id, OrgPolicyType::SingleOrg, &conn).await.is_some_and(|p| p.enabled);
+        let single_org_policy_enabled = OrgPolicy::try_find_by_org_and_type(&org_id, OrgPolicyType::SingleOrg, &conn)
+            .await
+            .map_err(Error::auth_storage)?
+            .is_some_and(|p| p.enabled);
 
         if !single_org_policy_enabled {
             err!("Turn on the Single organization policy because it is required for the Activate fill assist policy.")
@@ -2731,8 +2739,10 @@ async fn put_policy(
     }
 
     if pol_type_enum == OrgPolicyType::SingleOrg && !data.enabled && is_currently_enabled {
-        let fill_assist_policy_enabled =
-            OrgPolicy::find_by_org_and_type(&org_id, OrgPolicyType::FillAssist, &conn).await.is_some_and(|p| p.enabled);
+        let fill_assist_policy_enabled = OrgPolicy::try_find_by_org_and_type(&org_id, OrgPolicyType::FillAssist, &conn)
+            .await
+            .map_err(Error::auth_storage)?
+            .is_some_and(|p| p.enabled);
 
         if fill_assist_policy_enabled {
             err!("Turn off the Activate fill assist policy because it requires the Single organization policy.")
@@ -2745,9 +2755,11 @@ async fn put_policy(
     // We put this behind a config option to prevent breaking current installation.
     if CONFIG.enforce_single_org_with_reset_pw_policy() {
         if pol_type_enum == OrgPolicyType::ResetPassword && data.enabled {
-            let single_org_policy_enabled = OrgPolicy::find_by_org_and_type(&org_id, OrgPolicyType::SingleOrg, &conn)
-                .await
-                .is_some_and(|p| p.enabled);
+            let single_org_policy_enabled =
+                OrgPolicy::try_find_by_org_and_type(&org_id, OrgPolicyType::SingleOrg, &conn)
+                    .await
+                    .map_err(Error::auth_storage)?
+                    .is_some_and(|p| p.enabled);
 
             if !single_org_policy_enabled {
                 err!("Single Organization policy is not enabled. It is mandatory for this policy to be enabled.")
@@ -2756,9 +2768,11 @@ async fn put_policy(
 
         // Also prevent the Single Org Policy to be disabled if the Reset Password policy is enabled
         if pol_type_enum == OrgPolicyType::SingleOrg && !data.enabled {
-            let reset_pw_policy_enabled = OrgPolicy::find_by_org_and_type(&org_id, OrgPolicyType::ResetPassword, &conn)
-                .await
-                .is_some_and(|p| p.enabled);
+            let reset_pw_policy_enabled =
+                OrgPolicy::try_find_by_org_and_type(&org_id, OrgPolicyType::ResetPassword, &conn)
+                    .await
+                    .map_err(Error::auth_storage)?
+                    .is_some_and(|p| p.enabled);
 
             if reset_pw_policy_enabled {
                 err!("Account recovery policy is enabled. It is not allowed to disable this policy.")
@@ -2869,7 +2883,9 @@ async fn enforce_single_org_policy_for_org(
         if member.atype < MembershipType::Admin
             && member.user_uuid != *acting_user_id
             && (member.has_status(MembershipStatus::Accepted) || member.has_status(MembershipStatus::Confirmed))
-            && Membership::count_accepted_confirmed_or_revoked_by_user(&member.user_uuid, &member.org_uuid, conn).await
+            && Membership::count_accepted_confirmed_or_revoked_by_user(&member.user_uuid, &member.org_uuid, conn)
+                .await
+                .map_err(Error::auth_storage)?
                 > 0
         {
             log_event(
@@ -4114,7 +4130,10 @@ async fn check_reset_password_applicable_and_permissions(
     // Recovering an account also gives access to the user's other organizations. A pending invitation doesn't count, or
     // anyone could block the recovery by inviting the user.
     if caller.has_type(MembershipType::Custom)
-        && Membership::count_accepted_confirmed_or_revoked_by_user(&target_user.user_uuid, org_id, conn).await > 0
+        && Membership::count_accepted_confirmed_or_revoked_by_user(&target_user.user_uuid, org_id, conn)
+            .await
+            .map_err(Error::auth_storage)?
+            > 0
     {
         err!("No permission to reset this user's password")
     }
@@ -4434,7 +4453,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(request.validate(&org.uuid, &conn).await.is_ok(), org_id == &org.uuid);
                 assert!(!Collection::can_access_collection(&member, &collection.uuid, &conn).await);
-                assert!(!member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
+                assert!(!member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await.unwrap());
             }
             let group = Group::new(org.uuid.clone(), "Group".into(), true, None);
             let omitted: GroupRequest =

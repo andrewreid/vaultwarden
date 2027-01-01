@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { Hub, PASSWORD_HASH, Recorder, encrypted, until } from "../standalone-baseline/lib.mjs";
 import { Lab } from "./lab.mjs";
@@ -85,32 +86,44 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
     let cleanedUp = false;
     // Node can detect unhandled async errors after the test body and its cleanup have finished.
     process.once("exit", (code) => {
-        if (code !== 0 || !cleanedUp) process.stderr.write(`Fault evidence retained at ${lab.evidence}\n`);
+        if (!cleanedUp || (code !== 0 && !interrupted)) process.stderr.write(`Fault evidence retained at ${lab.evidence}\n`);
         else if (!lab.keepEvidence) rmSync(lab.evidence, { recursive: true, force: true });
     });
     const interrupt = (code) => {
         if (interrupted) return;
         interrupted = true;
-        void lab.close().then(() => process.exit(code), (e) => {
+        void lab.close().then(() => {
+            cleanedUp = true;
+            process.exit(code);
+        }, (e) => {
             process.stderr.write(`${e.message}\n`);
             process.exit(1);
         });
     };
     const onTerm = () => interrupt(143);
     const onInt = () => interrupt(130);
+    const onHup = () => interrupt(129);
     process.on("SIGTERM", onTerm);
     process.on("SIGINT", onInt);
+    process.on("SIGHUP", onHup);
     t.after(async () => {
         await lab.close();
         cleanedUp = true;
         process.off("SIGTERM", onTerm);
         process.off("SIGINT", onInt);
+        process.off("SIGHUP", onHup);
     });
     if (lab.keepEvidence) t.diagnostic(`Evidence in ${lab.evidence}`);
-    await lab.start();
+    try {
+        await lab.start();
+    } catch (error) {
+        if (!interrupted) throw error;
+    }
     if (interrupted) return;
 
     const drill = t.test.bind(t);
+    const pushSkip = !lab.pushEnabled && "requires process-local TLS root trust on Linux";
+    if (pushSkip) t.diagnostic(`Skipping push enrollment, push-token witness and relay failure: ${pushSkip}`);
 
     const enrollment = lab.ledger("enrollment");
     const a = new Enrollment(lab, "A", enrollment);
@@ -151,9 +164,10 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
             FROM ciphers WHERE uuid = ${sqlLiteral(id)}`;
     }
 
-    function writeCipher(ledger, replica, { marker = randomUUID(), id, notes = null } = {}) {
+    function writeCipher(ledger, replica, { marker = randomUUID(), id, notes = null, expectedRejection } = {}) {
         const json = { type: 2, name: encrypted(marker), notes, favorite: false, secureNote: { type: 0 } };
-        const effect = { kind: "cipher", marker, id, object: `cipher:${marker}`, content: fingerprint(cipherFields(json)) };
+        const effect = { kind: "cipher", marker, id, object: `cipher:${marker}`, content: fingerprint(cipherFields(json)),
+            expectedRejection };
         return mutate(ledger, replica, effect, id ? "PUT" : "POST", id ? `/api/ciphers/${id}` : "/api/ciphers", { json },
             async (body) => {
                 assert.equal(fingerprint(cipherFields(body)), effect.content, "response contains the requested cipher");
@@ -161,6 +175,20 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
                 assert.ok(row, "acknowledged cipher has a SQL row");
                 return { id: body.id, digest: cipherSnapshot(body), storedDigest: sha256(row) };
             });
+    }
+
+    // A separate session that blocks writes to a table until release() ends it. `ended` is true if the session was cut off.
+    async function lockTable(table) {
+        const ended = lab.db.sql(`BEGIN; LOCK TABLE ${table} IN SHARE MODE; SELECT pg_sleep(40); COMMIT;`,
+            { application: "fault-lock", timeout: 45_000 }).then(() => false, () => true);
+        let pid;
+        await until("the table lock is held", async () => pid = await lab.db.sql(
+            "SELECT pid FROM pg_stat_activity WHERE application_name = 'fault-lock' AND wait_event = 'PgSleep'"));
+        const release = async () => {
+            await lab.db.sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'fault-lock'");
+            await ended;
+        };
+        return { pid: Number(pid), ended, release };
     }
 
     async function sync(replica) {
@@ -265,8 +293,8 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         }
     }
 
-    await registerPush(enrollment);
-    await record("enrollment", enrollment, Array(4).fill(acknowledged));
+    if (lab.pushEnabled) await registerPush(enrollment);
+    await record("enrollment", enrollment, Array(lab.pushEnabled ? 4 : 3).fill(acknowledged));
 
     await drill("write via A, read via B, detect deleted acknowledgement and ledger gaps", async () => {
         for (const replica of ["A", "B"]) {
@@ -338,10 +366,12 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         const editorWhere = `WHERE uuid = ${sqlLiteral(editor.id)}`;
         await corrupt("device-name", enrollment, () => lab.db.sql(`UPDATE devices SET name = '' ${editorWhere}`),
             () => lab.db.sql(`UPDATE devices SET name = ${sqlLiteral(editor.name)} ${editorWhere}`));
-        const mobileWhere = `WHERE uuid = ${sqlLiteral(mobile.id)}`;
-        const originalToken = await lab.db.sql(`SELECT push_token FROM devices ${mobileWhere}`);
-        await corrupt("device-push-token", enrollment, () => lab.db.sql(`UPDATE devices SET push_token = 'wrong-token' ${mobileWhere}`),
-            () => lab.db.sql(`UPDATE devices SET push_token = ${sqlLiteral(originalToken)} ${mobileWhere}`));
+        if (lab.pushEnabled) {
+            const mobileWhere = `WHERE uuid = ${sqlLiteral(mobile.id)}`;
+            const originalToken = await lab.db.sql(`SELECT push_token FROM devices ${mobileWhere}`);
+            await corrupt("device-push-token", enrollment, () => lab.db.sql(`UPDATE devices SET push_token = 'wrong-token' ${mobileWhere}`),
+                () => lab.db.sql(`UPDATE devices SET push_token = ${sqlLiteral(originalToken)} ${mobileWhere}`));
+        }
     });
 
     await drill("ordered updates and deletes survive reconciliation", async () => {
@@ -370,7 +400,7 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
             () => lab.db.sql(`DELETE FROM ciphers WHERE uuid = ${sqlLiteral(removed)}`), "acknowledged-and-LOST");
     });
 
-    await drill("kill A while a committed mutation is waiting for push, then restart A", async () => {
+    await drill("kill A while a committed mutation is waiting for push, then restart A", { skip: pushSkip }, async () => {
         const ledger = lab.ledger("kill-a");
         expectStatus(await writeCipher(ledger, "A"), 200, "pre-fault write on A");
         const start = lab.push.submissions.length;
@@ -404,22 +434,34 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         await record("postgres-crash", ledger, [acknowledged, acknowledged]);
     });
 
-    await drill("restart PostgreSQL while both pools have blocked mutations", async () => {
-        const ledger = lab.ledger("postgres-restart");
+    // Blocks one write through each replica, then restarts PostgreSQL so that neither can commit. `reached` is called
+    // at the points where another drill makes this fail.
+    async function restartWithBlockedWrites(ledger, reached = () => {}) {
         for (const replica of ["A", "B"]) expectStatus(await writeCipher(ledger, replica), 200, "before database restart");
-        const blocker = lab.db.sql("BEGIN; LOCK TABLE ciphers IN SHARE MODE; SELECT pg_sleep(40); COMMIT;",
-            { application: "fault-lock", timeout: 45_000 }).then(() => false, () => true);
-        await until("the table lock is held", async () => await lab.db.sql(
-            "SELECT 1 FROM pg_stat_activity WHERE application_name = 'fault-lock' AND wait_event = 'PgSleep'") === "1");
+        const blocker = await lockTable("ciphers");
         const pending = ["A", "B"].map((replica) => writeCipher(ledger, replica));
         try {
-            await until("both replica writes wait for the table lock", async () => await lab.db.sql(
-                "SELECT count(DISTINCT application_name) FROM pg_stat_activity WHERE application_name IN ('vw-A','vw-B') AND wait_event_type = 'Lock'") === "2");
+            let blocked;
+            await until("both replica writes wait for the table lock", async () => {
+                const rows = await lab.db.sql(`SELECT application_name, pid FROM pg_stat_activity
+                    WHERE application_name IN ('vw-A','vw-B') AND wait_event_type = 'Lock' ORDER BY 1`);
+                blocked = rows.split("\n").map((row) => row.split("|"));
+                return blocked.map(([application]) => application).join() === "vw-A,vw-B";
+            });
+            // The shutdown ends all sessions at once. If the lock holder ended first, a blocked insert could commit before
+            // its own session ended. The stopped holder keeps the lock until both blocked sessions have exited.
+            await lab.db.holdBackend(blocker.pid);
+            reached("holder-stopped");
             lab.event("postgres-stop", { blockedReplicas: ["A", "B"] });
-            await lab.db.stop();
-            assert.equal(await blocker, true, "the lock holder lost its connection");
+            await lab.db.beginStop();
+            reached("shutdown-begun");
+            await lab.db.backendsExited(blocked.map(([, pid]) => Number(pid)));
             const interrupted = await Promise.all(pending);
-            for (const answer of interrupted) assert.notEqual(answer.outcome, "acknowledged");
+            // A read deadline would leave the reply unknown. Both replicas must have answered with an error.
+            for (const answer of interrupted) assert.equal(answer.outcome, "rejected");
+            await lab.db.releaseBackend();
+            await lab.db.stop();
+            assert.equal(await blocker.ended, true, "the lock holder lost its connection");
             const down = await Promise.all(["A", "B"].map((replica) => lab.call(replica, "GET", "/api/sync", auth)));
             assert.ok(down.every(({ status }) => status >= 400), "both database-backed probes fail during the outage");
 
@@ -437,12 +479,46 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
                     interruptedStatus: interrupted[index].status, interruptedOutcome: interrupted[index].outcome });
             }));
             for (const replica of ["A", "B"]) expectStatus(await writeCipher(ledger, replica), 200, "after database restart");
-            const expected = interrupted.map(({ outcome }) => outcome === "rejected" ? absent : "ambiguous-absent");
-            await record("postgres-restart", ledger, [acknowledged, acknowledged, ...expected, acknowledged, acknowledged]);
+            await record("postgres-restart", ledger, [acknowledged, acknowledged, absent, absent, acknowledged, acknowledged]);
         } finally {
-            // The timed lock session is also terminated by lab teardown if the drill fails before the stop.
+            // Whatever failed, the later drills need a running PostgreSQL and a free table.
+            await lab.db.recover();
+            await blocker.release();
             await Promise.allSettled(pending);
         }
+    }
+
+    await drill("restart PostgreSQL while both pools have blocked mutations",
+        () => restartWithBlockedWrites(lab.ledger("postgres-restart")));
+
+    await drill("a restart drill that fails part way leaves the table free and PostgreSQL running", async () => {
+        for (const point of ["holder-stopped", "shutdown-begun"]) {
+            const injected = new Error(`injected failure at ${point}`);
+            await assert.rejects(() => restartWithBlockedWrites(lab.ledger(`failed-restart-${point}`), (reached) => {
+                if (reached === point) throw injected;
+            }), (error) => error === injected);
+            const ledger = lab.ledger(`after-failed-restart-${point}`);
+            for (const replica of ["A", "B"]) expectStatus(await writeCipher(ledger, replica), 200, `write after ${point}`);
+            await record(`after-failed-restart-${point}`, ledger, [acknowledged, acknowledged]);
+        }
+    });
+
+    await drill("a write refused after its cipher row committed is reported as rejected but present", async () => {
+        const ledger = lab.ledger("refused-after-commit");
+        // Creating a cipher commits its row, and later deletes any archive entry for it. Cut that second statement off.
+        const blocker = await lockTable("archives");
+        const pending = writeCipher(ledger, "A", { expectedRejection: true });
+        try {
+            await until("A waits for the table lock after its insert", async () => await lab.db.sql(
+                "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'vw-A' AND wait_event_type = 'Lock'") === "1");
+            assert.equal(await lab.db.sql(`SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+                WHERE application_name = 'vw-A' AND wait_event_type = 'Lock'`), "1");
+            assert.equal((await pending).outcome, "rejected");
+        } finally {
+            await blocker.release();
+            await Promise.allSettled([pending]);
+        }
+        await record("refused-after-commit", ledger, ["rejected-but-present"]);
     });
 
     await drill("mail rejection, push failure and a file write fault leave distinguishable effects", async () => {
@@ -466,13 +542,13 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         }
         assert.deepEqual(lab.smtp.submissions.slice(mailStart).map(({ mode }) => mode), ["ok", "fail"]);
 
-        lab.serviceFault("push", "fail");
+        if (lab.pushEnabled) lab.serviceFault("push", "fail");
         let cipher;
         try {
-            cipher = expectStatus(await writeCipher(ledger, "A"), 200, "cipher create succeeds despite failed push");
-            assert.ok(lab.push.submissions.some(({ item, mode }) => item === cipher.id && mode === "fail"));
+            cipher = expectStatus(await writeCipher(ledger, "A"), 200, "cipher create");
+            if (lab.pushEnabled) assert.ok(lab.push.submissions.some(({ item, mode }) => item === cipher.id && mode === "fail"));
         } finally {
-            lab.serviceFault("push", "ok");
+            if (lab.pushEnabled) lab.serviceFault("push", "ok");
         }
 
         async function reserve(content) {
@@ -515,7 +591,7 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         const stored = await reserve(content);
         expectStatus(await upload(stored, content), 200, "B uploads a file reserved on A");
         assert.equal(await probe(stored, {}, "A"), "present", "A downloads bytes written through B");
-        lab.event("service-effects", { smtpAccepted: 1, smtpRejected: 1, pushRejected: 1,
+        lab.event("service-effects", { smtpAccepted: 1, smtpRejected: 1, pushRejected: lab.pushEnabled ? 1 : undefined,
             attachmentMetadataRetained: true, uploadFailureStatus: failure.status, storage: lab.s3 ? "s3" : "local" });
         await record("service-faults", ledger, [acknowledged, absent, acknowledged, acknowledged, absent, acknowledged, acknowledged]);
         const where = `WHERE id = ${sqlLiteral(stored.attachment)} AND cipher_uuid = ${sqlLiteral(stored.cipher)}`;
@@ -561,14 +637,33 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
 
     await drill("session termination, read-only PostgreSQL and process pause/resume", async () => {
         const ledger = lab.ledger("read-only");
+        await lab.db.sql("CREATE TABLE freeze_witness (id integer PRIMARY KEY)");
+        assert.equal(await lab.db.answersNewConnection(), true);
+        const writer = lab.db.sql("INSERT INTO freeze_witness SELECT 1 FROM pg_sleep(4) RETURNING id",
+            { application: "freeze-writer", timeout: 16_000 });
+        // Attach a rejection handler before probing the session. Keep its actual result for the recovery check.
+        const outcome = writer.then((value) => ({ value }), (error) => ({ error }));
+        await until("the write has reached PostgreSQL and is waiting in pg_sleep", async () =>
+            await lab.db.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'freeze-writer' AND wait_event = 'PgSleep'") === "1");
         await lab.db.pause();
         try {
-            const answers = await Promise.allSettled(["A", "B"].map((replica) =>
-                lab.call(replica, "GET", "/api/sync", { ...auth, signal: AbortSignal.timeout(600) })));
+            const [answers, observer, completion] = await Promise.all([
+                Promise.allSettled(["A", "B"].map((replica) =>
+                    lab.call(replica, "GET", "/api/sync", { ...auth, signal: AbortSignal.timeout(600) }))),
+                lab.db.answersNewConnection(),
+                Promise.race([outcome, delay(5_000, "paused")]),
+            ]);
             assert.ok(answers.every((answer) => answer.status === "rejected"), "paused database stalls both existing pools");
+            assert.equal(observer, false, "new observer receives no PostgreSQL response during the freeze");
+            assert.equal(completion, "paused", "the in-flight write must stay pending beyond its unpaused delay");
         } finally {
             await lab.db.resume();
         }
+        assert.equal(await writer, "1");
+        assert.equal(await lab.db.sql("SELECT id FROM freeze_witness"), "1");
+        assert.equal(await lab.db.answersNewConnection(), true);
+        lab.event("postgres-freeze-observed", { writerPendingDuringPause: true, observerAnsweredDuringPause: false,
+            writerCommittedAfterResume: true });
         const severed = Number(await lab.db.terminateSessions());
         assert.ok(severed >= 2);
         await lab.db.readOnly(true);
