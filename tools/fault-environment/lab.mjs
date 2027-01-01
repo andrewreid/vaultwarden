@@ -241,6 +241,8 @@ export class Lab {
         this.dir = mkdtempSync(join(tmpdir(), "vw-fault-data-"));
         this.data = join(this.dir, "data");
         this.attachments = join(this.data, "attachments");
+        // Where each replica sees the attachments and Sends folders
+        this.files = { A: this.data, B: this.data };
         mkdirSync(this.data);
     }
 
@@ -296,6 +298,13 @@ export class Lab {
             const tmp = join(this.dir, `tmp-${replica}`);
             mkdirSync(tmp);
             const settings = { ...env, TMP_FOLDER: tmp, DATABASE_URL: this.db.url(replica) };
+            // The same storage as each replica mounts it, such as two NFS mounts of one export. See FIL-02.
+            const mount = process.env[`VW_FAULT_FILES_${replica}`];
+            if (mount && !this.s3) {
+                const own = (folder) => join(resolve(mount), this.db.project, folder);
+                Object.assign(settings, { ATTACHMENTS_FOLDER: own("attachments"), SENDS_FOLDER: own("sends") });
+                this.files[replica] = own("");
+            }
             if (replica === "B") settings.DOMAIN = this.server("A").url;
             this.#env.set(replica, settings);
             let server;
@@ -422,7 +431,7 @@ export class Lab {
             }
         }));
         results.push(...await Promise.allSettled([this.db.close(), ...this.#services.map((service) => service.close())]));
-        rmSync(this.dir, { recursive: true, force: true });
+        for (const folder of [this.dir, this.files.A, this.files.B]) rmSync(folder, { recursive: true, force: true });
         const errors = results.filter(({ status }) => status === "rejected").map(({ reason }) => reason);
         if (errors.length) throw new AggregateError(errors, "Fault lab cleanup failed");
     }
