@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { Recorder, encrypted, matchesExpected, normalize, sharedServer, signUp } from "./lib.mjs";
+import { Recorder, boundedFetch, encrypted, matchesExpected, normalize, sharedServer, signUp } from "./lib.mjs";
 
 const server = sharedServer();
 
@@ -42,7 +42,9 @@ test("server information", async (t) => {
     await recorder.call("anyone", "GET", "/api/no-such-route");
     await recorder.call("anyone", "GET", "/api/sync");
     // What the server adds to every answer, other than to the icons and the web vault
-    const { headers } = await fetch(`${recorder.server.url}/alive`);
+    const response = await boundedFetch(`${recorder.server.url}/alive`);
+    await response.text();
+    const { headers } = response;
     const added = [
         ...["content-security-policy", "cross-origin-resource-policy", "permissions-policy", "referrer-policy"],
         ...["x-content-type-options", "x-frame-options", "x-robots-tag", "x-xss-protection"],
