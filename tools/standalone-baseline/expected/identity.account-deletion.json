@@ -1,0 +1,50 @@
+[
+  {
+    "step": "delete the account",
+    "status": 200
+  },
+  {
+    "step": "API on the acting device",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "passkeys on the acting device",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "refresh on the acting device",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  },
+  {
+    "step": "API on the other device",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "passkeys on the other device",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "refresh on the other device",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  },
+  {
+    "step": "messages on the connection of the other device",
+    "value": [
+      11
+    ]
+  },
+  {
+    "step": "a new connection with the old token of the other device",
+    "value": 101
+  }
+]

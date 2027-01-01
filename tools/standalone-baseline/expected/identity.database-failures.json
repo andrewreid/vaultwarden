@@ -1,0 +1,257 @@
+[
+  {
+    "step": "without users: login",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Username or password is incorrect. Try again",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Username or password is incorrect. Try again",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Username or password is incorrect. Try again"
+        ]
+      }
+    }
+  },
+  {
+    "step": "without users: login with the API key",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Invalid client_id",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Invalid client_id",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Invalid client_id"
+        ]
+      }
+    }
+  },
+  {
+    "step": "without users: login with a passkey",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Invalid credential",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Invalid credential",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Invalid credential"
+        ]
+      }
+    }
+  },
+  {
+    "step": "without users: prelogin",
+    "status": 200,
+    "fields": "kdf kdfIterations kdfMemory kdfParallelism kdfSettings salt",
+    "made-up settings": true
+  },
+  {
+    "step": "without users: API",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "without users: refresh",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  },
+  {
+    "step": "without users: the refresh saved the device before it failed",
+    "value": true
+  },
+  {
+    "step": "without devices: login",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Error saving device",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Error saving device",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Error saving device"
+        ]
+      }
+    }
+  },
+  {
+    "step": "without devices: API",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "without devices: refresh",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  },
+  {
+    "step": "without devices: is this device known",
+    "status": 200,
+    "known": false
+  },
+  {
+    "step": "without twofactor: login",
+    "status": 500,
+    "body": "<default page for 500>"
+  },
+  {
+    "step": "without auth_requests: login with an approval",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Auth request not found. Try again.",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Auth request not found. Try again.",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Auth request not found. Try again."
+        ]
+      }
+    }
+  },
+  {
+    "step": "without auth_requests: response to who asked",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "AuthRequest doesn't exist",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "AuthRequest doesn't exist",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "AuthRequest doesn't exist"
+        ]
+      }
+    }
+  },
+  {
+    "step": "without webauthn_credentials: login with a passkey",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Invalid credential",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Invalid credential",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Invalid credential"
+        ]
+      }
+    }
+  },
+  {
+    "step": "with every table: API",
+    "status": 200,
+    "fields": "_status accountKeys avatarColor creationDate culture email emailVerified forcePasswordReset id key name object organizations organizationsNew premium premiumFromOrganization privateKey providerOrganizations providers securityStamp twoFactorEnabled usesKeyConnector"
+  },
+  {
+    "step": "with every table: refresh",
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
+  },
+  {
+    "step": "without writes: API",
+    "status": 200,
+    "fields": "_status accountKeys avatarColor creationDate culture email emailVerified forcePasswordReset id key name object organizations organizationsNew premium premiumFromOrganization privateKey providerOrganizations providers securityStamp twoFactorEnabled usesKeyConnector"
+  },
+  {
+    "step": "without writes: refresh",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  },
+  {
+    "step": "with writes: refresh",
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
+  },
+  {
+    "step": "an approval after 6 minutes: response",
+    "status": 200,
+    "fields": "creationDate id key masterPasswordHash object origin publicKey requestApproved requestDeviceIdentifier requestDeviceType requestDeviceTypeValue requestIpAddress responseDate",
+    "requestApproved": true,
+    "publicKey": "a2V5",
+    "key": "2.Z/WONHXmwakF1HsohvO5Sw==|ur2GUIjWcy1Zeksly//x6PaLyd6TFTdaduyRXPCnE7k=|+B+kLhaybpifydNO1OA3dkASg710QmdtPWlZj3Uhn/o="
+  },
+  {
+    "step": "an approval after 6 minutes: login",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Username or access code is incorrect. Try again",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Username or access code is incorrect. Try again",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Username or access code is incorrect. Try again"
+        ]
+      }
+    }
+  }
+]

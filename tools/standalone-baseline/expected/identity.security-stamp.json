@@ -1,0 +1,72 @@
+[
+  {
+    "step": "end all sessions",
+    "status": 200
+  },
+  {
+    "step": "API on the acting device",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "passkeys on the acting device",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "refresh on the acting device",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  },
+  {
+    "step": "API on the other device",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "passkeys on the other device",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "refresh on the other device",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  },
+  {
+    "step": "messages on the connection of the other device",
+    "value": [
+      11,
+      7
+    ]
+  },
+  {
+    "step": "what is stored of the other device",
+    "value": "nothing"
+  },
+  {
+    "step": "login on the other device with its remember token",
+    "status": 400,
+    "body": {
+      "MasterPasswordPolicy": {
+        "Object": "masterPasswordPolicy"
+      },
+      "TwoFactorProviders": [
+        "0"
+      ],
+      "TwoFactorProviders2": {
+        "0": null
+      },
+      "error": "invalid_grant",
+      "error_description": "Two factor required."
+    }
+  },
+  {
+    "step": "a new connection with the old token of the other device",
+    "value": 101
+  }
+]
