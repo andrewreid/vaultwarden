@@ -9,8 +9,15 @@ const BUCKET = "fixture-files";
 const SCOPE = /fixture-key\/\d{8}\/us-west-2\/s3\/aws4_request/;
 const XML = "application/xml";
 
+async function requestBody(req) {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    return Buffer.concat(chunks);
+}
+
 export async function s3Fixture(t) {
     const objects = new Map();
+    const uploads = new Map();
     const requests = [];
     const errors = [];
     let pause;
@@ -25,8 +32,13 @@ export async function s3Fixture(t) {
             assert.equal(path.split("/")[1], BUCKET);
             const key = list ? url.searchParams.get("prefix") : path.slice(BUCKET.length + 2);
             assert.match(key, /^(attachments|sends)\/[\da-f/-]+$/);
-            const operation = list ? "LIST" : req.method;
-            const entry = { operation, key };
+            const uploadId = url.searchParams.get("uploadId");
+            let operation = list ? "LIST" : req.method;
+            if (req.method === "POST" && url.searchParams.has("uploads")) operation = "INITIATE";
+            else if (req.method === "PUT" && uploadId) operation = "PART";
+            else if (req.method === "POST" && uploadId) operation = "COMPLETE";
+            const ifNoneMatch = req.headers["if-none-match"] ?? null;
+            const entry = { operation, key, ifNoneMatch };
             requests.push(entry);
             if (pause?.operation === operation && key.startsWith(pause.prefix)) {
                 const gate = pause;
@@ -46,21 +58,46 @@ export async function s3Fixture(t) {
                 res.end(req.method === "HEAD" ? undefined : body);
             };
 
-            if (operation === "PUT") {
-                const chunks = [];
-                for await (const chunk of req) chunks.push(chunk);
-                entry.bytes = Buffer.concat(chunks);
-            }
+            const body = ["PUT", "PART", "COMPLETE"].includes(operation) ? await requestBody(req) : undefined;
+            if (operation === "PART") entry.size = body.length;
             if (fault?.operation === operation && key.startsWith(fault.prefix)) {
                 const code = fault.status === 403 ? "AccessDenied" : "InternalError";
                 finish(fault.status, `<Error><Code>${code}</Code><Message>Fixture failure</Message></Error>`);
                 return;
             }
+            if (["PUT", "COMPLETE"].includes(operation) && ifNoneMatch === "*" && objects.has(key)) {
+                finish(412, "<Error><Code>PreconditionFailed</Code></Error>");
+                return;
+            }
             switch (operation) {
                 case "PUT":
-                    objects.set(key, entry.bytes);
+                    objects.set(key, body);
                     finish(200);
                     break;
+                case "INITIATE": {
+                    const id = String(requests.length);
+                    uploads.set(id, { key, parts: new Map() });
+                    finish(200, `<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
+                    break;
+                }
+                case "PART": {
+                    const upload = uploads.get(uploadId);
+                    assert.equal(upload?.key, key, "part belongs to the requested upload");
+                    upload.parts.set(Number(url.searchParams.get("partNumber")), body);
+                    finish(200);
+                    break;
+                }
+                case "COMPLETE": {
+                    const upload = uploads.get(uploadId);
+                    assert.equal(upload?.key, key, "completion belongs to the requested upload");
+                    const parts = Array.from(body.toString().matchAll(/<PartNumber>(\d+)<\/PartNumber>/g),
+                        ([, number]) => Number(number));
+                    assert.deepEqual(parts, [...upload.parts.keys()].sort((a, b) => a - b));
+                    objects.set(key, Buffer.concat(parts.map((number) => upload.parts.get(number))));
+                    uploads.delete(uploadId);
+                    finish(200, `<CompleteMultipartUploadResult><ETag>"fixture-etag"</ETag></CompleteMultipartUploadResult>`);
+                    break;
+                }
                 case "GET":
                 case "HEAD":
                     if (objects.has(key)) finish(200, objects.get(key), "application/octet-stream");
@@ -134,21 +171,21 @@ export async function s3Fixture(t) {
             pause = gate;
             let completed = false;
             const result = Promise.resolve().then(action).finally(() => (completed = true));
-            // Settle the HTTP request in finally, even if an assertion at the barrier fails.
-            result.catch(() => {});
-            try {
-                await until(`S3 ${operation} arrives`, () => {
-                    assert.equal(completed, false, `the handler finished before S3 ${operation}: ${JSON.stringify(requests.slice(start))} ${errors.join("; ")}`);
-                    return gate.entered;
-                });
-                await inspect(gate.entered.key);
+            const checked = until(`S3 ${operation} arrives`, () => {
+                assert.equal(completed, false, `the handler finished before S3 ${operation}: ${JSON.stringify(requests.slice(start))} ${errors.join("; ")}`);
+                return gate.entered;
+            }).then(async (entry) => {
+                await inspect(entry.key);
                 assert.equal(completed, false, `the handler finished without waiting for S3 ${operation}`);
-            } finally {
+            }).finally(() => {
                 pause = undefined;
                 resolve();
-                await result;
-            }
-            return result;
+            });
+            // Release the storage request on failure and preserve the barrier assertion if HTTP fails too.
+            const [barrier, request] = await Promise.allSettled([checked, result]);
+            if (barrier.status === "rejected") throw barrier.reason;
+            if (request.status === "rejected") throw request.reason;
+            return request.value;
         },
     };
 }

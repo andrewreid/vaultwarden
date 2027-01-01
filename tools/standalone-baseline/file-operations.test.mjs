@@ -1,9 +1,9 @@
 // FIL-01 drives the same file APIs through the filesystem and the loopback S3 service.
 import assert from "node:assert/strict";
 import { sign } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 
 import { s3Fixture } from "./file-storage.mjs";
@@ -15,6 +15,9 @@ const S3 = process.env.VW_BASELINE_FILE_STORAGE === "s3";
 const managed = { skip: EXTERNAL_URL && "needs server configuration and object access" };
 const sqlite = { skip: managed.skip || process.env.VW_BASELINE_DATABASE_URL && "needs SQLite fault injection" };
 const CONTENT = "synthetic file";
+const SHORT_CONTENT = CONTENT.slice(0, 5);
+const FIRST_PART = 5 * 1024 * 1024;
+const LAST_PART = 1024 * 1024;
 const FILE_NAME = encrypted("file name");
 const KEY = encrypted("file key");
 const PAST = "2000-01-01T00:00:00Z";
@@ -177,6 +180,28 @@ async function fileSend(owner, extra) {
     return record.sendResponse;
 }
 
+async function seedShortFile(fixture, key) {
+    const destination = join(fixture.root, key);
+    await mkdir(dirname(destination), { recursive: true });
+    await writeFile(destination, SHORT_CONTENT);
+}
+
+async function assertLocalScope(recorder, original, destination, query) {
+    const wrong = new URL(destination);
+    wrong.searchParams.set(query, new URL(original).searchParams.get(query));
+    expectStatus(await download(recorder, wrong.href), 404);
+}
+
+async function assertMultipart(store, key, action, content, condition) {
+    const start = store.requests.length;
+    expectStatus(await action(), 200);
+    const parts = store.requests.slice(start).filter((request) => request.key === key && request.operation !== "HEAD");
+    assert.deepEqual(parts.map(({ operation, ifNoneMatch, size }) => [operation, ifNoneMatch, size ?? null]), [
+        ["INITIATE", null, null], ["PART", null, FIRST_PART], ["PART", null, LAST_PART], ["COMPLETE", condition, null],
+    ]);
+    assert.ok(store.objects.get(key)?.equals(content), "completed multipart object matches the upload");
+}
+
 test("FIL-01 attachment reservation, upload, links and single deletion", async (t) => {
     const fixture = await setup(t);
     const { recorder, owner, store } = fixture;
@@ -241,6 +266,24 @@ test("FIL-01 attachment reservation, upload, links and single deletion", async (
         download: wire(get), delete: wire(deleted), afterDelete: wire(oldGrant),
         storage: store?.requests.map(({ operation, status }) => [operation, status]),
     });
+
+    if (store) {
+        const puts = store.requests.filter(({ operation, key: object }) => operation === "PUT" && object === key);
+        assert.deepEqual(puts.map(({ ifNoneMatch }) => ifNoneMatch), [null, null], "attachment PUTs permit overwrite");
+        const content = Buffer.alloc(FIRST_PART + LAST_PART, "a");
+        const large = expectStatus(await observe(owner, hub, () => reserve(owner, id, content.length), [TYPE.cipher]), 200);
+        await assertMultipart(store, stored(large.attachmentId),
+            () => observe(owner, hub, () => upload(owner, large, content), []), content, null);
+    } else if (!EXTERNAL_URL) {
+        const second = expectStatus(await observe(owner, hub, () => reserve(owner, id), [TYPE.cipher]), 200);
+        await seedShortFile(fixture, stored(second.attachmentId));
+        const other = expectStatus(await getAttachment(owner, id, second), 200);
+        assert.equal(other.size, String(CONTENT.length));
+        assert.equal(expectStatus(await download(recorder, other.url), 200), SHORT_CONTENT);
+        await assertLocalScope(recorder, url, other.url, "token");
+        expectStatus(await observe(owner, hub, () => upload(owner, second), []), 200);
+        assert.equal(expectStatus(await download(recorder, other.url), 200), CONTENT, "v2 retry replaces short bytes");
+    }
 });
 
 test("FIL-01 file Send reservation, upload, counted grants and validity windows", async (t) => {
@@ -276,6 +319,10 @@ test("FIL-01 file Send reservation, upload, counted grants and validity windows"
         assert.deepEqual(await messages(owner, hub), []);
     }) : write(), [TYPE.sendCreate]);
     expectStatus(put, 200);
+    if (store) {
+        assert.equal(store.requests.find((entry) => entry.operation === "PUT" && entry.key === key)?.ifNoneMatch,
+            "*", "Send PUT is conditional on object absence");
+    }
     expectStatus(await observe(owner, hub, write, []), 400);
 
     const beforeGrant = store?.requests.length;
@@ -293,20 +340,20 @@ test("FIL-01 file Send reservation, upload, counted grants and validity windows"
     expectStatus(limited, 404);
     expectStatus(await observe(owner, hub, () => recipient(), [TYPE.sendUpdate]), 200);
 
-    const dates = {};
-    for (const field of EXTERNAL_URL ? ["expirationDate"] : ["expirationDate", "deletionDate"]) {
-        // Reset the limit so that an ignored date cannot give the same 404 for a different reason.
-        const edited = sendData(recorder, { [field]: PAST, file: null });
+    const validity = {};
+    const cutoffs = { disabled: true, expirationDate: PAST, ...(!EXTERNAL_URL && { deletionDate: PAST }) };
+    for (const [field, value] of Object.entries(cutoffs)) {
+        // Reset the limit so that ignoring a cutoff cannot give the same 404 for a different reason.
+        const edited = sendData(recorder, { [field]: value, file: null });
         expectStatus(await observe(owner, hub, () => owner.call("PUT", sendPath(send.id), edited), [TYPE.sendUpdate]), 200);
-        dates[field] = [
+        validity[field] = [
             (await observe(owner, hub, () => recipient(), [])).status,
             (await observe(owner, hub, () => recipient(file), [])).status,
             (await accessToken(recorder, send)).status,
         ];
-        assert.deepEqual(dates[field].slice(0, 2), [404, 404]);
-        assert.equal(dates[field][2], 404);
+        assert.deepEqual(validity[field], [404, 404, 404], `new access after changing ${field}`);
         assert.equal((await ownerSend()).accessCount, 2);
-        assert.equal(expectStatus(await download(recorder, url), 200), CONTENT, "existing grants survive date changes");
+        assert.equal(expectStatus(await download(recorder, url), 200), CONTENT, "existing grants survive validity changes");
     }
 
     const remove = () => owner.call("DELETE", sendPath(send.id));
@@ -322,9 +369,37 @@ test("FIL-01 file Send reservation, upload, counted grants and validity windows"
 
     if (!EXTERNAL_URL) snapshot(t, "sends", {
         put: wire(put), grant: wire(granted), link, download: wire(get),
-        limited: wire(limited), dates, delete: wire(deleted), afterDelete: wire(oldGrant),
+        limited: wire(limited), validity, delete: wire(deleted), afterDelete: wire(oldGrant),
         storage: store?.requests.map(({ operation, status }) => [operation, status]),
     });
+
+    if (store) {
+        const race = expectStatus(await reserveSend(owner), 200);
+        const raceKey = sendKey(race.sendResponse);
+        const result = await observe(owner, hub, () => store.whilePaused("PUT", raceKey, () => upload(owner, race), () => {
+            store.objects.set(raceKey, Buffer.from("competing write"));
+        }), []);
+        expectStatus(result, 400);
+        assert.equal(store.requests.find((entry) => entry.operation === "PUT" && entry.key === raceKey)?.status, 412);
+        assert.equal(await fixture.bytes(raceKey), "competing write", "conditional PUT preserves the competing object");
+
+        const content = Buffer.alloc(FIRST_PART + LAST_PART, "s");
+        const large = expectStatus(await observe(owner, hub, () => reserveSend(owner, { fileLength: content.length }), []), 200);
+        await assertMultipart(store, sendKey(large.sendResponse),
+            () => observe(owner, hub, () => upload(owner, large, content), [TYPE.sendCreate]), content, "*");
+    } else if (!EXTERNAL_URL) {
+        const second = expectStatus(await observe(owner, hub, () => reserveSend(owner), []), 200);
+        const row = second.sendResponse;
+        await seedShortFile(fixture, sendKey(row));
+        const retry = await observe(owner, hub, () => upload(owner, second), []);
+        assert.match(expectStatus(retry, 400).message, /File has already been uploaded/);
+        assert.equal((await owner.ok("GET", sendPath(row.id))).file.size, String(CONTENT.length));
+        const secondToken = expectStatus(await accessToken(recorder, row), 200).access_token;
+        const other = expectStatus(await observe(owner, hub,
+            () => access(recorder, secondToken, row.file.id), [TYPE.sendUpdate]), 200);
+        assert.equal(expectStatus(await download(recorder, other.url), 200), SHORT_CONTENT);
+        await assertLocalScope(recorder, url, other.url, "t");
+    }
 });
 
 async function organizationCipher(owner) {

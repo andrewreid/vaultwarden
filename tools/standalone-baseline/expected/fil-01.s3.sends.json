@@ -31,7 +31,12 @@
       "content-type": "application/json"
     }
   },
-  "dates": {
+  "validity": {
+    "disabled": [
+      404,
+      404,
+      404
+    ],
     "expirationDate": [
       404,
       404,
@@ -72,6 +77,10 @@
     ],
     [
       "HEAD",
+      200
+    ],
+    [
+      "GET",
       200
     ],
     [
