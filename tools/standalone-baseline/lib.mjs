@@ -289,14 +289,14 @@ export class Device {
         return this.call("POST", "/identity/connect/token", undefined, { token: undefined, form });
     }
 
-    async login(password = PASSWORD_HASH) {
+    async login(password = PASSWORD_HASH, deviceType = "9") {
         const answer = await this.tokenRequest({
             grant_type: "password",
             username: this.account.email,
             password,
             scope: "api offline_access",
             client_id: "web",
-            deviceType: "9",
+            deviceType,
             deviceIdentifier: this.id,
             deviceName: this.name,
         });
@@ -339,27 +339,43 @@ export async function signUp(recorder, name) {
 // A SignalR client for either notification hub.
 export class Hub {
     #messages = [];
+    #socket;
 
     // It is closed at the end of the test `t`, whether that passes or not.
     static async connect(t, url) {
         const hub = new Hub();
         const socket = new WebSocket(url.replace(/^http/, "ws"));
+        hub.#socket = socket;
         t.after(() => socket.close());
         socket.binaryType = "arraybuffer";
-        socket.onmessage = ({ data }) => hub.#messages.push(Buffer.from(data));
+        socket.onmessage = ({ data }) => hub.#messages.push(data);
         const name = url.split("?")[0];
         await within(`connecting to ${name}`, new Promise((resolve, reject) => {
             socket.onopen = resolve;
             socket.onerror = () => reject(new Error(`Couldn't connect to ${name}`));
         }));
         socket.send('{"protocol":"messagepack","version":1}\x1e');
-        hub.handshake = (await until("the hub answers the handshake", () => hub.#messages.shift())).toString();
+        hub.handshake = (await hub.nextFrame("the hub answers the handshake")).toString();
         return hub;
     }
 
+    sendFrame(frame) {
+        this.#socket.send(frame);
+    }
+
+    get hasPendingFrame() {
+        return this.#messages.length !== 0;
+    }
+
+    async nextFrame(description = "the hub sends a message", timeout) {
+        const frame = await until(description, () => this.#messages.shift(), timeout);
+        if (!(frame instanceof ArrayBuffer)) throw new Error("Expected a binary WebSocket frame");
+        return Buffer.from(frame);
+    }
+
     // The next message, decoded.
-    async next() {
-        return decodeMessage(await until("the hub sends a message", () => this.#messages.shift()));
+    async next(timeout) {
+        return decodeMessage(await this.nextFrame(undefined, timeout));
     }
 
     // Every message up to and including the first that satisfies `last`. Messages to one connection keep their order,
@@ -401,7 +417,7 @@ export function upgradeStatus(url, headers = {}) {
 }
 
 // Decodes a message of the SignalR MessagePack protocol: its length, then its MessagePack value.
-export function decodeMessage(buffer) {
+export function decodeMessage(buffer, visitScalar = () => {}) {
     let offset = 0;
     let length = 0;
     for (let shift = 0; ; shift += 7) {
@@ -415,20 +431,29 @@ export function decodeMessage(buffer) {
     const uint = (bytes) => Number(BigInt(`0x${take(bytes).toString("hex")}`));
     const array = (count) => Array.from({ length: count }, value);
     const map = (count) => sortKeys(Object.fromEntries(Array.from({ length: count }, () => [value(), value()])));
+    const string = (count) => {
+        const bytes = take(count);
+        const decoded = bytes.toString();
+        visitScalar(decoded, bytes);
+        return decoded;
+    };
     const timestamp = () => {
         // The 64-bit format: 30 bits of nanoseconds, then 34 bits of seconds
         const type = take(1).readInt8();
         if (type !== -1) throw new Error(`Unexpected extension type ${type}`);
-        const bits = take(8).readBigUInt64BE();
+        const bytes = take(8);
+        const bits = bytes.readBigUInt64BE();
         const seconds = new Date(Number(bits & 0x3ffffffffn) * 1000).toISOString().slice(0, 19);
-        return `${seconds}.${String((bits >> 34n) / 1000n).padStart(6, "0")}Z`;
+        const decoded = `${seconds}.${String((bits >> 34n) / 1000n).padStart(6, "0")}Z`;
+        visitScalar(decoded, bytes);
+        return decoded;
     };
     function value() {
         const type = take(1)[0];
         if (type <= 0x7f) return type;
         if (type <= 0x8f) return map(type & 0x0f);
         if (type <= 0x9f) return array(type & 0x0f);
-        if (type <= 0xbf) return take(type & 0x1f).toString();
+        if (type <= 0xbf) return string(type & 0x1f);
         switch (type) {
             case 0xc0: return null;
             case 0xc2: return false;
@@ -437,8 +462,8 @@ export function decodeMessage(buffer) {
             case 0xcd: return uint(2);
             case 0xce: return uint(4);
             case 0xd7: return timestamp();
-            case 0xd9: return take(uint(1)).toString();
-            case 0xda: return take(uint(2)).toString();
+            case 0xd9: return string(uint(1));
+            case 0xda: return string(uint(2));
             case 0xdc: return array(uint(2));
             case 0xde: return map(uint(2));
             default: throw new Error(`Unexpected MessagePack type 0x${type.toString(16)}`);
