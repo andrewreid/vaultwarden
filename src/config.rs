@@ -20,6 +20,8 @@ use crate::{
 };
 
 mod manager;
+#[allow(dead_code, reason = "metadata for managed configuration, pending provider integration")]
+pub(crate) mod schema;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -54,8 +56,6 @@ pub struct Config {
     templates: Handlebars<'static>,
     rocket_shutdown_handle: Mutex<Option<rocket::Shutdown>>,
 }
-
-pub type Pass = String;
 
 fn load_dotenv() {
     let env_file = get_env("ENV_FILE").unwrap_or_else(|| String::from(".env"));
@@ -97,12 +97,21 @@ fn load_dotenv() {
 }
 
 macro_rules! make_config {
-    // Support string print
-    ( @supportstr $name:ident, $value:expr, Pass, option ) => { serde_json::to_value(&$value.as_ref().map(|_| String::from("***"))).unwrap() }; // Optional pass, we map to an Option<String> with "***"
-    ( @supportstr $name:ident, $value:expr, Pass, $none_action:ident ) => { "***".into() }; // Required pass, we return "***"
-    ( @supportstr $name:ident, $value:expr, $ty:ty, option ) => { serde_json::to_value(&$value).unwrap() }; // Optional other or string, we convert to json
-    ( @supportstr $name:ident, $value:expr, String, $none_action:ident ) => { $value.as_str().into() }; // Required string value, we convert to json
-    ( @supportstr $name:ident, $value:expr, $ty:ty, $none_action:ident ) => { ($value).into() }; // Required other value, we return as is or convert to json
+    ( @support PrivacyMask, $value:expr, String, $none_action:ident ) => {
+        privacy_mask(make_config! { @support Plain, $value, String, $none_action })
+    };
+    ( @support Password, $value:expr, String, option ) => {
+        serde_json::to_value(&$value.as_ref().map(|_| "***")).unwrap()
+    };
+    ( @support Password, $value:expr, String, $none_action:ident ) => { "***".into() };
+    ( @support Plain, $value:expr, $ty:ident, option ) => { serde_json::to_value(&$value).unwrap() };
+    ( @support Plain, $value:expr, String, $none_action:ident ) => { $value.as_str().into() };
+    ( @support Plain, $value:expr, $ty:ident, $none_action:ident ) => { ($value).into() };
+
+    ( @form_type Password, $ty:ident ) => { "password" };
+    ( @form_type $display:ident, String ) => { "text" };
+    ( @form_type $display:ident, bool ) => { "checkbox" };
+    ( @form_type $display:ident, $ty:ident ) => { "number" };
 
     // Group or empty string
     ( @show ) => { "" };
@@ -144,9 +153,24 @@ macro_rules! make_config {
         $group:ident $(: $group_enabled:ident)? {
         $(
             $(#[doc = $doc:literal])+
-            $name:ident : $ty:ident, $editable:literal, $none_action:ident $(, $default:expr)?;
+            $name:ident : $ty:ident, $editable:literal,
+            [$scope:ident, $sensitivity:ident: $display:ident, $refresh:ident $(($component:ident))?, $consistency:ident],
+            $none_action:ident $(, $default:expr)?;
         )+},
     )+) => {
+        #[allow(dead_code, reason = "pending provider integration")]
+        pub(crate) const FIELD_METADATA: &[schema::Field] = &[
+            $($(schema::Field {
+                name: stringify!($name),
+                scope: schema::Scope::$scope,
+                sensitivity: schema::Sensitivity::$sensitivity,
+                legacy_display: schema::LegacyDisplay::$display,
+                refresh: schema::Refresh::$refresh $((schema::Component::$component))?,
+                consistency: schema::Consistency::$consistency,
+                editable: $editable,
+            },)+)+
+        ];
+
         // Custom Deserialize for ConfigBuilder, mainly based upon https://serde.rs/deserialize-struct.html
         // This deserialize doesn't care if there are keys missing, or if there are duplicate keys
         // In case of duplicate keys (which should never be possible unless manually edited), the last value is used!
@@ -378,15 +402,6 @@ macro_rules! make_config {
             )+)+
 
             pub fn prepare_json(&self) -> serde_json::Value {
-                fn get_form_type(rust_type: &'static str) -> &'static str {
-                    match rust_type {
-                        "Pass" => "password",
-                        "String" => "text",
-                        "bool" => "checkbox",
-                        _ => "number"
-                    }
-                }
-
                 fn get_doc(doc_str: &'static str) -> ElementDoc {
                     let mut split = doc_str.split("|>").map(str::trim);
                     ElementDoc {
@@ -413,7 +428,7 @@ macro_rules! make_config {
                                 name: stringify!($name),
                                 value: serde_json::to_value(&cfg.$name).unwrap_or_default(),
                                 default: serde_json::to_value(&def.$name).unwrap_or_default(),
-                                r#type: get_form_type(stringify!($ty)),
+                                r#type: make_config! { @form_type $display, $ty },
                                 doc: get_doc(concat!($($doc),+)),
                                 overridden: active.overrides.contains(&pastey::paste!(stringify!([<$name:upper>]))),
                                 test_only: make_config! { @test_only $none_action },
@@ -434,12 +449,12 @@ macro_rules! make_config {
             }
 
             pub fn get_support_json(&self) -> serde_json::Value {
-                /// We map over the string and remove all alphanumeric, _ and - characters.
-                /// This is the fastest way (within micro-seconds) instead of using a regex (which takes mili-seconds)
-                fn privacy_mask(value: &str) -> String {
+                // Preserve the legacy string mask, including separators and an unset optional value.
+                fn privacy_mask(value: serde_json::Value) -> serde_json::Value {
+                    let Some(value_str) = value.as_str() else { return value };
                     let mut n: u16 = 0;
                     let mut colon_match = false;
-                    value
+                    value_str
                         .chars()
                         .map(|c| {
                             n += 1;
@@ -454,34 +469,8 @@ macro_rules! make_config {
                             }
                         })
                         .collect::<String>()
+                        .into()
                 }
-
-                // Define which config keys need to be masked.
-                // Pass types will always be masked and no need to put them in the list.
-                // Besides Pass, only String types will be masked via privacy_mask.
-                const PRIVACY_CONFIG: &[&str] = &[
-                    "allowed_connect_src",
-                    "allowed_iframe_ancestors",
-                    "database_url",
-                    "domain_origin",
-                    "domain_path",
-                    "domain",
-                    "duo_ikey",
-                    "duo_host",
-                    "helo_name",
-                    "org_creation_users",
-                    "signups_domains_whitelist",
-                    "_smtp_img_src",
-                    "smtp_from_name",
-                    "smtp_from",
-                    "smtp_host",
-                    "smtp_username",
-                    "sso_authority",
-                    "sso_callback_path",
-                    "sso_client_id",
-                    "yubico_client_id",
-                    "yubico_server",
-                ];
 
                 let active = self.manager.active();
                 let cfg = &active.config;
@@ -489,14 +478,8 @@ macro_rules! make_config {
                 serde_json::Value::Object({
                     let mut json = serde_json::Map::new();
                     $($(
-                        json.insert(String::from(stringify!($name)), make_config! { @supportstr $name, cfg.$name, $ty, $none_action });
+                        json.insert(String::from(stringify!($name)), make_config! { @support $display, cfg.$name, $ty, $none_action });
                     )+)+
-                    // Loop through all privacy sensitive keys and mask them
-                    for mask_key in PRIVACY_CONFIG {
-                        if let Some(value) = json.get_mut(*mask_key) && let Some(s) = value.as_str() {
-                            *value = privacy_mask(s).into();
-                        }
-                    }
                     json
                 })
             }
@@ -516,7 +499,7 @@ macro_rules! make_config {
 // /// Short description (without this they won't appear on the list)
 // group {
 //   /// Friendly Name |> Description (Optional)
-//   name: type, is_editable, action, <default_value (Optional)>
+//   name: type, is_editable, [scope, sensitivity: legacy_display, refresh, consistency], action, <optional_default>;
 // }
 //
 // Where action applied when the value wasn't provided and can be:
@@ -529,183 +512,183 @@ macro_rules! make_config {
 make_config! {
     folders {
         ///  Data folder |> Main data folder
-        data_folder:            String, false,  def,    "data".to_owned();
+        data_folder: String, false, [Bootstrap, Secret: Plain, Restart, Free], def,    "data".to_owned();
         /// Database URL
-        database_url:           String, false,  auto,   |c| format!("sqlite://{}", storage::join_path(&c.data_folder, "db.sqlite3"));
+        database_url: String, false, [Bootstrap, Secret: PrivacyMask, Restart, MustAgree], auto,   |c| format!("sqlite://{}", storage::join_path(&c.data_folder, "db.sqlite3"));
         /// Icon cache folder
-        icon_cache_folder:      String, false,  auto,   |c| storage::join_path(&c.data_folder, "icon_cache");
+        icon_cache_folder: String, false, [Shared, Secret: Plain, Live, MustAgree], auto,   |c| storage::join_path(&c.data_folder, "icon_cache");
         /// Attachments folder
-        attachments_folder:     String, false,  auto,   |c| storage::join_path(&c.data_folder, "attachments");
+        attachments_folder: String, false, [Shared, Secret: Plain, Live, MustAgree], auto,   |c| storage::join_path(&c.data_folder, "attachments");
         /// Sends folder
-        sends_folder:           String, false,  auto,   |c| storage::join_path(&c.data_folder, "sends");
+        sends_folder: String, false, [Shared, Secret: Plain, Live, MustAgree], auto,   |c| storage::join_path(&c.data_folder, "sends");
         /// Temp folder |> Used for storing temporary file uploads
-        tmp_folder:             String, false,  auto,   |c| storage::join_path(&c.data_folder, "tmp");
+        tmp_folder: String, false, [Replica, DerivedSensitive: Plain, Restart, Free], auto,   |c| storage::join_path(&c.data_folder, "tmp");
         /// Templates folder
-        templates_folder:       String, false,  auto,   |c| storage::join_path(&c.data_folder, "templates");
+        templates_folder: String, false, [Shared, DerivedSensitive: Plain, Reinitialize(Templates), MustAgree], auto,   |c| storage::join_path(&c.data_folder, "templates");
         /// Session JWT key
-        rsa_key_filename:       String, false,  auto,   |c| storage::join_path(&c.data_folder, "rsa_key");
+        rsa_key_filename: String, false, [Shared, Secret: Plain, Restart, MustAgree], auto,   |c| storage::join_path(&c.data_folder, "rsa_key");
         /// Web vault folder
-        web_vault_folder:       String, false,  def,    "web-vault/".to_owned();
+        web_vault_folder: String, false, [Shared, Public: Plain, Restart, MustAgree], def,    "web-vault/".to_owned();
     },
     ws {
         /// Enable websocket notifications
-        enable_websocket:       bool,   false,  def,    true;
+        enable_websocket: bool, false, [Shared, Public: Plain, Restart, MustAgree], def,    true;
     },
     push {
         /// Enable push notifications
-        push_enabled:           bool,   false,  def,    false;
+        push_enabled: bool, false, [Shared, Public: Plain, Restart, MustAgree], def,    false;
         /// Push relay uri
-        push_relay_uri:         String, false,  def,    "https://push.bitwarden.com".to_owned();
+        push_relay_uri: String, false, [Shared, Public: Plain, Live, MustAgree], def,    "https://push.bitwarden.com".to_owned();
         /// Push identity uri
-        push_identity_uri:      String, false,  def,    "https://identity.bitwarden.com".to_owned();
+        push_identity_uri: String, false, [Shared, Public: Plain, Reinitialize(PushToken), MustAgree], def,    "https://identity.bitwarden.com".to_owned();
         /// Installation id |> The installation id from https://bitwarden.com/host
-        push_installation_id:   Pass,   false,  def,    String::new();
+        push_installation_id: String, false, [Shared, Secret: Password, Reinitialize(PushToken), MustAgree], def,    String::new();
         /// Installation key |> The installation key from https://bitwarden.com/host
-        push_installation_key:  Pass,   false,  def,    String::new();
+        push_installation_key: String, false, [Shared, Secret: Password, Reinitialize(PushToken), MustAgree], def,    String::new();
     },
     jobs {
         /// Job scheduler poll interval |> How often the job scheduler thread checks for jobs to run.
         /// Set to 0 to globally disable scheduled jobs.
-        job_poll_interval_ms:   u32,    false,  def,    30_000;
+        job_poll_interval_ms: u32, false, [Replica, Public: Plain, Reinitialize(Scheduler), Free], def,    30_000;
         /// Send purge schedule |> Cron schedule of the job that checks for Sends past their deletion date.
         /// Defaults to hourly. Set blank to disable this job.
-        send_purge_schedule:    String, false,  def,    "0 5 * * * *".to_owned();
+        send_purge_schedule: String, false, [Shared, Public: Plain, Reinitialize(Scheduler), MustAgree], def,    "0 5 * * * *".to_owned();
         /// Trash purge schedule |> Cron schedule of the job that checks for trashed items to delete permanently.
         /// Defaults to daily. Set blank to disable this job.
-        trash_purge_schedule:   String, false,  def,    "0 5 0 * * *".to_owned();
+        trash_purge_schedule: String, false, [Shared, Public: Plain, Reinitialize(Scheduler), MustAgree], def,    "0 5 0 * * *".to_owned();
         /// Incomplete 2FA login schedule |> Cron schedule of the job that checks for incomplete 2FA logins.
         /// Defaults to once every minute. Set blank to disable this job.
-        incomplete_2fa_schedule: String, false,  def,   "30 * * * * *".to_owned();
+        incomplete_2fa_schedule: String, false, [Shared, Public: Plain, Reinitialize(Scheduler), MustAgree], def,   "30 * * * * *".to_owned();
         /// Emergency notification reminder schedule |> Cron schedule of the job that sends expiration reminders to emergency access grantors.
         /// Defaults to hourly. (3 minutes after the hour) Set blank to disable this job.
-        emergency_notification_reminder_schedule:   String, false,  def,    "0 3 * * * *".to_owned();
+        emergency_notification_reminder_schedule: String, false, [Shared, Public: Plain, Reinitialize(Scheduler), MustAgree], def,    "0 3 * * * *".to_owned();
         /// Emergency request timeout schedule |> Cron schedule of the job that grants emergency access requests that have met the required wait time.
         /// Defaults to hourly. (7 minutes after the hour) Set blank to disable this job.
-        emergency_request_timeout_schedule:   String, false,  def,    "0 7 * * * *".to_owned();
+        emergency_request_timeout_schedule: String, false, [Shared, Public: Plain, Reinitialize(Scheduler), MustAgree], def,    "0 7 * * * *".to_owned();
         /// Event cleanup schedule |> Cron schedule of the job that cleans old events from the event table.
         /// Defaults to daily. Set blank to disable this job.
-        event_cleanup_schedule:   String, false,  def,    "0 10 0 * * *".to_owned();
+        event_cleanup_schedule: String, false, [Shared, Public: Plain, Reinitialize(Scheduler), MustAgree], def,    "0 10 0 * * *".to_owned();
         /// Auth Request cleanup schedule |> Cron schedule of the job that cleans old auth requests from the auth request.
         /// Defaults to every minute. Set blank to disable this job.
-        auth_request_purge_schedule:   String, false,  def,    "30 * * * * *".to_owned();
+        auth_request_purge_schedule: String, false, [Shared, Public: Plain, Reinitialize(Scheduler), MustAgree], def,    "30 * * * * *".to_owned();
         /// Duo Auth context cleanup schedule |> Cron schedule of the job that cleans expired Duo contexts from the database. Does nothing if Duo MFA is disabled.
         /// Defaults to once every minute. Set blank to disable this job.
-        duo_context_purge_schedule:   String, false,  def,    "30 * * * * *".to_owned();
+        duo_context_purge_schedule: String, false, [Shared, Public: Plain, Reinitialize(Scheduler), MustAgree], def,    "30 * * * * *".to_owned();
         /// Purge incomplete SSO auth. |> Cron schedule of the job that cleans leftover auth in db due to incomplete SSO login.
         /// Defaults to daily. Set blank to disable this job.
-        purge_incomplete_sso_auth: String, false,  def,   "0 20 0 * * *".to_owned();
+        purge_incomplete_sso_auth: String, false, [Shared, Public: Plain, Reinitialize(Scheduler), MustAgree], def,   "0 20 0 * * *".to_owned();
         /// Purge expired sends OTP |> Cron schedule of the job that cleans the sends email verification OTP.
         /// Defaults to daily. Set blank to disable this job.
-        purge_sends_otp: String, false,  def,   "0 22 0 * * *".to_owned();
+        purge_sends_otp: String, false, [Shared, Public: Plain, Reinitialize(Scheduler), MustAgree], def,   "0 22 0 * * *".to_owned();
     },
 
     /// General settings
     settings {
         /// Domain URL |> This needs to be set to the URL used to access the server, including 'http[s]://'
         /// and port, if it's different than the default. Some server functions don't work correctly without this value
-        domain:                 String, true,   def,    "http://localhost".to_owned();
+        domain: String, true, [Shared, DerivedSensitive: PrivacyMask, Restart, MustAgree], def,    "http://localhost".to_owned();
         /// Domain Set |> Indicates if the domain is set by the admin. Otherwise the default will be used.
-        domain_set:             bool,   false,  def,    false;
+        domain_set: bool, false, [Shared, Public: Plain, Live, MustAgree], def,    false;
         /// Domain origin |> Domain URL origin (in https://example.com:8443/path, https://example.com:8443 is the origin)
-        domain_origin:          String, false,  auto,   |c| extract_url_origin(&c.domain);
+        domain_origin: String, false, [Shared, DerivedSensitive: PrivacyMask, Restart, MustAgree], auto,   |c| extract_url_origin(&c.domain);
         /// Domain path |> Domain URL path (in https://example.com:8443/path, /path is the path)
-        domain_path:            String, false,  auto,   |c| extract_url_path(&c.domain);
+        domain_path: String, false, [Shared, DerivedSensitive: PrivacyMask, Restart, MustAgree], auto,   |c| extract_url_path(&c.domain);
         /// Enable web vault
-        web_vault_enabled:      bool,   false,  def,    true;
+        web_vault_enabled: bool, false, [Shared, Public: Plain, Restart, MustAgree], def,    true;
 
         /// Allow Sends |> Controls whether users are allowed to create Bitwarden Sends.
         /// This setting applies globally to all users. To control this on a per-org basis instead, use the "Disable Send" org policy.
-        sends_allowed:          bool,   true,   def,    true;
+        sends_allowed: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    true;
 
         /// Fill Assist Rules URL |> HTTPS URL for the server-wide Fill Assist rules feed base directory.
-        fill_assist_rules_url: String, true, def, "https://fillassist.bitwarden.com".to_owned();
+        fill_assist_rules_url: String, true, [Shared, Public: Plain, Live, MustAgree], def, "https://fillassist.bitwarden.com".to_owned();
 
         /// HIBP Api Key |> HaveIBeenPwned API Key, request it here: https://haveibeenpwned.com/API/Key
-        hibp_api_key:           Pass,   true,   option;
+        hibp_api_key: String, true, [Shared, Secret: Password, Live, ShouldAgree], option;
 
         /// Per-user attachment storage limit (KB) |> Max kilobytes of attachment storage allowed per user. When this limit is reached, the user will not be allowed to upload further attachments.
-        user_attachment_limit:  i64,    true,   option;
+        user_attachment_limit: i64, true, [Shared, Public: Plain, Live, MustAgree], option;
         /// Per-organization attachment storage limit (KB) |> Max kilobytes of attachment storage allowed per org. When this limit is reached, org members will not be allowed to upload further attachments for ciphers owned by that org.
-        org_attachment_limit:   i64,    true,   option;
+        org_attachment_limit: i64, true, [Shared, Public: Plain, Live, MustAgree], option;
         /// Per-user send storage limit (KB) |> Max kilobytes of sends storage allowed per user. When this limit is reached, the user will not be allowed to upload further sends.
-        user_send_limit:        i64,    true,   option;
+        user_send_limit: i64, true, [Shared, Public: Plain, Live, MustAgree], option;
 
         /// Trash auto-delete days |> Number of days to wait before auto-deleting a trashed item.
         /// If unset or 0, trashed items are not auto-deleted. This setting applies globally, so make
         /// sure to inform all users of any changes to this setting.
-        trash_auto_delete_days: u16,    true,   option;
+        trash_auto_delete_days: u16, true, [Shared, Public: Plain, Live, MustAgree], option;
 
         /// Incomplete 2FA time limit |> Number of minutes to wait before a 2FA-enabled login is
         /// considered incomplete, resulting in an email notification. An incomplete 2FA login is one
         /// where the correct master password was provided but the required 2FA step was not completed,
         /// which potentially indicates a master password compromise. Set to 0 to disable this check.
         /// This setting applies globally to all users.
-        incomplete_2fa_time_limit: u16, true,   def,    3;
+        incomplete_2fa_time_limit: u16, true, [Shared, Public: Plain, Live, MustAgree], def,    3;
 
         /// Disable icon downloads |> Set to true to disable icon downloading in the internal icon service.
         /// This still serves existing icons from $ICON_CACHE_FOLDER, without generating any external
         /// network requests. $ICON_CACHE_TTL must also be set to 0; otherwise, the existing icons
         /// will be deleted eventually, but won't be downloaded again.
-        disable_icon_download:  bool,   true,   def,    false;
+        disable_icon_download: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    false;
         /// Allow new signups |> Controls whether new users can register. Users can be invited by the vaultwarden admin even if this is disabled
-        signups_allowed:        bool,   true,   def,    true;
+        signups_allowed: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    true;
         /// Require email verification on signups. On new client versions, this will require verification at signup time. On older clients,
         /// this will prevent logins from succeeding until the address has been verified
-        signups_verify:         bool,   true,   def,    false;
+        signups_verify: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    false;
         /// If signups require email verification, automatically re-send verification email if it hasn't been sent for a while (in seconds)
-        signups_verify_resend_time: u32, true,  def,    3_600;
+        signups_verify_resend_time: u32, true, [Shared, Public: Plain, Live, MustAgree], def,    3_600;
         /// If signups require email verification, limit how many emails are automatically sent when login is attempted (0 means no limit)
-        signups_verify_resend_limit: u16, true, def,    6;
+        signups_verify_resend_limit: u16, true, [Shared, Public: Plain, Live, MustAgree], def,    6;
         /// Email domain whitelist |> Allow signups only from this list of comma-separated domains, even when signups are otherwise disabled
-        signups_domains_whitelist: String, true, def,   String::new();
+        signups_domains_whitelist: String, true, [Shared, DerivedSensitive: PrivacyMask, Live, MustAgree], def,   String::new();
         /// Enable event logging |> Enables event logging for organizations.
-        org_events_enabled:     bool,   false,  def,    false;
+        org_events_enabled: bool, false, [Shared, Public: Plain, Reinitialize(Scheduler), MustAgree], def,    false;
         /// Org creation users |> Allow org creation only by this list of comma-separated user emails.
         /// Blank or 'all' means all users can create orgs; 'none' means no users can create orgs.
-        org_creation_users:     String, true,   def,    String::new();
+        org_creation_users: String, true, [Shared, DerivedSensitive: PrivacyMask, Live, MustAgree], def,    String::new();
         /// Allow invitations |> Controls whether users can be invited by organization admins, even when signups are otherwise disabled
-        invitations_allowed:    bool,   true,   def,    true;
+        invitations_allowed: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    true;
         /// Invitation token expiration time (in hours) |> The number of hours after which an organization invite token, emergency access invite token,
         /// email verification token and deletion request token will expire (must be at least 1)
-        invitation_expiration_hours: u16, false, def, 120;
+        invitation_expiration_hours: u16, false, [Shared, Public: Plain, Live, MustAgree], def, 120;
         /// Enable emergency access |> Controls whether users can enable emergency access to their accounts. This setting applies globally to all users.
-        emergency_access_allowed:    bool,   true,   def,    true;
+        emergency_access_allowed: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    true;
         /// Allow email change |> Controls whether users can change their email. This setting applies globally to all users.
-        email_change_allowed:    bool,   true,   def,    true;
+        email_change_allowed: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    true;
         /// Password iterations |> Number of server-side passwords hashing iterations for the password hash.
         /// The default for new users. If changed, it will be updated during login for existing users.
-        password_iterations:    i32,    true,   def,    600_000;
+        password_iterations: i32, true, [Shared, Public: Plain, Live, MustAgree], def,    600_000;
         /// Allow password hints |> Controls whether users can set or show password hints. This setting applies globally to all users.
-        password_hints_allowed: bool,   true,   def,    true;
+        password_hints_allowed: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    true;
         /// Show password hint (Know the risks!) |> Controls whether a password hint should be shown directly in the web page
         /// if SMTP service is not configured and password hints are allowed. Not recommended for publicly-accessible instances
         /// because this provides unauthenticated access to potentially sensitive data.
-        show_password_hint:     bool,   true,   def,    false;
+        show_password_hint: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    false;
 
         /// Admin token/Argon2 PHC |> The plain text token or Argon2 PHC string used to authenticate in this very same page. Changing it here will not deauthorize the current session!
-        admin_token:            Pass,   true,   option;
+        admin_token: String, true, [Shared, Secret: Password, Restart, MustAgree], option;
 
         /// Invitation organization name |> Name shown in the invitation emails that don't come from a specific organization
-        invitation_org_name:    String, true,   def,    "Vaultwarden".to_owned();
+        invitation_org_name: String, true, [Shared, Public: Plain, Live, ShouldAgree], def,    "Vaultwarden".to_owned();
 
         /// Events days retain |> Number of days to retain events stored in the database. If unset or 0, events are kept indefinitely.
-        events_days_retain:     u16,    false,   option;
+        events_days_retain: u16, false, [Shared, Public: Plain, Reinitialize(Scheduler), MustAgree], option;
     },
 
     client {
         /// Control whether clients onboarding interstitials are suppressed |> post-login welcome dialogs, extension install prompts, setup extension redirects, and premium upsell modals
-        client_suppress_onboarding:         bool, true,   def,    false;
+        client_suppress_onboarding: bool, true, [Shared, Public: Plain, Live, ShouldAgree], def,    false;
         /// In most cases this value is set by the client |> Will block clients from setting too low of a value in `accounts::post_kdf`
-        client_kdf_iter:                    i32,  false,  test_def, 600_000;
+        client_kdf_iter: i32, false, [Shared, Public: Plain, Live, MustAgree], test_def, 600_000;
     },
 
     /// Advanced settings
     advanced {
         /// Client IP header |> If not present, the remote IP is used.
         /// Set to the string "none" (without quotes), to disable any headers and just use the remote IP
-        ip_header:              String, true,   def,    "X-Real-IP".to_owned();
+        ip_header: String, true, [Shared, Public: Plain, Live, MustAgree], def,    "X-Real-IP".to_owned();
         /// Internal IP header property, used to avoid recomputing each time
-        _ip_header_enabled:     bool,   false,  generated,    |c| !c.ip_header.trim().eq_ignore_ascii_case("none");
+        _ip_header_enabled: bool, false, [Shared, Public: Plain, Live, MustAgree], generated,    |c| !c.ip_header.trim().eq_ignore_ascii_case("none");
         /// Trusted proxies |> Which addresses the client IP header is accepted from. Requests from any
         /// other address use the remote IP instead, so a client can't spoof the header.
         /// Either the string "local" (the default, any non-global address, which covers a reverse proxy
@@ -713,278 +696,278 @@ make_config! {
         /// or a comma separated list of IPs and CIDR ranges. For a list header like X-Forwarded-For, the
         /// client IP is the rightmost address that isn't a trusted proxy, so list every proxy in the chain.
         /// "local" also trusts 6to4, Teredo and local-use NAT64 addresses, which can carry clients from anywhere.
-        ip_header_trusted_proxies: String, true, def,    "local".to_owned();
+        ip_header_trusted_proxies: String, true, [Shared, Public: Plain, Live, MustAgree], def,    "local".to_owned();
         /// Icon service |> The predefined icon services are: internal, bitwarden, duckduckgo, google.
         /// To specify a custom icon service, set a URL template with exactly one instance of `{}`,
         /// which is replaced with the domain. For example: `https://icon.example.com/domain/{}`.
         /// `internal` refers to Vaultwarden's built-in icon fetching implementation. If an external
         /// service is set, an icon request to Vaultwarden will return an HTTP redirect to the
         /// corresponding icon at the external service.
-        icon_service:           String, false,  def,    "internal".to_owned();
+        icon_service: String, false, [Shared, Public: Plain, Restart, MustAgree], def,    "internal".to_owned();
         /// _icon_service_url
-        _icon_service_url:      String, false,  generated,    |c| generate_icon_service_url(&c.icon_service);
+        _icon_service_url: String, false, [Shared, Public: Plain, Restart, MustAgree], generated,    |c| generate_icon_service_url(&c.icon_service);
         /// _icon_service_csp
-        _icon_service_csp:      String, false,  generated,    |c| generate_icon_service_csp(&c.icon_service, &c._icon_service_url);
+        _icon_service_csp: String, false, [Shared, Public: Plain, Restart, MustAgree], generated,    |c| generate_icon_service_csp(&c.icon_service, &c._icon_service_url);
         /// Icon redirect code |> The HTTP status code to use for redirects to an external icon service.
         /// The supported codes are 301 (legacy permanent), 302 (legacy temporary), 307 (temporary), and 308 (permanent).
         /// Temporary redirects are useful while testing different icon services, but once a service
         /// has been decided on, consider using permanent redirects for cacheability. The Android app
         /// doesn't follow a 302 for icons.
-        icon_redirect_code:     u16,    true,   def,    307;
+        icon_redirect_code: u16, true, [Shared, Public: Plain, Live, ShouldAgree], def,    307;
         /// Positive icon cache expiry |> Number of seconds to consider that an already cached icon is fresh. After this period, the icon will be refreshed
-        icon_cache_ttl:         u32,    true,   def,    2_592_000;
+        icon_cache_ttl: u32, true, [Replica, Public: Plain, Live, Free], def,    2_592_000;
         /// Negative icon cache expiry |> Number of seconds before trying to download an icon that failed again.
-        icon_cache_negttl:      u32,    true,   def,    259_200;
+        icon_cache_negttl: u32, true, [Replica, Public: Plain, Live, Free], def,    259_200;
         /// Icon download timeout |> Number of seconds when to stop attempting to download an icon.
-        icon_download_timeout:  u16,    true,   def,    10;
+        icon_download_timeout: u16, true, [Replica, Public: Plain, Reinitialize(IconClient), Free], def,    10;
 
         /// [Deprecated] Icon blacklist Regex |> Use `http_request_block_regex` instead
-        icon_blacklist_regex:   String, false,   option;
+        icon_blacklist_regex: String, false, [Shared, Public: Plain, Live, MustAgree], option;
         /// [Deprecated] Icon blacklist non global IPs |> Use `http_request_block_non_global_ips` instead
-        icon_blacklist_non_global_ips:  bool,   false,   def, true;
+        icon_blacklist_non_global_ips: bool, false, [Shared, Public: Plain, Live, MustAgree], def, true;
 
         /// Block HTTP domains/IPs by Regex |> Any domains or IPs that match this regex won't be fetched by the internal HTTP client.
         /// Useful to hide other servers in the local network. Check the WIKI for more details
-        http_request_block_regex:   String, true,   option;
+        http_request_block_regex: String, true, [Shared, Public: Plain, Live, MustAgree], option;
         /// Block non global IPs |> Enabling this will cause the internal HTTP client to refuse to connect to any non global IP address.
         /// Useful to secure your internal environment: See https://en.wikipedia.org/wiki/Reserved_IP_addresses for a list of IPs which it will block.
         /// Requests through an outbound proxy (HTTP_PROXY, HTTPS_PROXY or ALL_PROXY) aren't checked, because the proxy resolves the names.
-        http_request_block_non_global_ips:  bool,   true,   auto, |c| c.icon_blacklist_non_global_ips;
+        http_request_block_non_global_ips: bool, true, [Shared, Public: Plain, Live, MustAgree], auto, |c| c.icon_blacklist_non_global_ips;
 
         /// Disable Two-Factor remember |> Enabling this would force the users to use a second factor to login every time.
         /// Note that the checkbox would still be present, but ignored.
-        disable_2fa_remember:   bool,   true,   def,    false;
+        disable_2fa_remember: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    false;
         /// Two-Factor remember duration |> Number of days before a remembered Two-Factor login expires (min: 1, max: 90).
-        two_factor_remember_days: i64,  true,   def,    30;
+        two_factor_remember_days: i64, true, [Shared, Public: Plain, Live, MustAgree], def,    30;
 
         /// Enable WebAuthn 2FA prefer user verification |> Sets user verification to preferred instead of discouraged, improving compatibility with some security keys.
-        webauthn_2fa_prefer_user_verification: bool, true, def, false;
+        webauthn_2fa_prefer_user_verification: bool, true, [Shared, Public: Plain, Reinitialize(WebauthnMfa), MustAgree], def, false;
 
         /// Disable authenticator time drifted codes to be valid |> Enabling this only allows the current TOTP code to be valid
         /// TOTP codes of the previous and next 30 seconds will be invalid.
-        authenticator_disable_time_drift: bool, true, def, false;
+        authenticator_disable_time_drift: bool, true, [Shared, Public: Plain, Live, MustAgree], def, false;
 
         /// Passkey login extra origins |> Origins that may log in with a passkey besides the vault and the official Chromium
         /// extensions (Chrome Web Store, Edge and Opera add-ons), separated by commas. For Bitwarden clients with an origin
         /// of their own, such as a self-built extension (`chrome-extension://<id>`) or an app (`android:apk-key-hash:<hash>`).
-        passkey_login_extra_origins:  String, true,   def,    String::new();
+        passkey_login_extra_origins: String, true, [Shared, Public: Plain, Live, MustAgree], def,    String::new();
 
         /// Customize the enabled feature flags on the clients |> This is a comma separated list of feature flags to enable.
-        experimental_client_feature_flags: String, false, def, String::new();
+        experimental_client_feature_flags: String, false, [Shared, Public: Plain, Live, MustAgree], def, String::new();
 
         /// Require new device emails |> When a user logs in an email is required to be sent.
         /// If sending the email fails the login attempt will fail.
-        require_device_email:   bool,   true,   def,     false;
+        require_device_email: bool, true, [Shared, Public: Plain, Live, MustAgree], def,     false;
 
         /// Reload templates (Dev) |> When this is set to true, the templates get reloaded with every request.
         /// ONLY use this during development, as it can slow down the server
-        reload_templates:       bool,   true,   def,    false;
+        reload_templates: bool, true, [Shared, Public: Plain, Restart, MustAgree], def,    false;
         /// Enable extended logging
-        extended_logging:       bool,   false,  def,    true;
+        extended_logging: bool, false, [Replica, Public: Plain, Reinitialize(Logger), Free], def,    true;
         /// Log timestamp format
-        log_timestamp_format:   String, true,   def,    "%Y-%m-%d %H:%M:%S.%3f".to_owned();
+        log_timestamp_format: String, true, [Replica, Public: Plain, Live, Free], def,    "%Y-%m-%d %H:%M:%S.%3f".to_owned();
         /// Enable the log to output to Syslog
-        use_syslog:             bool,   false,  def,    false;
+        use_syslog: bool, false, [Replica, Public: Plain, Reinitialize(Logger), Free], def,    false;
         /// Log file path
-        log_file:               String, false,  option;
+        log_file: String, false, [Replica, Public: Plain, Reinitialize(Logger), Free], option;
         /// Log level |> Valid values are "trace", "debug", "info", "warn", "error" and "off"
         /// For a specific module append it as a comma separated value "info,path::to::module=debug"
-        log_level:              String, false,  def,    "info".to_owned();
+        log_level: String, false, [Shared, Public: Plain, Restart, MustAgree], def,    "info".to_owned();
 
         /// Enable DB WAL |> Turning this off might lead to worse performance, but might help if using vaultwarden on some exotic filesystems,
         /// that do not support WAL. Please make sure you read project wiki on the topic before changing this setting.
-        enable_db_wal:          bool,   false,  def,    true;
+        enable_db_wal: bool, false, [Replica, Public: Plain, Restart, Free], def,    true;
 
         /// Max database connection retries |> Number of times to retry the database connection during startup, with 1 second between each retry, set to 0 to retry indefinitely
-        db_connection_retries:  u32,    false,  def,    15;
+        db_connection_retries: u32, false, [Replica, Public: Plain, Restart, Free], def,    15;
 
         /// Timeout in seconds when acquiring database connection
-        database_timeout:       u32,    false,  def,    30;
+        database_timeout: u32, false, [Replica, Public: Plain, Reinitialize(DatabasePool), Free], def,    30;
 
         /// Timeout in seconds before idle connections to the database are closed
-        database_idle_timeout:  u32,    false, def,     600;
+        database_idle_timeout: u32, false, [Replica, Public: Plain, Reinitialize(DatabasePool), Free], def,     600;
 
         /// Database connection max pool size
-        database_max_conns:     u32,    false,  def,    10;
+        database_max_conns: u32, false, [Replica, Public: Plain, Reinitialize(DatabasePool), Free], def,    10;
 
         /// Database connection min pool size
-        database_min_conns:     u32,    false,  def,    2;
+        database_min_conns: u32, false, [Replica, Public: Plain, Reinitialize(DatabasePool), Free], def,    2;
 
         /// Database connection init |> SQL statements to run when creating a new database connection, mainly useful for connection-scoped pragmas. If empty, a database-specific default is used.
-        database_conn_init:     String, false,  def,    String::new();
+        database_conn_init: String, false, [Shared, Public: Plain, Reinitialize(DatabasePool), MustAgree], def,    String::new();
 
         /// Bypass admin page security (Know the risks!) |> Disables the Admin Token for the admin page so you may use your own auth in-front
-        disable_admin_token:    bool,   false,  def,    false;
+        disable_admin_token: bool, false, [Shared, Public: Plain, Restart, MustAgree], def,    false;
 
         /// Allowed iframe ancestors (Know the risks!) |> Allows other domains to embed the web vault into an iframe, useful for embedding into secure intranets
-        allowed_iframe_ancestors: String, true, def,    String::new();
+        allowed_iframe_ancestors: String, true, [Shared, DerivedSensitive: PrivacyMask, Live, MustAgree], def,    String::new();
 
         /// Allowed connect-src (Know the risks!) |> Allows other domains for URLs which can be loaded using script interfaces like the Forwarded email alias feature
-        allowed_connect_src:      String, true, def,    String::new();
+        allowed_connect_src: String, true, [Shared, DerivedSensitive: PrivacyMask, Live, MustAgree], def,    String::new();
 
         /// Seconds between login requests |> Number of seconds, on average, between login and 2FA requests from the same IP address (IPv6: same /64) before rate limiting kicks in
-        login_ratelimit_seconds:       u16, false, def, 60;
+        login_ratelimit_seconds: u16, false, [Shared, Public: Plain, Reinitialize(RateLimiters), MustAgree], def, 60;
         /// Max burst size for login requests |> Allow a burst of requests of up to this size, while maintaining the average indicated by `login_ratelimit_seconds`. Note that this applies to both the login and the 2FA, so it's recommended to allow a burst size of at least 2
-        login_ratelimit_max_burst:     u16, false, def, 10;
+        login_ratelimit_max_burst: u16, false, [Shared, Public: Plain, Reinitialize(RateLimiters), MustAgree], def, 10;
 
         /// Seconds between unauthenticated requests |> Number of seconds, on average, between requests from the same IP address (IPv6: same /64) to any of the rate limited unauthenticated endpoints
-        unauthenticated_ratelimit_seconds:   u16, false, def, 60;
+        unauthenticated_ratelimit_seconds: u16, false, [Shared, Public: Plain, Reinitialize(RateLimiters), MustAgree], def, 60;
         /// Max burst size for unauthenticated requests |> Allow a burst of requests of up to this size, while maintaining the average indicated by `unauthenticated_ratelimit_seconds`. This is shared between several endpoints, so it needs to be more lenient than the login one
-        unauthenticated_ratelimit_max_burst: u16, false, def, 50;
+        unauthenticated_ratelimit_max_burst: u16, false, [Shared, Public: Plain, Reinitialize(RateLimiters), MustAgree], def, 50;
 
         /// Seconds between admin login requests |> Number of seconds, on average, between admin requests from the same IP address (IPv6: same /64) before rate limiting kicks in
-        admin_ratelimit_seconds:       u16, false, def, 300;
+        admin_ratelimit_seconds: u16, false, [Shared, Public: Plain, Reinitialize(RateLimiters), MustAgree], def, 300;
         /// Max burst size for admin login requests |> Allow a burst of requests of up to this size, while maintaining the average indicated by `admin_ratelimit_seconds`
-        admin_ratelimit_max_burst:     u16, false, def, 3;
+        admin_ratelimit_max_burst: u16, false, [Shared, Public: Plain, Reinitialize(RateLimiters), MustAgree], def, 3;
 
         /// Admin session lifetime |> Set the lifetime of admin sessions to this value (in minutes).
-        admin_session_lifetime:        u32, true,  def, 20;
+        admin_session_lifetime: u32, true, [Shared, Public: Plain, Live, MustAgree], def, 20;
 
         /// Enable groups (BETA!) (Know the risks!) |> Enables groups support for organizations (Currently contains known issues!).
-        org_groups_enabled:            bool, false, def, false;
+        org_groups_enabled: bool, false, [Shared, Public: Plain, Live, MustAgree], def, false;
 
         /// Enable Custom roles (EXPERIMENTAL!) (Know the risks!) |> Enables the in-development Custom member role with granular permissions for organizations.
         /// Only the permissions this version enforces can be granted. Disabling it again keeps the stored Custom roles, but they grant nothing until it is re-enabled.
-        experimental_custom_roles:     bool, false, def, false;
+        experimental_custom_roles: bool, false, [Shared, Public: Plain, Live, MustAgree], def, false;
 
         /// Increase note size limit (Know the risks!) |> Sets the secure note size limit to 100_000 instead of the default 10_000.
         /// WARNING: This could cause issues with clients. Also exports will not work on Bitwarden servers!
-        increase_note_size_limit:      bool,  true,  def, false;
+        increase_note_size_limit: bool, true, [Shared, Public: Plain, Live, ShouldAgree], def, false;
         /// Generated max_note_size value to prevent if..else matching during every check
-        _max_note_size:                usize, false, generated, |c| if c.increase_note_size_limit {100_000} else {10_000};
+        _max_note_size: usize, false, [Shared, Public: Plain, Live, ShouldAgree], generated, |c| if c.increase_note_size_limit {100_000} else {10_000};
 
         /// Enforce Single Org with Reset Password Policy |> Enforce that the Single Org policy is enabled before setting the Reset Password policy
         /// Bitwarden enforces this by default. In Vaultwarden we encouraged to use multiple organizations because groups were not available.
         /// Setting this to true will enforce the Single Org Policy to be enabled before you can enable the Reset Password policy.
-        enforce_single_org_with_reset_pw_policy: bool, false, def, true;
+        enforce_single_org_with_reset_pw_policy: bool, false, [Shared, Public: Plain, Live, MustAgree], def, true;
 
         /// Prefer IPv6 (AAAA) resolving |> This settings configures the DNS resolver to resolve IPv6 first, and if not available try IPv4
         /// This could be useful in IPv6 only environments.
-        dns_prefer_ipv6: bool, true, def, false;
+        dns_prefer_ipv6: bool, true, [Site, Public: Plain, Live, Free], def, false;
     },
 
     /// OpenID Connect SSO settings
     sso {
         /// Enabled
-        sso_enabled:                    bool,   true,   def,    false;
+        sso_enabled: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    false;
         /// Only SSO login |> Disable Email+Master Password login
-        sso_only:                       bool,   true,   def,    false;
+        sso_only: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    false;
         /// Allow SSO flow to create account |> You probably want to disable it when using a public provider
-        sso_signups_allowed:            bool,   true,   def,    true;
+        sso_signups_allowed: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    true;
         /// Allow email association |> Associate existing non-SSO user based on email
-        sso_signups_match_email:        bool,   true,   def,    true;
+        sso_signups_match_email: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    true;
         /// Allow unknown email verification status |> Allowing this with `SSO_SIGNUPS_MATCH_EMAIL=true` open potential account takeover.
-        sso_allow_unknown_email_verification: bool, true, def, false;
+        sso_allow_unknown_email_verification: bool, true, [Shared, Public: Plain, Live, MustAgree], def, false;
         /// Client ID
-        sso_client_id:                  String, true,   def,    String::new();
+        sso_client_id: String, true, [Shared, DerivedSensitive: PrivacyMask, Reinitialize(OidcClient), MustAgree], def,    String::new();
         /// Client Key
-        sso_client_secret:              Pass,   true,   def,    String::new();
+        sso_client_secret: String, true, [Shared, Secret: Password, Reinitialize(OidcClient), MustAgree], def,    String::new();
         /// Authority Server |> Base url of the OIDC provider discovery endpoint (without `/.well-known/openid-configuration`)
-        sso_authority:                  String, true,   def,    String::new();
+        sso_authority: String, true, [Shared, DerivedSensitive: PrivacyMask, Reinitialize(OidcClient), MustAgree], def,    String::new();
         /// Authorization request scopes |> List the of the needed scope (`openid` is implicit)
-        sso_scopes:                     String, true,  def,   "email profile".to_owned();
+        sso_scopes: String, true, [Shared, Public: Plain, Live, MustAgree], def,   "email profile".to_owned();
         /// Authorization request extra parameters
-        sso_authorize_extra_params:     String, true,  def,    String::new();
+        sso_authorize_extra_params: String, true, [Shared, Public: Plain, Live, MustAgree], def,    String::new();
         /// Use PKCE during Authorization flow
-        sso_pkce:                       bool,   true,   def,    true;
+        sso_pkce: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    true;
         /// Regex for additional trusted Id token audience |> By default only the client_id is trusted.
-        sso_audience_trusted:           String, true,  option;
+        sso_audience_trusted: String, true, [Shared, Public: Plain, Live, MustAgree], option;
         /// CallBack Path |> Generated from Domain.
-        sso_callback_path:              String, true,  generated, |c| generate_sso_callback_path(&c.domain);
+        sso_callback_path: String, true, [Shared, DerivedSensitive: PrivacyMask, Reinitialize(OidcClient), MustAgree], generated, |c| generate_sso_callback_path(&c.domain);
         /// Optional SSO master password policy |> Ex format: '{"enforceOnLogin":false,"minComplexity":3,"minLength":12,"requireLower":false,"requireNumbers":false,"requireSpecial":false,"requireUpper":false}'
-        sso_master_password_policy:     String, true,  option;
+        sso_master_password_policy: String, true, [Shared, Public: Plain, Live, MustAgree], option;
         /// Use SSO only for auth not the session lifecycle |> Use default Vaultwarden session lifecycle (Idle refresh token valid for 30days)
-        sso_auth_only_not_session:      bool,   true,   def,    false;
+        sso_auth_only_not_session: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    false;
         /// Trusted Device Encryption (TDE) for SSO |> When enabled, SSO token responses include `TrustedDeviceOption` per Bitwarden Identity (`UserDecryptionOptions`). Requires clients that support TDE. See: https://bitwarden.com/help/sso-decryption-options/
-        sso_trusted_device_encryption:  bool,   true,   def,    false;
+        sso_trusted_device_encryption: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    false;
         /// Client cache for discovery endpoint. |> Duration in seconds (0 to disable). More details: https://github.com/dani-garcia/vaultwarden/wiki/Enabling-SSO-support-using-OpenId-Connect#client-cache
-        sso_client_cache_expiration:    u32,    true,   def,    0;
+        sso_client_cache_expiration: u32, true, [Shared, Public: Plain, Reinitialize(OidcCache), MustAgree], def,    0;
         /// Log all tokens |> `LOG_LEVEL=debug` or `LOG_LEVEL=info,vaultwarden::sso=debug` is required
-        sso_debug_tokens:               bool,   true,   def,    false;
+        sso_debug_tokens: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    false;
     },
 
     /// Yubikey settings
     yubico: _enable_yubico {
         /// Enabled
-        _enable_yubico:         bool,   true,   def,     true;
+        _enable_yubico: bool, true, [Shared, Public: Plain, Live, MustAgree], def,     true;
         /// Client ID
-        yubico_client_id:       String, true,   option;
+        yubico_client_id: String, true, [Shared, DerivedSensitive: PrivacyMask, Live, MustAgree], option;
         /// Secret Key
-        yubico_secret_key:      Pass,   true,   option;
+        yubico_secret_key: String, true, [Shared, Secret: Password, Live, MustAgree], option;
         /// Server
-        yubico_server:          String, true,   option;
+        yubico_server: String, true, [Shared, DerivedSensitive: PrivacyMask, Live, MustAgree], option;
     },
 
     /// Global Duo settings (Note that users can override them)
     duo: _enable_duo {
         /// Enabled
-        _enable_duo:            bool,   true,   def,     true;
+        _enable_duo: bool, true, [Shared, Public: Plain, Reinitialize(Scheduler), MustAgree], def,     true;
         /// Client Id
-        duo_ikey:               String, true,   option;
+        duo_ikey: String, true, [Shared, DerivedSensitive: PrivacyMask, Live, MustAgree], option;
         /// Client Secret
-        duo_skey:               Pass,   true,   option;
+        duo_skey: String, true, [Shared, Secret: Password, Live, MustAgree], option;
         /// Host
-        duo_host:               String, true,   option;
+        duo_host: String, true, [Shared, DerivedSensitive: PrivacyMask, Live, MustAgree], option;
     },
 
     /// SMTP Email Settings
     smtp: _enable_smtp {
         /// Enabled
-        _enable_smtp:                  bool,   true,   def,     true;
+        _enable_smtp: bool, true, [Shared, Public: Plain, Live, MustAgree], def,     true;
         /// Use Sendmail |> Whether to send mail via the `sendmail` command
-        use_sendmail:                  bool,   true,   def,     false;
+        use_sendmail: bool, true, [Shared, Public: Plain, Live, MustAgree], def,     false;
         /// Sendmail Command |> Which sendmail command to use. The one found in the $PATH is used if not specified.
-        sendmail_command:              String, false,  option;
+        sendmail_command: String, false, [Shared, Public: Plain, Live, MustAgree], option;
         /// Host
-        smtp_host:                     String, true,   option;
+        smtp_host: String, true, [Shared, DerivedSensitive: PrivacyMask, Live, MustAgree], option;
         /// DEPRECATED smtp_ssl |> DEPRECATED - Please use SMTP_SECURITY
-        smtp_ssl:                      bool,   false,  option;
+        smtp_ssl: bool, false, [Shared, Public: Plain, Live, MustAgree], option;
         /// DEPRECATED smtp_explicit_tls |> DEPRECATED - Please use SMTP_SECURITY
-        smtp_explicit_tls:             bool,   false,  option;
+        smtp_explicit_tls: bool, false, [Shared, Public: Plain, Live, MustAgree], option;
         /// Secure SMTP |> ("starttls", "force_tls", "off") Enable a secure connection. Default is "starttls" (Explicit - ports 587 or 25), "force_tls" (Implicit - port 465) or "off", no encryption
-        smtp_security:                 String, true,   auto,    |c| smtp_convert_deprecated_ssl_options(c.smtp_ssl, c.smtp_explicit_tls); // TODO: After deprecation make it `def, "starttls".to_string()`
+        smtp_security: String, true, [Shared, Public: Plain, Live, MustAgree], auto,    |c| smtp_convert_deprecated_ssl_options(c.smtp_ssl, c.smtp_explicit_tls); // TODO: After deprecation make it `def, "starttls".to_string()`
         /// Port
-        smtp_port:                     u16,    true,   auto,    |c| if c.smtp_security == *"force_tls" {465} else if c.smtp_security == *"starttls" {587} else {25};
+        smtp_port: u16, true, [Shared, Public: Plain, Live, MustAgree], auto,    |c| if c.smtp_security == *"force_tls" {465} else if c.smtp_security == *"starttls" {587} else {25};
         /// From Address
-        smtp_from:                     String, true,   def,     String::new();
+        smtp_from: String, true, [Shared, DerivedSensitive: PrivacyMask, Live, MustAgree], def,     String::new();
         /// From Name
-        smtp_from_name:                String, true,   def,     "Vaultwarden".to_owned();
+        smtp_from_name: String, true, [Shared, DerivedSensitive: PrivacyMask, Live, ShouldAgree], def,     "Vaultwarden".to_owned();
         /// Username
-        smtp_username:                 String, true,   option;
+        smtp_username: String, true, [Shared, DerivedSensitive: PrivacyMask, Live, MustAgree], option;
         /// Password
-        smtp_password:                 Pass,   true,   option;
+        smtp_password: String, true, [Shared, Secret: Password, Live, MustAgree], option;
         /// SMTP Auth mechanism |> Defaults for SSL is "Plain" and "Login" and nothing for Non-SSL connections. Possible values: ["Plain", "Login", "Xoauth2"]. Multiple options need to be separated by a comma ','.
-        smtp_auth_mechanism:           String, true,   option;
+        smtp_auth_mechanism: String, true, [Shared, Public: Plain, Live, MustAgree], option;
         /// SMTP connection timeout |> Number of seconds when to stop trying to connect to the SMTP server
-        smtp_timeout:                  u16,    true,   def,     15;
+        smtp_timeout: u16, true, [Shared, Public: Plain, Live, ShouldAgree], def,     15;
         /// Server name sent during HELO |> By default this value should be the machine's hostname, but might need to be changed in case it trips some anti-spam filters
-        helo_name:                     String, true,   option;
+        helo_name: String, true, [Shared, DerivedSensitive: PrivacyMask, Live, ShouldAgree], option;
         /// Embed images as email attachments.
-        smtp_embed_images:             bool,   true,   def,     true;
+        smtp_embed_images: bool, true, [Shared, Public: Plain, Live, ShouldAgree], def,     true;
         /// _smtp_img_src
-        _smtp_img_src:                 String, false, generated, |c| generate_smtp_img_src(c.smtp_embed_images, &c.domain);
+        _smtp_img_src: String, false, [Shared, DerivedSensitive: PrivacyMask, Live, ShouldAgree], generated, |c| generate_smtp_img_src(c.smtp_embed_images, &c.domain);
         /// Enable SMTP debugging (Know the risks!) |> DANGEROUS: Enabling this will output very detailed SMTP messages. This could contain sensitive information like passwords and usernames! Only enable this during troubleshooting!
-        smtp_debug:                    bool,   false,  def,     false;
+        smtp_debug: bool, false, [Shared, Public: Plain, Reinitialize(Logger), MustAgree], def,     false;
         /// Accept Invalid Certs (Know the risks!) |> DANGEROUS: Allow invalid certificates. This option introduces significant vulnerabilities to man-in-the-middle attacks!
-        smtp_accept_invalid_certs:     bool,   true,   def,     false;
+        smtp_accept_invalid_certs: bool, true, [Shared, Public: Plain, Live, MustAgree], def,     false;
         /// Accept Invalid Hostnames (Know the risks!) |> DANGEROUS: Allow invalid hostnames. This option introduces significant vulnerabilities to man-in-the-middle attacks!
-        smtp_accept_invalid_hostnames: bool,   true,   def,     false;
+        smtp_accept_invalid_hostnames: bool, true, [Shared, Public: Plain, Live, MustAgree], def,     false;
     },
 
     /// Email 2FA Settings
     email_2fa: _enable_email_2fa {
         /// Enabled |> Disabling will prevent users from setting up new email 2FA and using existing email 2FA configured
-        _enable_email_2fa:      bool,   true,   auto,    |c| c._enable_smtp && (c.smtp_host.is_some() || c.use_sendmail);
+        _enable_email_2fa: bool, true, [Shared, Public: Plain, Live, MustAgree], auto,    |c| c._enable_smtp && (c.smtp_host.is_some() || c.use_sendmail);
         /// Email token size |> Number of digits in an email 2FA token (min: 6, max: 255). Note that the Bitwarden clients are hardcoded to mention 6 digit codes regardless of this setting.
-        email_token_size:       u8,     true,   def,      6;
+        email_token_size: u8, true, [Shared, Public: Plain, Live, MustAgree], def,      6;
         /// Token expiration time |> Maximum time in seconds a token is valid. The time the user has to open email client and copy token.
-        email_expiration_time:  u32,    true,   def,      600;
+        email_expiration_time: u32, true, [Shared, Public: Plain, Live, MustAgree], def,      600;
         /// Maximum attempts |> Maximum attempts before an email token is reset and a new email will need to be sent
-        email_attempts_limit:   u8,     true,   def,      3;
+        email_attempts_limit: u8, true, [Shared, Public: Plain, Live, MustAgree], def,      3;
         /// Setup email 2FA at signup |> Setup email 2FA provider on registration regardless of any organization policy
-        email_2fa_enforce_on_verified_invite: bool,   true,   def,      false;
+        email_2fa_enforce_on_verified_invite: bool, true, [Shared, Public: Plain, Live, MustAgree], def,      false;
         /// Auto-enable 2FA (Know the risks!) |> Automatically setup email 2FA as fallback provider when needed
-        email_2fa_auto_fallback: bool,  true,   def,      false;
+        email_2fa_auto_fallback: bool, true, [Shared, Public: Plain, Live, MustAgree], def,      false;
     },
 }
 
