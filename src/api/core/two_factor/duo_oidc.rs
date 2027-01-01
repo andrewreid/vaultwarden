@@ -10,7 +10,7 @@ use url::Url;
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, core::two_factor::duo::get_duo_keys_email},
+    api::{ApiResult, core::two_factor::duo::get_duo_keys_email},
     crypto,
     db::{
         DbConn, DbPool,
@@ -415,7 +415,7 @@ pub async fn validate_duo_login(
     client_id: &str,
     device_identifier: &DeviceId,
     conn: &DbConn,
-) -> EmptyResult {
+) -> ApiResult<i64> {
     // Result supplied to us by clients in the form "<authz code>|<state>"
     let Some((code, state)) = two_factor_token.split_once('|').filter(|(_, state)| !state.contains('|')) else {
         err!(
@@ -471,7 +471,7 @@ pub async fn validate_duo_login(
     let hash: String = HEXLOWER.encode(d.as_ref());
 
     match client.exchange_authz_code_for_result(code, email, hash.as_str()).await {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(ctx.exp),
         Err(_) => {
             err!(
                 "Error validating duo authentication",

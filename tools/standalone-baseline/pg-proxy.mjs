@@ -70,6 +70,8 @@ export class PostgresProxy {
     #sockets = new Set();
     #connections = new Set();
     #trips;
+    #recordsConnections = false;
+    #accepted = 0;
     #fault;
 
     // `url` is the database, `proxy.url` is where it can be reached through this.
@@ -106,9 +108,11 @@ export class PostgresProxy {
     // Every round trip while `action` runs, as `{ kind, sql, summary, result }`. The kind is "prepare" when the
     // statement is only parsed, which happens the first time that a connection uses it, "execute" when it runs, and
     // "ping" when the pool checks the connection that it hands out. The result is what PostgreSQL says it did, such as
-    // "UPDATE 1".
-    async record(action) {
+    // "UPDATE 1". With `connections` there is also an entry of the kind "connect" and "disconnect" for each connection,
+    // and all have the number of their `connection`, counted since the proxy started.
+    async record(action, { connections = false } = {}) {
         const trips = (this.#trips = []);
+        this.#recordsConnections = connections;
         try {
             await action();
         } finally {
@@ -165,6 +169,8 @@ export class PostgresProxy {
 
         const connection = { server, idle: false };
         this.#connections.add(connection);
+        const number = ++this.#accepted;
+        const recordConnection = (kind) => this.#recordsConnections && this.#trips?.push({ kind, connection: number });
         // The statement that is under way, and the fault whose answer must not reach the client
         let current;
         let swallow;
@@ -197,7 +203,7 @@ export class PostgresProxy {
         const endTrip = async (kind) => {
             const buffer = Buffer.concat(trip);
             if (kind === "execute" && /^\s*SELECT 1\s*;?\s*$/.test(sql)) kind = "ping";
-            current = { kind, sql, summary: summary(sql) };
+            current = { kind, sql, summary: summary(sql), connection: number };
             connection.idle = false;
             trip = [];
             this.#trips?.push(current);
@@ -230,6 +236,7 @@ export class PostgresProxy {
             } else if (type === "S") {
                 endTrip(parsed ? "prepare" : "execute");
             } else if (type === "X") {
+                recordConnection("disconnect");
                 server.end(Buffer.concat(trip));
             }
         });
@@ -244,6 +251,7 @@ export class PostgresProxy {
                     client.write("N");
                 } else {
                     started = true;
+                    recordConnection("connect");
                     server.write(bytes);
                     readMessages(pending);
                 }

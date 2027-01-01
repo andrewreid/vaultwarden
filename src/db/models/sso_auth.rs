@@ -142,7 +142,7 @@ impl SsoAuth {
     pub async fn delete_expired(pool: DbPool) -> EmptyResult {
         debug!("Purging expired sso_auth");
         if let Ok(conn) = pool.get().await {
-            let oldest = Utc::now().naive_utc() - *SSO_AUTH_EXPIRATION;
+            let oldest = crate::jobs::now().naive_utc() - *SSO_AUTH_EXPIRATION;
             conn.run(move |conn| {
                 diesel::delete(sso_auth::table.filter(sso_auth::created_at.lt(oldest)))
                     .execute(conn)
