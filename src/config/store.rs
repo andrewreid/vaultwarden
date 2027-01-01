@@ -38,10 +38,6 @@ impl JsonFileConfigStore {
             filename,
         }
     }
-
-    pub(super) fn path(&self) -> &str {
-        &self.path
-    }
 }
 
 impl ConfigStore for JsonFileConfigStore {

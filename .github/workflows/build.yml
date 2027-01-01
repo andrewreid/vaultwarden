@@ -19,6 +19,7 @@ on:
       - "docker/Dockerfile.j2"
       - "docker/DockerSettings.yaml"
       - "macros/**"
+      - "docs/ha/AVL-01-operation-matrix.md" # Compared with src/availability.rs by its tests
 
   pull_request:
     paths:
@@ -33,6 +34,7 @@ on:
       - "docker/Dockerfile.j2"
       - "docker/DockerSettings.yaml"
       - "macros/**"
+      - "docs/ha/AVL-01-operation-matrix.md" # Compared with src/availability.rs by its tests
 
 defaults:
   run:

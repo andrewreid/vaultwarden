@@ -51,6 +51,8 @@ use rocket::data::{Limits, ToByteUnit};
 mod error;
 mod api;
 mod auth;
+#[cfg(test)]
+mod availability;
 mod config;
 mod crypto;
 #[macro_use]
