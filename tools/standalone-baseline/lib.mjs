@@ -130,7 +130,8 @@ export class Server {
             if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) {
                 throw new Error(`The server exited:\n${this.log}`);
             }
-            return fetch(`${this.url}/alive`, { signal: AbortSignal.timeout(TIMEOUT_MS) }).then((r) => r.ok, () => false);
+            const prefix = env.DOMAIN ? new URL(env.DOMAIN).pathname.replace(/\/$/, "") : "";
+            return fetch(`${this.url}${prefix}/alive`, { signal: AbortSignal.timeout(TIMEOUT_MS) }).then((r) => r.ok, () => false);
         }, 60_000).catch((e) => {
             throw new Error(`${e.message}\n${this.log}`);
         });
@@ -352,7 +353,7 @@ export class Hub {
 }
 
 // The status a hub answers a WebSocket upgrade with.
-export function upgradeStatus(url) {
+export function upgradeStatus(url, headers = {}) {
     return new Promise((resolve, reject) => {
         const { request: send } = url.startsWith("https:") ? https : http;
         const request = send(url, {
@@ -363,6 +364,7 @@ export function upgradeStatus(url) {
                 Upgrade: "websocket",
                 "Sec-WebSocket-Version": "13",
                 "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
+                ...headers,
             },
         });
         request.on("response", (response) => {

@@ -1,0 +1,29 @@
+[
+  {
+    "name": "alice first",
+    "request": "POST /api/ciphers/<uuid:1>/attachment/v2",
+    "status": 400,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Max file size is 525 MB.",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Max file size is 525 MB.",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Max file size is 525 MB."
+        ]
+      }
+    }
+  }
+]
