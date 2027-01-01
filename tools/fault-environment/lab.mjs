@@ -318,6 +318,7 @@ export class Lab {
                 const own = (folder) => join(resolve(mount), this.db.project, folder);
                 Object.assign(settings, { ATTACHMENTS_FOLDER: own("attachments"), SENDS_FOLDER: own("sends") });
                 this.files[replica] = own("");
+                mkdirSync(this.files[replica], { recursive: true });
                 this.mounted = true;
             }
             if (replica === "B") settings.DOMAIN = this.server("A").url;
