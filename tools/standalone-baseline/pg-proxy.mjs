@@ -96,10 +96,11 @@ export class PostgresProxy {
     async query(sql) {
         const isIdle = ({ idle, query }) => idle && !query;
         const connection = await until("a connection of the server is idle", () => [...this.#connections].find(isIdle));
+        const timer = setTimeout(() => connection.server.destroy(), 15_000);
         return new Promise((resolve, reject) => {
             connection.query = { rows: [], resolve, reject };
             connection.server.write(message("Q", `${sql}\0`));
-        });
+        }).finally(() => clearTimeout(timer));
     }
 
     // Every round trip while `action` runs, as `{ kind, sql, summary, result }`. The kind is "prepare" when the
@@ -157,6 +158,7 @@ export class PostgresProxy {
             socket.on("close", () => {
                 this.#sockets.delete(socket);
                 this.#connections.delete(connection);
+                connection.query?.reject(new Error("The connection was lost before the query was answered"));
                 cut();
             });
         }

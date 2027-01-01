@@ -413,15 +413,18 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
                 }),
             );
             assert.equal(status, 400);
-            const [counts] = await proxy.query(`SELECT count(DISTINCT c.uuid), count(a.user_uuid) FROM collections c
+            // From the tables, as a row that nobody can see is left behind just the same
+            const rows = await proxy.query(`SELECT c.uuid, a.user_uuid FROM collections c
                 LEFT JOIN users_collections a ON a.collection_uuid = c.uuid
                 WHERE c.org_uuid = '${org.id}' AND c.name = '${name}'`);
-            const [collections, members] = counts.map(Number);
-            leaves(
-                "collection access, interrupted",
-                { collections, members },
-                { current: { collections: 1, members: 1 }, target: { collections: 0, members: 0 } },
-            );
+            const collections = new Set(rows.map(([id]) => id)).size;
+            const grantees = rows.map(([, userId]) => userId).filter(Boolean);
+            const views = [await sync(members[0]), await sync(members[1])];
+            const seenBy = views.map((view) => view.collections.some((c) => c.name === name));
+            leaves("collection access, interrupted", { collections, grantees, seenBy }, {
+                current: { collections: 1, grantees: [views[0].profile.id], seenBy: [true, false] },
+                target: { collections: 0, grantees: [], seenBy: [false, false] },
+            });
         });
 
         await t.test("removal that fails", async () => {

@@ -20,10 +20,10 @@ In order of what is at stake.
 
 | # | Hazard | Left behind today | Seen by the client | Target |
 |---|---|---|---|---|
-| 1 | Key rotation stops between its writes (`accounts.rs:1717-1902`) | Lost before the account is saved: every personal item, folder and Send of the request is under the new key, and **the key that the password unlocks is still the old one**. Every refresh token is replaced. Items of organizations aren't touched. [In detail](#what-a-rotation-leaves) | An error, then items that don't decrypt. Repeating the rotation needs the readable items, so it takes a client that still holds the new key, or a copy of it that was stored before the items: for a trusted device, a passkey, an emergency contact or the recovery by an organization | DB-05 |
+| 1 | Key rotation stops between its writes (`accounts.rs:1717-1902`) | Lost before the account is saved: every personal item, folder and Send of the request is under the new key, and **the key that the password unlocks is still the old one**. Every refresh token is replaced, except by an upgrade from version 1 to 2. Items of organizations aren't touched. [In detail](#what-a-rotation-leaves) | An error, then items that don't decrypt. Repeating the rotation needs the readable items, so it takes a client that still holds the new key, or a copy of it that was stored before the items: for a trusted device, a passkey, an emergency contact or the recovery by an organization | DB-05 |
 | 2 | Another device writes an item during a rotation | One that it **adds** is under the old key for good, as the rotation only knows the items that it read at its start. Of one that it **edits**, the later write stays: the edit under the old key, or the rotation's copy, and then the edit is lost | Both requests succeed. One item doesn't decrypt, or is as it was before the edit | DB-05 |
 | 3 | A failed query reads as "there is none" ([list](#errors-that-are-read-as-an-answer)) | A sync with status 200 whose items are in no folder, or which has no organizations or no favorites. The list of the folders themselves is another query, and that one does fail. An enabled organization policy that isn't enforced: a member without a second factor is restored | The client replaces its copy with the incomplete one | IAM-04, **owner to confirm** |
-| 4 | A failed query in a guard or a refresh reads as bad credentials | Nothing | 401 or `invalid_grant`. A client may take that for the end of its session, and log out | IAM-04 |
+| 4 | A failed query in a guard or a refresh reads as bad credentials | In a guard, and at the first lookup of a refresh: nothing. When the refresh fails at the lookup of the user, the first write of the device is **already committed**, with a newer time of its last activity ([stages](#login-refresh-and-sync)) | 401 or `invalid_grant`. A client may take that for the end of its session, and log out | IAM-04 |
 | 5 | An item is deleted while the connection is lost (`cipher.rs:605-620`) | The item stays. Its folder, favorite, collections, attachment rows **and files** are gone | An error, then an item without attachments. An organization's item without collections is only visible to those with access to all | DB-06, FIL-03 |
 | 6 | An item is edited while the connection is lost (`ciphers.rs:655-771`) | The new attachment names and keys with the old item, or the new item without a folder or favorite | An error. Saving again repairs it, unless the client gives up. An attachment key that is wrapped with a new item key can't be opened | DB-06 |
 | 7 | The revision is written apart from its data, and a failure is only logged (`user.rs:542-579`) | Stored changes that no client is told to fetch | 200, and other devices stay behind until something else moves the revision. Also for a **revoked member**, who gets no notification either | DB-04 |
@@ -92,8 +92,9 @@ their failures are ignored everywhere (`events.rs:337`, `:399`, `:434`).
 Files are named without their folder: `src/api/core`, `src/api`, `src/db/models` or `src`. `emergency_access.rs` exists
 twice, and means the handlers here and the model in the list of errors.
 
-Every request starts with `SELECT devices`, `SELECT users`, and for an organization's routes
-`SELECT users_organizations`.
+Every request to an endpoint with the `Headers` guard starts with `SELECT devices`, `SELECT users`, and for an
+organization's routes `SELECT users_organizations`. Logins and the refresh have no such guard. Their own lookups, in
+their own order, are in the table below.
 
 ### Login, refresh and sync
 
@@ -185,19 +186,21 @@ tries again on its next run.
 
 #### What a rotation leaves
 
-Lost before `INSERT users`, the last write, these don't fit together:
+Lost before `INSERT users`, the last write, these don't fit together. An upgrade is a rotation that takes an account from
+version 1 to version 2 of the encryption:
 
-| | State |
-|---|---|
-| Personal items, folders and Sends that were in the request | New key |
-| The account key that the master password unlocks, and the private key of the account | Old. Login still takes the old password, and gives a key that opens none of the items above |
-| The account key as wrapped for passkeys, trusted devices, confirmed emergency contacts and the recovery by an organization | **New, stored before the first Send.** Whoever has one of these can still open the items. The test shows it for a trusted device |
-| The signing key, for an account that was on version 2 already | New |
-| Items of organizations | Not part of a rotation. The password still opens them, by way of the old account key and private key |
-| Refresh tokens of every device | Replaced, so none of them works. An upgrade from version 1 to 2 keeps them |
-| Access tokens from before | **Still accepted**, as the guard compares the stamp of the account (`src/auth.rs:717`), and that wasn't saved. They run out by themselves, by default after two hours |
+| | Ordinary rotation | Upgrade |
+|---|---|---|
+| Personal items, folders and Sends that were in the request | New key | The same |
+| The account key that the master password unlocks, and the private key of the account | Old. Login still takes the old password, and gives a key that opens none of the items above | The same. The token that leads from the old key to the new one is stored with the account, so it is lost too |
+| The account key as wrapped for passkeys, trusted devices and confirmed emergency contacts | **New, stored before the first Send.** Whoever can unwrap one of these can still open the items. For a trusted device the test checks the stored wrap. It doesn't unwrap it, as its ciphertext is synthetic | The same |
+| The account key as wrapped for the recovery by an organization (`accounts.rs:1812-1828`) | **New**, as above | **Old: `reset_password_key` is kept.** A `v2_upgrade_token` is stored next to it, which leads from the old key to the new one |
+| The signing key | New, for an account that was on version 2 already | New |
+| Items of organizations | Not part of a rotation. The password still opens them, by way of the old account key and private key | The same |
+| Refresh tokens of every device | Replaced, so none of them works | **Kept** |
+| Access tokens from before | **Still accepted**, as the guard compares the stamp of the account (`src/auth.rs:717`), and that wasn't saved. They run out by themselves, by default after two hours | The same |
 
-A rotation that stops earlier leaves the same, up to the write that it reached. Its refresh tokens still work until all
+A rotation that stops earlier leaves the same, up to the write that it reached. The refresh tokens still work until all
 items are written.
 
 What a rotation checks, it checks before its first write, with rows that it doesn't lock. The comparison of the key id
@@ -401,7 +404,7 @@ fails when one changes. That is intended: a package that changes the queries rec
 The server has a pool of one connection, which has run the same request before. Mail, push and events are off.
 
 **On a new connection** each distinct statement takes one more round trip to prepare it. Diesel prepares per connection,
-so this comes back after `DATABASE_IDLE_TIMEOUT`, a restart and a failover. For the sync of an empty personal vault:
+so this comes back after `DATABASE_IDLE_TIMEOUT` and a restart. For the sync of an empty personal vault:
 
 | When the sync runs | Round trips | |
 |---|---|---|
@@ -412,8 +415,9 @@ so this comes back after `DATABASE_IDLE_TIMEOUT`, a restart and a failover. For 
 ### Results
 
 "Commits" are the statements that can have to wait for a synchronous standby: one per transaction, and one per write
-outside of one. "Waits" are those that did change a row, by what PostgreSQL answered. Only they wait. The two differ by
-the `DELETE archives` of an item that isn't archived.
+outside of one. "Waits" estimates how many of them do wait: those that changed a row, going by the completion tags of
+PostgreSQL, such as `UPDATE 1`. No standby took part. The two differ by the `DELETE archives` of an item that isn't
+archived.
 
 | Class | FND-02 assumes | Measured | Commits | Waits | |
 |---|---|---|---|---|---|
@@ -450,7 +454,7 @@ the number for 500 is calculated from the two.
 
 ### For the owner of FND-02
 
-These are calculations: round trips or waits times 40 ms, against what the budgets of FND-02 leave for them. **No
+These are calculations: round trips or estimated waits times 40 ms, against what the budgets of FND-02 leave for them. **No
 latency at ingress was measured.** What a budget leaves is the same for p95 and p99, except where the table says
 otherwise.
 
@@ -478,8 +482,10 @@ otherwise.
 5. **Import of 1 000 items.** 5 009 round trips are 200 s from the remote site, not 40. Batching the `INSERT` alone
    isn't enough, as four of the five are reads and a `DELETE` for rows that can't exist yet. Within a site, at 1 ms,
    they are the whole budget of 5 s.
-6. **After a restart or a failover** every connection is new. The first sync on each takes 43 round trips instead of 23,
-   which is 1 720 ms from the remote site.
+6. **After a restart of the server,** the sync of an empty personal vault with an existing access token, on a fresh
+   connection, takes 43 round trips instead of 23. That is 1 720 ms from the remote site. After a login it takes 40.
+   Other requests and vaults differ. Which connections there are after a failover, where FND-01 has stale pools retired,
+   and which requests come first, is for DB-07.
 
 The guard and the handler could share one connection, which saves one check per request, and the pool could check only
 connections that were idle. Both are for the owner to choose, and neither is done here.
@@ -504,7 +510,7 @@ It acts on the statement itself, so nothing depends on timing.
 
 | Test | Current, asserted today | Target | Package |
 |---|---|---|---|
-| Rotation, lost before each kind of write | The vault is under two keys, and finally all under one that the password doesn't give. A trusted device has it. Access tokens are still accepted | All old, and refresh tokens still work | DB-05 |
+| Rotation, lost before each kind of write | The vault is under two keys, and finally all under one that the password doesn't give. The wrap that is stored for a trusted device is of the new key. Access tokens are still accepted | All old, and refresh tokens still work | DB-05 |
 | Rotation, another device adds an item | Both succeed, and the item is under the old key | One of them is refused | DB-05 |
 | Password change, lost before the account | Old password, other device logged out and its refresh token refused. Its access token is still accepted | Nothing changed | DB-05, owner to confirm |
 | Edit with folder, favorite and attachment, lost at three points | Each time a part, and a newer revision. First the name and the key of the attachment | Nothing changed | DB-06 |
