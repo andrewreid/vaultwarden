@@ -13,6 +13,10 @@ import { after } from "node:test";
 
 const TIMEOUT_MS = 15_000;
 
+export function boundedFetch(url, options) {
+    return fetch(url, { ...options, signal: AbortSignal.timeout(TIMEOUT_MS) });
+}
+
 // The client the requests identify as: the web vault that docker/DockerSettings.yaml pins at the baseline.
 export const CLIENT_VERSION = "2026.11.5";
 
@@ -196,9 +200,10 @@ export class Recorder {
         this.inOneWeek = new Date(this.started + 7 * 24 * 3600 * 1000);
     }
 
-    async call(name, method, path, { token, headers, json, form, multipart } = {}) {
-        const response = await fetch(path.startsWith("http") ? path : this.server.url + path, {
+    async call(name, method, path, { token, headers, json, form, multipart, redirect } = {}) {
+        const response = await boundedFetch(path.startsWith("http") ? path : this.server.url + path, {
             method,
+            redirect,
             headers: {
                 "Bitwarden-Client-Name": "web",
                 "Bitwarden-Client-Version": CLIENT_VERSION,
@@ -208,14 +213,13 @@ export class Recorder {
                 ...headers,
             },
             body: json !== undefined ? JSON.stringify(json) : form ? new URLSearchParams(form) : multipart,
-            signal: AbortSignal.timeout(TIMEOUT_MS),
         });
         const text = await response.text();
         let body = text;
         if (response.headers.get("content-type")?.includes("json")) body = sortKeys(JSON.parse(text));
         const recorded = Object.fromEntries(RECORDED_HEADERS.map((header) => [header, response.headers.get(header)]));
         this.calls.push({ name, request: `${method} ${path}`, status: response.status, headers: recorded, body });
-        return { status: response.status, body };
+        return { status: response.status, headers: recorded, body };
     }
 
     device(account, name) {

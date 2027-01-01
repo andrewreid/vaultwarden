@@ -1,0 +1,60 @@
+{
+  "put": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    }
+  },
+  "grant": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    }
+  },
+  "link": {
+    "shape": "application download token",
+    "seconds": 120
+  },
+  "download": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    }
+  },
+  "limited": {
+    "status": 404,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    }
+  },
+  "dates": {
+    "expirationDate": [
+      404,
+      404,
+      404
+    ],
+    "deletionDate": [
+      404,
+      404,
+      404
+    ]
+  },
+  "delete": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    }
+  },
+  "afterDelete": {
+    "status": 404,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    }
+  }
+}

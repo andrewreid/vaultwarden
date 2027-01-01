@@ -1,0 +1,23 @@
+{
+  "hardDelete": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    }
+  },
+  "orgPurge": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    }
+  },
+  "userDelete": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    }
+  }
+}

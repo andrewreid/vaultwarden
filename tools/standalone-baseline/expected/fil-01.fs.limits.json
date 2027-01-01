@@ -1,0 +1,116 @@
+{
+  "statuses": {
+    "negative attachment": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "absolute cap": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "personal attachment quota": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "organization attachment quota": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "missing legacy key": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "reservation counts against quota": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "attachment outside leeway": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "legacy Send creation": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "negative Send": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "Send quota": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "Send deletion horizon": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "Send reservation consumes quota": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "Send file name mismatch": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "Send file id mismatch": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    },
+    "Send size mismatch": {
+      "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      }
+    }
+  },
+  "legacy": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    }
+  }
+}
