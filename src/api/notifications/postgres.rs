@@ -14,7 +14,7 @@ use tokio::{
 };
 use tokio_postgres::{
     AsyncMessage, Client, Config, Socket,
-    config::{SslMode, TargetSessionAttrs},
+    config::{SslMode, SslNegotiation, TargetSessionAttrs},
     tls::MakeTlsConnect,
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -33,11 +33,13 @@ const CHANNEL: &str = "vaultwarden_bus";
 const LISTEN: &str = "LISTEN vaultwarden_bus";
 const PROBE: &str = "SELECT NOT pg_catalog.pg_is_in_recovery() \
     AND pg_catalog.current_setting('transaction_read_only') = 'off' \
-    AND EXISTS (SELECT 1 FROM pg_catalog.pg_listening_channels() AS channel WHERE channel = $1)";
+    AND (NOT $2 OR EXISTS (SELECT 1 FROM pg_catalog.pg_listening_channels() AS channel WHERE channel = $1))";
 const PUBLISH: &str = "SELECT pg_catalog.pg_notify($1, $2)";
 const PUBLISH_CAPACITY: usize = 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const STABLE_SUBSCRIPTION: Duration = PROBE_INTERVAL.saturating_mul(2);
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(1);
 const GAP_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
@@ -46,6 +48,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(2);
 #[allow(dead_code, reason = "pending provider integration")]
 pub(super) enum StartError {
     InvalidWriterUrl,
+    MultipleWriterEndpoints,
+    UnsupportedTlsNegotiation,
+    UnixSocketRequiresPlaintext,
     TlsUnavailable,
     SubscriptionUnavailable,
 }
@@ -54,6 +59,7 @@ pub(super) enum StartError {
 pub(super) struct PostgresNotificationBus {
     publisher: PostgresPublisher,
     worker: JoinHandle<()>,
+    draining: Arc<Notify>,
 }
 
 #[derive(Clone)]
@@ -94,12 +100,21 @@ impl PostgresNotificationBus {
             overflow,
         };
         let delivery = publisher.clone();
+        let draining = Arc::new(Notify::new());
+        let worker_draining = Arc::clone(&draining);
         let worker = tokio::spawn(async move {
-            tokio::join!(listen(&writer, &delivery, &ready), publish(&writer, origin, incoming, &delivery.overflow),);
+            let refresh = Notify::new();
+            let local = delivery.local();
+            tokio::select! {
+                () = listen(&writer, &delivery, &ready, &refresh) => (),
+                () = refresh_local(&local, &refresh) => (),
+                () = publish(&writer, origin, incoming, &delivery.overflow, &worker_draining) => (),
+            }
         });
         let bus = Self {
             publisher,
             worker,
+            draining,
         };
         if !matches!(timeout(IO_TIMEOUT * 3, readiness.wait_for(|ready| *ready)).await, Ok(Ok(_))) {
             bus.shutdown().await;
@@ -109,8 +124,11 @@ impl PostgresNotificationBus {
     }
 
     pub(super) async fn shutdown(mut self) {
-        self.worker.abort();
-        drop((&mut self.worker).await);
+        self.draining.notify_one();
+        if timeout(SHUTDOWN_DRAIN, &mut self.worker).await.is_err() {
+            self.worker.abort();
+            drop((&mut self.worker).await);
+        }
     }
 }
 
@@ -187,6 +205,22 @@ impl Writer {
             url
         };
         let mut config: Config = url.parse().map_err(|_| StartError::InvalidWriterUrl)?;
+        let endpoints = config.get_hosts().len().max(config.get_hostaddrs().len());
+        if endpoints > 1 || config.get_ports().len() > 1 {
+            return Err(StartError::MultipleWriterEndpoints);
+        }
+        if endpoints == 0 {
+            return Err(StartError::InvalidWriterUrl);
+        }
+        if config.get_ssl_negotiation() != SslNegotiation::Postgres {
+            return Err(StartError::UnsupportedTlsNegotiation);
+        }
+        #[cfg(unix)]
+        if matches!(config.get_hosts(), [tokio_postgres::config::Host::Unix(_)])
+            && config.get_ssl_mode() != SslMode::Disable
+        {
+            return Err(StartError::UnixSocketRequiresPlaintext);
+        }
         if config.get_ssl_mode() != SslMode::Disable {
             config.ssl_mode(SslMode::Require);
         }
@@ -214,18 +248,19 @@ impl Writer {
     }
 }
 
-async fn listen(writer: &Writer, delivery: &PostgresPublisher, ready: &watch::Sender<bool>) {
+async fn listen(writer: &Writer, delivery: &PostgresPublisher, ready: &watch::Sender<bool>, refresh: &Notify) {
     let mut backoff = MIN_BACKOFF;
     let mut resubscribing = false;
     loop {
         if let Ok((client, mut connection)) = writer.connect("bus-listen").await {
-            let mut subscribed = false;
+            let mut subscribed = None;
             let subscription = async {
+                check_writer(&client, false).await?;
                 timeout(IO_TIMEOUT, client.batch_execute(LISTEN)).await.map_err(|_| ())?.map_err(|_| ())?;
-                check_subscription(&client).await?;
-                subscribed = true;
+                check_writer(&client, true).await?;
+                subscribed = Some(Instant::now());
                 if resubscribing {
-                    delivery.local().refresh(true);
+                    refresh.notify_one();
                     info!("PostgreSQL notification subscription restored; requested refresh");
                 }
                 ready.send_replace(true);
@@ -234,7 +269,7 @@ async fn listen(writer: &Writer, delivery: &PostgresPublisher, ready: &watch::Se
                 probes.tick().await;
                 loop {
                     probes.tick().await;
-                    if check_subscription(&client).await.is_err() {
+                    if check_writer(&client, true).await.is_err() {
                         return Err::<(), ()>(());
                     }
                 }
@@ -245,7 +280,7 @@ async fn listen(writer: &Writer, delivery: &PostgresPublisher, ready: &watch::Se
                         && notification.channel() == CHANNEL
                         && *ready.borrow()
                     {
-                        deliver_received(notification.payload(), delivery);
+                        deliver_received(notification.payload(), delivery, refresh);
                     }
                     tokio::task::consume_budget().await;
                 }
@@ -254,31 +289,48 @@ async fn listen(writer: &Writer, delivery: &PostgresPublisher, ready: &watch::Se
                 _ = subscription => (),
                 () = receive => (),
             }
-            if subscribed {
+            if let Some(since) = subscribed {
                 ready.send_replace(false);
                 warn!("PostgreSQL notification subscription lost");
-                backoff = MIN_BACKOFF;
+                if since.elapsed() >= STABLE_SUBSCRIPTION {
+                    backoff = MIN_BACKOFF;
+                }
                 resubscribing = true;
             }
         }
         sleep(backoff).await;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
+        backoff = next_backoff(backoff);
     }
 }
 
-fn deliver_received(payload: &str, delivery: &PostgresPublisher) {
+fn next_backoff(backoff: Duration) -> Duration {
+    (backoff * 2).min(MAX_BACKOFF)
+}
+
+fn deliver_received(payload: &str, delivery: &PostgresPublisher, refresh: &Notify) {
     match WireEnvelope::decode(payload) {
-        Some(event) if event.2 != delivery.origin => event.deliver(&delivery.local()),
+        Some(event) if event.2 != delivery.origin => event.deliver(&delivery.local(), refresh),
         Some(_) => (),
-        None => {
-            warn!("Invalid PostgreSQL notification envelope; requested refresh");
-            delivery.local().refresh(true);
-        }
+        None => refresh.notify_one(),
     }
 }
 
-async fn check_subscription(client: &Client) -> Result<(), ()> {
-    let row = timeout(IO_TIMEOUT, client.query_one(PROBE, &[&CHANNEL])).await.map_err(|_| ())?.map_err(|_| ())?;
+async fn refresh_local(local: &LocalNotificationBus<'_>, refresh: &Notify) {
+    loop {
+        refresh.notified().await;
+        local.refresh();
+        // Keep one pending permit during the cooldown so the last burst still refreshes.
+        sleep(GAP_INTERVAL).await;
+    }
+}
+
+// Keep admission evidence for both sessions here. CFG-05 will also verify the
+// deployment identity on each new session before LISTEN or NOTIFY.
+async fn check_writer(client: &Client, subscribed: bool) -> Result<(), ()> {
+    let row = timeout(IO_TIMEOUT, client.query_one(PROBE, &[&CHANNEL, &subscribed]))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
     if row.get::<_, bool>(0) {
         Ok(())
     } else {
@@ -286,19 +338,27 @@ async fn check_subscription(client: &Client) -> Result<(), ()> {
     }
 }
 
-async fn publish(writer: &Writer, origin: Uuid, mut incoming: mpsc::Receiver<String>, overflow: &Notify) {
+async fn publish(
+    writer: &Writer,
+    origin: Uuid,
+    mut incoming: mpsc::Receiver<String>,
+    overflow: &Notify,
+    draining: &Notify,
+) {
     let mut backoff = MIN_BACKOFF;
     let mut had_failure = false;
     let mut next_gap = Instant::now();
-    loop {
-        let mut next = next_publication(origin, &mut incoming, overflow, next_gap).await;
+    while let Some(first) = next_publication(origin, &mut incoming, overflow, next_gap, draining).await {
+        let mut pending = Some(first);
         if let Ok((client, connection)) = writer.connect("bus-publish").await {
             let send = async {
-                loop {
-                    let (payload, gap) = &next;
+                if check_writer(&client, false).await.is_err() {
+                    return;
+                }
+                while let Some((payload, gap)) = &pending {
                     let sent = timeout(IO_TIMEOUT, client.query_one(PUBLISH, &[&CHANNEL, &payload.as_str()])).await;
                     if !matches!(sent, Ok(Ok(_))) {
-                        break;
+                        return;
                     }
                     if *gap {
                         next_gap = Instant::now() + GAP_INTERVAL;
@@ -308,13 +368,18 @@ async fn publish(writer: &Writer, origin: Uuid, mut incoming: mpsc::Receiver<Str
                         }
                     }
                     backoff = MIN_BACKOFF;
-                    next = next_publication(origin, &mut incoming, overflow, next_gap).await;
+                    pending = None;
+                    pending = next_publication(origin, &mut incoming, overflow, next_gap, draining).await;
                 }
             };
             tokio::select! {
                 () = send => (),
                 _ = connection => (),
             }
+        }
+        if pending.is_none() {
+            // An idle session can expire with no missing hint. The next event opens a fresh session.
+            continue;
         }
         if !had_failure {
             warn!("PostgreSQL notification publication failed; refresh pending");
@@ -323,7 +388,7 @@ async fn publish(writer: &Writer, origin: Uuid, mut incoming: mpsc::Receiver<Str
         // A timed-out NOTIFY may already have committed. Retry only a coalesced gap signal.
         overflow.notify_one();
         sleep(backoff).await;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
+        backoff = next_backoff(backoff);
     }
 }
 
@@ -332,19 +397,22 @@ async fn next_publication(
     incoming: &mut mpsc::Receiver<String>,
     overflow: &Notify,
     next_gap: Instant,
-) -> (String, bool) {
-    // A sustained full queue must still drain ordinary hints, and trigger at most
-    // one full-fleet refresh per interval for the loss it signals.
-    let gap = async {
-        if next_gap > Instant::now() {
-            sleep_until(next_gap).await;
+    draining: &Notify,
+) -> Option<(String, bool)> {
+    loop {
+        let open = !incoming.is_closed();
+        let gap = async {
+            if open && next_gap > Instant::now() {
+                sleep_until(next_gap).await;
+            }
+            overflow.notified().await;
+        };
+        tokio::select! {
+            biased;
+            () = draining.notified() => incoming.close(),
+            () = gap => return Some((WireEnvelope::gap(origin), true)),
+            payload = incoming.recv() => return payload.map(|payload| (payload, false)),
         }
-        overflow.notified().await;
-    };
-    tokio::select! {
-        biased;
-        () = gap => (WireEnvelope::gap(origin), true),
-        payload = incoming.recv() => (payload.expect("the subscription task owns a publisher"), false),
     }
 }
 

@@ -53,15 +53,10 @@ impl NotificationBus for LocalNotificationBus<'_> {
 
 #[cfg(postgresql)]
 impl LocalNotificationBus<'_> {
-    /// A transport gap has no reliable recipient list. Each account gets only its own
-    /// full-sync hint. The anonymous protocol has no refresh frame, so end its subscriptions
-    /// on a gap that could include an approval.
+    /// A gap has no reliable recipient list. Each authenticated account gets only
+    /// its own sync hint. Pending anonymous approvals keep their existing sockets.
     #[allow(dead_code, reason = "pending provider integration")]
-    pub(super) fn refresh(&self, approvals_may_be_missing: bool) {
-        if approvals_may_be_missing {
-            self.anonymous.map.clear();
-        }
-
+    pub(super) fn refresh(&self) {
         let date = chrono::Utc::now().naive_utc();
         let users: Vec<_> = self.users.map.iter().map(|entry| UserId::from(entry.key().clone())).collect();
         for user_id in users {

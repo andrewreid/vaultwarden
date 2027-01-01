@@ -103,7 +103,7 @@ impl WireEnvelope {
         (envelope.0 == ENVELOPE_VERSION).then_some(envelope)
     }
 
-    pub(super) fn deliver(self, local: &LocalNotificationBus<'_>) {
+    pub(super) fn deliver(self, local: &LocalNotificationBus<'_>, refresh: &tokio::sync::Notify) {
         let Self(version, event_id, origin, event) = self;
         match event {
             Event::Users(recipients, update_type, context, payload) => {
@@ -132,8 +132,7 @@ impl WireEnvelope {
                     request_id: &model_id::<AuthRequestId>(request),
                 },
             )),
-            Event::RefreshVault => local.refresh(false),
-            Event::Gap => local.refresh(true),
+            Event::RefreshVault | Event::Gap => refresh.notify_one(),
         }
     }
 }
@@ -271,6 +270,33 @@ mod tests {
     const COLLECTION: &str = "55555555-5555-4555-8555-555555555555";
     const REQUEST: &str = "66666666-6666-4666-8666-666666666666";
     const DATE: &str = "2026-01-02T03:04:05.678901234";
+
+    #[test]
+    fn wire_rejects_unknown_fields() {
+        let origin = Uuid::nil();
+        let id = Uuid::new_v4();
+        for event in [
+            serde_json::json!({"k": "g", "unexpected": 1}),
+            serde_json::json!({"k": "a", "d": [origin, id], "unexpected": 1}),
+            serde_json::json!({"k": "u", "d": [[origin], 1, null, {
+                "k": "a", "d": [origin, id], "unexpected": 1
+            }]}),
+        ] {
+            let raw = serde_json::json!([ENVELOPE_VERSION, id, origin, event]).to_string();
+            assert!(WireEnvelope::decode(&raw).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn unrepresentable_approval_requests_a_full_gap() {
+        let user_id = UserId::from(Uuid::new_v4().to_string());
+        let request_id = AuthRequestId::from("legacy opaque request".to_owned());
+        let envelope = NotificationEnvelope::new(NotificationEvent::AnonymousApproval {
+            user_id: &user_id,
+            request_id: &request_id,
+        });
+        assert!(matches!(WireEnvelope::decode(&WireEnvelope::encode(&envelope)).unwrap().3, Event::Gap));
+    }
 
     #[test]
     fn wire_size_boundary_counts_encoded_bytes() {

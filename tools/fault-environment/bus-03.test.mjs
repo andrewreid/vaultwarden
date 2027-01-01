@@ -11,6 +11,8 @@ import { reconcile } from "./ledger.mjs";
 
 const exec = promisify(execFile);
 const contract = "api::notifications::tests::postgres_bus_satisfies_publish_contract";
+const writerProbe = "api::notifications::postgres::tests::postgres_bus_writer_probe_rejects_read_only";
+const drainProbe = "api::notifications::postgres::tests::postgres_bus_shutdown_drains_healthy_publications";
 const replica = "api::notifications::postgres::tests::postgres_bus_lab_replica";
 const sqlLiteral = (value) => `'${value.replaceAll("'", "''")}'`;
 const shellArg = (value) => `'${value.replaceAll("'", "'\\''")}'`;
@@ -80,35 +82,47 @@ test("BUS-03 PostgreSQL transport on two replicas", { timeout: 180_000 }, async 
         }
     });
     await lab.start();
+    const pushEnabled = lab.pushEnabled ?? (process.platform === "linux");
 
-    await t.test("unchanged publish contract through real PostgreSQL, both hubs", async () => {
-        const { stdout } = await exec(bin, ["--ignored", "--exact", contract], {
-            timeout: 20_000, env: { ...process.env, VW_BUS03_TEST_DATABASE_URL: lab.db.url("contract") + "&sslmode=disable" },
-        });
-        assert.match(stdout, /1 passed; 0 failed/);
+    await t.test("publish contract, writer probe and graceful drain through real PostgreSQL", async () => {
+        const writer = new URL(lab.db.url("contract"));
+        writer.searchParams.set("sslmode", "disable");
+        const passwordFile = join(scratch, "pgpass");
+        writeFileSync(passwordFile, `${writer.hostname}:${writer.port}:${writer.pathname.slice(1)}:${writer.username}:${writer.password}\n`, { mode: 0o600 });
+        for (const name of [contract, writerProbe, drainProbe]) {
+            const { stdout } = await exec(bin, ["--ignored", "--exact", name], {
+                timeout: 20_000, env: { ...process.env, PGPASSFILE: passwordFile, VW_BUS03_TEST_DATABASE_URL: writer.href },
+            });
+            assert.match(stdout, /1 passed; 0 failed/);
+        }
     });
     await t.test("PostgreSQL accepts 7999 encoded bytes and rejects 8000 and 8001", async () => {
         await lab.db.sql("SELECT pg_catalog.pg_notify('vw_bus_limit_test', repeat('x', 7999))");
         for (const size of [8000, 8001]) {
-            await assert.rejects(lab.db.sql(`SELECT pg_catalog.pg_notify('vw_bus_limit_test', repeat('x', ${size}))`),
-                /Docker compose exec failed with 1/);
+            await lab.db.sql(`DO $$ BEGIN
+                PERFORM pg_catalog.pg_notify('vw_bus_limit_test', repeat('x', ${size}));
+                RAISE EXCEPTION 'oversize NOTIFY unexpectedly accepted';
+            EXCEPTION WHEN invalid_parameter_value THEN NULL; END $$`);
         }
     });
 
     const enrollment = lab.ledger("bus-03-enrollment");
     class Enrollment extends Recorder {
         call(actor, method, path, options) {
-            const replica = this.server === lab.server("A") ? "A" : "B";
+            const writerProbe = "api::notifications::postgres::tests::postgres_bus_writer_probe_rejects_read_only";
+const replica = this.server === lab.server("A") ? "A" : "B";
             return lab.call(replica, method, path, options, { ledger: enrollment, effect: { kind: path, actor } });
         }
     }
     const editor = await signUp(new Enrollment(lab.server("A")), "bus-editor");
-    const mobile = new Enrollment(lab.server("B")).device(editor.account, "mobile");
-    mobile.token = expectStatus(await mobile.tokenRequest({
-        grant_type: "password", username: editor.account.email, password: PASSWORD_HASH, scope: "api offline_access",
-        client_id: "mobile", deviceType: "0", deviceIdentifier: mobile.id, deviceName: mobile.name,
-    }), 200).access_token;
-    await mobile.ok("PUT", `/api/devices/identifier/${mobile.id}/token`, { pushToken: "fixture-bus03-push-token" });
+    if (pushEnabled) {
+        const mobile = new Enrollment(lab.server("B")).device(editor.account, "mobile");
+        mobile.token = expectStatus(await mobile.tokenRequest({
+            grant_type: "password", username: editor.account.email, password: PASSWORD_HASH, scope: "api offline_access",
+            client_id: "mobile", deviceType: "0", deviceIdentifier: mobile.id, deviceName: mobile.name,
+        }), 200).access_token;
+        await mobile.ok("PUT", `/api/devices/identifier/${mobile.id}/token`, { pushToken: "fixture-bus03-push-token" });
+    }
     lab.seal(enrollment);
     const auth = { token: editor.token };
     const hub = (replica, ctx) => Hub.connect(ctx, `${lab.server(replica).url}/notifications/hub?access_token=${editor.token}`);
@@ -125,11 +139,10 @@ test("BUS-03 PostgreSQL transport on two replicas", { timeout: 180_000 }, async 
         assert.match(rows, /^\d+$/, `one dedicated ${role} session on ${replica}`);
         return Number(rows);
     };
-    const signalBackend = (pid, signal) => lab.db.compose(["exec", "-T", "Postgres", "kill", `-${signal}`, String(pid)]);
     const account = expectStatus(await lab.call("B", "GET", "/api/accounts/profile", auth), 200);
-    const pushCount = (id) => lab.push.submissions.filter(({ path, item }) => path === "/relay/push/send" && item === id).length;
+    const pushCount = (id) => lab.push?.submissions.filter(({ path, item }) => path === "/relay/push/send" && item === id).length ?? 0;
 
-    await t.test("a committed A write reaches B and its origin once; one push submission", async (ctx) => {
+    await t.test("a committed A write reaches B and its origin once; the Linux fixture records one push", async (ctx) => {
         const [onA, onB] = await Promise.all([hub("A", ctx), hub("B", ctx)]);
         assert.ok(await pid("A", "listen"));
         assert.ok(await pid("B", "listen"));
@@ -143,8 +156,8 @@ test("BUS-03 PostgreSQL transport on two replicas", { timeout: 180_000 }, async 
         assert.notEqual(await pid("A", "publish"), await pid("A", "listen"));
         expectStatus(await lab.call("B", "GET", `/api/ciphers/${item.id}`, auth), 200);
         await quiet(onA);
-        assert.equal(pushCount(item.id), 1);
-        lab.event("bus-03-cross-replica", { originFrames: 1, peerFrames: 1, pushSubmissions: 1 });
+        assert.equal(pushCount(item.id), Number(pushEnabled));
+        lab.event("bus-03-cross-replica", { originFrames: 1, peerFrames: 1, pushSubmissions: Number(pushEnabled) });
     });
 
     const orgLedger = lab.ledger("bus-03-organization");
@@ -196,6 +209,8 @@ test("BUS-03 PostgreSQL transport on two replicas", { timeout: 180_000 }, async 
 
     await t.test("B reconnects on a fresh listener and refreshes before receiving new hints", async (ctx) => {
         const onB = await hub("B", ctx);
+        const request = randomUUID();
+        const anonymous = await Hub.connect(ctx, `${lab.server("B").url}/notifications/anonymous-hub?token=${request}`);
         const before = await pid("B", "listen");
         assert.ok(before);
         assert.equal(await lab.db.sql(`SELECT pg_terminate_backend(${before})`), "t");
@@ -204,58 +219,81 @@ test("BUS-03 PostgreSQL transport on two replicas", { timeout: 180_000 }, async 
             return after && after !== before;
         });
         assert.ok(refresh(await nextEvent(onB, until)), "a missed interval requests refresh even with no following writes");
+        const approval = JSON.stringify([1, randomUUID(), randomUUID(), { k: "a", d: [account.id, request] }]);
+        await lab.db.sql(`SELECT pg_catalog.pg_notify('vaultwarden_bus', ${sqlLiteral(approval)})`);
+        assert.equal(event(await nextEvent(anonymous, until)).Payload.Id, request, "pending approval socket survived reconnect");
         const item = expectStatus(await write("A"), 200);
         assert.ok(cipher(item.id)(await nextEvent(onB, until)));
         lab.event("bus-03-reconnect", { refreshed: true });
     });
 
-    await t.test("a stalled NOTIFY session does not hold the write or local hint", async (ctx) => {
-        const [onA, onB] = await Promise.all([hub("A", ctx), hub("B", ctx)]);
+    await t.test("closing an idle publisher is quiet and the next write reaches B", async (ctx) => {
+        const onB = await hub("B", ctx);
         const publisher = await pid("A", "publish");
         assert.ok(publisher);
-        await signalBackend(publisher, "STOP");
+        assert.equal(await lab.db.sql(`SELECT pg_terminate_backend(${publisher})`), "t");
+        await quiet(onB, 1_500);
+        assert.equal(await pid("A", "publish"), undefined);
+        const item = expectStatus(await write("A"), 200);
+        assert.ok(cipher(item.id)(await nextEvent(onB, until)));
+    });
+
+    await t.test("a stalled NOTIFY session does not hold the write or local hint", async (ctx) => {
+        const [onA, onB] = await Promise.all([hub("A", ctx), hub("B", ctx)]);
+        const stalled = await pid("A", "publish");
+        assert.ok(stalled);
+        const definition = await lab.db.sql("SELECT pg_get_functiondef('pg_catalog.pg_notify(text,text)'::regprocedure)");
+        // Only the publisher's statement is delayed. The request pool and listener can still use the writer.
+        await lab.db.sql(`CREATE OR REPLACE FUNCTION pg_catalog.pg_notify(text, text)
+            RETURNS void LANGUAGE SQL VOLATILE AS $$ SELECT pg_sleep(10) $$`);
         try {
             const start = performance.now();
             const item = expectStatus(await write("A"), 200);
             const elapsedMs = Math.round(performance.now() - start);
-            assert.ok(elapsedMs < 1500, `acknowledgement took ${elapsedMs} ms while only NOTIFY was stalled`);
+            assert.ok(elapsedMs < 1500, `acknowledgement took ${elapsedMs} ms while NOTIFY was stalled`);
             assert.ok(cipher(item.id)(await nextEvent(onA, until)));
             expectStatus(await lab.call("B", "GET", `/api/ciphers/${item.id}`, auth), 200);
             await until("the publisher deadline expires", () => lab.server("A").log.includes("notification publication failed; refresh pending"), 5_000);
-            assert.ok(refresh(await nextEvent(onB, until)), "a failed publication signals a gap to peers");
-            lab.event("bus-03-stalled-notify", { acknowledgedMs: elapsedMs, remoteGap: true });
+            lab.event("bus-03-stalled-notify", { acknowledgedMs: elapsedMs });
         } finally {
-            await signalBackend(publisher, "CONT");
+            await lab.db.sql(definition);
+            await lab.db.sql(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = ${stalled}`);
         }
+        assert.ok(refresh(await nextEvent(onB, until)), "a failed publication signals a gap to peers");
     });
 
-    await t.test("shutdown releases a listener even with PostgreSQL unresponsive on that session", async () => {
-        const listener = await pid("A", "listen");
-        assert.ok(listener);
-        await signalBackend(listener, "STOP");
+    await t.test("a stalled listener is detected, shutdown stays bounded, and B refreshes after recovery", async (ctx) => {
+        const onB = await hub("B", ctx);
+        const marker = "PostgreSQL notification subscription lost";
+        const priorLosses = lab.server("B").log.split(marker).length;
+        await lab.db.pause();
         try {
+            await until("B detects the stalled listener", () => lab.server("B").log
+                .split(marker).length > priorLosses, 10_000);
             const start = performance.now();
             const exit = await lab.replicaFault("A", "stop");
             const elapsedMs = Math.round(performance.now() - start);
             assert.equal(exit.exitCode, 0);
             assert.equal(exit.signal, null);
-            assert.ok(elapsedMs < 5_000, `shutdown took ${elapsedMs} ms with the listener stopped`);
+            assert.ok(elapsedMs < 5_000, `shutdown took ${elapsedMs} ms with PostgreSQL paused`);
             lab.event("bus-03-stopped-listener-shutdown", { elapsedMs });
         } finally {
-            await signalBackend(listener, "CONT");
+            await lab.db.resume();
         }
-        await until("A's dedicated listener is gone", async () => (await pid("A", "listen")) === undefined);
+        assert.ok(refresh(await nextEvent(onB, until)), "B refreshes after recovering its subscription");
+        await until("A's old bus sessions are gone", async () =>
+            (await pid("A", "listen")) === undefined && (await pid("A", "publish")) === undefined);
     });
 
-    await t.test("disabled origin skips NOTIFY while still sending its mobile push", async (ctx) => {
+    await t.test("disabled origin skips NOTIFY and the Linux fixture still records push", async (ctx) => {
         await lab.replicaFault("A", "restart", { ENABLE_WEBSOCKET: "false" });
         assert.equal(await upgradeStatus(`${lab.server("A").url}/notifications/hub?access_token=${editor.token}`), 404);
         const onB = await hub("B", ctx);
         const item = expectStatus(await write("A"), 200);
-        assert.equal(pushCount(item.id), 1);
+        assert.equal(pushCount(item.id), Number(pushEnabled));
         await quiet(onB);
         assert.equal(await pid("A", "publish"), undefined, "the disabled origin has not published");
-        lab.event("bus-03-disabled-websocket", { pushed: true, published: false });
+        lab.event("bus-03-disabled-websocket", { pushed: pushEnabled, published: false });
     });
 
     lab.seal(ledger);
