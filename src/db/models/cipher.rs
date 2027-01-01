@@ -555,13 +555,13 @@ impl Cipher {
         Ok(users)
     }
 
-    pub async fn revise_users(&self, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
+    pub async fn revise_users(&self, conn: &DbConn) -> Result<Vec<UserId>, Error> {
         let users = self.revision_users(conn).await.map_res("Error resolving cipher revision recipients")?;
         User::try_update_uuid_revisions(&users, conn).await?;
         Ok(users)
     }
 
-    pub async fn save(&mut self, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
+    pub async fn save(&mut self, conn: &DbConn) -> Result<Vec<UserId>, Error> {
         conn.transaction(RevisionScope::for_cipher(self, None), async || {
             let users = self.revise_users(conn).await?;
             self.save_row(conn).await?;
@@ -595,7 +595,7 @@ impl Cipher {
         }
     }
 
-    pub async fn delete(&self, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
+    pub async fn delete(&self, conn: &DbConn) -> Result<Vec<UserId>, Error> {
         let (users, attachments) =
             conn.transaction(RevisionScope::for_cipher(self, None), async || self.delete_rows(conn).await).await?;
         Self::delete_attachment_files(attachments).await?;
@@ -610,7 +610,7 @@ impl Cipher {
         result
     }
 
-    async fn delete_rows(&self, conn: &DbConn) -> Result<(Vec<UserId>, Vec<Attachment>), crate::Error> {
+    async fn delete_rows(&self, conn: &DbConn) -> Result<(Vec<UserId>, Vec<Attachment>), Error> {
         let users = self.revise_users(conn).await?;
         db_run! { conn:
             mysql, postgresql {

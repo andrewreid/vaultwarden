@@ -157,7 +157,7 @@ pub(super) async fn remove_2fa<T>(
     remove: impl AsyncFnOnce(&mut FactorRemoval) -> ApiResult<T>,
 ) -> ApiResult<T> {
     let (response, effects) = conn
-        .transaction(async || {
+        .transaction(crate::db::RevisionScope::user(&headers.user.uuid), async || {
             User::lock_factor_removal(&headers.user.uuid, conn).await?;
             let mut effects = FactorRemoval::default();
             let response = remove(&mut effects).await?;

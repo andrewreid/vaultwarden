@@ -771,7 +771,7 @@ impl User {
         Ok(())
     }
 
-    pub(crate) async fn revision_date(uuid: &UserId, conn: &DbConn) -> Result<NaiveDateTime, crate::Error> {
+    pub(crate) async fn revision_date(uuid: &UserId, conn: &DbConn) -> Result<NaiveDateTime, Error> {
         conn.run(|conn| users::table.find(uuid).select(users::updated_at).first(conn))
             .await
             .map_res("Error reading user revision")

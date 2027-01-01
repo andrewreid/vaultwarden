@@ -27,7 +27,7 @@ use crate::{
             Send, User, UserId, access_rank, is_data_blob_encrypted,
         },
     },
-    error::Error,
+    error::{Error, MapResult},
     util::{NumberOrString, deser_opt_nonempty_str, save_temp_file},
 };
 
