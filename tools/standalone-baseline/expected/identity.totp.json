@@ -1,0 +1,183 @@
+[
+  {
+    "step": "a code that isn't a number",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "TOTP code is not a number",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "TOTP code is not a number",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "TOTP code is not a number"
+        ]
+      }
+    }
+  },
+  {
+    "step": "a wrong code",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Invalid TOTP code! Server time: <now> IP: <address>",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Invalid TOTP code! Server time: <now> IP: <address>",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Invalid TOTP code! Server time: <now> IP: <address>"
+        ]
+      }
+    }
+  },
+  {
+    "step": "a right code, remembering the device",
+    "status": 200,
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey TwoFactorToken UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": true
+  },
+  {
+    "step": "the same code again",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Invalid TOTP code! Server time: <now> IP: <address>",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Invalid TOTP code! Server time: <now> IP: <address>",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Invalid TOTP code! Server time: <now> IP: <address>"
+        ]
+      }
+    }
+  },
+  {
+    "step": "the remember token",
+    "status": 200,
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
+  },
+  {
+    "step": "the remember token again",
+    "status": 200,
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
+  },
+  {
+    "step": "the remember token on another device",
+    "status": 400,
+    "body": {
+      "MasterPasswordPolicy": {
+        "Object": "masterPasswordPolicy"
+      },
+      "TwoFactorProviders": [
+        "0"
+      ],
+      "TwoFactorProviders2": {
+        "0": null
+      },
+      "error": "invalid_grant",
+      "error_description": "Two factor required."
+    }
+  },
+  {
+    "step": "the remember token with another account on the same device",
+    "status": 400,
+    "body": {
+      "MasterPasswordPolicy": {
+        "Object": "masterPasswordPolicy"
+      },
+      "TwoFactorProviders": [
+        "0"
+      ],
+      "TwoFactorProviders2": {
+        "0": null
+      },
+      "error": "invalid_grant",
+      "error_description": "Two factor required."
+    }
+  },
+  {
+    "step": "the remember token still, on its own device",
+    "status": 200,
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
+  },
+  {
+    "step": "a wrong remember token",
+    "status": 400,
+    "body": {
+      "MasterPasswordPolicy": {
+        "Object": "masterPasswordPolicy"
+      },
+      "TwoFactorProviders": [
+        "0"
+      ],
+      "TwoFactorProviders2": {
+        "0": null
+      },
+      "error": "invalid_grant",
+      "error_description": "Two factor required."
+    }
+  },
+  {
+    "step": "the right one after a wrong one",
+    "status": 400,
+    "body": {
+      "MasterPasswordPolicy": {
+        "Object": "masterPasswordPolicy"
+      },
+      "TwoFactorProviders": [
+        "0"
+      ],
+      "TwoFactorProviders2": {
+        "0": null
+      },
+      "error": "invalid_grant",
+      "error_description": "Two factor required."
+    }
+  },
+  {
+    "step": "the next code, remembering the device",
+    "status": 200,
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey TwoFactorToken UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": true
+  },
+  {
+    "step": "the remember token after all sessions were ended",
+    "status": 400,
+    "body": {
+      "MasterPasswordPolicy": {
+        "Object": "masterPasswordPolicy"
+      },
+      "TwoFactorProviders": [
+        "0"
+      ],
+      "TwoFactorProviders2": {
+        "0": null
+      },
+      "error": "invalid_grant",
+      "error_description": "Two factor required."
+    }
+  }
+]

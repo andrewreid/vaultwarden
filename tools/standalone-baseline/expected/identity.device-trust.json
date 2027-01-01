@@ -1,0 +1,64 @@
+[
+  {
+    "step": "trusting another device",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "No device found",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "No device found",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "No device found"
+        ]
+      }
+    }
+  },
+  {
+    "step": "trusting itself",
+    "status": 200,
+    "fields": "creationDate encryptedPublicKey encryptedUserKey id identifier isTrusted lastActivityDate name object type"
+  },
+  {
+    "step": "stored",
+    "value": {
+      "isTrusted": true,
+      "encryptedUserKey": "2.cYzGl6w74o/geWad8fMq9Q==|MLVACLfOdbdRnsR6niAG8vb1sIFQDw9P+DXNzYFlmpk=|EkAWL0oY8W4tlZmUiyUdzRZL3mzp8e3eK28R48mVl64="
+    }
+  },
+  {
+    "step": "stored after a login and a refresh",
+    "value": {
+      "isTrusted": true,
+      "encryptedUserKey": "2.cYzGl6w74o/geWad8fMq9Q==|MLVACLfOdbdRnsR6niAG8vb1sIFQDw9P+DXNzYFlmpk=|EkAWL0oY8W4tlZmUiyUdzRZL3mzp8e3eK28R48mVl64="
+    }
+  },
+  {
+    "step": "another device ends the trust",
+    "status": 200
+  },
+  {
+    "step": "stored after that",
+    "value": {
+      "isTrusted": false,
+      "encryptedUserKey": null
+    }
+  },
+  {
+    "step": "API on the device after that",
+    "status": 200,
+    "fields": "_status accountKeys avatarColor creationDate culture email emailVerified forcePasswordReset id key name object organizations organizationsNew premium premiumFromOrganization privateKey providerOrganizations providers securityStamp twoFactorEnabled usesKeyConnector"
+  },
+  {
+    "step": "refresh on the device after that",
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
+  }
+]

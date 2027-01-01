@@ -1,0 +1,141 @@
+[
+  {
+    "step": "wrong password",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Username or password is incorrect. Try again",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Username or password is incorrect. Try again",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Username or password is incorrect. Try again"
+        ]
+      }
+    }
+  },
+  {
+    "step": "unknown account",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Username or password is incorrect. Try again",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Username or password is incorrect. Try again",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Username or password is incorrect. Try again"
+        ]
+      }
+    }
+  },
+  {
+    "step": "a client that doesn't tell its version",
+    "status": 400,
+    "body": {
+      "ErrorModel": {
+        "Message": "No client version header found, required to prevent encryption errors. Please confirm your client is supplying the header: \"Bitwarden-Client-Version\"",
+        "Object": "error"
+      },
+      "error": "version_header_missing",
+      "error_description": "No client version header found, required to prevent encryption errors. Please confirm your client is supplying the header: \"Bitwarden-Client-Version\""
+    }
+  },
+  {
+    "step": "a form without what the grant needs",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "client_id cannot be blank",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "client_id cannot be blank",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "client_id cannot be blank"
+        ]
+      }
+    }
+  },
+  {
+    "step": "an unknown grant",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Invalid type",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Invalid type",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Invalid type"
+        ]
+      }
+    }
+  },
+  {
+    "step": "second factor required",
+    "status": 400,
+    "body": {
+      "MasterPasswordPolicy": {
+        "Object": "masterPasswordPolicy"
+      },
+      "TwoFactorProviders": [
+        "0"
+      ],
+      "TwoFactorProviders2": {
+        "0": null
+      },
+      "error": "invalid_grant",
+      "error_description": "Two factor required."
+    }
+  },
+  {
+    "step": "wrong password, with a second factor",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Username or password is incorrect. Try again",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Username or password is incorrect. Try again",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Username or password is incorrect. Try again"
+        ]
+      }
+    }
+  }
+]
