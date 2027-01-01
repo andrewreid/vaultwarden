@@ -18,6 +18,8 @@ export const CLIENT_VERSION = "2026.11.5";
 
 // Set to run the client fixtures against a server that is already running, such as one replica of several.
 export const EXTERNAL_URL = process.env.VW_BASELINE_URL?.replace(/\/$/, "");
+// A backend URL can differ from the shared origin that its responses advertise.
+const EXTERNAL_DOMAIN = EXTERNAL_URL && process.env.VW_BASELINE_DOMAIN?.replace(/\/$/, "");
 // Absolute, as the server runs in another folder than the caller
 const BINARY = process.env.VW_BASELINE_BIN && resolvePath(process.env.VW_BASELINE_BIN);
 
@@ -138,22 +140,32 @@ export class Server {
 
     // Starts it again on the same data, address and database.
     async restart(env = {}) {
-        await this.#kill();
+        await this.terminate();
         await this.#launch(env);
     }
 
-    async #kill() {
+    signal(signal) {
+        if (!this.#child?.kill(signal)) throw new Error(`Could not send ${signal} to the server`);
+    }
+
+    // Stop the process but keep its folder and address for a later restart.
+    async terminate(signal = "SIGTERM") {
         const child = this.#child;
         if (child?.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
         const exited = new Promise((resolve) => child.once("exit", resolve));
-        child.kill("SIGTERM");
+        child.kill(signal);
+        if (signal === "SIGTERM") child.kill("SIGCONT");
         const force = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
-        await exited;
-        clearTimeout(force);
+        try {
+            await until("the server exits", () => child.exitCode !== null || child.signalCode !== null, TIMEOUT_MS + 5_000);
+            await exited;
+        } finally {
+            clearTimeout(force);
+        }
     }
 
     async stop() {
-        await this.#kill();
+        await this.terminate();
         if (this.#dataFolder) rmSync(this.#dataFolder, { recursive: true, force: true });
     }
 }
@@ -196,7 +208,7 @@ export class Recorder {
         this.inOneWeek = new Date(this.started + 7 * 24 * 3600 * 1000);
     }
 
-    async call(name, method, path, { token, headers, json, form, multipart } = {}) {
+    async call(name, method, path, { token, headers, json, form, multipart, signal } = {}) {
         const response = await fetch(path.startsWith("http") ? path : this.server.url + path, {
             method,
             headers: {
@@ -208,7 +220,7 @@ export class Recorder {
                 ...headers,
             },
             body: json !== undefined ? JSON.stringify(json) : form ? new URLSearchParams(form) : multipart,
-            signal: AbortSignal.timeout(TIMEOUT_MS),
+            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS),
         });
         const text = await response.text();
         let body = text;
@@ -337,8 +349,8 @@ export class Hub {
     }
 
     // The next message, decoded.
-    async next() {
-        return decodeMessage(await until("the hub sends a message", () => this.#messages.shift()));
+    async next(timeout) {
+        return decodeMessage(await until("the hub sends a message", () => this.#messages.shift(), timeout));
     }
 
     // Every message up to and including the first that satisfies `last`. Messages to one connection keep their order,
@@ -443,9 +455,9 @@ export function normalize(value, recorder) {
         const time = Date.parse(match);
         return from <= time && time <= to ? "<date>" : match;
     };
+    const origins = [...new Set([recorder.server.url, EXTERNAL_DOMAIN].filter(Boolean))].sort((a, b) => b.length - a.length);
     const text = (string) =>
-        string
-            .replaceAll(recorder.server.url, "<url>")
+        origins.reduce((value, origin) => value.replaceAll(origin, "<url>"), string)
             .replaceAll(`-${recorder.suffix}@`, "@")
             .replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, "<jwt>")
             .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, numbered("uuid"))
