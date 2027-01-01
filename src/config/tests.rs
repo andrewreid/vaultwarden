@@ -7,6 +7,7 @@ use std::{
 use super::{Config, ConfigFileStatus};
 
 mod admin;
+mod manager;
 mod s3;
 mod store;
 
@@ -49,7 +50,9 @@ fn with_fixture(check_child: impl FnOnce(&Path, &mut Command), test: impl AsyncF
         let current = env::current_dir().unwrap().canonicalize().unwrap();
         assert_eq!(current, Path::new(&directory));
         assert!(current.file_name().unwrap().to_string_lossy().starts_with("vaultwarden-config-"));
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(test());
+        // With a single thread for file operations, a test that occupies it pauses them all.
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_all().max_blocking_threads(1).build().unwrap().block_on(test());
         return;
     }
 
@@ -163,7 +166,7 @@ fn load_does_not_create_missing_config_directory() {
 }
 
 #[test]
-fn bare_relative_config_file_loads_as_missing_and_save_changes_only_live_config() {
+fn bare_relative_config_file_loads_as_missing_and_rejects_save() {
     run_isolated(
         |root, command| {
             fs::write(root.join("preferences.json"), r#"{"signups_allowed":false}"#).unwrap();
@@ -178,8 +181,8 @@ fn bare_relative_config_file_loads_as_missing_and_save_changes_only_live_config(
             let update = serde_json::from_str(r#"{"signups_allowed":false}"#).unwrap();
             let error = config.update_config(update, true).await.unwrap_err();
             assert!(format!("{error:?}").contains("root is not specified"), "{error:?}");
-            assert!(!config.signups_allowed());
-            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Loaded));
+            assert!(config.signups_allowed());
+            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::NotFound));
             assert!(!Path::new("preferences.json").exists());
             assert!(!Path::new("data/config.json").exists());
         },
