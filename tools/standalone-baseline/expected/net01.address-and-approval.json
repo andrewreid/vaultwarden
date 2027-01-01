@@ -1,0 +1,181 @@
+[
+  {
+    "name": "requester",
+    "request": "POST /api/auth-requests",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "creationDate": "<date>",
+      "id": "<uuid:1>",
+      "key": null,
+      "masterPasswordHash": null,
+      "object": "auth-request",
+      "origin": "<url>",
+      "publicKey": "a2V5",
+      "requestApproved": false,
+      "requestDeviceIdentifier": "<uuid:2>",
+      "requestDeviceType": "Chrome",
+      "requestDeviceTypeValue": 9,
+      "requestIpAddress": "203.0.113.8",
+      "responseDate": null
+    }
+  },
+  {
+    "name": "alice first",
+    "request": "PUT /api/auth-requests/<uuid:1>",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "creationDate": "<date>",
+      "id": "<uuid:1>",
+      "key": "2./pByL40o440tiGg6pcbLzQ==|9n8DKOLYGKgVhP5mIE13jEhAVL1iYWWQiFu+e9ivVH0=|UNZafnwCwtQBd0uYY4kWUg20VThiesPPFekR7bYO4rI=",
+      "masterPasswordHash": null,
+      "object": "auth-request",
+      "origin": "<url>",
+      "publicKey": "a2V5",
+      "requestApproved": true,
+      "requestDeviceIdentifier": "<uuid:2>",
+      "requestDeviceType": "Chrome",
+      "requestDeviceTypeValue": 9,
+      "requestIpAddress": "203.0.113.8",
+      "responseDate": "<date>"
+    }
+  },
+  {
+    "name": "different address",
+    "request": "GET /api/auth-requests/<uuid:1>/response?code=synthetic%20code",
+    "status": 400,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "AuthRequest doesn't exist",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "AuthRequest doesn't exist",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "AuthRequest doesn't exist"
+        ]
+      }
+    }
+  },
+  {
+    "name": "same address",
+    "request": "GET /api/auth-requests/<uuid:1>/response?code=synthetic%20code",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "creationDate": "<date>",
+      "id": "<uuid:1>",
+      "key": "2./pByL40o440tiGg6pcbLzQ==|9n8DKOLYGKgVhP5mIE13jEhAVL1iYWWQiFu+e9ivVH0=|UNZafnwCwtQBd0uYY4kWUg20VThiesPPFekR7bYO4rI=",
+      "masterPasswordHash": null,
+      "object": "auth-request",
+      "origin": "<url>",
+      "publicKey": "a2V5",
+      "requestApproved": true,
+      "requestDeviceIdentifier": "<uuid:2>",
+      "requestDeviceType": "Chrome",
+      "requestDeviceTypeValue": 9,
+      "requestIpAddress": "203.0.113.8",
+      "responseDate": "<date>"
+    }
+  },
+  {
+    "name": "wrong grant IP",
+    "request": "POST /identity/connect/token",
+    "status": 400,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Username or access code is incorrect. Try again",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Username or access code is incorrect. Try again",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Username or access code is incorrect. Try again"
+        ]
+      }
+    }
+  },
+  {
+    "name": "matching grant IP",
+    "request": "POST /identity/connect/token",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
+    "body": {
+      "AccountKeys": {
+        "object": "privateKeys",
+        "publicKeyEncryptionKeyPair": {
+          "object": "publicKeyEncryptionKeyPair",
+          "publicKey": "c3ludGhldGljIHB1YmxpYyBrZXk=",
+          "signedPublicKey": null,
+          "wrappedPrivateKey": "2.uCMP8i+n+nEqEU6PZjUi7A==|sTOEGIptC7ujEqecA8IKLxNqOLZ9RdUv+dyJkHtVnfQ=|lKmzE3dLXuTVXjNrVNnaPOffjwmoLYUpxCHp3JTn99E="
+        },
+        "securityState": null,
+        "signatureKeyPair": null
+      },
+      "ForcePasswordReset": false,
+      "Kdf": 0,
+      "KdfIterations": 600000,
+      "KdfMemory": null,
+      "KdfParallelism": null,
+      "Key": "2.CDwcAVzj8t/KIGVnD/7b2A==|niR61FLzaKkg+Ej5MAkyz17yMl2v6F0/9CxwoIQ2Yx4=|pSLGL2O8JmHY7TEFqHYyp+Uy8RRqr1jTVXbPan0tuKw=",
+      "MasterPasswordPolicy": {
+        "Object": "masterPasswordPolicy"
+      },
+      "PrivateKey": "2.uCMP8i+n+nEqEU6PZjUi7A==|sTOEGIptC7ujEqecA8IKLxNqOLZ9RdUv+dyJkHtVnfQ=|lKmzE3dLXuTVXjNrVNnaPOffjwmoLYUpxCHp3JTn99E=",
+      "UserDecryptionOptions": {
+        "hasMasterPassword": true,
+        "masterPasswordUnlock": {
+          "containedKeyId": null,
+          "kdf": {
+            "iterations": 600000,
+            "kdfType": 0,
+            "memory": null,
+            "parallelism": null
+          },
+          "masterKeyEncryptedUserKey": "2.CDwcAVzj8t/KIGVnD/7b2A==|niR61FLzaKkg+Ej5MAkyz17yMl2v6F0/9CxwoIQ2Yx4=|pSLGL2O8JmHY7TEFqHYyp+Uy8RRqr1jTVXbPan0tuKw=",
+          "masterKeyWrappedUserKey": "2.CDwcAVzj8t/KIGVnD/7b2A==|niR61FLzaKkg+Ej5MAkyz17yMl2v6F0/9CxwoIQ2Yx4=|pSLGL2O8JmHY7TEFqHYyp+Uy8RRqr1jTVXbPan0tuKw=",
+          "salt": "alice@baseline.example"
+        },
+        "object": "userDecryptionOptions"
+      },
+      "access_token": "<jwt>",
+      "expires_in": 7200,
+      "refresh_token": "<jwt>",
+      "scope": "api offline_access",
+      "token_type": "Bearer"
+    }
+  }
+]

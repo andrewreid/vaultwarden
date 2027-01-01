@@ -59,8 +59,10 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           VW_BASELINE_BUS_SLOW: "1"
+          VW_NET01_SLOW: "1"
         run: |
           test "${VW_BASELINE_BUS_SLOW:-}" = 1
+          test "${VW_NET01_SLOW:-}" = 1
           tools/standalone-baseline/run.sh sqlite
 
       - name: "MariaDB"
@@ -74,3 +76,11 @@ jobs:
       - name: "PostgreSQL"
         if: ${{ !cancelled() }}
         run: tools/standalone-baseline/run.sh postgresql
+
+      - name: "SQLite with loopback S3"
+        if: ${{ !cancelled() }}
+        env:
+          VW_BASELINE_FILE_STORAGE: s3
+        run: |
+          cargo build --locked --features sqlite,mysql,postgresql,s3
+          tools/standalone-baseline/run.sh sqlite

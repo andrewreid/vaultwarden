@@ -35,8 +35,16 @@ const eagerJobs = eager(Object.keys(JOBS));
 const WITH_EVENTS = { ORG_EVENTS_ENABLED: "true", EVENTS_DAYS_RETAIN: "1" };
 
 // How the diagnostics mask an address: see `privacy_mask` in src/config.rs
-const masked = (value) =>
-    value.replace(/[^,]/g, (char, i) => ((char === ":" && i < 11) || (char === "/" && i < 13) ? char : "*"));
+const masked = (value) => {
+    let colon = false;
+    return Array.from(value, (char, i) => {
+        if (char === ":" && i < 11) {
+            colon = true;
+            return char;
+        }
+        return char === "," || (char === "/" && i < 13 && colon) ? char : "*";
+    }).join("");
+};
 
 const expiredSend = {
     type: 0,

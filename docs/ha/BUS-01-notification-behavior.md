@@ -6,7 +6,7 @@ The standing baseline is the real Vaultwarden binary at `42fab506` (FND-03). The
 
 ```sh
 tools/standalone-baseline/run.sh sqlite --test-name-pattern=BUS-01
-VW_BASELINE_BUS_SLOW=1 tools/standalone-baseline/run.sh sqlite --test-name-pattern=BUS-01
+VW_BASELINE_BUS_SLOW=1 VW_NET01_SLOW=1 tools/standalone-baseline/run.sh sqlite
 VW_BASELINE_URL=https://vault-test.example tools/standalone-baseline/run.sh sqlite --test-name-pattern=BUS-01
 ```
 
@@ -105,6 +105,6 @@ A Linux arm64 development build in Colima used Rust 1.100.1 and `--locked --feat
 | Existing Rust stalled-queue test | 1 passed |
 | `cargo fmt --all -- --check`, ShellCheck, typos and diff whitespace checks | Passed |
 
-The two added local probes took about 1.2–1.8 seconds per backend. The SQLite slow test still has a 45-second server tick as its upper target, and the phased Pong makes it consistently reach that tick. This adds up to 15 seconds where the original test ended at tick 30.
+The two added local probes took about 1.2–1.8 seconds per backend. The SQLite slow test still has a 45-second server tick as its upper target, and the phased Pong makes it consistently reach that tick. This adds up to 15 seconds where the original test ended at tick 30. SQLite CI enables both BUS-01 and NET-01 slow tests. They run in separate files, serialized by the baseline runner.
 
 The relay recorded four mobile registrations and 31 submissions, split between 30 from the origin and one from the peer's own write.
