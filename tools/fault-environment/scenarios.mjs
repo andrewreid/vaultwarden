@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { Hub, PASSWORD_HASH, Recorder, encrypted, until } from "../standalone-baseline/lib.mjs";
 import { Lab } from "./lab.mjs";
@@ -85,32 +86,44 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
     let cleanedUp = false;
     // Node can detect unhandled async errors after the test body and its cleanup have finished.
     process.once("exit", (code) => {
-        if (code !== 0 || !cleanedUp) process.stderr.write(`Fault evidence retained at ${lab.evidence}\n`);
+        if (!cleanedUp || (code !== 0 && !interrupted)) process.stderr.write(`Fault evidence retained at ${lab.evidence}\n`);
         else if (!lab.keepEvidence) rmSync(lab.evidence, { recursive: true, force: true });
     });
     const interrupt = (code) => {
         if (interrupted) return;
         interrupted = true;
-        void lab.close().then(() => process.exit(code), (e) => {
+        void lab.close().then(() => {
+            cleanedUp = true;
+            process.exit(code);
+        }, (e) => {
             process.stderr.write(`${e.message}\n`);
             process.exit(1);
         });
     };
     const onTerm = () => interrupt(143);
     const onInt = () => interrupt(130);
+    const onHup = () => interrupt(129);
     process.on("SIGTERM", onTerm);
     process.on("SIGINT", onInt);
+    process.on("SIGHUP", onHup);
     t.after(async () => {
         await lab.close();
         cleanedUp = true;
         process.off("SIGTERM", onTerm);
         process.off("SIGINT", onInt);
+        process.off("SIGHUP", onHup);
     });
     if (lab.keepEvidence) t.diagnostic(`Evidence in ${lab.evidence}`);
-    await lab.start();
+    try {
+        await lab.start();
+    } catch (error) {
+        if (!interrupted) throw error;
+    }
     if (interrupted) return;
 
     const drill = t.test.bind(t);
+    const pushSkip = !lab.pushEnabled && "requires process-local TLS root trust on Linux";
+    if (pushSkip) t.diagnostic(`Skipping push enrollment, push-token witness and relay failure: ${pushSkip}`);
 
     const enrollment = lab.ledger("enrollment");
     const a = new Enrollment(lab, "A", enrollment);
@@ -265,8 +278,8 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         }
     }
 
-    await registerPush(enrollment);
-    await record("enrollment", enrollment, Array(4).fill(acknowledged));
+    if (lab.pushEnabled) await registerPush(enrollment);
+    await record("enrollment", enrollment, Array(lab.pushEnabled ? 4 : 3).fill(acknowledged));
 
     await drill("write via A, read via B, detect deleted acknowledgement and ledger gaps", async () => {
         for (const replica of ["A", "B"]) {
@@ -338,10 +351,12 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         const editorWhere = `WHERE uuid = ${sqlLiteral(editor.id)}`;
         await corrupt("device-name", enrollment, () => lab.db.sql(`UPDATE devices SET name = '' ${editorWhere}`),
             () => lab.db.sql(`UPDATE devices SET name = ${sqlLiteral(editor.name)} ${editorWhere}`));
-        const mobileWhere = `WHERE uuid = ${sqlLiteral(mobile.id)}`;
-        const originalToken = await lab.db.sql(`SELECT push_token FROM devices ${mobileWhere}`);
-        await corrupt("device-push-token", enrollment, () => lab.db.sql(`UPDATE devices SET push_token = 'wrong-token' ${mobileWhere}`),
-            () => lab.db.sql(`UPDATE devices SET push_token = ${sqlLiteral(originalToken)} ${mobileWhere}`));
+        if (lab.pushEnabled) {
+            const mobileWhere = `WHERE uuid = ${sqlLiteral(mobile.id)}`;
+            const originalToken = await lab.db.sql(`SELECT push_token FROM devices ${mobileWhere}`);
+            await corrupt("device-push-token", enrollment, () => lab.db.sql(`UPDATE devices SET push_token = 'wrong-token' ${mobileWhere}`),
+                () => lab.db.sql(`UPDATE devices SET push_token = ${sqlLiteral(originalToken)} ${mobileWhere}`));
+        }
     });
 
     await drill("ordered updates and deletes survive reconciliation", async () => {
@@ -370,7 +385,7 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
             () => lab.db.sql(`DELETE FROM ciphers WHERE uuid = ${sqlLiteral(removed)}`), "acknowledged-and-LOST");
     });
 
-    await drill("kill A while a committed mutation is waiting for push, then restart A", async () => {
+    await drill("kill A while a committed mutation is waiting for push, then restart A", { skip: pushSkip }, async () => {
         const ledger = lab.ledger("kill-a");
         expectStatus(await writeCipher(ledger, "A"), 200, "pre-fault write on A");
         const start = lab.push.submissions.length;
@@ -466,13 +481,13 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         }
         assert.deepEqual(lab.smtp.submissions.slice(mailStart).map(({ mode }) => mode), ["ok", "fail"]);
 
-        lab.serviceFault("push", "fail");
+        if (lab.pushEnabled) lab.serviceFault("push", "fail");
         let cipher;
         try {
-            cipher = expectStatus(await writeCipher(ledger, "A"), 200, "cipher create succeeds despite failed push");
-            assert.ok(lab.push.submissions.some(({ item, mode }) => item === cipher.id && mode === "fail"));
+            cipher = expectStatus(await writeCipher(ledger, "A"), 200, "cipher create");
+            if (lab.pushEnabled) assert.ok(lab.push.submissions.some(({ item, mode }) => item === cipher.id && mode === "fail"));
         } finally {
-            lab.serviceFault("push", "ok");
+            if (lab.pushEnabled) lab.serviceFault("push", "ok");
         }
 
         async function reserve(content) {
@@ -515,7 +530,7 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         const stored = await reserve(content);
         expectStatus(await upload(stored, content), 200, "B uploads a file reserved on A");
         assert.equal(await probe(stored, {}, "A"), "present", "A downloads bytes written through B");
-        lab.event("service-effects", { smtpAccepted: 1, smtpRejected: 1, pushRejected: 1,
+        lab.event("service-effects", { smtpAccepted: 1, smtpRejected: 1, pushRejected: lab.pushEnabled ? 1 : undefined,
             attachmentMetadataRetained: true, uploadFailureStatus: failure.status, storage: lab.s3 ? "s3" : "local" });
         await record("service-faults", ledger, [acknowledged, absent, acknowledged, acknowledged, absent, acknowledged, acknowledged]);
         const where = `WHERE id = ${sqlLiteral(stored.attachment)} AND cipher_uuid = ${sqlLiteral(stored.cipher)}`;
@@ -561,14 +576,33 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
 
     await drill("session termination, read-only PostgreSQL and process pause/resume", async () => {
         const ledger = lab.ledger("read-only");
+        await lab.db.sql("CREATE TABLE freeze_witness (id integer PRIMARY KEY)");
+        assert.equal(await lab.db.answersNewConnection(), true);
+        const writer = lab.db.sql("INSERT INTO freeze_witness SELECT 1 FROM pg_sleep(4) RETURNING id",
+            { application: "freeze-writer", timeout: 16_000 });
+        // Attach a rejection handler before probing the session. Keep its actual result for the recovery check.
+        const outcome = writer.then((value) => ({ value }), (error) => ({ error }));
+        await until("the write has reached PostgreSQL and is waiting in pg_sleep", async () =>
+            await lab.db.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'freeze-writer' AND wait_event = 'PgSleep'") === "1");
         await lab.db.pause();
         try {
-            const answers = await Promise.allSettled(["A", "B"].map((replica) =>
-                lab.call(replica, "GET", "/api/sync", { ...auth, signal: AbortSignal.timeout(600) })));
+            const [answers, observer, completion] = await Promise.all([
+                Promise.allSettled(["A", "B"].map((replica) =>
+                    lab.call(replica, "GET", "/api/sync", { ...auth, signal: AbortSignal.timeout(600) }))),
+                lab.db.answersNewConnection(),
+                Promise.race([outcome, delay(5_000, "paused")]),
+            ]);
             assert.ok(answers.every((answer) => answer.status === "rejected"), "paused database stalls both existing pools");
+            assert.equal(observer, false, "new observer receives no PostgreSQL response during the freeze");
+            assert.equal(completion, "paused", "the in-flight write must stay pending beyond its unpaused delay");
         } finally {
             await lab.db.resume();
         }
+        assert.equal(await writer, "1");
+        assert.equal(await lab.db.sql("SELECT id FROM freeze_witness"), "1");
+        assert.equal(await lab.db.answersNewConnection(), true);
+        lab.event("postgres-freeze-observed", { writerPendingDuringPause: true, observerAnsweredDuringPause: false,
+            writerCommittedAfterResume: true });
         const severed = Number(await lab.db.terminateSessions());
         assert.ok(severed >= 2);
         await lab.db.readOnly(true);

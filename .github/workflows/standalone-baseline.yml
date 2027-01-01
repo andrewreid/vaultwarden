@@ -52,6 +52,9 @@ jobs:
         with:
           node-version: "24"
 
+      - name: "Runner checks"
+        run: node --test tools/standalone-baseline/checks/*.test.mjs
+
       - name: "Build"
         run: |
           rustup toolchain install

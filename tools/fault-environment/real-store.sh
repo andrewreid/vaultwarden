@@ -5,49 +5,82 @@
 # Starts a pinned SeaweedFS, checks it on its own, runs the shared-storage suite on it and removes it again. That takes
 # six minutes, because a link for a Send is followed until it expires.
 #
-# VW_CONTAINER_RUNTIME is `docker` (the default) or `container`, which is Apple's. It only applies to SeaweedFS.
+# VW_CONTAINER_RUNTIME=apple|docker selects the runtime for SeaweedFS and PostgreSQL, as in run.sh.
 # Images that were not there before are removed again. VW_KEEP_IMAGES=1 keeps them for the next run.
 # The exit status is that of the checks, or 1 if only the cleanup failed.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 image="docker.io/chrislusf/seaweedfs:4.60@sha256:0a796e4ce986c7ebe3993de8b356ef5c702fe113f18ce999b82f872170e98bae"
-runtime="${VW_CONTAINER_RUNTIME:-docker}"
+runtime_module="${here}/../standalone-baseline/container-runtime.mjs"
+VW_CONTAINER_RUNTIME="$(node --input-type=module -e '
+  const { selectRuntime } = await import(process.argv[1]);
+  try { console.log(selectRuntime()); } catch (error) { console.error(error.message); process.exitCode = 2; }
+' "${runtime_module}")"
+export VW_CONTAINER_RUNTIME
 name="vw-fault-store-$$-${RANDOM}"
 
-[[ "${runtime}" =~ ^(docker|container)$ ]] || { echo "VW_CONTAINER_RUNTIME must be docker or container." >&2; exit 2; }
-# The same daemon for the cleanup, even if the current context changes meanwhile. The lab always needs Docker, for PostgreSQL.
-DOCKER_CONTEXT="$(docker context show)"
-export DOCKER_CONTEXT
+if [[ "${VW_CONTAINER_RUNTIME}" == docker ]]; then
+  cli=docker
+  # Keep the same daemon for both services and cleanup if the current context changes meanwhile.
+  if [[ -z "${DOCKER_HOST:-}" ]]; then
+    DOCKER_CONTEXT="${DOCKER_CONTEXT:-$(docker context show)}"
+    export DOCKER_CONTEXT
+  fi
+  playwright="${here}/../../playwright"
+  postgres="$(docker compose --project-directory "${playwright}" --file "${playwright}/docker-compose.yml" \
+    --env-file "${playwright}/test.env" --profile playwright config --images Postgres)"
+else
+  cli=container
+  postgres="$(node --input-type=module -e '
+    const { appleService, databases } = await import(process.argv[1]);
+    console.log(appleService(databases.postgresql).image);
+  ' "${here}/../standalone-baseline/database-service.mjs")"
+fi
 
-playwright="${here}/../../playwright"
-postgres="$(docker compose --project-directory "${playwright}" --file "${playwright}/docker-compose.yml" \
-  --env-file "${playwright}/test.env" --profile playwright config --images Postgres)"
-
-has_image() { "$1" image inspect "$2" > /dev/null 2>&1; }
+has_image() { "${cli}" image inspect "$1" > /dev/null 2>&1; }
+image_users() {
+  if [[ "${cli}" == docker ]]; then
+    docker ps --all --quiet --filter "ancestor=$1"
+  else
+    local reference
+    reference="$(container image inspect "$1" | node -e '
+      const images = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+      console.log(images[0].configuration.name);
+    ')" || return
+    container ls --all --format json | node -e '
+      const containers = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+      for (const item of containers) {
+        if (item.configuration.image.reference === process.argv[1]) console.log(item.id);
+      }
+    ' "${reference}"
+  fi
+}
 absent=()
-for entry in "${runtime} ${image}" "docker ${postgres}"; do
-  has_image "${entry%% *}" "${entry#* }" || absent+=("${entry}")
+for ref in "${image}" "${postgres}"; do
+  has_image "${ref}" || absent+=("${ref}")
 done
 
 child=""
 cleanup() {
-  local status=$? failed="" entry tool ref
+  local status=$? failed="" ref users
   trap - EXIT
   trap '' INT TERM
-  if "${runtime}" inspect "${name}" > /dev/null 2>&1; then
+  if "${cli}" inspect "${name}" > /dev/null 2>&1; then
     # Docker keeps the anonymous volume of the image otherwise
-    if [[ "${runtime}" == docker ]]; then docker rm --force --volumes "${name}"; else container rm --force "${name}"; fi > /dev/null \
+    if [[ "${cli}" == docker ]]; then docker rm --force --volumes "${name}"; else container rm --force "${name}"; fi > /dev/null \
       || { echo "Could not remove the container ${name}" >&2; failed=1; }
   fi
-  for entry in ${absent[@]+"${absent[@]}"}; do
-    tool="${entry%% *}" ref="${entry#* }"
-    has_image "${tool}" "${ref}" || continue
+  for ref in ${absent[@]+"${absent[@]}"}; do
+    has_image "${ref}" || continue
     if [[ -n "${VW_KEEP_IMAGES:-}" ]]; then
       echo "Kept the image ${ref}, as VW_KEEP_IMAGES is set" >&2
-    elif [[ "${tool}" == docker && -n "$(docker ps --all --quiet --filter "ancestor=${ref}")" ]]; then
+    elif ! users="$(image_users "${ref}")"; then
+      echo "Could not check which containers use ${ref}" >&2
+      failed=1
+    elif [[ -n "${users}" ]]; then
       echo "Kept the image ${ref}, as another container uses it by now" >&2
-    elif "${tool}" image rm "${ref}" > /dev/null && ! has_image "${tool}" "${ref}"; then
+    elif "${cli}" image rm "${ref}" > /dev/null && ! has_image "${ref}"; then
       echo "Removed the image ${ref}, which was not there before" >&2
     else
       echo "Could not remove the image ${ref}" >&2
@@ -80,7 +113,7 @@ trap 'interrupted 130' INT
 trap 'interrupted 143' TERM
 
 port="$(node -p 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); }); ""' | head -n 1)"
-run "${runtime}" run --detach --name "${name}" --cpus 2 --memory 1G --publish "127.0.0.1:${port}:8333" \
+run "${cli}" run --detach --name "${name}" --cpus 2 --memory 1G --publish "127.0.0.1:${port}:8333" \
   --env AWS_ACCESS_KEY_ID=fixture-key --env AWS_SECRET_ACCESS_KEY=fixture-secret \
   "${image}" server -s3 -dir=/data -ip=127.0.0.1 -ip.bind=0.0.0.0 > /dev/null
 
@@ -100,11 +133,6 @@ JS
 )"
 run node --input-type=module --eval "${create_bucket}" "${here}/object-store.mjs"
 
-echo "Checking $("${runtime}" exec "${name}" weed version 2> /dev/null | sed -n 's/^version /SeaweedFS /p')"
+echo "Checking $("${cli}" exec "${name}" weed version 2> /dev/null | sed -n 's/^version /SeaweedFS /p')"
 ATTACHMENTS_FOLDER="${VW_FAULT_S3_UPSTREAM}" run node "${here}/qualify-object-store.mjs"
-if [[ "$(uname -s)" == Linux ]]; then
-  run "${here}/run.sh" shared-storage
-else
-  : "${VW_BASELINE_BIN:?Set it to a binary with the features postgresql and s3}"
-  run node "${here}/shared-storage.mjs"
-fi
+run "${here}/run.sh" shared-storage
