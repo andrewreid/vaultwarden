@@ -823,7 +823,7 @@ pub async fn emergency_request_timeout_job(pool: DbPool) {
         return;
     }
 
-    let now = Utc::now().naive_utc();
+    let now = crate::jobs::now().naive_utc();
     for mut emer in emergency_access_list {
         match emer.is_recovery_allowed(&now) {
             Ok(true) => {} // Recovery is allowed
@@ -897,7 +897,7 @@ pub async fn emergency_notification_reminder_job(pool: DbPool) {
         return;
     }
 
-    let now = Utc::now().naive_utc();
+    let now = crate::jobs::now().naive_utc();
     for mut emer in emergency_access_list {
         let Ok(deadline_at) = emer.deadline_at() else {
             error!("Invalid deadline for emergency access '{}'", emer.uuid);

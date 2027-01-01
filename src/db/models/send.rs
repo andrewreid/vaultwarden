@@ -394,7 +394,7 @@ impl Send {
     }
 
     pub async fn find_by_past_deletion_date(conn: &DbConn) -> Vec<Self> {
-        let now = Utc::now().naive_utc();
+        let now = crate::jobs::now().naive_utc();
         conn.run(move |conn| {
             sends::table.filter(sends::deletion_date.lt(now)).load::<Self>(conn).expect("Error loading sends")
         })
@@ -547,7 +547,7 @@ impl SendOTP {
         debug!("Purging expired sends_otp");
         if let Ok(conn) = pool.get().await {
             conn.run(move |conn| {
-                diesel::delete(sends_otp::table.filter(sends_otp::expiration_date.lt(Utc::now().naive_utc())))
+                diesel::delete(sends_otp::table.filter(sends_otp::expiration_date.lt(crate::jobs::now().naive_utc())))
                     .execute(conn)
                     .map_res("Error deleting expired Sends OTP")
             })

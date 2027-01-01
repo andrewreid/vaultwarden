@@ -12,6 +12,7 @@
 #
 # Environment:
 # - VW_BASELINE_BIN: the binary to test. By default it is built with the features `sqlite,mysql,postgresql`.
+# - VW_BASELINE_TEST_BIN: the unit tests of the same build. The steps of the database bootstrap then run one by one too.
 # - VW_BASELINE_FILE_STORAGE=s3: run only FIL-01, with a loopback object store and an S3-enabled binary.
 # - VW_BASELINE_URL: test the server that runs there instead. Nothing is built or started, and the fixtures that need to
 #   start the server are skipped. Its DOMAIN has to be this URL, and its rate limits raised as in lib.mjs.
@@ -120,6 +121,9 @@ EOF
       VW_BASELINE_SQL_CLIENT+=" ${backend} --user=$(setting USER) --password=$(setting PASSWORD) --batch --skip-column-names $(setting DATABASE)"
     fi
     export VW_BASELINE_SQL_CLIENT
+    # The same as a user that can create databases, which that of PostgreSQL is already. See bootstrap.test.mjs.
+    VW_BASELINE_SQL_ADMIN="${VW_BASELINE_SQL_CLIENT/"--user=$(setting USER) --password=$(setting PASSWORD)"/--user=root --password=$(setting ROOT_PASSWORD)}"
+    export VW_BASELINE_SQL_ADMIN
   fi
 fi
 

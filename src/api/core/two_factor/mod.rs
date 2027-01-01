@@ -1,4 +1,4 @@
-use chrono::{TimeDelta, Utc};
+use chrono::TimeDelta;
 use data_encoding::BASE32;
 use num_traits::FromPrimitive;
 use rocket::{Route, serde::json::Json};
@@ -229,7 +229,7 @@ pub async fn send_incomplete_2fa_notifications(pool: DbPool) {
         return;
     };
 
-    let now = Utc::now().naive_utc();
+    let now = crate::jobs::now().naive_utc();
     let Some(time_limit) = TimeDelta::try_minutes(i64::from(CONFIG.incomplete_2fa_time_limit())) else {
         error!("Failed to calculate the time limit for sending incomplete 2fa attempts");
         return;

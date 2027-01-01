@@ -115,6 +115,7 @@ export class Authenticator {
 export class Mailbox {
     #mails = [];
     #server;
+    #refusing = false;
 
     static async open() {
         const mailbox = new Mailbox();
@@ -150,6 +151,8 @@ export class Mailbox {
                     this.#mails.push(part);
                     content = false;
                     socket.write("250 OK\r\n");
+                } else if (this.#refusing && /^MAIL FROM:/i.test(part)) {
+                    socket.write("550 Mail refused for this test\r\n");
                 } else if (/^DATA/i.test(part)) {
                     content = true;
                     socket.write("354 Go ahead\r\n");
@@ -172,6 +175,10 @@ export class Mailbox {
                 return code;
             }
         });
+    }
+
+    refuseMail() {
+        this.#refusing = true;
     }
 
     close() {

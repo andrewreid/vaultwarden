@@ -693,7 +693,7 @@ impl Cipher {
             error!("Unable to calculate auto delete days!");
             return;
         };
-        let now = Utc::now().naive_utc();
+        let now = crate::jobs::now().naive_utc();
         let Some(dt) = now.checked_sub_signed(days) else {
             error!("Unable to calculate trash purge date!");
             return;
