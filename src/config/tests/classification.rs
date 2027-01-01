@@ -4,8 +4,20 @@ use serde_json::{Map, Value, json};
 
 use crate::config::{
     FIELD_METADATA,
-    schema::{Consistency, Field, LegacyDisplay, OverrideError, Refresh, Scope, Sensitivity, apply_site_overrides},
+    schema::{
+        Component, Consistency, Field, LegacyDisplay, OverrideError, Refresh, Scope, Sensitivity, apply_site_overrides,
+    },
 };
+
+const LEGACY_PLAIN_SECRETS: &[&str] = &[
+    "data_folder",
+    "icon_cache_folder",
+    "attachments_folder",
+    "sends_folder",
+    "rsa_key_filename",
+    "tmp_folder",
+    "templates_folder",
+];
 
 #[test]
 fn schema_uses_consistent_classifications() {
@@ -34,19 +46,41 @@ fn schema_uses_consistent_classifications() {
             | (Sensitivity::Secret, LegacyDisplay::Password)
             | (Sensitivity::DerivedSensitive, LegacyDisplay::PrivacyMask) => true,
             (Sensitivity::Secret, LegacyDisplay::PrivacyMask) => field.name == "database_url",
-            // Existing S3 options can carry inline credentials. Standalone diagnostics still show the URI.
-            (Sensitivity::Secret, LegacyDisplay::Plain) => matches!(
+            // Standalone diagnostics still show these URIs, including credentials inherited through path defaults.
+            (Sensitivity::Secret, LegacyDisplay::Plain) => LEGACY_PLAIN_SECRETS.contains(&field.name),
+            (Sensitivity::DerivedSensitive, LegacyDisplay::Plain) => matches!(
                 field.name,
-                "data_folder" | "icon_cache_folder" | "attachments_folder" | "sends_folder" | "rsa_key_filename"
+                "database_conn_init"
+                    | "ip_header_trusted_proxies"
+                    | "http_request_block_regex"
+                    | "icon_blacklist_regex"
+                    | "sso_authorize_extra_params"
+                    | "sso_audience_trusted"
             ),
-            // These local path defaults can inherit URI options from data_folder.
-            (Sensitivity::DerivedSensitive, LegacyDisplay::Plain) => {
-                matches!(field.name, "tmp_folder" | "templates_folder")
-            }
             _ => false,
         };
         assert!(valid_display, "{} has inconsistent secret handling and standalone display", field.name);
     }
+}
+
+fn field(name: &str) -> &Field {
+    FIELD_METADATA.iter().find(|field| field.name == name).unwrap_or_else(|| panic!("missing field {name}"))
+}
+
+#[test]
+fn schema_pins_security_invariants_independently_of_the_golden() {
+    for name in ["domain", "admin_token", "signups_allowed", "sso_only", "ip_header_trusted_proxies"] {
+        let field = field(name);
+        assert_eq!((field.scope, field.consistency), (Scope::Shared, Consistency::MustAgree), "{name}");
+    }
+    for name in ["admin_token", "database_url", "smtp_password", "sso_client_secret"]
+        .into_iter()
+        .chain(LEGACY_PLAIN_SECRETS.iter().copied())
+    {
+        assert_eq!(field(name).sensitivity, Sensitivity::Secret, "{name}");
+    }
+    assert_eq!(field("domain").refresh, Refresh::Restart);
+    assert_eq!(field("sso_client_secret").refresh, Refresh::Reinitialize(Component::OidcClient));
 }
 
 #[test]
@@ -89,6 +123,42 @@ fn overrides_merge_site_and_replica_values() {
 }
 
 #[test]
+fn overrides_admit_exactly_the_local_fields() {
+    let admitted: BTreeSet<_> = FIELD_METADATA
+        .iter()
+        .filter_map(|field| {
+            let input = Map::from_iter([(field.name.to_owned(), Value::Null)]);
+            apply_site_overrides(Map::new(), input).is_ok().then_some(field.name)
+        })
+        .collect();
+    assert_eq!(
+        admitted,
+        BTreeSet::from([
+            "database_idle_timeout",
+            "database_max_conns",
+            "database_min_conns",
+            "dns_prefer_ipv6",
+            "enable_db_wal",
+            "extended_logging",
+            "icon_download_timeout",
+            "job_poll_interval_ms",
+            "log_file",
+            "log_timestamp_format",
+            "tmp_folder",
+            "use_syslog",
+        ])
+    );
+}
+
+#[test]
+fn overrides_reject_environment_key_spellings() {
+    for key in ["LOG_FILE", "LOG_FILE_FILE", "log_file_FILE", "log_file_file"] {
+        let input = Map::from_iter([(key.to_owned(), Value::String("/local/vw.log".to_owned()))]);
+        assert_eq!(apply_site_overrides(Map::new(), input), Err(OverrideError::UnknownField), "{key}");
+    }
+}
+
+#[test]
 fn overrides_reject_shared_and_bootstrap_fields() {
     let shared = object(json!({"signups_allowed": false, "invitation_org_name": "Shared"}));
     for (key, value) in
@@ -104,7 +174,7 @@ fn overrides_reject_shared_and_bootstrap_fields() {
 
 #[test]
 fn overrides_deny_must_agree_even_if_scope_allows_it() {
-    let policy = FIELD_METADATA.iter().find(|field| field.name == "signups_allowed").unwrap();
+    let policy = field("signups_allowed");
     for scope in [Scope::Site, Scope::Replica] {
         assert!(
             !Field {

@@ -512,7 +512,7 @@ macro_rules! make_config {
 make_config! {
     folders {
         ///  Data folder |> Main data folder
-        data_folder: String, false, [Bootstrap, Secret: Plain, Restart, Free], def,    "data".to_owned();
+        data_folder: String, false, [Bootstrap, Secret: Plain, Restart, MustAgree], def,    "data".to_owned();
         /// Database URL
         database_url: String, false, [Bootstrap, Secret: PrivacyMask, Restart, MustAgree], auto,   |c| format!("sqlite://{}", storage::join_path(&c.data_folder, "db.sqlite3"));
         /// Icon cache folder
@@ -522,9 +522,9 @@ make_config! {
         /// Sends folder
         sends_folder: String, false, [Shared, Secret: Plain, Live, MustAgree], auto,   |c| storage::join_path(&c.data_folder, "sends");
         /// Temp folder |> Used for storing temporary file uploads
-        tmp_folder: String, false, [Replica, DerivedSensitive: Plain, Restart, Free], auto,   |c| storage::join_path(&c.data_folder, "tmp");
+        tmp_folder: String, false, [Replica, Secret: Plain, Restart, Free], auto,   |c| storage::join_path(&c.data_folder, "tmp");
         /// Templates folder
-        templates_folder: String, false, [Shared, DerivedSensitive: Plain, Reinitialize(Templates), MustAgree], auto,   |c| storage::join_path(&c.data_folder, "templates");
+        templates_folder: String, false, [Shared, Secret: Plain, Reinitialize(Templates), MustAgree], auto,   |c| storage::join_path(&c.data_folder, "templates");
         /// Session JWT key
         rsa_key_filename: String, false, [Shared, Secret: Plain, Restart, MustAgree], auto,   |c| storage::join_path(&c.data_folder, "rsa_key");
         /// Web vault folder
@@ -696,7 +696,7 @@ make_config! {
         /// or a comma separated list of IPs and CIDR ranges. For a list header like X-Forwarded-For, the
         /// client IP is the rightmost address that isn't a trusted proxy, so list every proxy in the chain.
         /// "local" also trusts 6to4, Teredo and local-use NAT64 addresses, which can carry clients from anywhere.
-        ip_header_trusted_proxies: String, true, [Shared, Public: Plain, Live, MustAgree], def,    "local".to_owned();
+        ip_header_trusted_proxies: String, true, [Shared, DerivedSensitive: Plain, Live, MustAgree], def,    "local".to_owned();
         /// Icon service |> The predefined icon services are: internal, bitwarden, duckduckgo, google.
         /// To specify a custom icon service, set a URL template with exactly one instance of `{}`,
         /// which is replaced with the domain. For example: `https://icon.example.com/domain/{}`.
@@ -715,20 +715,20 @@ make_config! {
         /// doesn't follow a 302 for icons.
         icon_redirect_code: u16, true, [Shared, Public: Plain, Live, ShouldAgree], def,    307;
         /// Positive icon cache expiry |> Number of seconds to consider that an already cached icon is fresh. After this period, the icon will be refreshed
-        icon_cache_ttl: u32, true, [Replica, Public: Plain, Live, Free], def,    2_592_000;
+        icon_cache_ttl: u32, true, [Shared, Public: Plain, Live, ShouldAgree], def,    2_592_000;
         /// Negative icon cache expiry |> Number of seconds before trying to download an icon that failed again.
-        icon_cache_negttl: u32, true, [Replica, Public: Plain, Live, Free], def,    259_200;
+        icon_cache_negttl: u32, true, [Shared, Public: Plain, Live, ShouldAgree], def,    259_200;
         /// Icon download timeout |> Number of seconds when to stop attempting to download an icon.
         icon_download_timeout: u16, true, [Replica, Public: Plain, Reinitialize(IconClient), Free], def,    10;
 
         /// [Deprecated] Icon blacklist Regex |> Use `http_request_block_regex` instead
-        icon_blacklist_regex: String, false, [Shared, Public: Plain, Live, MustAgree], option;
+        icon_blacklist_regex: String, false, [Shared, DerivedSensitive: Plain, Live, MustAgree], option;
         /// [Deprecated] Icon blacklist non global IPs |> Use `http_request_block_non_global_ips` instead
         icon_blacklist_non_global_ips: bool, false, [Shared, Public: Plain, Live, MustAgree], def, true;
 
         /// Block HTTP domains/IPs by Regex |> Any domains or IPs that match this regex won't be fetched by the internal HTTP client.
         /// Useful to hide other servers in the local network. Check the WIKI for more details
-        http_request_block_regex: String, true, [Shared, Public: Plain, Live, MustAgree], option;
+        http_request_block_regex: String, true, [Shared, DerivedSensitive: Plain, Live, MustAgree], option;
         /// Block non global IPs |> Enabling this will cause the internal HTTP client to refuse to connect to any non global IP address.
         /// Useful to secure your internal environment: See https://en.wikipedia.org/wiki/Reserved_IP_addresses for a list of IPs which it will block.
         /// Requests through an outbound proxy (HTTP_PROXY, HTTPS_PROXY or ALL_PROXY) aren't checked, because the proxy resolves the names.
@@ -741,7 +741,7 @@ make_config! {
         two_factor_remember_days: i64, true, [Shared, Public: Plain, Live, MustAgree], def,    30;
 
         /// Enable WebAuthn 2FA prefer user verification |> Sets user verification to preferred instead of discouraged, improving compatibility with some security keys.
-        webauthn_2fa_prefer_user_verification: bool, true, [Shared, Public: Plain, Reinitialize(WebauthnMfa), MustAgree], def, false;
+        webauthn_2fa_prefer_user_verification: bool, true, [Shared, Public: Plain, Live, MustAgree], def, false;
 
         /// Disable authenticator time drifted codes to be valid |> Enabling this only allows the current TOTP code to be valid
         /// TOTP codes of the previous and next 30 seconds will be invalid.
@@ -779,10 +779,10 @@ make_config! {
         enable_db_wal: bool, false, [Replica, Public: Plain, Restart, Free], def,    true;
 
         /// Max database connection retries |> Number of times to retry the database connection during startup, with 1 second between each retry, set to 0 to retry indefinitely
-        db_connection_retries: u32, false, [Replica, Public: Plain, Restart, Free], def,    15;
+        db_connection_retries: u32, false, [Bootstrap, Public: Plain, Restart, Free], def,    15;
 
         /// Timeout in seconds when acquiring database connection
-        database_timeout: u32, false, [Replica, Public: Plain, Reinitialize(DatabasePool), Free], def,    30;
+        database_timeout: u32, false, [Bootstrap, Public: Plain, Restart, Free], def,    30;
 
         /// Timeout in seconds before idle connections to the database are closed
         database_idle_timeout: u32, false, [Replica, Public: Plain, Reinitialize(DatabasePool), Free], def,     600;
@@ -794,7 +794,7 @@ make_config! {
         database_min_conns: u32, false, [Replica, Public: Plain, Reinitialize(DatabasePool), Free], def,    2;
 
         /// Database connection init |> SQL statements to run when creating a new database connection, mainly useful for connection-scoped pragmas. If empty, a database-specific default is used.
-        database_conn_init: String, false, [Shared, Public: Plain, Reinitialize(DatabasePool), MustAgree], def,    String::new();
+        database_conn_init: String, false, [Shared, DerivedSensitive: Plain, Reinitialize(DatabasePool), MustAgree], def,    String::new();
 
         /// Bypass admin page security (Know the risks!) |> Disables the Admin Token for the admin page so you may use your own auth in-front
         disable_admin_token: bool, false, [Shared, Public: Plain, Restart, MustAgree], def,    false;
@@ -867,11 +867,11 @@ make_config! {
         /// Authorization request scopes |> List the of the needed scope (`openid` is implicit)
         sso_scopes: String, true, [Shared, Public: Plain, Live, MustAgree], def,   "email profile".to_owned();
         /// Authorization request extra parameters
-        sso_authorize_extra_params: String, true, [Shared, Public: Plain, Live, MustAgree], def,    String::new();
+        sso_authorize_extra_params: String, true, [Shared, DerivedSensitive: Plain, Live, MustAgree], def,    String::new();
         /// Use PKCE during Authorization flow
         sso_pkce: bool, true, [Shared, Public: Plain, Live, MustAgree], def,    true;
         /// Regex for additional trusted Id token audience |> By default only the client_id is trusted.
-        sso_audience_trusted: String, true, [Shared, Public: Plain, Live, MustAgree], option;
+        sso_audience_trusted: String, true, [Shared, DerivedSensitive: Plain, Live, MustAgree], option;
         /// CallBack Path |> Generated from Domain.
         sso_callback_path: String, true, [Shared, DerivedSensitive: PrivacyMask, Reinitialize(OidcClient), MustAgree], generated, |c| generate_sso_callback_path(&c.domain);
         /// Optional SSO master password policy |> Ex format: '{"enforceOnLogin":false,"minComplexity":3,"minLength":12,"requireLower":false,"requireNumbers":false,"requireSpecial":false,"requireUpper":false}'

@@ -45,7 +45,6 @@ pub(crate) enum Component {
     RateLimiters,
     Scheduler,
     Templates,
-    WebauthnMfa,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,7 +89,8 @@ impl std::fmt::Display for OverrideError {
 impl std::error::Error for OverrideError {}
 
 /// Validate canonical field names before deserializing into the permissive `ConfigBuilder`.
-/// This checks source authority only. The caller still builds and validates the merged settings.
+/// Both local scopes are accepted here. The caller checks the source's specific scope and
+/// validates the shared base and the merged settings.
 pub(crate) fn apply_site_overrides(
     mut shared: Map<String, Value>,
     overrides: Map<String, Value>,

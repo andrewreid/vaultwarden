@@ -1,6 +1,6 @@
 # CFG-04 · Configuration field classification
 
-Every field in `make_config!` declares a scope, sensitivity, refresh method and consistency requirement. The declaration produces [`FIELD_METADATA`](../../src/config.rs#L162) at compile time. The [schema tests](../../src/config/tests/classification.rs) check combinations and compare the complete [classification golden](../../src/config/tests/classification.tsv). [Configuration workstream](https://github.com/andrewreid/vaultwarden/wiki/HA-Configuration#cfg-04-classify-every-configuration-field)
+Every field in `make_config!` declares a scope, sensitivity, refresh method and consistency requirement. The declaration produces [`FIELD_METADATA`](../../src/config.rs#L162) at compile time. The [schema tests](../../src/config/tests/classification.rs) check combinations, pin security invariants and the set of locally overridable keys, and compare the complete [classification golden](../../src/config/tests/classification.tsv). [Configuration workstream](https://github.com/andrewreid/vaultwarden/wiki/HA-Configuration#cfg-04-classify-every-configuration-field)
 
 ## Scope
 
@@ -15,8 +15,12 @@ The table covers the macro fields, including generated fields, deprecated aliase
 `ENV_FILE`, `CONFIG_FILE`, provider inputs and Rocket's own inputs are read outside the macro. The provider startup guard
 already owns the existing `VW_PROVIDER_*` and `VW_HA_*` names. `CONFIG_FILE`, `ENV_FILE` and the provider, identity and
 trust inputs are bootstrap concerns. Rocket captures its Figment configuration at startup. Address, port and workers are replica concerns. TLS settings
-and forwarded headers must preserve the canonical ingress origin, and private TLS keys need secret treatment. See [provider guard](../../src/provider.rs#L24),
-[Rocket Figment](../../src/main.rs#L547) and [NET-01](NET-01-client-proxy-requirements.md#ingress-contract).
+and forwarded headers must preserve the canonical ingress origin, and private TLS keys need secret treatment.
+`HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` are per-process outbound proxy inputs outside the macro. They may contain
+credentials. When the proxy resolves the destination, standalone skips its non-global address check on the resolved
+destination. CFG-05 needs to control those inputs as part of outbound policy. [Provider guard](../../src/provider.rs#L24) ·
+[Rocket Figment](../../src/main.rs#L547) · [NET-01](NET-01-client-proxy-requirements.md#ingress-contract) ·
+[Proxy behavior](../../src/config.rs#L734)
 
 ## Secret handling
 
@@ -31,14 +35,19 @@ support-mask name list. `Password` keeps the admin password control and uses `**
 An unset optional password stays null. `PrivacyMask` keeps the existing punctuation-preserving support mask and form
 type. `Plain` keeps the existing standalone projection. Managed data needs its own projection.
 
-The schema rejects unmasked secret output except for the five existing S3-capable fields `data_folder`,
-`icon_cache_folder`, `attachments_folder`, `sends_folder` and `rsa_key_filename`, which accept inline S3 credentials that
-standalone diagnostics currently expose. Two legacy plain derived paths, `tmp_folder` and `templates_folder`, can
-inherit URI options from `DATA_FOLDER` in their defaults. The credential-bearing `database_url` retains the legacy
-character mask in support and the password control chosen by the admin template. The standalone settings payload and
-HTML still carry the original admin inputs and defaults, including password fields. Legacy JSON still serializes
-saved values as supplied. Some bootstrap errors and storage logs include paths. These compatibility exceptions need
-separate handling before enabling managed administration or export. [S3 credentials](../../src/storage.rs#L215) ·
+When an object-store URI contains inline credentials, standalone support output shows `data_folder`,
+`icon_cache_folder`, `attachments_folder`, `sends_folder` and `rsa_key_filename` in full. The defaults for
+`tmp_folder` and `templates_folder` can inherit the same credentials verbatim and are shown in full as well.
+The schema names these seven `Secret` fields as legacy `Plain` exceptions. CFG-08/09 own redaction before managed
+administration or export. Reporting the standalone exposure upstream needs an owner decision.
+
+The credential-bearing `database_url` retains the legacy character mask in support and the password control
+chosen by the admin template. The standalone settings payload and HTML still carry the original admin inputs and
+defaults, including password fields. Legacy JSON serializes saved values as supplied. Some bootstrap errors and
+storage logs include paths. The named `DerivedSensitive` exceptions with legacy `Plain` output are
+`database_conn_init`, `ip_header_trusted_proxies`, `http_request_block_regex`, `icon_blacklist_regex`,
+`sso_authorize_extra_params` and `sso_audience_trusted`. They can reveal internal networks, host names, authorization
+or client identifiers, or sensitive SQL literals. [S3 credentials](../../src/storage.rs#L215) ·
 [Admin JSON](../../src/config.rs#L404) · [Admin controls](../../src/static/templates/admin/settings.hbs#L24) ·
 [Startup storage checks](../../src/main.rs#L436)
 
@@ -58,8 +67,9 @@ file outside of the settings API takes a restart because there is no polling of 
 ## Consistency and age
 
 - **MustAgree** covers restrictions, security decisions, authoritative namespace and identity, and schedule activation.
-  Every admitted replica and worker must use the active value. Drain or fence old consumers before activation. For
-  `database_url`, the verified database deployment and authority are what must agree.
+  Every admitted replica and worker must use the active value. Drain or fence old consumers before activation.
+  For `database_url`, agreement is on the verified database deployment and authority. For `data_folder`,
+  agreement is on the resolved authority for its derived database, signing key and file namespaces.
 - **ShouldAgree** covers shared behavior without an independent security or schedule restriction. It uses the same
   shared revision and admission checks as `MustAgree`. A compatible managed rollout may overlap only under A5's
   conditions. This class grants no extra time on old distributed policy.
@@ -87,10 +97,17 @@ uses environment and defaults with the existing diagnostic. [CFG-01 input tests]
 
 The managed model has independent bootstrap inputs, trusted shared fields, then a site or replica input map.
 [`apply_site_overrides`](../../src/config/schema.rs) checks canonical JSON property names and returns the merged object
-only if all keys are allowed. It rejects unknown names, wrong scope and every `MustAgree` field, including values
-equal to the shared value or null. Errors carry only a constant reason or a schema-owned key. Apply it before
-deserializing into `ConfigBuilder`, since the standalone parser ignores unknown properties. CFG-05/06 own validation,
-default resolution, admission and wiring.
+only if all keys are allowed. It rejects unknown names, environment spellings including uppercase and `_FILE` keys,
+non-local scopes and every `MustAgree` field, including values equal to the shared value or null. Errors carry only
+a constant reason or a schema-owned key. Apply it before deserializing into `ConfigBuilder`, since the standalone
+parser ignores unknown properties.
+
+The helper accepts both local scopes without knowing the origin of the override map. It passes through the shared
+base as supplied, including any unknown or bootstrap keys. CFG-05 needs to check the override source's specific
+scope and validate the shared keys before the merge. For the three locally overridable, admin-editable fields
+(`icon_download_timeout`, `log_timestamp_format` and `dns_prefer_ipv6`), a shared value acts as a fleet default.
+The two icon cache lifetimes are shared settings. A null override on an eligible field discards the supplied base
+value, so builder resolution falls through to the eligible environment input or its default.
 
 Using a local environment builder underneath an incomplete shared JSON map would let **every Shared field in the
 table below** leak in from its environment spelling when missing or null. Every Shared `MustAgree` row is a
@@ -113,10 +130,11 @@ have a longer lifecycle than the setting that locates it.
 | Fields | Capture and retained effect | Refresh |
 | --- | --- | --- |
 | `data_folder` | `Config::load` derives the saved file locator from the environment. `JsonFileConfigStore` retains path, parent and name. Startup checks the effective folder and the builder uses it for dependent defaults. [src/config.rs:1568](../../src/config.rs#L1568) · [src/config/store.rs:25](../../src/config/store.rs#L25) · [src/main.rs:436](../../src/main.rs#L436) | Restart |
-| `database_url`, `enable_db_wal`, `db_connection_retries` | Bootstrap retains the URL in the connection manager and latches `ACTIVE_DB_TYPE`. SQLite WAL is applied at migration setup. The startup retry loop takes its attempt budget once. [src/db/mod.rs:187](../../src/db/mod.rs#L187) · [src/db/mod.rs:207](../../src/db/mod.rs#L207) · [src/main.rs:537](../../src/main.rs#L537) | Restart |
-| `database_max_conns`, `database_min_conns`, `database_timeout`, `database_idle_timeout`, `database_conn_init` | The pool builder and semaphore retain capacity and timeouts. `DbConnOptions` retains initialization SQL for every connection, including new connections in an existing pool. The application checkout also reads the current timeout to pass to the semaphore and `get_timeout`. [src/db/mod.rs:209](../../src/db/mod.rs#L209) · [src/db/mod.rs:233](../../src/db/mod.rs#L233) · [src/db/mod.rs:314](../../src/db/mod.rs#L314) | Reinitialize(DatabasePool) |
+| `database_url`, `enable_db_wal`, `db_connection_retries` | Bootstrap retains the URL in the connection manager and latches `ACTIVE_DB_TYPE`. SQLite WAL is applied at migration setup. The standalone retry loop takes its attempt budget once. Managed startup reads its retry budget before shared policy. [src/db/mod.rs:187](../../src/db/mod.rs#L187) · [src/db/mod.rs:207](../../src/db/mod.rs#L207) · [src/main.rs:537](../../src/main.rs#L537) · [FND-05 bootstrap inputs](FND-05-provider-rules.md#bootstrap-inputs) | Restart |
+| `database_timeout` | FND-05 assigns this input to the managed bootstrap connection attempt. The later application pool captures it as its connection timeout. Checkout also reads the current value when acquiring the semaphore and calling `get_timeout`. [FND-05 bootstrap inputs](FND-05-provider-rules.md#bootstrap-inputs) · [src/db/mod.rs:209](../../src/db/mod.rs#L209) · [src/db/mod.rs:233](../../src/db/mod.rs#L233) | Restart |
+| `database_max_conns`, `database_min_conns`, `database_idle_timeout`, `database_conn_init` | The pool builder and semaphore retain capacity and idle timeout. `DbConnOptions` retains initialization SQL for every connection, including new connections in an existing pool. [src/db/mod.rs:209](../../src/db/mod.rs#L209) · [src/db/mod.rs:314](../../src/db/mod.rs#L314) | Reinitialize(DatabasePool) |
 | `rsa_key_filename` | Startup reads or creates the PEM and sets the process's private, public and derived prelogin key cells once. [src/main.rs:84](../../src/main.rs#L84) · [src/auth.rs:72](../../src/auth.rs#L72) · [src/auth.rs:79](../../src/auth.rs#L79) · [src/auth.rs:101](../../src/auth.rs#L101) | Restart |
-| `domain`, `domain_origin`, `domain_path` | Rocket retains mounted paths and `BetterLogging` retains the prefix. JWT issuers and the WebAuthn MFA relying party keep first-use settings. The generated callback also flows into the OIDC client cache. Defaults capture `domain` through `domain_origin` and `domain_path`. Live CORS, links and path reads may already reflect an edit. [src/main.rs:547](../../src/main.rs#L547) · [src/main.rs:576](../../src/main.rs#L576) · [src/util.rs:318](../../src/util.rs#L318) · [src/auth.rs:55](../../src/auth.rs#L55) · [src/auth/two_factor.rs:12](../../src/auth/two_factor.rs#L12) · [src/sso.rs:21](../../src/sso.rs#L21) · [src/api/core/two_factor/webauthn.rs:41](../../src/api/core/two_factor/webauthn.rs#L41) | Restart |
+| `domain`, `domain_origin`, `domain_path` | Rocket retains mounted paths and `BetterLogging` retains the prefix. JWT issuers keep first-use settings. The WebAuthn MFA static retains the relying-party ID, origin and name, with a fixed timeout. Its user verification preference is read per call. The generated callback also flows into the OIDC client cache. Live CORS, links and path reads may already reflect an edit. [src/main.rs:547](../../src/main.rs#L547) · [src/main.rs:576](../../src/main.rs#L576) · [src/util.rs:318](../../src/util.rs#L318) · [src/auth.rs:55](../../src/auth.rs#L55) · [src/auth/two_factor.rs:12](../../src/auth/two_factor.rs#L12) · [src/sso.rs:21](../../src/sso.rs#L21) · [src/api/core/two_factor/webauthn.rs:41](../../src/api/core/two_factor/webauthn.rs#L41) | Restart |
 | `tmp_folder` | Startup creates the directory. Rocket retains the canonicalized path in its configuration. [src/main.rs:90](../../src/main.rs#L90) · [src/main.rs:557](../../src/main.rs#L557) | Restart |
 | `templates_folder` | `Config` retains a Handlebars registry created at load. Development reload reads the current folder for a render but fallback rendering always uses the original registry. [src/config.rs:1576](../../src/config.rs#L1576) · [src/config.rs:1694](../../src/config.rs#L1694) | Reinitialize(Templates) |
 | `web_vault_enabled`, `web_vault_folder`, `reload_templates` | Startup checks the configured vault assets. Rocket retains routes and catchers, including the debug-only static override route selected by `reload_templates`. The folder's web release is also latched on first use of the version helper. File requests and template rendering still read their current settings. [src/main.rs:519](../../src/main.rs#L519) · [src/api/web.rs:29](../../src/api/web.rs#L29) · [src/util.rs:659](../../src/util.rs#L659) · [src/config.rs:1870](../../src/config.rs#L1870) | Restart |
@@ -130,15 +148,14 @@ have a longer lifecycle than the setting that locates it.
 | `log_level` | The logger captures default and module filters, including SMTP and DB query overrides. The level also sets Rocket's `BetterLogging` flags and whether startup installs DB instrumentation. [src/main.rs:230](../../src/main.rs#L230) · [src/main.rs:340](../../src/main.rs#L340) · [src/main.rs:97](../../src/main.rs#L97) · [src/util.rs:318](../../src/util.rs#L318) · [src/db/mod.rs:191](../../src/db/mod.rs#L191) | Restart |
 | `smtp_debug`, `extended_logging`, `log_file`, `use_syslog` | Logger setup builds SMTP filters, formatting and output sinks before applying the global dispatch. The extended formatter reads `log_timestamp_format` on every record. [src/main.rs:283](../../src/main.rs#L283) · [src/main.rs:346](../../src/main.rs#L346) · [src/main.rs:360](../../src/main.rs#L360) · [src/main.rs:379](../../src/main.rs#L379) | Reinitialize(Logger) |
 | `login_ratelimit_seconds`, `login_ratelimit_max_burst`, `unauthenticated_ratelimit_seconds`, `unauthenticated_ratelimit_max_burst`, `admin_ratelimit_seconds`, `admin_ratelimit_max_burst` | The three process-local limiter statics retain refill periods and burst quotas from first use. [src/ratelimit.rs:14](../../src/ratelimit.rs#L14) | Reinitialize(RateLimiters) |
-| `webauthn_2fa_prefer_user_verification` | The WebAuthn MFA static retains its verification policy, separate from the per-operation passkey-login builder. [src/api/core/two_factor/webauthn.rs:41](../../src/api/core/two_factor/webauthn.rs#L41) · [src/api/core/webauthn_login.rs:66](../../src/api/core/webauthn_login.rs#L66) | Reinitialize(WebauthnMfa) |
 | `sso_client_id`, `sso_client_secret`, `sso_authority`, `sso_callback_path` | OIDC discovery and `CoreClient` retain the registration, trusted metadata and redirect URI under one cache key when caching is enabled. Entries can expire. The refresh result cache also retains exchanges for 30 seconds independently of discovery caching. [src/sso_client.rs:30](../../src/sso_client.rs#L30) · [src/sso_client.rs:123](../../src/sso_client.rs#L123) · [src/sso_client.rs:178](../../src/sso_client.rs#L178) · [src/sso_client.rs:189](../../src/sso_client.rs#L189) · [src/sso_client.rs:361](../../src/sso_client.rs#L361) | Reinitialize(OidcClient) |
 | `sso_client_cache_expiration` | The cache's TTL is set once. The setting controls cache lookup live, so zero bypasses it without changing the stored TTL or clearing old entries. [src/sso_client.rs:30](../../src/sso_client.rs#L30) · [src/sso_client.rs:190](../../src/sso_client.rs#L190) | Reinitialize(OidcCache) |
 
 Other retained resources either read the next snapshot value or have separate input ownership:
 
 - The rendered web CSS cache holds feature-dependent output, including signups, SSO, Sends and MFA. Successful save
-  and reset invalidate it. Pinning a consistent snapshot and invalidating dependent caches are part of eventual managed
-  activation. [src/api/web.rs:76](../../src/api/web.rs#L76) · [src/api/web.rs:92](../../src/api/web.rs#L92) ·
+  and reset invalidate it. CFG-08 must invalidate rendered CSS on every managed activation. Individual refresh
+  classifications do not encode that dependency. [src/api/web.rs:76](../../src/api/web.rs#L76) · [src/api/web.rs:92](../../src/api/web.rs#L92) ·
   [src/config.rs:1582](../../src/config.rs#L1582) · [src/config.rs:1658](../../src/config.rs#L1658)
 - OpenDAL retains operators by path. A changed attachment, Send or icon-cache path is looked up by its new key.
   The S3 credential provider chain is initialized once from AWS SDK inputs, which are outside the macro. Embedded URI
@@ -161,7 +178,7 @@ Other retained resources either read the next snapshot value or have separate in
 | `domain` | The old mount prefix, cached JWT issuers, WebAuthn MFA relying party and possibly cached SSO callback remain. Reads that are live can switch immediately. |
 | `admin_token` | Present-to-present rotation changes the login comparison. Changing presence leaves the startup route and catcher choices in place. Previously issued admin sessions remain valid under their existing lifetime. |
 | `reload_templates` | Per-render changes take effect immediately. A build with debug assertions keeps the original static override route decision. |
-| `icon_download_timeout`, `webauthn_2fa_prefer_user_verification` | Once built, the respective lazy client or verifier keeps the old setting until restart. Saving before first use can affect its initial construction. |
+| `icon_download_timeout` | The lazy HTTP client keeps the old timeout until restart. A save before first use can affect its initial construction. |
 | `sso_client_id`, `sso_client_secret`, `sso_authority` | Discovery may keep the old client until invalidation or expiry. The separate refresh-result cache can reuse an earlier exchange. |
 | `sso_callback_path` | The form lists it as editable, but the builder always computes it from `domain`. A domain change can leave the former callback in cached clients. |
 | `sso_client_cache_expiration` | Bypassing the cache is live. Once the cache exists, a different nonzero TTL requires recreating it. |
@@ -199,12 +216,20 @@ use the refresh metadata for all changed effective values, including regenerated
 
 ## Needs owner ruling
 
-| Fields | Chosen class | Alternative and consequence |
+The following recommendations are **proposed**, pending owner approval. The schema currently permits only
+`Free` consistency for `Site` and `Replica`. Before permitting site-specific values that require verification,
+CFG-05 needs a way to express and enforce that verification requirement for bindings such as ingress trust ranges
+and file gateways.
+
+| Fields | Proposed ruling | Consequence |
 | --- | --- | --- |
-| `ip_header`, `ip_header_trusted_proxies`, `_ip_header_enabled` | Shared, MustAgree | A site binding could express distinct ingress topology. It needs independent proof that local values preserve anti-spoofing, approval address checks and rate limits. |
-| `attachments_folder`, `sends_folder`, `icon_cache_folder` | Shared, MustAgree | Site endpoints could reach the same verified object namespace. A replica-local icon cache is reasonable if confined to local disk or a verified destination. Generic path overrides can redirect data or expose requested icon names. |
-| `rsa_key_filename`, `web_vault_folder`, `templates_folder`, `sendmail_command` | Shared, MustAgree | Replica paths could differ once the deployment authenticates the loaded PEM bytes, web release, trusted templates and mail helper. Identical paths alone do not prove identical contents. |
-| `log_level` | Shared, MustAgree | Replica diagnostics would be easier with a local level. The current syntax can also enable sensitive SMTP and SQL instrumentation. A bounded local control needs rules that prevent undoing shared logging restrictions. |
+| `ip_header`, `ip_header_trusted_proxies`, `_ip_header_enabled` | Keep Shared, MustAgree. Permit site-specific trusted ranges only after verification exists. | Site ingress choices must preserve anti-spoofing, approval address checks and rate limits. |
+| `attachments_folder`, `sends_folder` | Keep Shared, MustAgree until CFG-05 can verify file namespaces. | A site endpoint can vary only if it resolves to the intended namespace. |
+| `icon_cache_folder` | Keep Shared, MustAgree with the current path grammar. A replica-local binding could be limited to local disk. | An unrestricted override can redirect requests to object storage and disclose requested icon names. |
+| `rsa_key_filename` | Keep Shared, MustAgree and compare the loaded signing identity independently of the path. | Paths alone cannot prove that replicas loaded the same signing key. |
+| `web_vault_folder`, `templates_folder` | Keep Shared, MustAgree. | Replicas serve the intended web release and trusted admin and mail templates. |
+| `sendmail_command` | Keep Shared, MustAgree. | A different mail helper could receive account or verification messages. |
+| `log_level` | Keep Shared, MustAgree and consider a later bounded local logging control. | The current syntax can enable sensitive SMTP and SQL instrumentation. This exception to FND-05's designation of logging as replica-local needs owner approval. [FND-05 scope](FND-05-provider-rules.md#bootstrap-inputs) |
 
 ## Field inventory
 
@@ -214,8 +239,10 @@ every field in declaration order.
 
 | Field | Sensitivity | Refresh | Consistency | Reason |
 | --- | --- | --- | --- | --- |
-| `data_folder` | Secret | Restart | Free | Locates the JSON store before it is opened and supplies storage defaults. S3 URLs can contain credentials. |
+| `data_folder` | Secret | Restart | MustAgree | Locates the JSON store and supplies the default database, signing key and vault file locations. Agreement is on their resolved authorities. |
 | `database_url` | Secret | Restart | MustAgree | Locates the verified database authority for bootstrap and has credentials. Different site URLs can reach the same deployment. |
+| `db_connection_retries` | Public | Restart | Free | Sets the attempt budget on the startup connection loop. Managed startup reads it before shared policy. |
+| `database_timeout` | Public | Restart | Free | Sets the managed bootstrap connection-attempt timeout and the later pool timeout. Checkout also reads it. |
 
 ### Shared
 
@@ -224,7 +251,7 @@ every field in declaration order.
 | `icon_cache_folder` | Secret | Live | MustAgree | The cache can disclose requested domains to a configured S3 endpoint. Its URI can carry credentials. |
 | `attachments_folder` | Secret | Live | MustAgree | Resolves authoritative attachment bytes. An S3 URI can carry credentials. |
 | `sends_folder` | Secret | Live | MustAgree | Resolves authoritative file Send bytes. An S3 URI can carry credentials. |
-| `templates_folder` | DerivedSensitive | Reinitialize(Templates) | MustAgree | Selects trusted mail and admin templates. Its default can inherit S3 URI options. |
+| `templates_folder` | Secret | Reinitialize(Templates) | MustAgree | Selects trusted mail and admin templates. Its default can inherit S3 URI options. |
 | `rsa_key_filename` | Secret | Restart | MustAgree | Selects the key for signing, verification and prelogin. An S3 URI can carry credentials. |
 | `web_vault_folder` | Public | Restart | MustAgree | Selects the browser code executing at the vault origin and the reported web release. |
 | `enable_websocket` | Public | Restart | MustAgree | Selects socket routes and gates origin publication, including notifications peers would receive. |
@@ -278,25 +305,27 @@ every field in declaration order.
 | `client_kdf_iter` | Public | Live | MustAgree | Sets the accepted client KDF floor in builds that enable the test setting. |
 | `ip_header` | Public | Live | MustAgree | Chooses address evidence for rate limiting and device approval. |
 | `_ip_header_enabled` | Public | Live | MustAgree | Derived from the header setting and determines if forwarded addresses can be used. |
-| `ip_header_trusted_proxies` | Public | Live | MustAgree | Decides which proxies may supply client addresses used in security checks. |
+| `ip_header_trusted_proxies` | DerivedSensitive | Live | MustAgree | Decides which proxies may supply client addresses used in security checks. |
 | `icon_service` | Public | Restart | MustAgree | Chooses proxy versus redirect and the destination to which requested domains may be disclosed. |
 | `_icon_service_url` | Public | Restart | MustAgree | Derives the redirect target from the service whose route is selected at startup. |
 | `_icon_service_csp` | Public | Restart | MustAgree | Derives browser image policy from the service whose route is selected at startup. |
 | `icon_redirect_code` | Public | Live | ShouldAgree | Sets redirect persistence and client compatibility for icon responses. |
-| `icon_blacklist_regex` | Public | Live | MustAgree | Legacy fallback for the outbound domain and address blocklist. |
+| `icon_cache_ttl` | Public | Live | ShouldAgree | Keeps positive cache expiry and cached-icon availability consistent across replicas using the shared cache. |
+| `icon_cache_negttl` | Public | Live | ShouldAgree | Keeps negative cache expiry and retries consistent across replicas using the shared cache. |
+| `icon_blacklist_regex` | DerivedSensitive | Live | MustAgree | Legacy fallback for the outbound domain and address blocklist. |
 | `icon_blacklist_non_global_ips` | Public | Live | MustAgree | Legacy fallback for the outbound non-global address restriction. |
-| `http_request_block_regex` | Public | Live | MustAgree | Blocks outbound destinations. The regex cache compares the current value every use. |
+| `http_request_block_regex` | DerivedSensitive | Live | MustAgree | Blocks outbound destinations. The regex cache compares the current value every use. |
 | `http_request_block_non_global_ips` | Public | Live | MustAgree | Restricts outbound access to internal addresses. |
 | `disable_2fa_remember` | Public | Live | MustAgree | Disables the remembered-factor shortcut at login. |
 | `two_factor_remember_days` | Public | Live | MustAgree | Sets the lifetime of newly issued remember tokens. |
-| `webauthn_2fa_prefer_user_verification` | Public | Reinitialize(WebauthnMfa) | MustAgree | Configures user verification in the once-built WebAuthn MFA verifier. |
+| `webauthn_2fa_prefer_user_verification` | Public | Live | MustAgree | Reads the verification preference for each new MFA registration or login challenge. |
 | `authenticator_disable_time_drift` | Public | Live | MustAgree | Controls acceptance of adjacent TOTP time windows. |
 | `passkey_login_extra_origins` | Public | Live | MustAgree | Expands trusted passkey origins. Passkey login rebuilds its verifier per operation. |
 | `experimental_client_feature_flags` | Public | Live | MustAgree | Alters client feature and protocol behavior, including identity flows. |
 | `require_device_email` | Public | Live | MustAgree | Requires successful notification before a new-device login completes. |
 | `reload_templates` | Public | Restart | MustAgree | Switches to per-render reads and controls the debug-only static override route when Rocket starts. |
 | `log_level` | Public | Restart | MustAgree | Can enable credential-bearing external transport traces and controls both Rocket request logging and DB instrumentation. |
-| `database_conn_init` | Public | Reinitialize(DatabasePool) | MustAgree | Configures SQL session semantics, which can change the namespace or transaction behavior. |
+| `database_conn_init` | DerivedSensitive | Reinitialize(DatabasePool) | MustAgree | Configures SQL session semantics, which can change the namespace or transaction behavior. |
 | `disable_admin_token` | Public | Restart | MustAgree | Permits admin authentication bypass and participates in startup route selection. |
 | `allowed_iframe_ancestors` | DerivedSensitive | Live | MustAgree | Permits embedding the vault in other origins. |
 | `allowed_connect_src` | DerivedSensitive | Live | MustAgree | Permits scripts at the vault origin to connect to additional endpoints. |
@@ -321,9 +350,9 @@ every field in declaration order.
 | `sso_client_secret` | Secret | Reinitialize(OidcClient) | MustAgree | Authenticates the cached OIDC client during provider exchanges. |
 | `sso_authority` | DerivedSensitive | Reinitialize(OidcClient) | MustAgree | Chooses the trusted issuer and discovery endpoints. |
 | `sso_scopes` | Public | Live | MustAgree | Determines requested claims and offline refresh capabilities. |
-| `sso_authorize_extra_params` | Public | Live | MustAgree | Changes the authorization request, including provider controls. |
+| `sso_authorize_extra_params` | DerivedSensitive | Live | MustAgree | Changes the authorization request, including provider controls. |
 | `sso_pkce` | Public | Live | MustAgree | Controls verifier use in the upstream authorization and code exchange. |
-| `sso_audience_trusted` | Public | Live | MustAgree | Broadens which ID token audiences are accepted. |
+| `sso_audience_trusted` | DerivedSensitive | Live | MustAgree | Broadens which ID token audiences are accepted. |
 | `sso_callback_path` | DerivedSensitive | Reinitialize(OidcClient) | MustAgree | Derived from the canonical domain and retained as the client's redirect URI. |
 | `sso_master_password_policy` | Public | Live | MustAgree | Sends the configured master-password requirements to SSO clients. |
 | `sso_auth_only_not_session` | Public | Live | MustAgree | Controls whether continued access depends on the provider's session. |
@@ -375,18 +404,14 @@ every field in declaration order.
 
 | Field | Sensitivity | Refresh | Consistency | Reason |
 | --- | --- | --- | --- | --- |
-| `tmp_folder` | DerivedSensitive | Restart | Free | Sets Rocket's local upload scratch directory. Its default can inherit S3 URI options. |
+| `tmp_folder` | Secret | Restart | Free | Sets Rocket's local upload scratch directory. Its default can inherit S3 URI options. |
 | `job_poll_interval_ms` | Public | Reinitialize(Scheduler) | Free | Controls local worker eligibility at launch and the delay between ticks after launch. |
-| `icon_cache_ttl` | Public | Live | Free | Tunes positive icon caching and response expiry without choosing a destination. |
-| `icon_cache_negttl` | Public | Live | Free | Tunes negative icon caching and retry frequency. |
 | `icon_download_timeout` | Public | Reinitialize(IconClient) | Free | Sets the timeout captured by the process-wide icon HTTP client. |
 | `extended_logging` | Public | Reinitialize(Logger) | Free | Selects the local log layout at logger setup. |
 | `log_timestamp_format` | Public | Live | Free | The extended formatter reads this on each log record. |
 | `use_syslog` | Public | Reinitialize(Logger) | Free | Selects a local syslog sink at logger setup, depending on platform and feature. |
 | `log_file` | Public | Reinitialize(Logger) | Free | Selects and opens a local log file at logger setup. |
 | `enable_db_wal` | Public | Restart | Free | Alters standalone SQLite journal setup during migration. Server databases ignore it. |
-| `db_connection_retries` | Public | Restart | Free | Sets the local attempt budget on the startup DB retry loop. |
-| `database_timeout` | Public | Reinitialize(DatabasePool) | Free | Sets the pool's fixed timeout and is also read by each application checkout. |
 | `database_idle_timeout` | Public | Reinitialize(DatabasePool) | Free | Sets the idle lifetime captured by the replica's pool. |
 | `database_max_conns` | Public | Reinitialize(DatabasePool) | Free | Sizes the process's pool and checkout semaphore. |
 | `database_min_conns` | Public | Reinitialize(DatabasePool) | Free | Sets the process's retained idle connections. |
