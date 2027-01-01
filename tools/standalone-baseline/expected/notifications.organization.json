@@ -1,89 +1,105 @@
-{
-  "changes": [
-    "alice first: POST /api/organizations 200",
-    "alice first: GET /api/organizations/<uuid:1>/collections 200",
-    "alice first: POST /api/organizations/<uuid:1>/users/invite 200",
-    "alice first: GET /api/organizations/<uuid:1>/users 200",
-    "alice first: POST /api/organizations/<uuid:1>/users/<uuid:2>/confirm 200",
-    "alice first: POST /api/ciphers/create 200",
-    "alice first: PUT /api/ciphers/<uuid:3> 200",
-    "alice first: DELETE /api/ciphers/<uuid:3> 200"
-  ],
-  "messages": [
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
+[
+  {
+    "change": "alice first: POST /api/organizations 200",
+    "messages": []
+  },
+  {
+    "change": "alice first: POST /api/organizations/<uuid:1>/users/invite 200",
+    "messages": []
+  },
+  {
+    "change": "alice first: POST /api/organizations/<uuid:1>/users/<uuid:2>/confirm 200",
+    "messages": [
       [
-        {
-          "ContextId": null,
-          "Type": 6,
-          "Payload": {
-            "UserId": "<uuid:4>",
-            "Date": "<date>"
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": null,
+            "Payload": {
+              "Date": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 6
           }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": "<uuid:5>",
-          "Type": 1,
-          "Payload": {
-            "Id": "<uuid:3>",
-            "UserId": null,
-            "OrganizationId": "<uuid:1>",
-            "CollectionIds": [
-              "<uuid:6>"
-            ],
-            "RevisionDate": "<date>"
-          }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": "<uuid:5>",
-          "Type": 0,
-          "Payload": {
-            "Id": "<uuid:3>",
-            "UserId": null,
-            "OrganizationId": "<uuid:1>",
-            "CollectionIds": null,
-            "RevisionDate": "<date>"
-          }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": "<uuid:5>",
-          "Type": 2,
-          "Payload": {
-            "Id": "<uuid:3>",
-            "UserId": null,
-            "OrganizationId": "<uuid:1>",
-            "CollectionIds": null,
-            "RevisionDate": "<date>"
-          }
-        }
+        ]
       ]
     ]
-  ]
-}
+  },
+  {
+    "change": "alice first: POST /api/ciphers/create 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:4>",
+            "Payload": {
+              "CollectionIds": [
+                "<uuid:5>"
+              ],
+              "Id": "<uuid:6>",
+              "OrganizationId": "<uuid:1>",
+              "RevisionDate": "<date>",
+              "UserId": null
+            },
+            "Type": 1
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: PUT /api/ciphers/<uuid:6> 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:4>",
+            "Payload": {
+              "CollectionIds": null,
+              "Id": "<uuid:6>",
+              "OrganizationId": "<uuid:1>",
+              "RevisionDate": "<date>",
+              "UserId": null
+            },
+            "Type": 0
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: DELETE /api/ciphers/<uuid:6> 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:4>",
+            "Payload": {
+              "CollectionIds": null,
+              "Id": "<uuid:6>",
+              "OrganizationId": "<uuid:1>",
+              "RevisionDate": "<date>",
+              "UserId": null
+            },
+            "Type": 2
+          }
+        ]
+      ]
+    ]
+  }
+]

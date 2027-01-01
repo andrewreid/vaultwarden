@@ -4,10 +4,11 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
-import { request as httpRequest } from "node:http";
+import http from "node:http";
+import https from "node:https";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { after } from "node:test";
 
 const TIMEOUT_MS = 15_000;
@@ -17,7 +18,8 @@ export const CLIENT_VERSION = "2026.11.5";
 
 // Set to run the client fixtures against a server that is already running, such as one replica of several.
 export const EXTERNAL_URL = process.env.VW_BASELINE_URL?.replace(/\/$/, "");
-const BINARY = process.env.VW_BASELINE_BIN;
+// Absolute, as the server runs in another folder than the caller
+const BINARY = process.env.VW_BASELINE_BIN && resolvePath(process.env.VW_BASELINE_BIN);
 
 // Everything the server is configured with. The environment of the caller isn't passed on, and the server runs in its
 // data folder so that it doesn't load a `.env` either. Everything else is at its default.
@@ -49,6 +51,22 @@ export async function until(description, check, timeout = TIMEOUT_MS) {
     }
 }
 
+// Gives up on `promise` after a while, so that a server that doesn't answer can't hold up the run.
+function within(description, promise) {
+    let timer;
+    const expired = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out: ${description}`)), TIMEOUT_MS);
+    });
+    return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
+}
+
+// The order of the keys of a JSON object means nothing, so it must not show in a comparison.
+function sortKeys(value) {
+    if (Array.isArray(value)) return value.map(sortKeys);
+    if (value === null || typeof value !== "object") return value;
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortKeys(value[key])]));
+}
+
 async function freePort() {
     const server = createServer();
     await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
@@ -56,6 +74,10 @@ async function freePort() {
     await new Promise((resolve) => server.close(resolve));
     return port;
 }
+
+// Servers that are running, for when the run ends without stopping them
+const children = new Set();
+process.once("exit", () => children.forEach((child) => child.kill("SIGKILL")));
 
 export class Server {
     log = "";
@@ -99,7 +121,8 @@ export class Server {
         });
         this.#child = child;
         child.on("error", (e) => (this.log += e));
-        process.once("exit", () => child.kill("SIGKILL"));
+        children.add(child);
+        child.once("exit", () => children.delete(child));
         child.stdout.on("data", (data) => (this.log += data));
         child.stderr.on("data", (data) => (this.log += data));
 
@@ -107,7 +130,7 @@ export class Server {
             if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) {
                 throw new Error(`The server exited:\n${this.log}`);
             }
-            return fetch(`${this.url}/alive`).then((r) => r.ok, () => false);
+            return fetch(`${this.url}/alive`, { signal: AbortSignal.timeout(TIMEOUT_MS) }).then((r) => r.ok, () => false);
         }, 60_000).catch((e) => {
             throw new Error(`${e.message}\n${this.log}`);
         });
@@ -154,6 +177,12 @@ export const PASSWORD_HASH = createHash("sha256").update("synthetic master passw
 const PUBLIC_KEY = Buffer.from("synthetic public key").toString("base64");
 const KDF = { kdfType: 0, iterations: 600_000 };
 
+// The headers that are part of every recorded answer: what it is, and whether a proxy or a client may keep it.
+const RECORDED_HEADERS = ["cache-control", "content-type"];
+
+// How the server writes a date
+export const serverDate = (date) => date.toISOString().replace("Z", "000Z");
+
 // Every call made through the devices of one recorder, in order, with the answers.
 export class Recorder {
     calls = [];
@@ -162,6 +191,9 @@ export class Recorder {
         this.server = server;
         // The accounts of earlier runs may still be in the database
         this.suffix = randomBytes(4).toString("hex");
+        this.started = Date.now();
+        // For the dates that a client chooses
+        this.inOneWeek = new Date(this.started + 7 * 24 * 3600 * 1000);
     }
 
     async call(name, method, path, { token, headers, json, form, multipart } = {}) {
@@ -180,8 +212,9 @@ export class Recorder {
         });
         const text = await response.text();
         let body = text;
-        if (response.headers.get("content-type")?.includes("json")) body = JSON.parse(text);
-        this.calls.push({ name, request: `${method} ${path}`, status: response.status, body });
+        if (response.headers.get("content-type")?.includes("json")) body = sortKeys(JSON.parse(text));
+        const recorded = Object.fromEntries(RECORDED_HEADERS.map((header) => [header, response.headers.get(header)]));
+        this.calls.push({ name, request: `${method} ${path}`, status: response.status, headers: recorded, body });
         return { status: response.status, body };
     }
 
@@ -262,8 +295,8 @@ export class Device {
         this.refreshToken = body.refresh_token;
     }
 
-    hub() {
-        return Hub.connect(`${this.recorder.server.url}/notifications/hub?access_token=${this.token}`);
+    hub(t) {
+        return Hub.connect(t, `${this.recorder.server.url}/notifications/hub?access_token=${this.token}`);
     }
 
     upload(path, name, content) {
@@ -285,18 +318,19 @@ export async function signUp(recorder, name) {
 // A SignalR client for either notification hub.
 export class Hub {
     #messages = [];
-    #socket;
 
-    static async connect(url) {
+    // It is closed at the end of the test `t`, whether that passes or not.
+    static async connect(t, url) {
         const hub = new Hub();
         const socket = new WebSocket(url.replace(/^http/, "ws"));
-        hub.#socket = socket;
+        t.after(() => socket.close());
         socket.binaryType = "arraybuffer";
         socket.onmessage = ({ data }) => hub.#messages.push(Buffer.from(data));
-        await new Promise((resolve, reject) => {
+        const name = url.split("?")[0];
+        await within(`connecting to ${name}`, new Promise((resolve, reject) => {
             socket.onopen = resolve;
-            socket.onerror = () => reject(new Error(`Couldn't connect to ${url.split("?")[0]}`));
-        });
+            socket.onerror = () => reject(new Error(`Couldn't connect to ${name}`));
+        }));
         socket.send('{"protocol":"messagepack","version":1}\x1e');
         hub.handshake = (await until("the hub answers the handshake", () => hub.#messages.shift())).toString();
         return hub;
@@ -315,16 +349,15 @@ export class Hub {
         while (!last(messages.at(-1)));
         return messages;
     }
-
-    close() {
-        this.#socket.close();
-    }
 }
 
 // The status a hub answers a WebSocket upgrade with.
 export function upgradeStatus(url) {
     return new Promise((resolve, reject) => {
-        const request = httpRequest(url, {
+        const { request: send } = url.startsWith("https:") ? https : http;
+        const request = send(url, {
+            agent: false,
+            signal: AbortSignal.timeout(TIMEOUT_MS),
             headers: {
                 Connection: "Upgrade",
                 Upgrade: "websocket",
@@ -333,7 +366,7 @@ export function upgradeStatus(url) {
             },
         });
         request.on("response", (response) => {
-            response.resume();
+            response.destroy();
             resolve(response.statusCode);
         });
         request.on("upgrade", (response, socket) => {
@@ -359,7 +392,7 @@ export function decodeMessage(buffer) {
     const take = (count) => buffer.subarray(offset, (offset += count));
     const uint = (bytes) => Number(BigInt(`0x${take(bytes).toString("hex")}`));
     const array = (count) => Array.from({ length: count }, value);
-    const map = (count) => Object.fromEntries(Array.from({ length: count }, () => [value(), value()]));
+    const map = (count) => sortKeys(Object.fromEntries(Array.from({ length: count }, () => [value(), value()])));
     const timestamp = () => {
         // The 64-bit format: 30 bits of nanoseconds, then 34 bits of seconds
         const type = take(1).readInt8();
@@ -395,12 +428,20 @@ export function decodeMessage(buffer) {
 }
 
 // Replaces what differs between two runs with placeholders. Ids are numbered in the order they appear in, so that a
-// fixture still shows which of them are the same.
+// fixture still shows which of them are the same. A date is only replaced when it is one of this run, or one that the
+// client chose. Any other stays as it is, and doesn't match.
 export function normalize(value, recorder) {
     const seen = { uuid: [], file: [], accessId: [] };
     const numbered = (kind) => (match) => {
         if (!seen[kind].includes(match)) seen[kind].push(match);
         return `<${kind}:${seen[kind].indexOf(match) + 1}>`;
+    };
+    // The clock of the server may be another one
+    const [from, to] = [recorder.started - 60_000, Date.now() + 60_000];
+    const date = (match) => {
+        if (match === serverDate(recorder.inOneWeek)) return "<in one week>";
+        const time = Date.parse(match);
+        return from <= time && time <= to ? "<date>" : match;
     };
     const text = (string) =>
         string
@@ -409,7 +450,7 @@ export function normalize(value, recorder) {
             .replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, "<jwt>")
             .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, numbered("uuid"))
             .replace(/\b(?:[0-9a-f]{64}|[0-9a-f]{20})\b/g, numbered("file"))
-            .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z/g, "<date>");
+            .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z/g, date);
     const walk = (item, key) => {
         if (key === "gitHash") return "<gitHash>";
         // The id of a Send as it is in its link

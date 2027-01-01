@@ -3,6 +3,10 @@
     "name": "alice first",
     "request": "POST /api/folders",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "id": "<uuid:1>",
       "name": "2.xUi0ufbl47YjUr5oKJ3hIw==|Da4tcQ4EnJvILZ09qGq/0JjimlhvB1yucZjW3YodZ9E=|vndAyycUJFQwpY+3Mgy5KySbhU0eZN7oOf1fFXqrSGs=",
@@ -14,6 +18,10 @@
     "name": "alice first",
     "request": "PUT /api/folders/<uuid:1>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "id": "<uuid:1>",
       "name": "2.OU8Oh0ZkIbxN+T+y/I7PfQ==|iLzCc2G5m1AWNzgNtnX2qupe3z0wl5ZwFejva1xM+6s=|huD7Iwlm9yxL9GQHmNokeHOSFMepRJw9QIw1L2b+B/I=",
@@ -25,6 +33,10 @@
     "name": "alice first",
     "request": "POST /api/ciphers",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "archivedDate": null,
       "attachments": null,
@@ -71,6 +83,10 @@
     "name": "alice first",
     "request": "PUT /api/ciphers/<uuid:2>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "archivedDate": null,
       "attachments": null,
@@ -117,29 +133,37 @@
     "name": "alice first",
     "request": "PUT /api/ciphers/<uuid:2>",
     "status": 400,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
-      "message": "The client copy of this cipher is out of date. Resync the client and try again.",
-      "validationErrors": {
-        "": [
-          "The client copy of this cipher is out of date. Resync the client and try again."
-        ]
-      },
+      "error": "",
       "errorModel": {
         "message": "The client copy of this cipher is out of date. Resync the client and try again.",
         "object": "error"
       },
-      "error": "",
       "error_description": "",
       "exceptionMessage": null,
       "exceptionStackTrace": null,
       "innerExceptionMessage": null,
-      "object": "error"
+      "message": "The client copy of this cipher is out of date. Resync the client and try again.",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "The client copy of this cipher is out of date. Resync the client and try again."
+        ]
+      }
     }
   },
   {
     "name": "alice second",
     "request": "GET /api/sync?excludeDomains=true",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "ciphers": [
         {
@@ -254,12 +278,20 @@
     "name": "alice first",
     "request": "PUT /api/ciphers/<uuid:2>/delete",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
     "body": ""
   },
   {
     "name": "alice second",
     "request": "GET /api/ciphers/<uuid:2>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "archivedDate": null,
       "attachments": null,
@@ -306,6 +338,10 @@
     "name": "alice first",
     "request": "PUT /api/ciphers/<uuid:2>/restore",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "archivedDate": null,
       "attachments": null,
@@ -352,41 +388,57 @@
     "name": "alice first",
     "request": "DELETE /api/folders/<uuid:1>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
     "body": ""
   },
   {
     "name": "alice first",
     "request": "DELETE /api/ciphers/<uuid:2>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
     "body": ""
   },
   {
     "name": "alice second",
     "request": "GET /api/ciphers/<uuid:2>",
     "status": 400,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
-      "message": "Cipher doesn't exist",
-      "validationErrors": {
-        "": [
-          "Cipher doesn't exist"
-        ]
-      },
+      "error": "",
       "errorModel": {
         "message": "Cipher doesn't exist",
         "object": "error"
       },
-      "error": "",
       "error_description": "",
       "exceptionMessage": null,
       "exceptionStackTrace": null,
       "innerExceptionMessage": null,
-      "object": "error"
+      "message": "Cipher doesn't exist",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Cipher doesn't exist"
+        ]
+      }
     }
   },
   {
     "name": "alice second",
     "request": "GET /api/sync?excludeDomains=true",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "ciphers": [],
       "collections": [],

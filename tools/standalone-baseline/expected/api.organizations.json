@@ -3,6 +3,10 @@
     "name": "alice first",
     "request": "POST /api/organizations",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "allowAdminAccessToAllCollectionItems": true,
       "billingEmail": "alice@baseline.example",
@@ -57,6 +61,10 @@
     "name": "alice first",
     "request": "GET /api/organizations/<uuid:1>/collections",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "continuationToken": null,
       "data": [
@@ -77,18 +85,30 @@
     "name": "alice first",
     "request": "POST /api/organizations/<uuid:1>/users/invite",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
     "body": ""
   },
   {
     "name": "alice first",
     "request": "POST /api/organizations/<uuid:1>/users/invite",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
     "body": ""
   },
   {
     "name": "alice first",
     "request": "GET /api/organizations/<uuid:1>/users",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "continuationToken": null,
       "data": [
@@ -163,12 +183,20 @@
     "name": "carol first",
     "request": "POST /identity/accounts/register/send-verification-email",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "text/plain; charset=utf-8"
+    },
     "body": "<jwt>"
   },
   {
     "name": "carol first",
     "request": "POST /identity/accounts/register/finish",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "object": "registerFinish"
     }
@@ -177,6 +205,10 @@
     "name": "alice first",
     "request": "GET /api/organizations/<uuid:1>/users",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "continuationToken": null,
       "data": [
@@ -251,6 +283,10 @@
     "name": "alice first",
     "request": "POST /api/ciphers/create",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "archivedDate": null,
       "attachments": null,
@@ -299,35 +335,47 @@
     "name": "bob first",
     "request": "GET /api/ciphers/<uuid:9>",
     "status": 400,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
-      "message": "Cipher is not owned by user",
-      "validationErrors": {
-        "": [
-          "Cipher is not owned by user"
-        ]
-      },
+      "error": "",
       "errorModel": {
         "message": "Cipher is not owned by user",
         "object": "error"
       },
-      "error": "",
       "error_description": "",
       "exceptionMessage": null,
       "exceptionStackTrace": null,
       "innerExceptionMessage": null,
-      "object": "error"
+      "message": "Cipher is not owned by user",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Cipher is not owned by user"
+        ]
+      }
     }
   },
   {
     "name": "alice first",
     "request": "POST /api/organizations/<uuid:1>/users/<uuid:5>/confirm",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
     "body": ""
   },
   {
     "name": "bob first",
     "request": "GET /api/sync?excludeDomains=true",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "ciphers": [
         {
@@ -610,29 +658,37 @@
     "name": "bob first",
     "request": "PUT /api/ciphers/<uuid:9>",
     "status": 400,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
-      "message": "Cipher is not write accessible",
-      "validationErrors": {
-        "": [
-          "Cipher is not write accessible"
-        ]
-      },
+      "error": "",
       "errorModel": {
         "message": "Cipher is not write accessible",
         "object": "error"
       },
-      "error": "",
       "error_description": "",
       "exceptionMessage": null,
       "exceptionStackTrace": null,
       "innerExceptionMessage": null,
-      "object": "error"
+      "message": "Cipher is not write accessible",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Cipher is not write accessible"
+        ]
+      }
     }
   },
   {
     "name": "bob first",
     "request": "DELETE /api/organizations/<uuid:1>",
     "status": 401,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "text/html; charset=utf-8"
+    },
     "body": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"utf-8\">\n    <meta name=\"color-scheme\" content=\"light dark\">\n    <title>401 Unauthorized</title>\n</head>\n<body align=\"center\">\n    <div role=\"main\" align=\"center\">\n        <h1>401: Unauthorized</h1>\n        <p>The request requires user authentication.</p>\n        <hr />\n    </div>\n    <div role=\"contentinfo\" align=\"center\">\n        <small>Rocket</small>\n    </div>\n</body>\n</html>"
   }
 ]

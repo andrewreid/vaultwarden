@@ -3,11 +3,15 @@
     "name": "alice first",
     "request": "POST /api/sends",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "accessCount": 0,
       "accessId": "<accessId:1>",
       "authType": 2,
-      "deletionDate": "<date>",
+      "deletionDate": "<in one week>",
       "disabled": false,
       "emails": null,
       "expirationDate": null,
@@ -32,11 +36,15 @@
     "name": "alice first",
     "request": "PUT /api/sends/<uuid:1>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "accessCount": 0,
       "accessId": "<accessId:1>",
       "authType": 2,
-      "deletionDate": "<date>",
+      "deletionDate": "<in one week>",
       "disabled": false,
       "emails": null,
       "expirationDate": null,
@@ -61,6 +69,10 @@
     "name": "anyone",
     "request": "POST /identity/connect/token",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "access_token": "<jwt>",
       "expires_in": 120,
@@ -72,6 +84,10 @@
     "name": "anyone",
     "request": "POST /api/sends/access",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "creatorIdentifier": "alice@baseline.example",
       "expirationDate": null,
@@ -90,6 +106,10 @@
     "name": "anyone",
     "request": "POST /api/sends/access",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "creatorIdentifier": "alice@baseline.example",
       "expirationDate": null,
@@ -108,34 +128,42 @@
     "name": "anyone",
     "request": "POST /api/sends/access",
     "status": 404,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
-      "message": "Send does not exist or is no longer available",
-      "validationErrors": {
-        "": [
-          "Send does not exist or is no longer available"
-        ]
-      },
+      "error": "",
       "errorModel": {
         "message": "Send does not exist or is no longer available",
         "object": "error"
       },
-      "error": "",
       "error_description": "",
       "exceptionMessage": null,
       "exceptionStackTrace": null,
       "innerExceptionMessage": null,
-      "object": "error"
+      "message": "Send does not exist or is no longer available",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Send does not exist or is no longer available"
+        ]
+      }
     }
   },
   {
     "name": "alice first",
     "request": "POST /api/sends",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "accessCount": 0,
       "accessId": "<accessId:2>",
       "authType": 1,
-      "deletionDate": "<date>",
+      "deletionDate": "<in one week>",
       "disabled": false,
       "emails": null,
       "expirationDate": null,
@@ -160,6 +188,10 @@
     "name": "anyone",
     "request": "POST /identity/connect/token",
     "status": 400,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "error": "invalid_request",
       "kind": "expected_server",
@@ -170,6 +202,10 @@
     "name": "anyone",
     "request": "POST /identity/connect/token",
     "status": 404,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "error": "invalid_grant",
       "kind": "expected_server",
@@ -180,6 +216,10 @@
     "name": "anyone",
     "request": "POST /identity/connect/token",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "access_token": "<jwt>",
       "expires_in": 120,
@@ -191,6 +231,10 @@
     "name": "alice first",
     "request": "POST /api/sends/file/v2",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "fileUploadType": 0,
       "object": "send-fileUpload",
@@ -198,7 +242,7 @@
         "accessCount": 0,
         "accessId": "<accessId:3>",
         "authType": 2,
-        "deletionDate": "<date>",
+        "deletionDate": "<in one week>",
         "disabled": false,
         "emails": null,
         "expirationDate": null,
@@ -227,12 +271,20 @@
     "name": "alice first",
     "request": "POST /api/sends/<uuid:3>/file/<file:1>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
     "body": ""
   },
   {
     "name": "anyone",
     "request": "POST /identity/connect/token",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "access_token": "<jwt>",
       "expires_in": 120,
@@ -244,6 +296,10 @@
     "name": "anyone",
     "request": "POST /api/sends/access/file/<file:1>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "id": "<file:1>",
       "object": "send-fileDownload",
@@ -254,35 +310,47 @@
     "name": "anyone",
     "request": "GET <url>/api/sends/<uuid:3>/<file:1>?t=<jwt>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
     "body": "synthetic encrypted Send"
   },
   {
     "name": "alice first",
     "request": "DELETE /api/sends/<uuid:1>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
     "body": ""
   },
   {
     "name": "alice first",
     "request": "GET /api/sends/<uuid:1>",
     "status": 404,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
-      "message": "Resource not found.",
-      "validationErrors": {
-        "": [
-          "Resource not found."
-        ]
-      },
+      "error": "",
       "errorModel": {
         "message": "Resource not found.",
         "object": "error"
       },
-      "error": "",
       "error_description": "",
       "exceptionMessage": null,
       "exceptionStackTrace": null,
       "innerExceptionMessage": null,
-      "object": "error"
+      "message": "Resource not found.",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Resource not found."
+        ]
+      }
     }
   }
 ]

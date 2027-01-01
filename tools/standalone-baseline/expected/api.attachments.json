@@ -3,6 +3,10 @@
     "name": "alice first",
     "request": "POST /api/ciphers/<uuid:1>/attachment/v2",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "attachmentId": "<file:1>",
       "cipherResponse": {
@@ -65,6 +69,10 @@
     "name": "alice first",
     "request": "GET /api/ciphers/<uuid:1>/attachment/<file:1>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "fileName": "2.1Z7VkIA8UMqQspYvrvtDCw==|Ryg2UOOj8ZoavfHLv6dB1CIVzuirwEBO0PlamC17kZg=|PRhWAjK37W2V+3VwxBsK/DxmS0pAZrQO+6yiSq4B8/U=",
       "id": "<file:1>",
@@ -79,18 +87,30 @@
     "name": "anyone",
     "request": "GET <url>/attachments/<uuid:1>/<file:1>?token=<jwt>",
     "status": 404,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "text/html; charset=utf-8"
+    },
     "body": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"utf-8\">\n    <meta name=\"color-scheme\" content=\"light dark\">\n    <title>404 Not Found</title>\n</head>\n<body align=\"center\">\n    <div role=\"main\" align=\"center\">\n        <h1>404: Not Found</h1>\n        <p>The requested resource could not be found.</p>\n        <hr />\n    </div>\n    <div role=\"contentinfo\" align=\"center\">\n        <small>Rocket</small>\n    </div>\n</body>\n</html>"
   },
   {
     "name": "alice first",
     "request": "POST /api/ciphers/<uuid:1>/attachment/<file:1>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
     "body": ""
   },
   {
     "name": "alice first",
     "request": "GET /api/ciphers/<uuid:1>/attachment/<file:1>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "fileName": "2.1Z7VkIA8UMqQspYvrvtDCw==|Ryg2UOOj8ZoavfHLv6dB1CIVzuirwEBO0PlamC17kZg=|PRhWAjK37W2V+3VwxBsK/DxmS0pAZrQO+6yiSq4B8/U=",
       "id": "<file:1>",
@@ -105,18 +125,30 @@
     "name": "anyone",
     "request": "GET <url>/attachments/<uuid:1>/<file:1>?token=<jwt>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": null
+    },
     "body": "synthetic encrypted attachment"
   },
   {
     "name": "anyone",
     "request": "GET <url>/attachments/<uuid:1>/<file:1>?token=invalid",
     "status": 404,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "text/html; charset=utf-8"
+    },
     "body": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"utf-8\">\n    <meta name=\"color-scheme\" content=\"light dark\">\n    <title>404 Not Found</title>\n</head>\n<body align=\"center\">\n    <div role=\"main\" align=\"center\">\n        <h1>404: Not Found</h1>\n        <p>The requested resource could not be found.</p>\n        <hr />\n    </div>\n    <div role=\"contentinfo\" align=\"center\">\n        <small>Rocket</small>\n    </div>\n</body>\n</html>"
   },
   {
     "name": "alice first",
     "request": "DELETE /api/ciphers/<uuid:1>/attachment/<file:1>",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "cipher": {
         "archivedDate": null,
@@ -165,6 +197,10 @@
     "name": "anyone",
     "request": "GET <url>/attachments/<uuid:1>/<file:1>?token=<jwt>",
     "status": 404,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "text/html; charset=utf-8"
+    },
     "body": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"utf-8\">\n    <meta name=\"color-scheme\" content=\"light dark\">\n    <title>404 Not Found</title>\n</head>\n<body align=\"center\">\n    <div role=\"main\" align=\"center\">\n        <h1>404: Not Found</h1>\n        <p>The requested resource could not be found.</p>\n        <hr />\n    </div>\n    <div role=\"contentinfo\" align=\"center\">\n        <small>Rocket</small>\n    </div>\n</body>\n</html>"
   }
 ]

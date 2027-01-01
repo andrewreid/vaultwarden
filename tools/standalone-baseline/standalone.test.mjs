@@ -8,41 +8,35 @@ import { EXTERNAL_URL, Recorder, Server, encrypted, matchesExpected, normalize, 
 
 const options = { skip: EXTERNAL_URL && "needs to start the server itself" };
 
-// Runs every job each second, so that none has to be waited for
-const EVERY_SECOND = "* * * * * *";
-const SCHEDULES = [
-    "SEND_PURGE_SCHEDULE",
-    "TRASH_PURGE_SCHEDULE",
-    "INCOMPLETE_2FA_SCHEDULE",
-    "EMERGENCY_NOTIFICATION_REMINDER_SCHEDULE",
-    "EMERGENCY_REQUEST_TIMEOUT_SCHEDULE",
-    "EVENT_CLEANUP_SCHEDULE",
-    "AUTH_REQUEST_PURGE_SCHEDULE",
-    "DUO_CONTEXT_PURGE_SCHEDULE",
-    "PURGE_INCOMPLETE_SSO_AUTH",
-    "PURGE_SENDS_OTP",
-];
-const eagerJobs = { JOB_POLL_INTERVAL_MS: "50", ...Object.fromEntries(SCHEDULES.map((name) => [name, EVERY_SECOND])) };
-
-// What each job logs when it runs
+// What each job logs when it runs. The log is the only thing that all jobs have in common and that shows from the
+// outside, so these have to follow when a message changes.
 const JOBS = {
-    "Purging sends": "SEND_PURGE_SCHEDULE",
-    "Purging trashed ciphers": "TRASH_PURGE_SCHEDULE",
-    "Sending notifications for incomplete 2FA logins": "INCOMPLETE_2FA_SCHEDULE",
-    "Start emergency_notification_reminder_job": "EMERGENCY_NOTIFICATION_REMINDER_SCHEDULE",
-    "Start emergency_request_timeout_job": "EMERGENCY_REQUEST_TIMEOUT_SCHEDULE",
-    "Start events cleanup job": "EVENT_CLEANUP_SCHEDULE",
-    "Purging auth requests": "AUTH_REQUEST_PURGE_SCHEDULE",
-    "Purging Duo authentication contexts": "DUO_CONTEXT_PURGE_SCHEDULE",
-    "Purging expired sso_auth": "PURGE_INCOMPLETE_SSO_AUTH",
-    "Purging expired sends_otp": "PURGE_SENDS_OTP",
+    SEND_PURGE_SCHEDULE: "Purging sends",
+    TRASH_PURGE_SCHEDULE: "Purging trashed ciphers",
+    INCOMPLETE_2FA_SCHEDULE: "Sending notifications for incomplete 2FA logins",
+    EMERGENCY_NOTIFICATION_REMINDER_SCHEDULE: "Start emergency_notification_reminder_job",
+    EMERGENCY_REQUEST_TIMEOUT_SCHEDULE: "Start emergency_request_timeout_job",
+    EVENT_CLEANUP_SCHEDULE: "Start events cleanup job",
+    AUTH_REQUEST_PURGE_SCHEDULE: "Purging auth requests",
+    DUO_CONTEXT_PURGE_SCHEDULE: "Purging Duo authentication contexts",
+    PURGE_INCOMPLETE_SSO_AUTH: "Purging expired sso_auth",
+    PURGE_SENDS_OTP: "Purging expired sends_otp",
 };
-const runs = (server, message) => server.log.split(message).length - 1;
-const jobsThatRan = (server) =>
-    Object.keys(JOBS)
-        .filter((message) => runs(server, message))
-        .map((message) => JOBS[message])
-        .sort();
+// The message has to be all that follows the level
+const runs = (server, job) => server.log.split(`[DEBUG] ${JOBS[job]}\n`).length - 1;
+const jobsThatRan = (server) => Object.keys(JOBS).filter((job) => runs(server, job)).sort();
+
+// Runs the given jobs each second, so that none has to be waited for, and no others
+const eager = (jobs) => ({
+    JOB_POLL_INTERVAL_MS: "50",
+    ...Object.fromEntries(Object.keys(JOBS).map((job) => [job, jobs.includes(job) ? "* * * * * *" : ""])),
+});
+const eagerJobs = eager(Object.keys(JOBS));
+const WITH_EVENTS = { ORG_EVENTS_ENABLED: "true", EVENTS_DAYS_RETAIN: "1" };
+
+// How the diagnostics mask an address: see `privacy_mask` in src/config.rs
+const masked = (value) =>
+    value.replace(/[^,]/g, (char, i) => ((char === ":" && i < 11) || (char === "/" && i < 13) ? char : "*"));
 
 const expiredSend = {
     type: 0,
@@ -58,12 +52,22 @@ test("effective configuration", options, async (t) => {
     const server = await Server.start();
     try {
         const recorder = new Recorder(server);
-        const { body } = await recorder.call("admin", "GET", "/admin/diagnostics/config", {
+        const { status, body } = await recorder.call("admin", "GET", "/admin/diagnostics/config", {
             headers: { Accept: "application/json" },
         });
-        // They depend on the address and the database. Their text is masked, but not its length.
-        for (const key of ["database_url", "domain", "domain_origin", "sso_callback_path"]) delete body[key];
+        assert.equal(status, 200);
         const folder = body.data_folder;
+        // These depend on the address and the database of the run, and so does the length of their masks
+        const perRun = {
+            domain: masked(server.url),
+            domain_origin: masked(server.url),
+            sso_callback_path: masked(`${server.url}/identity/connect/oidc-signin`),
+            database_url: masked(process.env.VW_BASELINE_DATABASE_URL ?? `sqlite://${folder}/db.sqlite3`),
+        };
+        for (const [key, value] of Object.entries(perRun)) {
+            assert.equal(body[key], value, key);
+            body[key] = "<masked>";
+        }
         for (const [key, value] of Object.entries(body)) {
             if (typeof value === "string") body[key] = value.replaceAll(folder, "<data>");
         }
@@ -74,21 +78,28 @@ test("effective configuration", options, async (t) => {
 });
 
 test("jobs that run", options, async (t) => {
-    // By the third run of a job, every other job that is registered with the same schedule has run as well
-    const ran = async (env) => {
-        const server = await Server.start({ ...eagerJobs, ...env });
+    // By the third run of `last`, every other job that is registered with the same schedule has run as well
+    const ran = async (last, env) => {
+        const server = await Server.start(env);
         try {
-            await until("the jobs have run", () => runs(server, "Purging sends") >= 3);
+            await until(`${last} has run`, () => runs(server, last) >= 3);
             return jobsThatRan(server);
         } finally {
             await server.stop();
         }
     };
-    matchesExpected(t, "jobs", {
-        "by default": await ran({}),
-        "with ORG_EVENTS_ENABLED and EVENTS_DAYS_RETAIN": await ran({ ORG_EVENTS_ENABLED: "true", EVENTS_DAYS_RETAIN: "1" }),
-        "with an empty TRASH_PURGE_SCHEDULE": await ran({ TRASH_PURGE_SCHEDULE: "" }),
-    });
+    const expected = {
+        "by default": await ran("SEND_PURGE_SCHEDULE", eagerJobs),
+        "with ORG_EVENTS_ENABLED and EVENTS_DAYS_RETAIN": await ran("SEND_PURGE_SCHEDULE", { ...eagerJobs, ...WITH_EVENTS }),
+    };
+    matchesExpected(t, "jobs", expected);
+
+    // Each on its own, with the other schedules empty: it runs on its own schedule, and the others don't run at all
+    await Promise.all(
+        Object.keys(JOBS).map(async (job) => {
+            assert.deepEqual(await ran(job, { ...eager([job]), ...WITH_EVENTS }), [job], `with only ${job}`);
+        }),
+    );
 });
 
 test("JOB_POLL_INTERVAL_MS=0 turns the jobs off, and they catch up once they are on", options, async () => {

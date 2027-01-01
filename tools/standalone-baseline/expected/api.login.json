@@ -3,12 +3,20 @@
     "name": "alice first",
     "request": "POST /identity/accounts/register/send-verification-email",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "text/plain; charset=utf-8"
+    },
     "body": "<jwt>"
   },
   {
     "name": "alice first",
     "request": "POST /identity/accounts/register/finish",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "object": "registerFinish"
     }
@@ -17,35 +25,47 @@
     "name": "alice first",
     "request": "POST /identity/accounts/register/send-verification-email",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "text/plain; charset=utf-8"
+    },
     "body": "<jwt>"
   },
   {
     "name": "alice first",
     "request": "POST /identity/accounts/register/finish",
     "status": 400,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
-      "message": "Registration not allowed or user already exists",
-      "validationErrors": {
-        "": [
-          "Registration not allowed or user already exists"
-        ]
-      },
+      "error": "",
       "errorModel": {
         "message": "Registration not allowed or user already exists",
         "object": "error"
       },
-      "error": "",
       "error_description": "",
       "exceptionMessage": null,
       "exceptionStackTrace": null,
       "innerExceptionMessage": null,
-      "object": "error"
+      "message": "Registration not allowed or user already exists",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Registration not allowed or user already exists"
+        ]
+      }
     }
   },
   {
     "name": "alice first",
     "request": "POST /identity/accounts/prelogin",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "kdf": 0,
       "kdfIterations": 600000,
@@ -64,6 +84,10 @@
     "name": "alice first",
     "request": "POST /identity/accounts/prelogin/password",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "kdf": 0,
       "kdfIterations": 600000,
@@ -82,29 +106,37 @@
     "name": "alice first",
     "request": "POST /identity/connect/token",
     "status": 400,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
-      "message": "Username or password is incorrect. Try again",
-      "validationErrors": {
-        "": [
-          "Username or password is incorrect. Try again"
-        ]
-      },
+      "error": "",
       "errorModel": {
         "message": "Username or password is incorrect. Try again",
         "object": "error"
       },
-      "error": "",
       "error_description": "",
       "exceptionMessage": null,
       "exceptionStackTrace": null,
       "innerExceptionMessage": null,
-      "object": "error"
+      "message": "Username or password is incorrect. Try again",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Username or password is incorrect. Try again"
+        ]
+      }
     }
   },
   {
     "name": "alice first",
     "request": "POST /identity/connect/token",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "AccountKeys": {
         "object": "privateKeys",
@@ -154,6 +186,10 @@
     "name": "alice first",
     "request": "GET /api/accounts/profile",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "_status": 0,
       "accountKeys": {
@@ -193,12 +229,20 @@
     "name": "alice first",
     "request": "GET /api/accounts/revision-date",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": "<milliseconds>"
   },
   {
     "name": "alice first",
     "request": "POST /identity/connect/token",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "access_token": "<jwt>",
       "expires_in": 7200,
@@ -211,6 +255,10 @@
     "name": "alice first",
     "request": "GET /api/devices",
     "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "continuationToken": null,
       "data": [
@@ -235,6 +283,10 @@
     "name": "alice first",
     "request": "POST /identity/connect/token",
     "status": 400,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "application/json"
+    },
     "body": {
       "error": "invalid_grant"
     }
@@ -243,6 +295,10 @@
     "name": "alice first",
     "request": "GET /api/accounts/profile",
     "status": 401,
+    "headers": {
+      "cache-control": "no-cache, no-store, max-age=0",
+      "content-type": "text/html; charset=utf-8"
+    },
     "body": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"utf-8\">\n    <meta name=\"color-scheme\" content=\"light dark\">\n    <title>401 Unauthorized</title>\n</head>\n<body align=\"center\">\n    <div role=\"main\" align=\"center\">\n        <h1>401: Unauthorized</h1>\n        <p>The request requires user authentication.</p>\n        <hr />\n    </div>\n    <div role=\"contentinfo\" align=\"center\">\n        <small>Rocket</small>\n    </div>\n</body>\n</html>"
   }
 ]

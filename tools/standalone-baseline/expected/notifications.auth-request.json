@@ -4,6 +4,10 @@
       "name": "anyone",
       "request": "POST /api/auth-requests",
       "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      },
       "body": {
         "creationDate": "<date>",
         "id": "<uuid:1>",
@@ -24,6 +28,10 @@
       "name": "alice first",
       "request": "GET /api/auth-requests/pending",
       "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      },
       "body": {
         "continuationToken": null,
         "data": [
@@ -50,6 +58,10 @@
       "name": "alice first",
       "request": "PUT /api/auth-requests/<uuid:1>",
       "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      },
       "body": {
         "creationDate": "<date>",
         "id": "<uuid:1>",
@@ -70,29 +82,37 @@
       "name": "anyone",
       "request": "GET /api/auth-requests/<uuid:1>/response?code=wrong",
       "status": 400,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      },
       "body": {
-        "message": "AuthRequest doesn't exist",
-        "validationErrors": {
-          "": [
-            "AuthRequest doesn't exist"
-          ]
-        },
+        "error": "",
         "errorModel": {
           "message": "AuthRequest doesn't exist",
           "object": "error"
         },
-        "error": "",
         "error_description": "",
         "exceptionMessage": null,
         "exceptionStackTrace": null,
         "innerExceptionMessage": null,
-        "object": "error"
+        "message": "AuthRequest doesn't exist",
+        "object": "error",
+        "validationErrors": {
+          "": [
+            "AuthRequest doesn't exist"
+          ]
+        }
       }
     },
     {
       "name": "anyone",
       "request": "GET /api/auth-requests/<uuid:1>/response?code=synthetic%20code",
       "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0",
+        "content-type": "application/json"
+      },
       "body": {
         "creationDate": "<date>",
         "id": "<uuid:1>",
@@ -120,11 +140,11 @@
         [
           {
             "ContextId": "<uuid:2>",
-            "Type": 15,
             "Payload": {
               "Id": "<uuid:1>",
               "UserId": "<uuid:3>"
-            }
+            },
+            "Type": 15
           }
         ]
       ],
@@ -136,11 +156,11 @@
         [
           {
             "ContextId": "<uuid:4>",
-            "Type": 16,
             "Payload": {
               "Id": "<uuid:1>",
               "UserId": "<uuid:3>"
-            }
+            },
+            "Type": 16
           }
         ]
       ]
@@ -153,11 +173,11 @@
         "AuthRequestResponseRecieved",
         [
           {
-            "Type": 16,
             "Payload": {
               "Id": "<uuid:1>",
               "UserId": "<uuid:3>"
             },
+            "Type": 16,
             "UserId": "<uuid:3>"
           }
         ]

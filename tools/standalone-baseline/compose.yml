@@ -1,0 +1,12 @@
+# On top of playwright/docker-compose.yml, so that each run has databases of its own: without the fixed container names,
+# and on any free port of the loopback address. See run.sh.
+services:
+  Mariadb:
+    container_name: !reset null
+    ports: !override ["127.0.0.1::3306"]
+  Mysql:
+    container_name: !reset null
+    ports: !override ["127.0.0.1::3306"]
+  Postgres:
+    container_name: !reset null
+    ports: !override ["127.0.0.1::5432"]

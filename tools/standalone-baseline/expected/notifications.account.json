@@ -1,234 +1,281 @@
-{
-  "changes": [
-    "alice first: POST /api/folders 200",
-    "alice first: PUT /api/folders/<uuid:1> 200",
-    "alice first: POST /api/ciphers 200",
-    "alice first: PUT /api/ciphers/<uuid:2> 200",
-    "alice first: POST /api/ciphers/<uuid:2>/attachment/v2 200",
-    "alice first: POST /api/ciphers/<uuid:2>/attachment/<file:1> 200",
-    "alice first: PUT /api/ciphers/<uuid:2>/delete 200",
-    "alice first: PUT /api/ciphers/<uuid:2>/restore 200",
-    "alice first: DELETE /api/ciphers/<uuid:2> 200",
-    "alice first: DELETE /api/folders/<uuid:1> 200",
-    "alice first: POST /api/sends 200",
-    "alice first: DELETE /api/sends/<uuid:3> 200",
-    "alice first: PUT /api/settings/domains 200"
-  ],
-  "messages": [
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
+[
+  {
+    "change": "alice first: POST /api/folders 200",
+    "messages": [
       [
-        {
-          "ContextId": "<uuid:4>",
-          "Type": 7,
-          "Payload": {
-            "Id": "<uuid:1>",
-            "UserId": "<uuid:5>",
-            "RevisionDate": "<date>"
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:1>",
+            "Payload": {
+              "Id": "<uuid:2>",
+              "RevisionDate": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 7
           }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": "<uuid:4>",
-          "Type": 8,
-          "Payload": {
-            "Id": "<uuid:1>",
-            "UserId": "<uuid:5>",
-            "RevisionDate": "<date>"
-          }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": "<uuid:4>",
-          "Type": 1,
-          "Payload": {
-            "Id": "<uuid:2>",
-            "UserId": "<uuid:5>",
-            "OrganizationId": null,
-            "CollectionIds": null,
-            "RevisionDate": "<date>"
-          }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": "<uuid:4>",
-          "Type": 0,
-          "Payload": {
-            "Id": "<uuid:2>",
-            "UserId": "<uuid:5>",
-            "OrganizationId": null,
-            "CollectionIds": null,
-            "RevisionDate": "<date>"
-          }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": "<uuid:4>",
-          "Type": 0,
-          "Payload": {
-            "Id": "<uuid:2>",
-            "UserId": "<uuid:5>",
-            "OrganizationId": null,
-            "CollectionIds": null,
-            "RevisionDate": "<date>"
-          }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": "<uuid:4>",
-          "Type": 0,
-          "Payload": {
-            "Id": "<uuid:2>",
-            "UserId": "<uuid:5>",
-            "OrganizationId": null,
-            "CollectionIds": null,
-            "RevisionDate": "<date>"
-          }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": "<uuid:4>",
-          "Type": 0,
-          "Payload": {
-            "Id": "<uuid:2>",
-            "UserId": "<uuid:5>",
-            "OrganizationId": null,
-            "CollectionIds": null,
-            "RevisionDate": "<date>"
-          }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": "<uuid:4>",
-          "Type": 2,
-          "Payload": {
-            "Id": "<uuid:2>",
-            "UserId": "<uuid:5>",
-            "OrganizationId": null,
-            "CollectionIds": null,
-            "RevisionDate": "<date>"
-          }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": "<uuid:4>",
-          "Type": 3,
-          "Payload": {
-            "Id": "<uuid:1>",
-            "UserId": "<uuid:5>",
-            "RevisionDate": "<date>"
-          }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": null,
-          "Type": 12,
-          "Payload": {
-            "Id": "<uuid:3>",
-            "UserId": "<uuid:5>",
-            "RevisionDate": "<date>"
-          }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": null,
-          "Type": 14,
-          "Payload": {
-            "Id": "<uuid:3>",
-            "UserId": "<uuid:5>",
-            "RevisionDate": "<date>"
-          }
-        }
-      ]
-    ],
-    [
-      1,
-      {},
-      null,
-      "ReceiveMessage",
-      [
-        {
-          "ContextId": null,
-          "Type": 10,
-          "Payload": {
-            "UserId": "<uuid:5>",
-            "Date": "<date>"
-          }
-        }
+        ]
       ]
     ]
-  ]
-}
+  },
+  {
+    "change": "alice first: PUT /api/folders/<uuid:2> 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:1>",
+            "Payload": {
+              "Id": "<uuid:2>",
+              "RevisionDate": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 8
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: POST /api/ciphers 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:1>",
+            "Payload": {
+              "CollectionIds": null,
+              "Id": "<uuid:4>",
+              "OrganizationId": null,
+              "RevisionDate": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 1
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: PUT /api/ciphers/<uuid:4> 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:1>",
+            "Payload": {
+              "CollectionIds": null,
+              "Id": "<uuid:4>",
+              "OrganizationId": null,
+              "RevisionDate": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 0
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: POST /api/ciphers/<uuid:4>/attachment/v2 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:1>",
+            "Payload": {
+              "CollectionIds": null,
+              "Id": "<uuid:4>",
+              "OrganizationId": null,
+              "RevisionDate": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 0
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: POST /api/ciphers/<uuid:4>/attachment/<file:1> 200",
+    "messages": []
+  },
+  {
+    "change": "alice first: PUT /api/ciphers/<uuid:4>/delete 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:1>",
+            "Payload": {
+              "CollectionIds": null,
+              "Id": "<uuid:4>",
+              "OrganizationId": null,
+              "RevisionDate": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 0
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: PUT /api/ciphers/<uuid:4>/restore 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:1>",
+            "Payload": {
+              "CollectionIds": null,
+              "Id": "<uuid:4>",
+              "OrganizationId": null,
+              "RevisionDate": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 0
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: DELETE /api/ciphers/<uuid:4> 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:1>",
+            "Payload": {
+              "CollectionIds": null,
+              "Id": "<uuid:4>",
+              "OrganizationId": null,
+              "RevisionDate": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 2
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: DELETE /api/folders/<uuid:2> 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": "<uuid:1>",
+            "Payload": {
+              "Id": "<uuid:2>",
+              "RevisionDate": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 3
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: POST /api/sends 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": null,
+            "Payload": {
+              "Id": "<uuid:5>",
+              "RevisionDate": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 12
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: DELETE /api/sends/<uuid:5> 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": null,
+            "Payload": {
+              "Id": "<uuid:5>",
+              "RevisionDate": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 14
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "change": "alice first: PUT /api/settings/domains 200",
+    "messages": [
+      [
+        1,
+        {},
+        null,
+        "ReceiveMessage",
+        [
+          {
+            "ContextId": null,
+            "Payload": {
+              "Date": "<date>",
+              "UserId": "<uuid:3>"
+            },
+            "Type": 10
+          }
+        ]
+      ]
+    ]
+  }
+]

@@ -6,7 +6,7 @@ What a single Vaultwarden process does today, recorded so that the HA work can s
 | | |
 |---|---|
 | Pinned commit | `8c567d959512e6bd6aa7a90a06a1bba93afd5e40` (`1.38.0-8c567d95`) |
-| Recorded | 2027-01-01. `main` has only gained tests and documents since (`1cd8a853`) |
+| Recorded | 2027-01-01. `main` has only gained tests and documents since (`c130e031`) |
 | Result | Every existing check that was run passes, and so does the new baseline on all four databases. **No pre-existing failures were found.** |
 
 ## Running the baseline
@@ -26,12 +26,16 @@ plugin. Nothing is installed: the harness only uses what Node.js ships with. The
 [`run.sh`](../../tools/standalone-baseline/run.sh) lists the options.
 
 Building needs the MariaDB and PostgreSQL client libraries. Where pkg-config doesn't find them, `MYSQLCLIENT_LIB_DIR`,
-`MYSQLCLIENT_VERSION` and `PQ_LIB_DIR` tell where they are, as in `.github/workflows/build.yml`. The Playwright tests use
-the same database containers, so the two can't run at once.
+`MYSQLCLIENT_VERSION` and `PQ_LIB_DIR` tell where they are, as in `.github/workflows/build.yml`.
+
+The databases are the services of the Playwright tests, but each run has its own containers, on a free port of the
+loopback address. Runs can go on at the same time, also for the same database and next to Playwright. A run that is
+killed can leave its containers behind: they are in a compose project named `vw-baseline-*`.
 
 - `VW_BASELINE_BIN=<path>` tests a binary that is already built, such as a release build.
 - `VW_BASELINE_URL=<url>` runs the client fixtures against a server that is already running, such as one chosen replica.
-  The fixtures that start their own server are skipped.
+  The fixtures that start their own server are skipped. Both `http` and `https` work, and for a certificate that Node.js
+  doesn't trust there is `NODE_EXTRA_CA_CERTS`. A server that stops answering fails a fixture after 15 seconds.
 - `--test-update-snapshots` records what the server does now. The change to `expected/` is then part of the review: a
   compatibility refactor should have none.
 
@@ -41,20 +45,26 @@ The `Standalone baseline` workflow runs all four on every pull request that chan
 
 The fixtures drive the real binary over HTTP and WebSocket and compare the complete answers with
 [`tools/standalone-baseline/expected/`](../../tools/standalone-baseline/expected). **There is one set of expectations
-for all databases.** Ids, dates, tokens and addresses are replaced by placeholders. Ids are numbered, so that it still
-shows where the same one is used.
+for all databases.** An answer is its status, its `Content-Type` and `Cache-Control`, and its body. Ids, tokens and
+addresses are replaced by placeholders. Ids are numbered, so that it still shows where the same one is used. A date is
+only replaced when it is one of the run itself, or the one that the client chose. The order of the keys of a JSON object
+doesn't count, that of a list does.
 
 | Area | Expected behaviour | Recorded in |
 |---|---|---|
-| API | Registration, prelogin, login, refresh and their failures; folders; creating, editing, trashing, restoring and deleting ciphers; the conflict on an outdated copy; sync; attachments and file Sends from reservation to download; text Sends with an access limit and a password; organizations, invitations without mail, confirmation, and read-only access | `api.*.json` |
-| Configuration | The effective value of every option in a baseline run, as the admin diagnostics report it | `configuration.json` |
-| Notifications | The handshake and who may connect; each message of a series of edits, on both devices of the account and not on another account's; an organization's edits at a member; login with device, on the account's hub and the anonymous one; the logout when all sessions are ended | `notifications.*.json` |
-| Scheduling | Which jobs run by default, with organization events on, and with an empty schedule; that `JOB_POLL_INTERVAL_MS=0` turns them off; that an expired Send is kept until the job runs and then purged | `jobs.json`, `standalone.test.mjs` |
+| API | Registration, prelogin, login, refresh and their failures; folders; creating, editing, trashing, restoring and deleting ciphers; the conflict on an outdated copy; sync; attachments and file Sends from reservation to download; text Sends with an access limit and a password; organizations, invitations without mail, confirmation, and read-only access; the security headers | `api.*.json` |
+| Configuration | The effective value of every option in a baseline run, as the admin diagnostics report it. The four that depend on the address and the database are compared in the test, masked as the diagnostics do | `configuration.json`, `standalone.test.mjs` |
+| Notifications | The handshake and who may connect; the messages that each of a series of changes sends, on both devices of the account and not on another account's; an organization's edits at a member; login with device, on the account's hub and the anonymous one; the logout when all sessions are ended | `notifications.*.json` |
+| Scheduling | Which jobs run by default, and with organization events on; that each job follows its own schedule, and doesn't run when that is empty; that `JOB_POLL_INTERVAL_MS=0` turns them off; that an expired Send is kept until the job runs and then purged | `jobs.json`, `standalone.test.mjs` |
 | Restart | Access and refresh tokens, and the vault, outlive a restart on the same data | `standalone.test.mjs` |
 
 The accounts are synthetic. What a client would encrypt is derived from a label: it has the form of an encrypted string,
 but doesn't decrypt to anything, and there are no secrets. Real client encryption is covered by the Playwright and SDK
 tests below.
+
+That a job ran shows in the log. It is the only thing that all jobs have in common and that is visible from the outside,
+so those fixtures compare one complete log message per job, and have to follow when such a message changes. The effect
+of a job is only checked for the Send purge. JOB-01 is to cover the others.
 
 ### Default schedules
 
@@ -93,8 +103,9 @@ CFG-01 covers the precedence of configuration sources, admin changes, malformed 
 
 - **BUS**: every connection of the account gets each message, including the device that made the change. That device
   recognises its own by `ContextId`, which is null for Sends, settings and logouts.
-- **BUS, FIL**: reserving an attachment is what notifies the other devices, not uploading it. Until the upload, the
-  cipher lists the attachment and its download answers 404.
+- **BUS, FIL**: reserving an attachment is what notifies the other devices, not uploading it. The fixture waits for the
+  messages of the reservation before it uploads, and checks that the upload sends none. Until the upload, the cipher
+  lists the attachment and its download answers 404.
 - **BUS**: moving a cipher to the trash is an update (type 0). Only a permanent deletion has type 2.
 - **JOB**: a job acts on what is due in the database, not on missed runs. What became due while the jobs were off is
   handled by the next run.
@@ -148,11 +159,24 @@ in docker 29.2.1 (a Colima VM).
 | MariaDB | 12.3.3 | 15 passed |
 | MySQL | 9.7.4 | 15 passed |
 | PostgreSQL | 18.7 | 15 passed |
-| `VW_BASELINE_URL`, on SQLite | | 11 passed, 4 skipped |
+| `VW_BASELINE_URL`, on SQLite, over `http` and over `https` | | 11 passed, 4 skipped |
 
-That the fixtures notice a change was checked with four deliberate ones: no `ContextId` on cipher messages, one job not
-registered, `JOB_POLL_INTERVAL_MS=0` ignored, and another default schedule. The five fixtures that cover them failed, and
-no others.
+### Changes that the baseline has to notice
+
+Each of these was made on its own to the server at the pinned commit, and the whole baseline run on SQLite. Every one
+failed exactly the fixtures listed, and no others.
+
+| Change | Failing fixtures |
+|---|---|
+| `src/api/notifications.rs`, `send_cipher_update`: pass `None` instead of `Some(&device.uuid)` to `create_update` | "changes by one device reach every device of the account", "changes to an organization's vault reach its members" |
+| `src/api/core/ciphers.rs`: move `notify_attachment_created` from the reservation (`post_attachment_v2`) to the upload (`save_attachment`) | "changes by one device reach every device of the account" |
+| `src/util.rs`, `AppHeaders`: answer `/attachments/` with `Cache-Control: public, max-age=3600` | "attachments" |
+| `src/api/core/sends.rs`, `post_send`: answer with the `deletionDate` `2099-01-01T00:00:00.000000Z` | "Sends" |
+| `src/api/admin.rs`, `get_diagnostics_config`: answer with status 500 and the same JSON | "effective configuration" |
+| `src/config.rs`: change the default of `send_purge_schedule` to `0 6 * * * *` | "effective configuration" |
+| `src/main.rs`, `schedule_jobs`: swap `emergency_notification_reminder_schedule()` and `emergency_request_timeout_schedule()` | "jobs that run" |
+| `src/main.rs`, `schedule_jobs`: register the `purge_sends_otp` job only when its schedule is empty | "jobs that run" |
+| `src/main.rs`, `schedule_jobs`: don't return when `job_poll_interval_ms` is 0 | "JOB_POLL_INTERVAL_MS=0 turns the jobs off, and they catch up once they are on" |
 
 ## Versions
 

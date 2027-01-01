@@ -16,9 +16,7 @@ const login = (name, extra = {}) => ({
     ...extra,
 });
 
-const inOneWeek = () => new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
-
-const send = (name, extra = {}) => ({
+const send = (recorder, name, extra = {}) => ({
     type: 0,
     authType: 2,
     key: encrypted(`${name} key`),
@@ -26,7 +24,7 @@ const send = (name, extra = {}) => ({
     notes: null,
     text: { text: encrypted(`${name} text`), hidden: false },
     maxAccessCount: 2,
-    deletionDate: inOneWeek(),
+    deletionDate: recorder.inOneWeek.toISOString(),
     expirationDate: null,
     disabled: false,
     hideEmail: false,
@@ -43,6 +41,13 @@ test("server information", async (t) => {
     await recorder.call("anyone", "GET", "/api/config");
     await recorder.call("anyone", "GET", "/api/no-such-route");
     await recorder.call("anyone", "GET", "/api/sync");
+    // What the server adds to every answer, other than to the icons and the web vault
+    const { headers } = await fetch(`${recorder.server.url}/alive`);
+    const added = [
+        ...["content-security-policy", "cross-origin-resource-policy", "permissions-policy", "referrer-policy"],
+        ...["x-content-type-options", "x-frame-options", "x-robots-tag", "x-xss-protection"],
+    ];
+    matchesExpected(t, "api.headers", Object.fromEntries(added.map((header) => [header, headers.get(header)])));
     check(t, "server", recorder);
 });
 
@@ -146,13 +151,13 @@ test("Sends", async (t) => {
             form: { grant_type: "send_access", client_id: "send", scope: "api.send.access", send_id: accessId, ...extra },
         });
 
-    const text = await alice.ok("POST", "/api/sends", send("text"));
-    await alice.ok("PUT", `/api/sends/${text.id}`, send("edited text"));
+    const text = await alice.ok("POST", "/api/sends", send(recorder, "text"));
+    await alice.ok("PUT", `/api/sends/${text.id}`, send(recorder, "edited text"));
     const { body: granted } = await accessToken(text.accessId);
     // Two accesses are allowed
     for (let i = 0; i < 3; i++) await recorder.call("anyone", "POST", "/api/sends/access", { token: granted.access_token });
 
-    const locked = await alice.ok("POST", "/api/sends", send("locked", { authType: 1, password: "synthetic" }));
+    const locked = await alice.ok("POST", "/api/sends", send(recorder, "locked", { authType: 1, password: "synthetic" }));
     await accessToken(locked.accessId);
     await accessToken(locked.accessId, { password_hash_b64: "wrong" });
     await accessToken(locked.accessId, { password_hash_b64: "synthetic" });
@@ -162,7 +167,7 @@ test("Sends", async (t) => {
     const file = await alice.ok(
         "POST",
         "/api/sends/file/v2",
-        send("file", { type: 1, text: null, file: { fileName }, fileLength: content.length }),
+        send(recorder, "file", { type: 1, text: null, file: { fileName }, fileLength: content.length }),
     );
     await alice.upload(`/api${file.url}`, fileName, content);
     const { body: fileToken } = await accessToken(file.sendResponse.accessId);
