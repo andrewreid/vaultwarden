@@ -139,7 +139,7 @@ fn load_does_not_create_missing_config_directory() {
 }
 
 #[test]
-fn bare_relative_config_file_is_treated_as_missing() {
+fn bare_relative_config_file_loads_as_missing_and_save_changes_only_live_config() {
     run_isolated(
         |root, command| {
             fs::write(root.join("preferences.json"), r#"{"signups_allowed":false}"#).unwrap();
@@ -149,6 +149,15 @@ fn bare_relative_config_file_is_treated_as_missing() {
             let config = Config::load().await.unwrap();
             assert!(matches!(config.get_config_file_status(), ConfigFileStatus::NotFound));
             assert!(config.signups_allowed());
+
+            fs::remove_file("preferences.json").unwrap();
+            let update = serde_json::from_str(r#"{"signups_allowed":false}"#).unwrap();
+            let error = config.update_config(update, true).await.unwrap_err();
+            assert!(format!("{error:?}").contains("root is not specified"), "{error:?}");
+            assert!(!config.signups_allowed());
+            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Loaded));
+            assert!(!Path::new("preferences.json").exists());
+            assert!(!Path::new("data/config.json").exists());
         },
     );
 }
@@ -256,6 +265,23 @@ fn config_file_parse_errors_fall_back_to_env_and_defaults() {
 }
 
 #[test]
+fn deprecated_icon_blacklist_regex_is_used_only_without_a_replacement() {
+    run_isolated(
+        |_, command| {
+            command.env("ICON_BLACKLIST_REGEX", "^legacy");
+        },
+        async || {
+            let config = Config::load().await.unwrap();
+            assert_eq!(config.http_request_block_regex().as_deref(), Some("^legacy"));
+
+            fs::write("data/config.json", r#"{"http_request_block_regex":"^current"}"#).unwrap();
+            let config = Config::load().await.unwrap();
+            assert_eq!(config.http_request_block_regex().as_deref(), Some("^current"));
+        },
+    );
+}
+
+#[test]
 fn missing_or_malformed_explicit_dotenv_stops_startup() {
     run_startup_failure(|root, command| {
         command.env("ENV_FILE", "fixture.env");
@@ -267,17 +293,31 @@ fn missing_or_malformed_explicit_dotenv_stops_startup() {
 }
 
 #[test]
+fn malformed_default_dotenv_and_explicit_dotenv_io_errors_stop_startup() {
+    run_startup_failure(|root, command| {
+        fs::write(root.join(".env"), "DOMAIN=\"unterminated\n").unwrap();
+        assert_child_output(&command.output().unwrap(), 255, "Failed parsing environment file: `.env`");
+
+        fs::create_dir(root.join("env-directory")).unwrap();
+        command.env("ENV_FILE", "env-directory");
+        assert_child_output(&command.output().unwrap(), 255, "Reading environment file `env-directory` failed:");
+    });
+}
+
+#[test]
 fn direct_and_file_environment_inputs_error_when_both_set() {
-    run_startup_failure(|_, command| {
+    run_startup_failure(|root, command| {
         command.env("INVITATION_ORG_NAME_FILE", "missing-org-name");
         assert_child_output(&command.output().unwrap(), 12, "Failed to load INVITATION_ORG_NAME");
 
+        let conflict = "You should not define both INVITATION_ORG_NAME and INVITATION_ORG_NAME_FILE!";
         command.env("INVITATION_ORG_NAME", "literal");
-        assert_child_output(
-            &command.output().unwrap(),
-            12,
-            "You should not define both INVITATION_ORG_NAME and INVITATION_ORG_NAME_FILE!",
-        );
+        assert_child_output(&command.output().unwrap(), 12, conflict);
+
+        command.env_remove("INVITATION_ORG_NAME").env("INVITATION_ORG_NAME_FILE", "organization-name");
+        fs::write(root.join("organization-name"), "file value\n").unwrap();
+        fs::write(root.join(".env"), "INVITATION_ORG_NAME=dotenv\n").unwrap();
+        assert_child_output(&command.output().unwrap(), 12, conflict);
     });
 }
 

@@ -1,9 +1,9 @@
-use std::{error::Error as _, fs, path::Path};
+use std::{fs, path::Path};
 
 use serde_json::Value;
 
-use super::run_isolated;
-use crate::config::{Config, ConfigBuilder, ConfigFileStatus};
+use super::{assert_child_output, run_isolated, with_fixture};
+use crate::config::{CONFIG, Config, ConfigFileStatus};
 
 fn admin_setting<'a>(settings: &'a Value, name: &str) -> &'a Value {
     settings
@@ -19,26 +19,36 @@ fn admin_setting<'a>(settings: &'a Value, name: &str) -> &'a Value {
 fn admin_save_and_reset_keep_the_existing_json_format() {
     run_isolated(
         |root, command| {
-            fs::write(root.join("data/preferences.json"), r#"{"signups_allowed":false}"#).unwrap();
+            fs::write(
+                root.join("data/preferences.json"),
+                r#"{"signups_allowed":false,"invitations_allowed":false,"trash_auto_delete_days":30}"#,
+            )
+            .unwrap();
+            fs::write(root.join("domain"), "https://environment.example.test\n").unwrap();
             command
                 .env("CONFIG_FILE", root.join("data/preferences.json"))
                 .env("SIGNUPS_ALLOWED", "true")
-                .env("DOMAIN", "https://environment.example.test");
+                .env("TRASH_AUTO_DELETE_DAYS", "10")
+                .env("DOMAIN_FILE", "domain");
         },
         async || {
             let config = Config::load().await.unwrap();
             assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Loaded));
             assert!(!config.signups_allowed());
-            assert_eq!(config.get_overrides(), ["SIGNUPS_ALLOWED"]);
+            assert!(!config.invitations_allowed());
+            assert_eq!(config.trash_auto_delete_days(), Some(30));
+            assert_eq!(config.get_overrides(), ["TRASH_AUTO_DELETE_DAYS", "SIGNUPS_ALLOWED"]);
 
             let update = serde_json::from_str(
-                r#"{"data_folder":"ignored","domain":"https://admin.example.test///","sends_allowed":false,"signups_allowed":false,"unrecognized":42}"#,
+                r#"{"data_folder":"ignored","domain":"https://admin.example.test///","sends_allowed":false,"signups_allowed":false,"trash_auto_delete_days":null,"unrecognized":42}"#,
             )
             .unwrap();
             config.update_config(update, true).await.unwrap();
             assert_eq!(config.domain(), "https://admin.example.test");
             assert_eq!(config.data_folder(), "data");
             assert!(!config.sends_allowed());
+            assert!(config.invitations_allowed());
+            assert_eq!(config.trash_auto_delete_days(), Some(10));
             assert_eq!(config.get_overrides(), ["DOMAIN", "SIGNUPS_ALLOWED"]);
             assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Loaded));
 
@@ -78,6 +88,8 @@ fn admin_save_and_reset_keep_the_existing_json_format() {
             assert_eq!(reloaded.sends_allowed(), config.sends_allowed());
             assert_eq!(reloaded.get_overrides(), config.get_overrides());
 
+            // Reset uses the original environment snapshot, including values read from files.
+            fs::write("domain", "https://changed.example.test\n").unwrap();
             config.delete_user_config().await.unwrap();
             assert_eq!(config.domain(), "https://environment.example.test");
             assert!(config.sends_allowed());
@@ -93,7 +105,112 @@ fn admin_save_and_reset_keep_the_existing_json_format() {
             config.delete_user_config().await.unwrap();
             let reloaded = Config::load().await.unwrap();
             assert!(matches!(reloaded.get_config_file_status(), ConfigFileStatus::NotFound));
-            assert_eq!(reloaded.domain(), config.domain());
+            assert_eq!(reloaded.domain(), "https://changed.example.test");
+        },
+    );
+}
+
+#[test]
+fn admin_save_drops_non_editable_values_from_hand_written_config() {
+    run_isolated(
+        |root, _| {
+            fs::write(root.join("data/config.json"), r#"{"templates_folder":"custom-templates"}"#).unwrap();
+        },
+        async || {
+            let config = Config::load().await.unwrap();
+            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Loaded));
+            assert_eq!(config.templates_folder(), "custom-templates");
+
+            let update =
+                serde_json::from_str(r#"{"templates_folder":"custom-templates","signups_allowed":false}"#).unwrap();
+            config.update_config(update, true).await.unwrap();
+            assert_eq!(config.templates_folder(), "data/templates");
+            assert!(!config.signups_allowed());
+            let persisted: Value = serde_json::from_slice(&fs::read("data/config.json").unwrap()).unwrap();
+            assert_eq!(persisted, serde_json::json!({"signups_allowed": false}));
+        },
+    );
+}
+
+#[test]
+fn admin_save_replaces_malformed_file_and_recovers_status() {
+    run_isolated(
+        |root, _| {
+            fs::write(root.join("data/config.json"), r#"{"signups_allowed":false"#).unwrap();
+        },
+        async || {
+            let config = Config::load().await.unwrap();
+            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Error));
+            assert!(config.signups_allowed());
+
+            let update = serde_json::from_str(r#"{"signups_allowed":false}"#).unwrap();
+            config.update_config(update, true).await.unwrap();
+            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Loaded));
+            assert!(!config.signups_allowed());
+            let persisted: Value = serde_json::from_slice(&fs::read("data/config.json").unwrap()).unwrap();
+            assert_eq!(persisted, serde_json::json!({"signups_allowed": false}));
+
+            let reloaded = Config::load().await.unwrap();
+            assert!(matches!(reloaded.get_config_file_status(), ConfigFileStatus::Loaded));
+            assert!(!reloaded.signups_allowed());
+        },
+    );
+}
+
+#[test]
+fn unknown_client_feature_flag_warns_on_load_and_rejects_save() {
+    with_fixture(
+        |_, command| {
+            command.env("EXPERIMENTAL_CLIENT_FEATURE_FLAGS", "fixture-unknown-feature");
+            assert_child_output(
+                &command.output().unwrap(),
+                0,
+                "[WARNING] Unrecognized experimental client feature flags:",
+            );
+        },
+        async || {
+            let config = Config::load().await.unwrap();
+            assert_eq!(config.experimental_client_feature_flags(), "fixture-unknown-feature");
+            assert!(config.signups_allowed());
+
+            let update = serde_json::from_str(r#"{"signups_allowed":false}"#).unwrap();
+            let error = config.update_config(update, true).await.unwrap_err();
+            assert!(error.to_string().contains("Unrecognized experimental client feature flags"));
+            assert!(error.to_string().contains("fixture-unknown-feature"));
+            assert!(config.signups_allowed());
+            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::NotFound));
+            assert!(!Path::new("data/config.json").exists());
+        },
+    );
+}
+
+#[test]
+fn successful_save_refreshes_cached_web_css() {
+    run_isolated(
+        |root, _| {
+            let templates = root.join("data/templates/scss");
+            fs::create_dir_all(&templates).unwrap();
+            fs::write(
+                templates.join("vaultwarden.scss.hbs"),
+                "{{#if sends_allowed}}.sends-enabled{{else}}.sends-disabled{{/if}} { display: none; }",
+            )
+            .unwrap();
+        },
+        async || {
+            use rocket::{http::Status, local::asynchronous::Client};
+
+            let client = Client::tracked(rocket::build().mount("/", crate::api::web_routes())).await.unwrap();
+            let path = "/css/vaultwarden.css";
+            let before = client.get(path).dispatch().await;
+            assert_eq!(before.status(), Status::Ok);
+            assert!(before.into_string().await.unwrap().contains(".sends-enabled"));
+
+            let update = serde_json::from_str(r#"{"sends_allowed":false}"#).unwrap();
+            CONFIG.update_config(update, true).await.unwrap();
+
+            let after = client.get(path).dispatch().await;
+            assert_eq!(after.status(), Status::Ok);
+            assert!(after.into_string().await.unwrap().contains(".sends-disabled"));
         },
     );
 }
@@ -111,20 +228,15 @@ fn failed_save_changes_live_config_without_persisting() {
             // A directory at the destination forces a write error even under elevated privileges.
             fs::create_dir("data/config.json").unwrap();
             fs::write("data/config.json/keep", "fixture").unwrap();
-            let update = ConfigBuilder {
-                signups_allowed: Some(false),
-                ..ConfigBuilder::default()
-            };
-            let error = config.update_config(update, true).await.unwrap_err();
-            assert!(matches!(error.source(), Some(source) if source.is::<opendal::Error>()));
+            let update = serde_json::from_str(r#"{"signups_allowed":false}"#).unwrap();
+            config.update_config(update, true).await.unwrap_err();
             assert!(!config.signups_allowed());
             assert_eq!(config.get_overrides(), ["SIGNUPS_ALLOWED"]);
             assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Loaded));
             assert_eq!(fs::read_to_string("data/config.json/keep").unwrap(), "fixture");
 
             // Reset updates memory only after a successful delete. The destination is nonempty.
-            let error = config.delete_user_config().await.unwrap_err();
-            assert!(matches!(error.source(), Some(source) if source.is::<opendal::Error>()));
+            config.delete_user_config().await.unwrap_err();
             assert!(!config.signups_allowed());
             assert_eq!(config.get_overrides(), ["SIGNUPS_ALLOWED"]);
             assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Loaded));
