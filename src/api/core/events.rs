@@ -312,6 +312,18 @@ async fn log_user_event_impl(
     conn: &DbConn,
 ) {
     let memberships = Membership::find_confirmed_by_user(user_id, conn).await;
+    log_user_event_with_memberships(event_type, user_id, device_type, event_date, ip, memberships, conn).await;
+}
+
+pub(crate) async fn log_user_event_with_memberships(
+    event_type: i32,
+    user_id: &UserId,
+    device_type: i32,
+    event_date: Option<NaiveDateTime>,
+    ip: &IpAddr,
+    memberships: Vec<Membership>,
+    conn: &DbConn,
+) {
     let mut events: Vec<Event> = Vec::with_capacity(memberships.len() + 1); // We need an event per org and one without an org
 
     // Upstream saves the event also without any org_id.

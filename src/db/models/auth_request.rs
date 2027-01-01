@@ -124,29 +124,29 @@ impl AuthRequest {
         }
     }
 
-    pub async fn find_by_uuid(uuid: &AuthRequestId, conn: &DbConn) -> Option<Self> {
-        conn.run(move |conn| auth_requests::table.filter(auth_requests::uuid.eq(uuid)).first::<Self>(conn).ok()).await
+    pub(crate) async fn find_by_uuid(uuid: &AuthRequestId, conn: &DbConn) -> QueryResult<Option<Self>> {
+        conn.run(move |conn| auth_requests::table.filter(auth_requests::uuid.eq(uuid)).first::<Self>(conn).optional())
+            .await
     }
 
-    pub async fn find_by_uuid_and_user(uuid: &AuthRequestId, user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
+    pub(crate) async fn find_by_uuid_and_user(
+        uuid: &AuthRequestId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
             auth_requests::table
                 .filter(auth_requests::uuid.eq(uuid))
                 .filter(auth_requests::user_uuid.eq(user_uuid))
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
 
-    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
-        conn.run(move |conn| {
-            auth_requests::table
-                .filter(auth_requests::user_uuid.eq(user_uuid))
-                .load::<Self>(conn)
-                .expect("Error loading auth_requests")
-        })
-        .await
+    pub(crate) async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
+        conn.run(move |conn| auth_requests::table.filter(auth_requests::user_uuid.eq(user_uuid)).load::<Self>(conn))
+            .await
     }
 
     pub async fn find_by_user_and_requested_device(
@@ -240,3 +240,9 @@ impl AuthRequest {
     UuidFromParam,
 )]
 pub struct AuthRequestId(String);
+
+impl AuthRequestId {
+    pub(crate) fn fits_storage(&self) -> bool {
+        self.0.len() <= 36 && uuid::Uuid::parse_str(&self.0).is_ok()
+    }
+}

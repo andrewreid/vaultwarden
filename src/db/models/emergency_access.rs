@@ -4,9 +4,9 @@ use diesel::prelude::*;
 use serde_json::Value;
 
 use crate::{
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{DbConn, schema::emergency_access},
-    error::MapResult,
+    error::{Error, MapResult},
 };
 use macros::UuidFromParam;
 
@@ -86,21 +86,26 @@ impl EmergencyAccess {
         })
     }
 
-    pub async fn to_json_grantee_details(&self, conn: &DbConn) -> Option<Value> {
+    pub async fn to_json_grantee_details(&self, conn: &DbConn) -> ApiResult<Option<Value>> {
         let grantee_user = if let Some(grantee_uuid) = &self.grantee_uuid {
-            User::find_by_uuid(grantee_uuid, conn).await.expect("Grantee user not found.")
+            User::try_find_by_uuid(grantee_uuid, conn)
+                .await
+                .map_err(Error::auth_storage)?
+                .ok_or_else(|| Error::new_msg("Grantee user not found.").with_code(500))?
         } else {
-            let email = self.email.as_deref()?;
-            if let Some(user) = User::find_by_mail(email, conn).await {
+            let Some(email) = self.email.as_deref() else {
+                return Ok(None);
+            };
+            if let Some(user) = User::try_find_by_mail(email, conn).await.map_err(Error::auth_storage)? {
                 user
             } else {
                 // remove outstanding invitations which should not exist
                 Self::delete_all_by_grantee_email(email, conn).await.ok();
-                return None;
+                return Ok(None);
             }
         };
 
-        Some(json!({
+        Ok(Some(json!({
             "id": self.uuid,
             "status": self.status,
             "type": self.atype,
@@ -110,10 +115,10 @@ impl EmergencyAccess {
             "name": grantee_user.name,
             "avatarColor": grantee_user.avatar_color,
             "object": "emergencyAccessGranteeDetails",
-        }))
+        })))
     }
 
-    pub fn deadline_at(&self) -> Result<NaiveDateTime, crate::Error> {
+    pub fn deadline_at(&self) -> Result<NaiveDateTime, Error> {
         if !(EMERGENCY_ACCESS_TIMEOUT_RANGE).contains(&self.wait_time_days) {
             err!("Emergency access wait time is out-of-bounds!")
         }
@@ -125,7 +130,7 @@ impl EmergencyAccess {
             .map_res("Emergency access deadline is invalid")
     }
 
-    pub fn is_recovery_allowed(&self, now: &NaiveDateTime) -> Result<bool, crate::Error> {
+    pub fn is_recovery_allowed(&self, now: &NaiveDateTime) -> Result<bool, Error> {
         Ok(self.deadline_at()?.le(now))
     }
 }

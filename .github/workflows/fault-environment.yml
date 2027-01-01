@@ -61,6 +61,10 @@ jobs:
       - name: Shared local files
         run: tools/fault-environment/run.sh
 
+      - name: Authentication dependency faults
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: node --test tools/fault-environment/iam04.test.mjs
+
       - name: Loopback S3
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:

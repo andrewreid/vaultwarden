@@ -107,26 +107,26 @@ impl SsoAuth {
         }
     }
 
-    pub async fn find(state: &OIDCState, conn: &DbConn) -> Option<Self> {
+    pub(crate) async fn find(state: &OIDCState, conn: &DbConn) -> QueryResult<Option<Self>> {
         let oldest = Utc::now().naive_utc() - *SSO_AUTH_EXPIRATION;
         conn.run(move |conn| {
             sso_auth::table
                 .filter(sso_auth::state.eq(state))
                 .filter(sso_auth::created_at.ge(oldest))
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
 
-    pub async fn find_by_code(code: &OIDCCode, conn: &DbConn) -> Option<Self> {
+    pub(crate) async fn find_by_code(code: &OIDCCode, conn: &DbConn) -> QueryResult<Option<Self>> {
         let oldest = Utc::now().naive_utc() - *SSO_AUTH_EXPIRATION;
         db_run! { conn: {
             sso_auth::table
                 .filter(sso_auth::code_response.eq(code))
                 .filter(sso_auth::created_at.ge(oldest))
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         }}
     }
 

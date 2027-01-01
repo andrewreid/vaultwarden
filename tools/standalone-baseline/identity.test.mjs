@@ -12,13 +12,14 @@ import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 
 import { Authenticator, Mailbox, SigningKey, claims, totpCodes } from "./authenticators.mjs";
-import { insert, sql } from "./database.mjs";
+import { insert, sql, withLatin1Mysql } from "./database.mjs";
 import {
     EXTERNAL_URL,
     Hub,
     PASSWORD_HASH,
     Recorder,
     Server,
+    boundedFetch,
     encrypted,
     matchesExpected,
     normalize,
@@ -27,13 +28,18 @@ import {
     until,
     upgradeStatus,
 } from "./lib.mjs";
-import { createOrganization, join as joinOrganization } from "./through-proxy.mjs";
+import { createOrganization, join as joinOrganization, migrate, needsPostgres, organizationData, startThroughProxy } from "./through-proxy.mjs";
+import { expectUnavailable } from "./iam04-client.mjs";
 
 const server = sharedServer();
 
 const ownServer = { skip: EXTERNAL_URL && "needs to start the server itself" };
 // These make SQL statements fail by changing the database behind the back of the server
 const sqliteOnly = { skip: (EXTERNAL_URL || process.env.VW_BASELINE_DATABASE_URL) && "needs a SQLite database" };
+
+const databaseUrl = process.env.VW_BASELINE_DATABASE_URL ?? "";
+const mysqlBackend = databaseUrl.startsWith("mysql:");
+const postgresBackend = databaseUrl.startsWith("postgresql:");
 
 const PROVIDER = { authenticator: 0, email: 1, remember: 5, webauthn: 7, recovery: 8 };
 const MESSAGE = { folderCreate: 7, logOut: 11 };
@@ -646,10 +652,12 @@ test("required new-device mail blocks personal API-key login when delivery fails
             const { apiKey } = await alice.ok("POST", "/api/accounts/api-key", secret);
             assert.equal((await personalKeyLogin(recorder.device(alice.account, "cli"), id, apiKey)).status, 200);
             mailbox.refuseMail();
-            assertRefused(
-                await personalKeyLogin(recorder.device(alice.account, "another CLI"), id, apiKey),
-                "Could not send login notification email. Please contact your administrator.",
-            );
+            const another = recorder.device(alice.account, "another CLI");
+            for (let attempt = 0; attempt < 2; attempt++) {
+                expectUnavailable(await personalKeyLogin(another, id, apiKey), "required new-device email");
+            }
+            mailbox.acceptMail();
+            assert.equal((await personalKeyLogin(another, id, apiKey)).status, 200);
         });
     } finally {
         mailbox.close();
@@ -818,6 +826,95 @@ test("codes by email", ownServer, async (t) => {
             await own.restart(mailbox.env);
             steps.add("a code from before a restart", await withCode(kept.code), remembered);
             steps.matches(t, "email");
+        });
+    } finally {
+        mailbox.close();
+    }
+});
+
+test("invalid login identifiers are rejected uniformly and mail outages are retryable", ownServer, async (t) => {
+    const mailbox = await Mailbox.open();
+    try {
+        await withServer({ ...mailbox.env, ORG_EVENTS_ENABLED: "true" }, async (own, recorder) => {
+            const alice = await signUp(recorder, "alice");
+            const { id } = await alice.ok("GET", "/api/accounts/profile");
+            const known = alice.account.email;
+            const unknown = recorder.account("unknown").email;
+            const events = () => sql(own, `SELECT COUNT(*) FROM event WHERE user_uuid = '${id}'`);
+            const invalidIdentifiers = ["device\0id"];
+            if (databaseUrl) invalidIdentifiers.push("x".repeat(41));
+            for (const deviceIdentifier of invalidIdentifiers) {
+                const originalEvents = await events();
+                const request = (email) => ({
+                    json: { deviceIdentifier, email, accessCode: ACCESS_CODE, publicKey: "a2V5" },
+                });
+                const askApproval = (email) => recorder.call("anyone", "POST", "/api/auth-requests", request(email));
+                const loggedIn = await askApproval(known);
+                const absent = await askApproval(unknown);
+                assertRefused(loggedIn, "AuthRequest doesn't exist");
+                assert.equal(absent.status, loggedIn.status);
+                assert.deepEqual(absent.body, loggedIn.body);
+
+                const send = (email, extra) => recorder.call("anyone", "POST", "/api/two-factor/send-email-login", {
+                    json: { email, ...extra },
+                });
+                for (const data of [{ deviceIdentifier }, { authRequestId: "x".repeat(37), authRequestAccessCode: ACCESS_CODE }]) {
+                    const existing = await send(known, data);
+                    const missing = await send(unknown, data);
+                    assertRefused(existing, "Username or password is incorrect. Try again");
+                    assert.equal(missing.status, existing.status);
+                    assert.deepEqual(missing.body, existing.body);
+                }
+                assert.deepEqual(await events(), originalEvents);
+            }
+
+            const malformed = [known + "\0", unknown + "\0"];
+            await t.test("approval rejects NUL in the email", async () => {
+                const before = await events();
+                for (const email of malformed) {
+                    const approval = await alice.call("POST", "/api/auth-requests", {
+                        email, deviceIdentifier: alice.id, accessCode: ACCESS_CODE, publicKey: "a2V5",
+                    }, { token: undefined });
+                    assertRefused(approval, "AuthRequest doesn't exist");
+                }
+                assert.deepEqual(await events(), before);
+            });
+            await t.test("email factor rejects NUL in the email", async () => {
+                const before = await events();
+                for (const email of malformed) {
+                    const code = await alice.call("POST", "/api/two-factor/send-email-login", {
+                        email, deviceIdentifier: alice.id, ...secret,
+                    }, { token: undefined });
+                    assertRefused(code, "Username or password is incorrect. Try again");
+                }
+                assert.deepEqual(await events(), before);
+            });
+
+            const failures = () => sql(own, `SELECT COUNT(*) FROM event WHERE user_uuid = '${id}' AND event_type = 1005`);
+            const [before] = await failures();
+            for (const invalid of ["x".repeat(37), "auth\0request"]) {
+                assertRefused(await login(alice, withRequest(invalid)), "Auth request not found. Try again.");
+            }
+            assert.deepEqual(await failures(), [String(Number(before) + 2)]);
+            const tooLong = mysqlBackend ? 37 : 41;
+            if (databaseUrl) {
+                assertRefused(await login(alice, { deviceIdentifier: "x".repeat(tooLong) }), "Error saving device");
+            }
+            assertRefused(await login(alice, { deviceIdentifier: "device\0id" }), "Error saving device");
+            assertRefused(await login(alice, { username: known + "\0" }), "Username or password is incorrect. Try again");
+            const prelogin = () => recorder.call("anyone", "POST", "/identity/accounts/prelogin", {
+                json: { email: known + "\0" },
+            });
+            assert.equal((await prelogin()).status, 200);
+            assert.deepEqual(await failures(), [String(Number(before) + 2)]);
+
+            await enableEmailFactor(alice, mailbox);
+            const sendCode = () => alice.call("POST", "/api/two-factor/send-email-login", { email: known, ...secret });
+            mailbox.refuseMail();
+            expectUnavailable(await sendCode(), "required second-factor email");
+            mailbox.acceptMail();
+            assert.equal((await sendCode()).status, 200);
+            assert.equal((await login(alice, second(PROVIDER.email, await mailbox.code(known)))).status, 200);
         });
     } finally {
         mailbox.close();
@@ -1118,23 +1215,6 @@ test("a login that continues on another process", ownServer, (t) =>
     }),
 );
 
-// The settings that the server makes up for an address that it doesn't know: one of these, picked by a hash of it
-const MADE_UP_KDF = [
-    [0, 600_000, null, null],
-    [0, 100_000, null, null],
-    [0, 5_000, null, null],
-    [1, 3, 64, 4],
-    [1, 6, 32, 4],
-].map(([kdf, kdfIterations, kdfMemory, kdfParallelism]) => ({
-    kdf,
-    kdfIterations,
-    kdfMemory,
-    kdfParallelism,
-    kdfSettings: { iterations: kdfIterations, kdfType: kdf, memory: kdfMemory, parallelism: kdfParallelism },
-    salt: null,
-}));
-const madeUp = (body) => ({ "made-up settings": MADE_UP_KDF.some((settings) => isDeepStrictEqual({ ...body }, settings)) });
-
 // A table that is renamed makes its statements fail, like a connection that is lost after it was taken from the pool.
 test("what a failing database looks like to a client", sqliteOnly, (t) =>
     withFolder(async (folder) => {
@@ -1162,7 +1242,10 @@ test("what a failing database looks like to a client", sqliteOnly, (t) =>
             const without = async (table, body) => {
                 db.exec(`ALTER TABLE ${table} RENAME TO unavailable`);
                 try {
-                    await body((step, answer, success) => steps.add(`without ${table}: ${step}`, answer, success));
+                    await body((step, answer) => {
+                        expectUnavailable(answer, `without ${table}: ${step}`);
+                        steps.add(`without ${table}: ${step}`, answer);
+                    });
                 } finally {
                     db.exec(`ALTER TABLE unavailable RENAME TO ${table}`);
                 }
@@ -1196,7 +1279,7 @@ test("what a failing database looks like to a client", sqliteOnly, (t) =>
                 add("login", await login(alice));
                 add("login with the API key", await key());
                 add("login with a passkey", await passkey());
-                add("prelogin", await prelogin(), madeUp);
+                add("prelogin", await prelogin());
                 add("API", await profile(alice));
                 const savedAt = () => db.prepare("SELECT updated_at FROM devices WHERE uuid = ?").get(alice.id).updated_at;
                 const before = savedAt();
@@ -1207,7 +1290,7 @@ test("what a failing database looks like to a client", sqliteOnly, (t) =>
                 add("login", await login(alice));
                 add("API", await profile(alice));
                 add("refresh", await alice.refresh());
-                add("is this device known", await knownDevice(), (known) => ({ known }));
+                add("is this device known", await knownDevice());
             });
             await without("twofactor", async (add) => add("login", await login(alice)));
             await without("auth_requests", async (add) => {
@@ -1222,7 +1305,9 @@ test("what a failing database looks like to a client", sqliteOnly, (t) =>
             db.exec("BEGIN IMMEDIATE");
             try {
                 steps.add("without writes: API", await profile(alice));
-                steps.add("without writes: refresh", await alice.refresh());
+                const answer = await alice.refresh();
+                expectUnavailable(answer, "without writes: refresh");
+                steps.add("without writes: refresh", answer);
             } finally {
                 db.exec("ROLLBACK");
             }
@@ -1234,7 +1319,147 @@ test("what a failing database looks like to a client", sqliteOnly, (t) =>
             steps.add("an approval after 6 minutes: response", await phone.call("GET", response), approval);
             steps.add("an approval after 6 minutes: login", await login(phone, withRequest(request)));
             db.close();
-            steps.matches(t, "database-failures");
+            steps.matches(t, "iam04-database-failures");
+        });
+    }),
+);
+
+test("authentication guards and grants fail closed on an unavailable SQL lookup", sqliteOnly, () =>
+    withFolder(async (folder) => {
+        const { DatabaseSync } = await import("node:sqlite");
+        const path = join(folder, "db.sqlite3");
+        await withServer({ DATABASE_URL: `sqlite://${path}`, ORG_GROUPS_ENABLED: "true" }, async (_own, recorder) => {
+            const owner = await signUp(recorder, "outage-owner");
+            const outsider = await signUp(recorder, "outage-outsider");
+            const { id: org } = await createOrganization(owner);
+            const orgPath = `/api/organizations/${org}`;
+            const { data: [collection] } = await owner.ok("GET", `${orgPath}/collections`);
+            const collectionPath = `${orgPath}/collections/${collection.id}`;
+            const keys = organizationData(owner).keys;
+            const { id: orgWithoutKeys } = await owner.ok("POST", "/api/organizations", {
+                ...organizationData(owner), keys: undefined,
+            });
+            const { id: group } = await owner.ok("POST", `${orgPath}/groups`, {
+                name: "outage group", collections: [], users: [],
+            });
+            const probes = [
+                ["OrgMemberHeaders", "GET", `${orgPath}/billing/vnext/warnings`],
+                ["OwnerHeaders", "GET", orgPath],
+                ["AdminHeaders", "GET", `${orgPath}/users/keys/pending-v2-upgrades`],
+                ["ManagePoliciesHeaders", "GET", `${orgPath}/policies/0`],
+                ["ManageUsersHeaders", "GET", `${orgPath}/private-key`],
+                ["ManageGroupsHeaders", "GET", `${orgPath}/groups/${group}/details`],
+                ["ManageResetPasswordHeaders", "POST", `/api/organizations/${orgWithoutKeys}/keys`, keys],
+                ["AccessEventLogsHeaders", "GET", `${orgPath}/events?start=2026-01-01&end=2026-01-02`],
+                ["ManagerHeadersLoose", "GET", `${orgPath}/collections`],
+                ["CollectionReadHeaders", "GET", `${collectionPath}/details`],
+                ["CollectionUsersReadHeaders", "GET", `${collectionPath}/users`],
+            ];
+            const db = new DatabaseSync(path);
+            db.exec("PRAGMA legacy_alter_table = ON; PRAGMA busy_timeout = 5000");
+            const without = async (table, run) => {
+                db.exec(`ALTER TABLE ${table} RENAME TO unavailable`);
+                try {
+                    await run();
+                } finally {
+                    db.exec(`ALTER TABLE unavailable RENAME TO ${table}`);
+                }
+            };
+            try {
+                for (const [name, method, url, body] of probes) {
+                    assert.equal((await owner.call(method, url, body)).status, 200, name);
+                    assert.equal((await outsider.call(method, url, body)).status, 401, name);
+                }
+                await without("users_organizations", async () => {
+                    for (const [name, method, url, body] of probes) {
+                        expectUnavailable(await owner.call(method, url, body), name);
+                    }
+                });
+                await without("collections", async () => {
+                    for (const [name, method, url, body] of probes.slice(-2)) {
+                        expectUnavailable(await owner.call(method, url, body), name);
+                    }
+                    expectUnavailable(await owner.call("PUT", collectionPath, {}), "ManagerHeaders");
+                    expectUnavailable(await owner.call("DELETE", collectionPath), "CollectionDeleteHeaders");
+                });
+
+                await joinOrganization(owner, org, [collection.id], [outsider]);
+                for (const url of [`${orgPath}/private-key`, `${orgPath}/policies/0`, `${orgPath}/groups/${group}/details`]) {
+                    assert.equal((await outsider.call("GET", url)).status, 403, "confirmed member without the permission");
+                }
+                assert.equal((await outsider.call("POST", `${orgPath}/keys`, keys)).status, 403);
+                assert.equal((await outsider.call("GET", `${orgPath}/events?start=2026-01-01&end=2026-01-02`)).status, 404);
+                assert.equal((await outsider.call("GET", `${orgPath}/collections`)).status, 401);
+                await without("users_collections", async () => {
+                    expectUnavailable(await owner.call("GET", `${collectionPath}/details`), "collection assignment lookup");
+                    expectUnavailable(await outsider.call("GET", `${orgPath}/collections`), "loose manager assignment lookup");
+                });
+
+                const approvalRequest = () => owner.call("POST", "/api/auth-requests", {
+                    email: owner.account.email, deviceIdentifier: owner.id, publicKey: "a2V5", accessCode: ACCESS_CODE,
+                });
+                const approvalId = (await approvalRequest()).body.id;
+                assert.ok(approvalId);
+                await without("devices", async () => expectUnavailable(await approvalRequest(), "approval device lookup"));
+                await without("auth_requests", async () => {
+                    expectUnavailable(await approvalRequest(), "approval creation");
+                    expectUnavailable(await owner.call("GET", "/api/auth-requests/pending"), "pending approvals");
+                    expectUnavailable(await owner.call("GET", `/api/auth-requests/${approvalId}`), "approval read");
+                    expectUnavailable(await answerRequest(owner, approvalId, true), "approval authorization");
+                });
+                assert.equal((await owner.call("GET", `/api/auth-requests/${approvalId}`)).status, 200);
+
+                const { apiKey } = await owner.ok("POST", `${orgPath}/api-key`, secret);
+                const orgGrant = (key = apiKey) => owner.tokenRequest({
+                    grant_type: "client_credentials", client_id: `organization.${org}`, client_secret: key, scope: "api.organization",
+                });
+                const grant = await orgGrant();
+                assert.equal(grant.status, 200);
+                assertRefused(await orgGrant("wrong-key"), "Incorrect client_secret");
+                const directory = (token) => recorder.call("directory", "POST", "/api/public/organization/import", {
+                    token, json: { groups: [], members: [], overwriteExisting: false },
+                });
+                assert.equal((await directory(grant.body.access_token)).status, 200);
+                assert.equal((await directory("invalid-token")).status, 401);
+                await without("organization_api_key", async () => {
+                    expectUnavailable(await orgGrant(), "organization API-key grant");
+                    expectUnavailable(await directory(grant.body.access_token), "PublicToken guard");
+                });
+
+                const send = await owner.ok("POST", "/api/sends", {
+                    type: 0, authType: 2, key: encrypted("key"), name: encrypted("name"),
+                    text: { text: encrypted("text"), hidden: false }, deletionDate: recorder.inOneWeek.toISOString(), disabled: false,
+                });
+                const sendGrant = () => owner.tokenRequest({
+                    grant_type: "send_access", client_id: "send", scope: "api.send.access", send_id: send.accessId,
+                });
+                const sendToken = (await sendGrant()).body.access_token;
+                const access = (token) => recorder.call("send", "POST", "/api/sends/access", { token });
+                assert.equal((await access(sendToken)).status, 200);
+                assert.equal((await access("invalid-send-token")).status, 401);
+                await without("sends", async () => {
+                    expectUnavailable(await sendGrant(), "Send access grant");
+                    expectUnavailable(await access(sendToken), "SendHeaders and Send authority lookup");
+                });
+                assert.equal((await access(sendToken)).status, 200);
+
+                await enableTotp(owner);
+                const challenge = await login(owner);
+                assert.equal(challenge.status, 400);
+                assert.equal(challenge.body.error, "invalid_grant");
+                await without("twofactor", async () => {
+                    expectUnavailable(await login(owner), "second-factor requirement could not be read");
+                });
+
+                const { code } = await owner.ok("POST", "/api/two-factor/get-recover", secret);
+                await without("org_policies", async () => {
+                    expectUnavailable(await login(owner, second(PROVIDER.recovery, code)), "2FA recovery cannot verify policy");
+                });
+                assert.equal((await login(owner)).body.error, "invalid_grant", "the factor is still required");
+                assert.equal((await login(owner, second(PROVIDER.recovery, code))).status, 200, "the recovery proof can still be used");
+            } finally {
+                db.close();
+            }
         });
     }),
 );
@@ -1247,6 +1472,8 @@ test("a pool without a free connection", sqliteOnly, (t) =>
         const env = {
             DATABASE_URL: `sqlite://${path}`,
             DATABASE_CONN_INIT: "PRAGMA busy_timeout = 0;",
+            DISABLE_ADMIN_TOKEN: "false",
+            ADMIN_TOKEN: "synthetic admin token",
             ...{ DATABASE_MIN_CONNS: "1", DATABASE_MAX_CONNS: "1", DATABASE_TIMEOUT: "1" },
         };
         await withServer(env, async (own, recorder) => {
@@ -1254,6 +1481,13 @@ test("a pool without a free connection", sqliteOnly, (t) =>
             const alice = await signUp(recorder, "alice");
             const phone = recorder.device(alice.account, "phone");
             await login(phone);
+            const adminLogin = await boundedFetch(`${own.url}/admin`, {
+                method: "POST", body: new URLSearchParams({ token: env.ADMIN_TOKEN }),
+            });
+            await adminLogin.text();
+            const cookie = adminLogin.headers.get("set-cookie")?.split(";")[0];
+            assert.match(cookie, /^VW_ADMIN=.+/);
+            const adminUsers = () => boundedFetch(`${own.url}/admin/users`, { headers: { Cookie: cookie } });
             const db = new DatabaseSync(path);
             db.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE");
             let held;
@@ -1264,16 +1498,32 @@ test("a pool without a free connection", sqliteOnly, (t) =>
                     const answer = await profile(phone);
                     return answer.status !== 200 && answer;
                 });
+                expectUnavailable(refused, "guard without a free connection");
                 steps.add("API", refused);
-                steps.add("refresh", await phone.refresh());
+                const otherGrants = ["password", "client_credentials", "authorization_code", "webauthn", "send_access"];
+                const [refresh, ...poolFailures] = await Promise.all([
+                    phone.refresh(),
+                    ...otherGrants.map((grant_type) => phone.tokenRequest({ grant_type })),
+                ]);
+                expectUnavailable(refresh, "refresh without a free connection");
+                steps.add("refresh", refresh);
+                for (const [i, answer] of poolFailures.entries()) expectUnavailable(answer, otherGrants[i]);
+                const adminOutage = await adminUsers();
+                assert.equal(adminOutage.headers.get("set-cookie"), null, "pool failure preserves the admin cookie");
+                expectUnavailable({
+                    status: adminOutage.status, headers: Object.fromEntries(adminOutage.headers), body: await adminOutage.json(),
+                }, "admin route without a free connection");
             } finally {
                 db.exec("ROLLBACK");
                 await held;
                 db.close();
             }
+            const adminRestored = await adminUsers();
+            assert.equal(adminRestored.status, 200, "the original admin cookie is still usable");
+            await adminRestored.text();
             steps.add("API once one is free", await profile(phone));
             steps.add("refresh once one is free", await phone.refresh());
-            steps.matches(t, "pool-exhausted");
+            steps.matches(t, "iam04-pool-exhausted");
         });
     }),
 );
@@ -1311,3 +1561,318 @@ test("a refresh while the sessions are ended", sqliteOnly, (t) =>
         });
     }),
 );
+
+
+test("login and factor operations keep required SQL failures separate from best-effort events", needsPostgres, async (t) => {
+    await migrate();
+    const mailbox = await Mailbox.open();
+    t.after(() => mailbox.close());
+    const { proxy, recorder, stop } = await startThroughProxy({
+        ...mailbox.env, DOMAIN: "http://localhost", ORG_EVENTS_ENABLED: "true",
+        YUBICO_CLIENT_ID: "1", YUBICO_SECRET_KEY: Buffer.alloc(20, 1).toString("base64"),
+        YUBICO_SERVER: "https://127.0.0.1:1",
+    });
+    t.after(stop);
+    const alice = await signUp(recorder, "statement-failures");
+    const newDevice = recorder.device(alice.account, "new device");
+    const { id } = await alice.ok("GET", "/api/accounts/profile");
+    const count = (query) => sql(recorder.server, query);
+    async function fail(statement, request, options) {
+        const fault = proxy.interrupt("fail", statement, options);
+        try {
+            return await request();
+        } finally {
+            proxy.clear();
+            assert.ok(fault.fired, `no statement matched ${statement}`);
+        }
+    }
+
+    const byDevice = `WHERE uuid = '${newDevice.id}' AND user_uuid = '${id}'`;
+    expectUnavailable(await fail(/^SELECT .* FROM "devices"/s, () => login(newDevice)), "login device lookup");
+    assert.deepEqual(await count(`SELECT COUNT(*) FROM devices ${byDevice}`), ["0"]);
+    const eventFailure = await fail(/^INSERT INTO "event"/, () => login(newDevice));
+    assert.equal(eventFailure.status, 200);
+
+    const authenticator = await createPasskey(alice, "http://localhost");
+    const passkey = async () => {
+        const { body } = await passkeyOptions(recorder);
+        return passkeyLogin(newDevice, body.token, authenticator.sign(body.options));
+    };
+    expectUnavailable(await fail(/^SELECT .* FROM "twofactor" WHERE .*"atype" </s, passkey), "passkey factor list");
+
+    const member = await signUp(recorder, "member");
+    const [code] = await enableTotp(member);
+    const memberDevice = recorder.device(member.account, "new TOTP device");
+    const totp = () => login(memberDevice, second(PROVIDER.authenticator, code));
+    const replay = /^SELECT .* FROM "twofactor" WHERE .*"atype" =/s;
+    expectUnavailable(await fail(replay, totp), "TOTP replay state");
+    assert.equal((await totp()).status, 200);
+    const repeated = await totp();
+    assert.equal(repeated.status, 400);
+
+    const policy = /^SELECT .* FROM \("org_policies" INNER JOIN "users_organizations"/s;
+    expectUnavailable(await fail(policy, () => login(alice)), "master password policy");
+    assert.equal((await login(alice)).status, 200);
+
+    const emailAccount = await signUp(recorder, "email");
+    await enableEmailFactor(emailAccount, mailbox);
+    const emailDevice = recorder.device(emailAccount.account, "pending");
+    assert.equal((await login(emailDevice)).status, 400);
+    const send = () => emailDevice.call("POST", "/api/two-factor/send-email-login", {
+        email: emailAccount.account.email, deviceIdentifier: emailDevice.id,
+    });
+    expectUnavailable(await fail(/^SELECT .* FROM "twofactor_incomplete"/s, send), "pending email login");
+    assert.equal((await send()).status, 200);
+    assert.ok(await mailbox.code(emailAccount.account.email));
+
+    const { randomUUID } = await import("node:crypto");
+    const yubico = await signUp(recorder, "yubico");
+    const yubicoId = (await yubico.ok("GET", "/api/accounts/profile")).id;
+    const yubicoKey = "cccccccccccc";
+    await insert(recorder.server, "twofactor", {
+        uuid: randomUUID(), user_uuid: yubicoId, atype: 3, enabled: true,
+        data: JSON.stringify({ keys: [yubicoKey], nfc: false }), last_used: 0,
+    });
+    expectUnavailable(await login(yubico, second(3, yubicoKey + "c".repeat(32))), "Yubico transport");
+    assert.equal((await login(yubico, second(3, "v".repeat(44)))).status, 400);
+
+    const { authenticator: data, userVerificationToken } = await member.ok("POST", "/api/two-factor/get-authenticator", secret);
+    const remove = () => member.call("DELETE", "/api/two-factor/authenticator", { key: data.key, userVerificationToken });
+    expectUnavailable(await fail(/^SELECT .* FROM \("users_organizations" INNER JOIN "org_policies"/s, remove), "factor removal policy");
+    const memberProfile = await member.ok("GET", "/api/accounts/profile");
+    assert.equal(memberProfile.twoFactorEnabled, true);
+    assert.equal((await remove()).status, 200);
+});
+
+
+test("best-effort new-device mail waits for the device save", needsPostgres, async (t) => {
+    await migrate();
+    const mailbox = await Mailbox.open();
+    t.after(() => mailbox.close());
+    const { proxy, recorder, stop } = await startThroughProxy(mailbox.env);
+    t.after(stop);
+    const alice = await signUp(recorder, "notification");
+    const device = recorder.device(alice.account, "iam-notice-specific-fixture");
+    const sentToDevice = () => mailbox.deliveryCountFor(device.name);
+    const fault = proxy.interrupt("fail", /^INSERT INTO "devices"/, { skip: 1, always: true });
+    try {
+        expectUnavailable(await login(device), "device save before best-effort notification");
+        assert.equal(sentToDevice(), 0);
+    } finally {
+        proxy.clear();
+    }
+    assert.ok(fault.fired);
+    assert.equal((await login(device)).status, 200);
+    await until("the new-device notification is delivered", () => sentToDevice() === 1);
+});
+
+test("required device mail delivery does not mask final save failure", needsPostgres, async (t) => {
+    await migrate();
+    const mailbox = await Mailbox.open();
+    t.after(() => mailbox.close());
+    const { proxy, recorder, stop } = await startThroughProxy({ ...mailbox.env, REQUIRE_DEVICE_EMAIL: "true" });
+    t.after(stop);
+    const alice = await signUp(recorder, "required-notice");
+    const device = recorder.device(alice.account, "iam-required-notice-fixture");
+    const delivered = () => mailbox.deliveryCountFor(device.name);
+    const fault = proxy.interrupt("fail", /^INSERT INTO "devices"/, { skip: 1, always: true });
+    try {
+        expectUnavailable(await login(device), "device save after required notification");
+        assert.equal(delivered(), 1);
+    } finally {
+        proxy.clear();
+    }
+    assert.ok(fault.fired);
+    assert.equal((await login(device)).status, 200);
+    assert.equal(delivered(), 2);
+});
+
+test("required device mail does not block a different SQLite writer", sqliteOnly, async () => {
+    const mailbox = await Mailbox.open();
+    try {
+        await withServer({ ...mailbox.env, REQUIRE_DEVICE_EMAIL: "true" }, async (_own, recorder) => {
+            const alice = await signUp(recorder, "waiting-for-notice");
+            const bob = await signUp(recorder, "other-writer");
+            const device = recorder.device(alice.account, "new device");
+            const hold = mailbox.holdDelivery();
+            const pending = login(device);
+            let deadline;
+            try {
+                await Promise.race([hold.arrived, pending.then(() => assert.fail("mail was not held"))]);
+                const write = bob.call("POST", "/api/folders", { name: encrypted("unblocked write") });
+                const limit = new Promise((_, reject) => {
+                    deadline = setTimeout(() => reject(new Error("SQLite writer waited on mail")), 3000);
+                });
+                assert.equal((await Promise.race([write, limit])).status, 200);
+            } finally {
+                clearTimeout(deadline);
+                hold.release();
+                assert.equal((await pending).status, 200);
+            }
+        });
+    } finally {
+        mailbox.close();
+    }
+});
+
+test("password login keeps previously supported device identifiers", ownServer, async () => {
+    await withServer({}, async (_own, recorder) => {
+        const alice = await signUp(recorder, "legacy-device-id");
+        const allowed = ["", "a".repeat(36)];
+        if (!mysqlBackend) allowed.push("b".repeat(38), "c".repeat(40));
+        if (!databaseUrl) allowed.push("d".repeat(41));
+        for (const deviceIdentifier of allowed) {
+            const device = recorder.device(alice.account, "legacy device");
+            assert.equal((await login(device, { deviceIdentifier })).status, 200, `register ${deviceIdentifier.length}`);
+            assert.equal((await login(device, { deviceIdentifier })).status, 200, `return ${deviceIdentifier.length}`);
+        }
+    });
+});
+
+test("MySQL-family latin1 storage distinguishes permanent refusals from a lost connection", {
+    skip: !mysqlBackend || Boolean(EXTERNAL_URL),
+}, async () => withLatin1Mysql(async (url, query) => {
+    await withServer({ DATABASE_URL: url, JOB_POLL_INTERVAL_MS: "0" }, async (_own, recorder) => {
+        const alice = await signUp(recorder, "latin1");
+        assert.deepEqual(await query("SELECT @@character_set_database"), ["latin1"]);
+        const device = recorder.device(alice.account, "new device");
+        const approval = (extra) => alice.call("POST", "/api/auth-requests", {
+            email: alice.account.email, deviceIdentifier: alice.id, accessCode: ACCESS_CODE, publicKey: "a2V5",
+            ...extra,
+        }, { token: undefined });
+        const errors = [
+            ["device name", () => login(device, { deviceName: "Ключ" })],
+            ["device identifier", () => login(device, { deviceIdentifier: "device🔑" })],
+            ["approval code", () => approval({ accessCode: "Ключ" })],
+            ["approval key", () => approval({ publicKey: "key🔑" })],
+        ];
+        for (const [label, run] of errors) {
+            const answer = await run();
+            assert.equal(answer.status, 500, label);
+            assert.equal(answer.headers["retry-after"], undefined, label);
+        }
+        assert.equal((await profile(alice)).status, 200);
+
+        const knownDevice = () => recorder.call("anyone", "GET", "/api/devices/knowndevice", {
+            headers: {
+                "X-Request-Email": Buffer.from(alice.account.email).toString("base64url"),
+                "X-Device-Identifier": alice.id,
+            },
+        });
+        const probes = [
+            ["guard", () => profile(alice)],
+            ["sync", () => alice.call("GET", "/api/sync")],
+            ["login", () => login(device)],
+            ["device approval lookup", () => approval({})],
+            ["refresh", () => alice.refresh()],
+            ["known device", knownDevice],
+        ];
+        const connectionId = async (predicate) => {
+            const [id] = await query(`SELECT ID FROM information_schema.PROCESSLIST WHERE DB = DATABASE()
+                AND ID <> CONNECTION_ID() AND COMMAND <> 'Sleep' AND (${predicate}) LIMIT 1`);
+            return /^\d+$/.test(id) ? id : undefined;
+        };
+        for (const [label, run] of probes) {
+            const marker = "iam04-owned-fixture";
+            const holding = query(`LOCK TABLES devices WRITE; SELECT SLEEP(10), '${marker}'; UNLOCK TABLES`).catch(() => {});
+            let wrapper;
+            let request;
+            try {
+                wrapper = await until("the fixture holds the device table", () => connectionId(`INFO LIKE 'SELECT SLEEP(10), %' AND INFO LIKE '%${marker}%'`));
+                request = run();
+                const probe = await Promise.race([
+                    until("the request is reading a device", () => connectionId("STATE LIKE '%metadata lock%' AND INFO LIKE '%devices%'")),
+                    request.then(({ status }) => assert.fail(`${label} answered before its query was interrupted (${status})`)),
+                ]);
+                await query(`KILL CONNECTION ${probe}`);
+                expectUnavailable(await request, `lost connection during ${label}`);
+            } finally {
+                if (wrapper) await query(`KILL CONNECTION ${wrapper}`).catch(() => {});
+                await holding;
+                if (request) await Promise.allSettled([request]);
+            }
+        }
+        assert.equal((await profile(alice)).status, 200);
+        assert.equal((await knownDevice()).status, 200);
+    });
+}));
+
+test("concurrent factor removals enforce policy when the last provider goes away", needsPostgres, async (t) => {
+    await migrate();
+    const origin = "http://localhost";
+    const { proxy, recorder, stop } = await startThroughProxy({ DOMAIN: origin, ORG_EVENTS_ENABLED: "true" });
+    t.after(stop);
+    const owner = await signUp(recorder, "factor-policy-owner");
+    const member = await signUp(recorder, "concurrent-factor-removal");
+    await enableTotp(member);
+
+    const key = new Authenticator(origin);
+    const { userVerificationToken: enrollment } = await member.ok("POST", "/api/two-factor/get-webauthn", secret);
+    const { options } = await member.ok("POST", "/api/two-factor/get-webauthn-challenge", { userVerificationToken: enrollment });
+    await member.ok("PUT", "/api/two-factor/webauthn", {
+        id: 1, name: "synthetic key", deviceResponse: key.register(options), userVerificationToken: enrollment,
+    });
+
+    const organization = await createOrganization(owner);
+    await joinOrganization(owner, organization.id, [], [member]);
+    await owner.ok("PUT", `/api/organizations/${organization.id}/policies/0`, { policy: { enabled: true, data: null } });
+    const profile = () => member.ok("GET", "/api/accounts/profile");
+    const before = await profile();
+    assert.equal(before.organizations.length, 1);
+    const db = recorder.server;
+    await sql(db, `UPDATE devices SET twofactor_remember = 'fixture-state' WHERE user_uuid = '${before.id}'`);
+    assert.deepEqual(await sql(db, `SELECT twofactor_remember FROM devices WHERE uuid = '${member.id}'`), ["fixture-state"]);
+
+    const totp = await member.ok("POST", "/api/two-factor/get-authenticator", secret);
+    const webauthn = await member.ok("POST", "/api/two-factor/get-webauthn", secret);
+    assert.match(before.id, /^[a-f0-9-]+$/i);
+    await sql(db, `UPDATE twofactor SET data = jsonb_set(data::jsonb, '{0,migrated}', 'true')::text
+        WHERE user_uuid = '${before.id}' AND atype = 7`);
+    const removeWebauthn = () => member.call("DELETE", "/api/two-factor/webauthn", { id: 1, userVerificationToken: webauthn.userVerificationToken });
+    const auditLookup = proxy.interrupt("fail", /^SELECT .* FROM "users_organizations" WHERE .*"user_uuid".*"status"/s);
+    try {
+        expectUnavailable(await removeWebauthn(), "audit membership lookup");
+    } finally {
+        proxy.clear();
+    }
+    assert.ok(auditLookup.fired);
+    assert.equal((await profile()).twoFactorEnabled, true);
+    assert.equal((await profile()).organizations.length, 1);
+    assert.deepEqual(await sql(db, `SELECT twofactor_remember FROM devices WHERE uuid = '${member.id}'`), ["fixture-state"]);
+    assert.deepEqual(await sql(db, `SELECT COUNT(*) FROM event WHERE user_uuid = '${before.id}' AND event_type = 1003`), ["0"]);
+    const legacyLookup = proxy.interrupt("fail", /^SELECT .* FROM "twofactor" WHERE .*"atype" =/s, { skip: 1 });
+    try {
+        expectUnavailable(await removeWebauthn(), "legacy factor lookup");
+        assert.equal((await profile()).twoFactorEnabled, true);
+    } finally {
+        proxy.clear();
+    }
+    assert.ok(legacyLookup.fired);
+    const hold = proxy.interrupt("hold", /^SELECT .* FROM "twofactor" WHERE .*"atype" </s);
+    const first = member.call("DELETE", "/api/two-factor/authenticator", {
+        key: totp.authenticator.key, userVerificationToken: totp.userVerificationToken,
+    });
+    let second;
+    try {
+        await Promise.race([hold.held, first.then(() => assert.fail("first removal did not reach the factor list"))]);
+        second = removeWebauthn();
+        await until("second removal is waiting for the account lock", async () => {
+            const [waiting] = await sql(recorder.server, `SELECT COUNT(*) FROM pg_stat_activity
+                WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FROM "users"%FOR UPDATE%'`);
+            return Number(waiting) === 1;
+        });
+        proxy.clear();
+        assert.equal((await first).status, 200);
+        assert.equal((await second).status, 200);
+    } finally {
+        proxy.clear();
+        await Promise.allSettled([first, second]);
+    }
+    const state = await profile();
+    assert.equal(state.organizations.length, 0);
+    assert.equal(state.twoFactorEnabled, false);
+    assert.deepEqual(await sql(db, `SELECT COUNT(*) FROM devices WHERE user_uuid = '${state.id}' AND twofactor_remember IS NOT NULL`), ["0"]);
+    for (const scope of ["org_uuid IS NULL", `org_uuid = '${organization.id}'`]) {
+        assert.deepEqual(await sql(db, `SELECT COUNT(*) FROM event WHERE user_uuid = '${state.id}' AND event_type = 1003 AND ${scope}`), ["2"]);
+    }
+});

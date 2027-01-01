@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use chrono::Utc;
 use rocket::{
     Request, Route,
+    outcome::try_outcome,
     request::{FromRequest, Outcome},
     serde::json::Json,
 };
@@ -220,14 +221,14 @@ impl<'r> FromRequest<'r> for PublicToken {
 
         // Check if claims.sub is org_api_key.uuid
         // Check if claims.client_sub is org_api_key.org_uuid
-        let Outcome::Success(conn) = DbConn::from_request(request).await else {
-            err_handler!("Error getting DB")
-        };
+        let conn = try_outcome!(auth::auth_conn(request).await);
         let Some(org_id) = claims.client_id.strip_prefix("organization.") else {
             err_handler!("Malformed client_id")
         };
         let org_id: OrganizationId = org_id.to_owned().into();
-        let Some(org_api_key) = OrganizationApiKey::find_by_org_uuid(&org_id, &conn).await else {
+        let Some(org_api_key) =
+            try_outcome!(auth::auth_lookup(OrganizationApiKey::try_find_by_org_uuid(&org_id, &conn).await))
+        else {
             err_handler!("Invalid client_id")
         };
         if org_api_key.org_uuid != claims.client_sub {

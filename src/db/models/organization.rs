@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{
         DbConn,
         schema::{
@@ -789,7 +789,12 @@ impl Organization {
     }
 
     pub async fn find_by_uuid(uuid: &OrganizationId, conn: &DbConn) -> Option<Self> {
-        conn.run(move |conn| organizations::table.filter(organizations::uuid.eq(uuid)).first::<Self>(conn).ok()).await
+        Self::try_find_by_uuid(uuid, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_uuid(uuid: &OrganizationId, conn: &DbConn) -> QueryResult<Option<Self>> {
+        conn.run(move |conn| organizations::table.filter(organizations::uuid.eq(uuid)).first::<Self>(conn).optional())
+            .await
     }
 
     /// Records the organization key id, only while none is recorded. Returns whether it did.
@@ -816,8 +821,11 @@ impl Organization {
 }
 
 impl Membership {
-    pub async fn to_json(&self, conn: &DbConn) -> Value {
-        let org = Organization::find_by_uuid(&self.org_uuid, conn).await.unwrap();
+    pub async fn to_json(&self, conn: &DbConn) -> ApiResult<Value> {
+        let org = Organization::try_find_by_uuid(&self.org_uuid, conn)
+            .await
+            .map_err(Error::auth_storage)?
+            .ok_or_else(|| Error::new_msg("Membership organization not found").with_code(500))?;
 
         // HACK: Convert the manager type to a custom type
         // It will be converted back on other locations
@@ -827,7 +835,7 @@ impl Membership {
         let permissions = self.custom_permissions_json();
 
         // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/ProfileOrganizationResponseModel.cs
-        json!({
+        Ok(json!({
             "id": self.org_uuid,
             "identifier": null, // Not supported
             "name": org.name,
@@ -900,7 +908,7 @@ impl Membership {
             "enabled": true,
 
             "object": "profileOrganization",
-        })
+        }))
     }
 
     // Used by admins to view other members, so nothing here may depend on this member's status
@@ -1249,17 +1257,20 @@ impl Membership {
     }
 
     pub async fn find_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_confirmed_by_user(user_uuid, conn).await.unwrap_or_default()
+    }
+
+    pub(crate) async fn try_find_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                 .load::<Self>(conn)
-                .unwrap_or_default()
         })
         .await
     }
 
-    pub async fn find_accepted_and_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+    pub async fn find_accepted_and_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
@@ -1269,7 +1280,6 @@ impl Membership {
                         .or(users_organizations::status.eq(MembershipStatus::Confirmed as i32)),
                 )
                 .load::<Self>(conn)
-                .unwrap_or_default()
         })
         .await
     }
@@ -1313,7 +1323,7 @@ impl Membership {
         user_uuid: &UserId,
         excluded_org: &OrganizationId,
         conn: &DbConn,
-    ) -> i64 {
+    ) -> QueryResult<i64> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
@@ -1325,7 +1335,6 @@ impl Membership {
                 )
                 .count()
                 .first::<i64>(conn)
-                .unwrap_or(0)
         })
         .await
     }
@@ -1336,7 +1345,7 @@ impl Membership {
         user_uuid: &UserId,
         excluded_org: &OrganizationId,
         conn: &DbConn,
-    ) -> i64 {
+    ) -> QueryResult<i64> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
@@ -1344,7 +1353,6 @@ impl Membership {
                 .filter(users_organizations::status.eq_any(ACCEPTED_INVITATION_STATUSES))
                 .count()
                 .first::<i64>(conn)
-                .unwrap_or(0)
         })
         .await
     }
@@ -1505,12 +1513,20 @@ impl Membership {
     }
 
     pub async fn find_by_user_and_org(user_uuid: &UserId, org_uuid: &OrganizationId, conn: &DbConn) -> Option<Self> {
+        Self::try_find_by_user_and_org(user_uuid, org_uuid, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_user_and_org(
+        user_uuid: &UserId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
                 .filter(users_organizations::org_uuid.eq(org_uuid))
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
@@ -1520,13 +1536,21 @@ impl Membership {
         org_uuid: &OrganizationId,
         conn: &DbConn,
     ) -> Option<Self> {
+        Self::try_find_confirmed_by_user_and_org(user_uuid, org_uuid, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_confirmed_by_user_and_org(
+        user_uuid: &UserId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
                 .filter(users_organizations::org_uuid.eq(org_uuid))
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
@@ -1542,7 +1566,11 @@ impl Membership {
     }
 
     /// The user's accepted and confirmed memberships in organizations that have enabled `policy_type`.
-    pub async fn find_by_user_and_policy(user_uuid: &UserId, policy_type: OrgPolicyType, conn: &DbConn) -> Vec<Self> {
+    pub(crate) async fn find_by_user_and_policy(
+        user_uuid: &UserId,
+        policy_type: OrgPolicyType,
+        conn: &DbConn,
+    ) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             users_organizations::table
                 .inner_join(
@@ -1559,7 +1587,6 @@ impl Membership {
                 )
                 .select(users_organizations::all_columns)
                 .load::<Self>(conn)
-                .unwrap_or_default()
         })
         .await
     }
@@ -1691,8 +1718,15 @@ impl OrganizationApiKey {
     }
 
     pub async fn find_by_org_uuid(org_uuid: &OrganizationId, conn: &DbConn) -> Option<Self> {
+        Self::try_find_by_org_uuid(org_uuid, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_org_uuid(org_uuid: &OrganizationId, conn: &DbConn) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
-            organization_api_key::table.filter(organization_api_key::org_uuid.eq(org_uuid)).first::<Self>(conn).ok()
+            organization_api_key::table
+                .filter(organization_api_key::org_uuid.eq(org_uuid))
+                .first::<Self>(conn)
+                .optional()
         })
         .await
     }

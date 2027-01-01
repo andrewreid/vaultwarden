@@ -28,6 +28,7 @@ use crate::{
             SsoUser, User, UserId, UserKdfType, UserSignatureKeyPair, WebauthnCredential,
         },
     },
+    error::Error,
     mail,
     util::{NumberOrString, deser_opt_nonempty_str, format_date},
 };
@@ -860,8 +861,8 @@ async fn set_initial_password(
 }
 
 #[get("/accounts/profile")]
-async fn profile(headers: Headers, conn: DbConn) -> Json<Value> {
-    Json(headers.user.to_json(&conn).await)
+async fn profile(headers: Headers, conn: DbConn) -> JsonResult {
+    Ok(Json(headers.user.to_json(&conn).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -888,7 +889,7 @@ async fn post_profile(data: Json<ProfileData>, headers: Headers, conn: DbConn) -
     user.name = data.name;
 
     user.save(&conn).await?;
-    Ok(Json(user.to_json(&conn).await))
+    Ok(Json(user.to_json(&conn).await?))
 }
 
 #[derive(Deserialize)]
@@ -914,7 +915,7 @@ async fn put_avatar(data: Json<AvatarData>, headers: Headers, conn: DbConn) -> J
     user.avatar_color = data.avatar_color;
 
     user.save(&conn).await?;
-    Ok(Json(user.to_json(&conn).await))
+    Ok(Json(user.to_json(&conn).await?))
 }
 
 #[get("/users/<user_id>/public-key")]
@@ -2347,7 +2348,12 @@ pub async fn prelogin(data: Json<PreloginData>, ip: ClientIp, conn: DbConn) -> J
     // Normalized once, so the lookup and the settings for an unknown email use the same value
     let email = data.email.trim().to_lowercase();
 
-    let (kdf_type, kdf_iter, kdf_mem, kdf_para) = match User::find_by_mail(&email, &conn).await {
+    let user = if email.contains('\0') {
+        None
+    } else {
+        User::try_find_by_mail(&email, &conn).await.map_err(Error::auth_storage)?
+    };
+    let (kdf_type, kdf_iter, kdf_mem, kdf_para) = match user {
         Some(user) => (user.client_kdf_type, user.client_kdf_iter, user.client_kdf_memory, user.client_kdf_parallelism),
         None => unknown_email_kdf(&email),
     };
@@ -2385,7 +2391,7 @@ async fn verify_password(data: Json<SecretVerificationRequest>, headers: Headers
 
     user.check_persist_kdf_upgrade(&data.master_password_hash, &conn).await?;
 
-    Ok(Json(master_password_policy(&user, &conn).await))
+    Ok(Json(master_password_policy(&user, &conn).await?))
 }
 
 async fn update_api_key(data: Json<PasswordOrOtpData>, rotate: bool, headers: Headers, conn: DbConn) -> JsonResult {
@@ -2418,8 +2424,12 @@ async fn rotate_api_key(data: Json<PasswordOrOtpData>, headers: Headers, conn: D
 
 #[get("/devices/knowndevice")]
 async fn get_known_device(device: KnownDevice, conn: DbConn) -> JsonResult {
-    let result = if let Some(user) = User::find_by_mail(&device.email, &conn).await {
-        Device::find_by_uuid_and_user(&device.uuid, &user.uuid, &conn).await.is_some()
+    let result = if let Some(user) = User::try_find_by_mail(&device.email, &conn).await.map_err(Error::auth_storage)? {
+        Device::try_find_by_uuid_and_user(&device.uuid, &user.uuid, &conn)
+            .await
+            .map_err(Error::from)
+            .map_err(Error::auth_storage)?
+            .is_some()
     } else {
         false
     };
@@ -2663,13 +2673,19 @@ async fn post_auth_request(
     crate::ratelimit::check_limit_unauthenticated(&client_headers.ip.ip)?;
 
     let data = data.into_inner();
+    if !data.device_identifier.fits_auth_request_storage() || data.email.contains('\0') {
+        err!("AuthRequest doesn't exist", "Invalid auth request identifiers")
+    }
 
-    let Some(user) = User::find_by_mail(&data.email, &conn).await else {
+    let Some(user) = User::try_find_by_mail(&data.email, &conn).await.map_err(Error::auth_storage)? else {
         err!("AuthRequest doesn't exist", "User not found")
     };
 
     // Validate device uuid and type
-    let device = match Device::find_by_uuid_and_user(&data.device_identifier, &user.uuid, &conn).await {
+    let device = match Device::try_find_by_uuid_and_user(&data.device_identifier, &user.uuid, &conn)
+        .await
+        .map_err(Error::auth_storage)?
+    {
         Some(device) if device.atype == client_headers.device_type => device,
         _ => err!("AuthRequest doesn't exist", "Device verification failed"),
     };
@@ -2682,7 +2698,7 @@ async fn post_auth_request(
         data.access_code,
         data.public_key,
     );
-    auth_request.save(&conn).await?;
+    auth_request.save(&conn).await.map_err(Error::auth_storage)?;
 
     nt.send_auth_request(&user.uuid, &auth_request.uuid, &device, &conn).await;
 
@@ -2700,7 +2716,9 @@ async fn post_auth_request(
 
 #[get("/auth-requests/<auth_request_id>")]
 async fn get_auth_request(auth_request_id: AuthRequestId, headers: Headers, conn: DbConn) -> JsonResult {
-    let Some(auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await
+    let Some(auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn)
+        .await
+        .map_err(Error::auth_storage)?
     else {
         err!("AuthRequest doesn't exist", "Record not found or user uuid does not match")
     };
@@ -2727,7 +2745,9 @@ async fn put_auth_request(
     nt: Notify<'_>,
 ) -> JsonResult {
     let data = data.into_inner();
-    let Some(mut auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await
+    let Some(mut auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn)
+        .await
+        .map_err(Error::auth_storage)?
     else {
         err!("AuthRequest doesn't exist", "Record not found or user uuid does not match")
     };
@@ -2748,7 +2768,7 @@ async fn put_auth_request(
         auth_request.enc_key = Some(data.key);
         auth_request.master_password_hash = data.master_password_hash;
         auth_request.response_device_id = Some(data.device_identifier.clone());
-        auth_request.save(&conn).await?;
+        auth_request.save(&conn).await.map_err(Error::auth_storage)?;
 
         ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid);
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
@@ -2763,7 +2783,7 @@ async fn put_auth_request(
         .await;
     } else {
         // If denied, there's no reason to keep the request
-        auth_request.delete(&conn).await?;
+        auth_request.delete(&conn).await.map_err(Error::auth_storage)?;
         log_user_event(
             EventType::OrganizationUserRejectedAuthRequest,
             &headers.user.uuid,
@@ -2786,7 +2806,8 @@ async fn get_auth_request_response(
 ) -> JsonResult {
     crate::ratelimit::check_limit_unauthenticated(&client_headers.ip.ip)?;
 
-    let Some(auth_request) = AuthRequest::find_by_uuid(&auth_request_id, &conn).await else {
+    let Some(auth_request) = AuthRequest::find_by_uuid(&auth_request_id, &conn).await.map_err(Error::auth_storage)?
+    else {
         err!("AuthRequest doesn't exist", "User not found")
     };
 
@@ -2809,7 +2830,7 @@ async fn get_auth_requests(headers: Headers, conn: DbConn) -> JsonResult {
 
 #[get("/auth-requests/pending")]
 async fn get_auth_requests_pending(headers: Headers, conn: DbConn) -> JsonResult {
-    let auth_requests = AuthRequest::find_by_user(&headers.user.uuid, &conn).await;
+    let auth_requests = AuthRequest::find_by_user(&headers.user.uuid, &conn).await.map_err(Error::auth_storage)?;
 
     Ok(Json(json!({
         "data": auth_requests
