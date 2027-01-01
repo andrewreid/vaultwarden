@@ -1,0 +1,16 @@
+/--------------------------------------------------------------------\
+|                        Starting Vaultwarden                        |
+|--------------------------------------------------------------------|
+| This is an *unofficial* Bitwarden implementation, DO NOT use the   |
+| official channels to report bugs/features, regardless of client.   |
+| Send usage/configuration questions or feature requests to:         |
+|   https://github.com/dani-garcia/vaultwarden/discussions or        |
+|   https://vaultwarden.discourse.group/                             |
+| Report suspected bugs/issues in the software itself at:            |
+|   https://github.com/dani-garcia/vaultwarden/issues/new            |
+\--------------------------------------------------------------------/
+
+[vaultwarden::auth][INFO] Private key 'data/rsa_key.pem' created correctly
+[start][INFO] Rocket has launched from http://127.0.0.1:<port>
+[vaultwarden][INFO] Received SIGTERM, initiating graceful shutdown
+[vaultwarden][INFO] Vaultwarden process exited!

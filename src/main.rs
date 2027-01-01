@@ -57,6 +57,7 @@ mod crypto;
 mod db;
 mod http_client;
 mod mail;
+mod provider;
 mod ratelimit;
 mod sso;
 mod sso_client;
