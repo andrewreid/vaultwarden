@@ -20,9 +20,9 @@ tools/standalone-baseline/run.sh mysql
 tools/standalone-baseline/run.sh postgresql
 ```
 
-It builds the binary with `--features sqlite,mysql,postgresql`, starts the database empty, runs the fixtures in about
-20 seconds and removes the database again. It needs Node.js 24 or later and, except for SQLite, docker with the compose
-plugin. Nothing is installed: the harness only uses what Node.js ships with. The header of
+It builds the binary with `--features sqlite,mysql,postgresql`, starts the database empty, runs the fixtures in one to
+two minutes and removes the database again. It needs Node.js 24 or later and, except for SQLite, docker with the
+compose plugin. Nothing is installed: the harness only uses what Node.js ships with. The header of
 [`run.sh`](../../tools/standalone-baseline/run.sh) lists the options.
 
 Building needs the MariaDB and PostgreSQL client libraries. Where pkg-config doesn't find them, `MYSQLCLIENT_LIB_DIR`,
@@ -64,7 +64,7 @@ tests below.
 
 That a job ran shows in the log. It is the only thing that all jobs have in common and that is visible from the outside,
 so those fixtures compare one complete log message per job, and have to follow when such a message changes. The effect
-of a job is only checked for the Send purge. JOB-01 is to cover the others.
+of a job is only checked for the Send purge here. [JOB-01](JOB-01-schedule-inventory.md) checks them all.
 
 ### Default schedules
 
