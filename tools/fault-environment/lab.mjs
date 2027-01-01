@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseEnv, promisify } from "node:util";
@@ -14,6 +15,16 @@ const root = resolve(import.meta.dirname, "../..");
 const playwright = join(root, "playwright");
 const fixtureEnv = join(playwright, "test.env");
 const { POSTGRES_USER, POSTGRES_DB, POSTGRES_PASSWORD } = parseEnv(readFileSync(fixtureEnv, "utf8"));
+
+async function processStopped(pid) {
+    if (process.platform === "linux") {
+        const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+        // The parenthesized command name may itself contain spaces or parentheses.
+        return stat[stat.lastIndexOf(")") + 2] === "T";
+    }
+    const { stdout } = await exec("ps", ["-o", "state=", "-p", String(pid)], { timeout: 500 });
+    return stdout.includes("T");
+}
 
 // A terminal interrupt goes to the foreground group; let Docker finish its current request before cleanup.
 function dockerCommand(args, timeout, operation = args[0]) {
@@ -332,8 +343,16 @@ export class Lab {
                 this.#lastPid.set(replica, pid);
                 break;
             }
-            case "pause": server.signal("SIGSTOP"); break;
-            case "resume": server.signal("SIGCONT"); break;
+            case "pause":
+            case "resume": {
+                const paused = fault === "pause";
+                server.signal(paused ? "SIGSTOP" : "SIGCONT");
+                await until(`replica ${replica} is ${paused ? "stopped" : "resumed"}`, async () => {
+                    assert.equal(server.pid, pid, `Replica ${replica} exited during ${fault}`);
+                    return await processStopped(pid) === paused;
+                }, 2_000);
+                break;
+            }
             case "restart":
                 this.#captureLog(replica, server.log, previousPid);
                 await server.restart({ ...this.#env.get(replica), ...restartOverrides });
@@ -379,7 +398,7 @@ export class Lab {
             const [, time, level, message] = match;
             const safe = [
                 "Rocket has launched", "Purging sends", "Can't connect to database", "Error creating database pool",
-                "Error acquiring connection", "Timeout waiting for database connection",
+                "Error acquiring connection", "Error retrieving connection from pool", "Timeout waiting for database connection",
                 "Received SIGTERM", "Received SIGINT",
             ].find((prefix) => message.startsWith(prefix));
             return safe ? [`${time} ${level} ${safe}`] : [];
@@ -387,11 +406,11 @@ export class Lab {
         writeFileSync(join(this.evidence, `server-${replica}-${pid ?? "unknown"}.log`), lines.join("\n") + "\n", { mode: 0o600 });
     }
 
-    async close({ failed = false } = {}) {
-        return this.#closing ??= this.#close(failed);
+    async close() {
+        return this.#closing ??= this.#close();
     }
 
-    async #close(failed) {
+    async #close() {
         await this.#starting?.catch(() => {});
         const results = await Promise.allSettled([...this.#replicas].map(async ([replica, server]) => {
             const pid = server.pid ?? this.#lastPid.get(replica);
@@ -404,8 +423,6 @@ export class Lab {
         results.push(...await Promise.allSettled([this.db.close(), ...this.#services.map((service) => service.close())]));
         rmSync(this.dir, { recursive: true, force: true });
         const errors = results.filter(({ status }) => status === "rejected").map(({ reason }) => reason);
-        if (failed || errors.length) process.stderr.write(`Fault evidence retained at ${this.evidence}\n`);
-        else if (!this.keepEvidence) rmSync(this.evidence, { recursive: true, force: true });
         if (errors.length) throw new AggregateError(errors, "Fault lab cleanup failed");
     }
 }

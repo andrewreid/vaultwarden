@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
@@ -82,12 +82,16 @@ class Enrollment extends Recorder {
 test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
     const lab = new Lab();
     let interrupted = false;
-    let passed = false;
-    let failedDrill = false;
+    let cleanedUp = false;
+    // Node can detect unhandled async errors after the test body and its cleanup have finished.
+    process.once("exit", (code) => {
+        if (code !== 0 || !cleanedUp) process.stderr.write(`Fault evidence retained at ${lab.evidence}\n`);
+        else if (!lab.keepEvidence) rmSync(lab.evidence, { recursive: true, force: true });
+    });
     const interrupt = (code) => {
         if (interrupted) return;
         interrupted = true;
-        void lab.close({ failed: true }).then(() => process.exit(code), (e) => {
+        void lab.close().then(() => process.exit(code), (e) => {
             process.stderr.write(`${e.message}\n`);
             process.exit(1);
         });
@@ -97,7 +101,8 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
     process.on("SIGTERM", onTerm);
     process.on("SIGINT", onInt);
     t.after(async () => {
-        await lab.close({ failed: !passed });
+        await lab.close();
+        cleanedUp = true;
         process.off("SIGTERM", onTerm);
         process.off("SIGINT", onInt);
     });
@@ -105,16 +110,7 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
     await lab.start();
     if (interrupted) return;
 
-    function drill(name, run) {
-        return t.test(name, async (context) => {
-            try {
-                await run(context);
-            } catch (error) {
-                failedDrill = true;
-                throw error;
-            }
-        });
-    }
+    const drill = t.test.bind(t);
 
     const enrollment = lab.ledger("enrollment");
     const a = new Enrollment(lab, "A", enrollment);
@@ -625,5 +621,4 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         await verify("config-local-after-restart", ledger, [acknowledged]);
         for (const scenario of completed) await verify(`${scenario.name}-after-both-restart`, scenario.ledger, scenario.expected);
     });
-    passed = !failedDrill;
 });

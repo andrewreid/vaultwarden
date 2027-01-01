@@ -68,7 +68,7 @@ Cleanup waits for startup to settle, then repeats bounded teardown and checks th
 
 | Boundary | Primitive | Evidence and bounds |
 | --- | --- | --- |
-| App process | `replicaFault(replica, "stop" / "kill" / "pause" / "resume" / "restart")` | SIGTERM with SIGKILL fallback, SIGKILL, SIGSTOP, SIGCONT and relaunch at the same address. The timeline records outcomes and old/new PIDs after confirmation. Startup waits for a real `/alive` response. |
+| App process | `replicaFault(replica, "stop" / "kill" / "pause" / "resume" / "restart")` | SIGTERM with SIGKILL fallback, SIGKILL, SIGSTOP, SIGCONT and relaunch at the same address. Pause and resume wait for the corresponding process state before logging. Startup waits for a real `/alive` response. |
 | PostgreSQL | `db.stop()`, `db.crash()`, `db.restart()`, `db.pause()`, `db.resume()` | Stop is graceful. Crash sends SIGKILL and checks for exit 137. Start preserves the volume and the forwarder picks up the published port. Readiness uses bounded TCP SQL probes. Pause freezes the existing connections. These controls record completion in the timeline. |
 | PostgreSQL sessions | `db.terminateSessions()`, `db.readOnly(true / false)` | Terminate active sessions labeled for A/B. Toggle the database default and retire existing sessions so new sessions inherit it. The observer connection is explicitly read/write. |
 | Mail and push | `serviceFault("smtp" / "push", mode)` | `ok`, `fail` or `hang` at submission. SMTP responds with a DATA rejection or withholds its reply. Push returns HTTP 503 or withholds its response. In-flight requests have deadlines and cleanup closes their sockets. |
@@ -145,6 +145,13 @@ imitate all S3 APIs or qualify a provider. S3 LIST behavior belongs to **FIL-02/
 write error. Use S3 mode for a hung file RPC. Mail and push submissions stay in the stub records for now.
 Their operation-ledger evidence belongs to **JOB-04/BUS-03**. Shared helper consolidation can follow the separate
 baseline extensions.
+
+| Follow-up | Remaining evidence |
+| --- | --- |
+| DB-07 and LAB-01 | Persist the received acknowledgement before collecting its SQL witness. If PostgreSQL dies in between today, the missing response record makes the outcome unverified. |
+| DB-06 | Key cipher history by cipher ID. The current name marker cannot follow a rename, and the ledger has no trash or restore operation model. |
+| DB-05 | Check the full intended state when a registration or login response is ambiguous. Those probes currently establish row presence. |
+| FIL-02 and JOB-04 | Extend cipher deletion reconciliation to related attachment rows and bytes. The deletion probe currently checks the cipher SQL row. |
 
 LAB-01 can move the replicas, clients and dependencies into separate network namespaces or hosts, add a proxy
 or traffic control per link, and have the same client-side ledger observe the replicated database and shared file
