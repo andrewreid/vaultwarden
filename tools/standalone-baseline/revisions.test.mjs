@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 
+import { sql } from "./database.mjs";
 import { EXTERNAL_URL, Recorder, Server, encrypted, signUp } from "./lib.mjs";
 import { collectionsOf, createOrganization, join, login, many, sendData } from "./through-proxy.mjs";
 
@@ -56,24 +56,16 @@ test("DB-04 parallel writes keep succeeding on one revision stream", local, asyn
 });
 
 test("DB-04 InnoDB advances the wire revision past a future stored value", {
-    skip: !process.env.VW_BASELINE_MYSQL_CONTAINER && "needs the isolated MySQL or MariaDB harness database",
+    skip: (!process.env.VW_BASELINE_SQL_CLIENT || !process.env.VW_BASELINE_DATABASE_URL?.startsWith("mysql:")) &&
+        "needs the isolated MySQL or MariaDB harness database",
 }, async (t) => {
     const server = await Server.start({ JOB_POLL_INTERVAL_MS: "0" });
     t.after(() => server.stop());
     const owner = await signUp(new Recorder(server), "mysql-clock");
     const { id } = await owner.ok("POST", "/api/ciphers", login("original"));
-    const db = new URL(process.env.VW_BASELINE_DATABASE_URL);
     // Only this fixture's user in the disposable compose database.
     assert.match(owner.account.email, /^[a-z0-9@.-]+$/i);
-    const query = spawnSync("docker", [
-        "exec", "-i", "-e", `MYSQL_PWD=${decodeURIComponent(db.password)}`,
-        process.env.VW_BASELINE_MYSQL_CONTAINER, process.env.VW_BASELINE_MYSQL_CLIENT,
-        "-u", decodeURIComponent(db.username), db.pathname.slice(1),
-    ], {
-        input: `UPDATE users SET updated_at='2090-01-01 23:59:59.999999' WHERE email='${owner.account.email}';`,
-        encoding: "utf8",
-    });
-    assert.equal(query.status, 0, query.stderr);
+    await sql(server, `UPDATE users SET updated_at='2090-01-01 23:59:59.999999' WHERE email='${owner.account.email}'`);
     const revision = () => owner.ok("GET", "/api/accounts/revision-date");
     let last = await revision();
     for (let n = 0; n < 60; n++) {

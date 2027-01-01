@@ -48,13 +48,14 @@ const BASE_ENV = {
 // For the database client libraries, which may need to find their files.
 const PASSED_ENV = ["PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "MARIADB_PLUGIN_DIR"];
 
-// Polls `check` until it returns something truthy.
+// Polls `check` until it returns something truthy, which it has to do before the timeout.
 export async function until(description, check, timeout = TIMEOUT_MS) {
-    const deadline = Date.now() + timeout;
+    const deadline = performance.now() + timeout;
     for (;;) {
         const result = await check();
-        if (result) return result;
-        if (Date.now() > deadline) throw new Error(`Timed out waiting until ${description}`);
+        const late = performance.now() > deadline;
+        if (result && !late) return result;
+        if (late) throw new Error(`Timed out waiting until ${description}`);
         await new Promise((resolve) => setTimeout(resolve, 25));
     }
 }
@@ -83,14 +84,26 @@ async function freePort() {
     return port;
 }
 
-// Servers that are running, for when the run ends without stopping them
+// Servers that are running and their folders, for when the run ends without stopping them
 const children = new Set();
-process.once("exit", () => children.forEach((child) => child.kill("SIGKILL")));
+const dataFolders = new Set();
+process.once("exit", () => {
+    children.forEach((child) => child.kill("SIGKILL"));
+    dataFolders.forEach((folder) => rmSync(folder, { recursive: true, force: true, maxRetries: 3 }));
+});
+for (const signal of ["SIGINT", "SIGTERM"]) {
+    // A program that handles the signal itself, such as the fault environment, decides when to exit
+    process.once(signal, () => process.listenerCount(signal) === 0 && process.exit(1));
+}
 
 export class Server {
     log = "";
     #child;
     #dataFolder;
+
+    get dataFolder() {
+        return this.#dataFolder;
+    }
 
     // Starts a server on an empty data folder. `env` adds to or replaces the baseline configuration.
     static async start(env = {}) {
@@ -102,6 +115,7 @@ export class Server {
         server.port = await freePort();
         server.url = `http://127.0.0.1:${server.port}`;
         server.#dataFolder = mkdtempSync(join(tmpdir(), "vw-baseline-"));
+        dataFolders.add(server.#dataFolder);
         try {
             await server.#launch(env);
         } catch (e) {
@@ -178,7 +192,9 @@ export class Server {
 
     async stop() {
         await this.terminate();
-        if (this.#dataFolder) rmSync(this.#dataFolder, { recursive: true, force: true });
+        if (!this.#dataFolder) return;
+        rmSync(this.#dataFolder, { recursive: true, force: true });
+        dataFolders.delete(this.#dataFolder);
     }
 }
 

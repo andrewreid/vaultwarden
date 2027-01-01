@@ -1,0 +1,22 @@
+[
+  {
+    "step": "API",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "refresh",
+    "status": 503,
+    "body": "<default page for 503>"
+  },
+  {
+    "step": "API once one is free",
+    "status": 200,
+    "fields": "_status accountKeys avatarColor creationDate culture email emailVerified forcePasswordReset id key name object organizations organizationsNew premium premiumFromOrganization privateKey providerOrganizations providers securityStamp twoFactorEnabled usesKeyConnector"
+  },
+  {
+    "step": "refresh once one is free",
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
+  }
+]

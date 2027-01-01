@@ -4,35 +4,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { JOBS, WITH_EVENTS, eager, eagerJobs, jobsThatRan, runs } from "./jobs.mjs";
 import { EXTERNAL_URL, Recorder, Server, encrypted, matchesExpected, normalize, signUp, until } from "./lib.mjs";
 
 const options = { skip: EXTERNAL_URL && "needs to start the server itself" };
-
-// What each job logs when it runs. The log is the only thing that all jobs have in common and that shows from the
-// outside, so these have to follow when a message changes.
-const JOBS = {
-    SEND_PURGE_SCHEDULE: "Purging sends",
-    TRASH_PURGE_SCHEDULE: "Purging trashed ciphers",
-    INCOMPLETE_2FA_SCHEDULE: "Sending notifications for incomplete 2FA logins",
-    EMERGENCY_NOTIFICATION_REMINDER_SCHEDULE: "Start emergency_notification_reminder_job",
-    EMERGENCY_REQUEST_TIMEOUT_SCHEDULE: "Start emergency_request_timeout_job",
-    EVENT_CLEANUP_SCHEDULE: "Start events cleanup job",
-    AUTH_REQUEST_PURGE_SCHEDULE: "Purging auth requests",
-    DUO_CONTEXT_PURGE_SCHEDULE: "Purging Duo authentication contexts",
-    PURGE_INCOMPLETE_SSO_AUTH: "Purging expired sso_auth",
-    PURGE_SENDS_OTP: "Purging expired sends_otp",
-};
-// The message has to be all that follows the level
-const runs = (server, job) => server.log.split(`[DEBUG] ${JOBS[job]}\n`).length - 1;
-const jobsThatRan = (server) => Object.keys(JOBS).filter((job) => runs(server, job)).sort();
-
-// Runs the given jobs each second, so that none has to be waited for, and no others
-const eager = (jobs) => ({
-    JOB_POLL_INTERVAL_MS: "50",
-    ...Object.fromEntries(Object.keys(JOBS).map((job) => [job, jobs.includes(job) ? "* * * * * *" : ""])),
-});
-const eagerJobs = eager(Object.keys(JOBS));
-const WITH_EVENTS = { ORG_EVENTS_ENABLED: "true", EVENTS_DAYS_RETAIN: "1" };
 
 // How the diagnostics mask an address: see `privacy_mask` in src/config.rs
 const masked = (value) => {
@@ -103,11 +78,13 @@ test("jobs that run", options, async (t) => {
     matchesExpected(t, "jobs", expected);
 
     // Each on its own, with the other schedules empty: it runs on its own schedule, and the others don't run at all
-    await Promise.all(
+    const probes = await Promise.allSettled(
         Object.keys(JOBS).map(async (job) => {
             assert.deepEqual(await ran(job, { ...eager([job]), ...WITH_EVENTS }), [job], `with only ${job}`);
         }),
     );
+    // Only fail once all of them have cleaned up after themselves
+    for (const { status, reason } of probes) if (status === "rejected") throw reason;
 });
 
 test("JOB_POLL_INTERVAL_MS=0 turns the jobs off, and they catch up once they are on", options, async () => {

@@ -1,0 +1,220 @@
+[
+  {
+    "step": "login",
+    "status": 400,
+    "body": {
+      "MasterPasswordPolicy": {
+        "Object": "masterPasswordPolicy"
+      },
+      "SsoEmail2faSessionToken": "<jwt>",
+      "TwoFactorProviders": [
+        "1"
+      ],
+      "TwoFactorProviders2": {
+        "1": {
+          "Email": "al************@baseline.example"
+        }
+      },
+      "error": "invalid_grant",
+      "error_description": "Two factor required."
+    }
+  },
+  {
+    "step": "a code when none was sent",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "No token available! IP: <address>",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "No token available! IP: <address>",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "No token available! IP: <address>"
+        ]
+      }
+    }
+  },
+  {
+    "step": "send a code",
+    "status": 200
+  },
+  {
+    "step": "a wrong code",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Token is invalid! IP: <address>",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Token is invalid! IP: <address>",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Token is invalid! IP: <address>"
+        ]
+      }
+    }
+  },
+  {
+    "step": "the code",
+    "status": 200,
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey TwoFactorToken UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": true
+  },
+  {
+    "step": "the code again",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "No token available! IP: <address>",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "No token available! IP: <address>",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "No token available! IP: <address>"
+        ]
+      }
+    }
+  },
+  {
+    "step": "the first code of two",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Token is invalid! IP: <address>",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Token is invalid! IP: <address>",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Token is invalid! IP: <address>"
+        ]
+      }
+    }
+  },
+  {
+    "step": "the last code of two",
+    "status": 200,
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
+  },
+  {
+    "step": "wrong code 1",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Token is invalid! IP: <address>",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Token is invalid! IP: <address>",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Token is invalid! IP: <address>"
+        ]
+      }
+    }
+  },
+  {
+    "step": "wrong code 2",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Token is invalid! IP: <address>",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Token is invalid! IP: <address>",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Token is invalid! IP: <address>"
+        ]
+      }
+    }
+  },
+  {
+    "step": "wrong code 3",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Token is invalid! IP: <address>",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Token is invalid! IP: <address>",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Token is invalid! IP: <address>"
+        ]
+      }
+    }
+  },
+  {
+    "step": "the code after three wrong ones",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "No token available! IP: <address>",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "No token available! IP: <address>",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "No token available! IP: <address>"
+        ]
+      }
+    }
+  },
+  {
+    "step": "a code from before a restart",
+    "status": 200,
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
+  }
+]
