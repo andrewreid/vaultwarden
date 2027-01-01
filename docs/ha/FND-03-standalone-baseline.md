@@ -20,9 +20,9 @@ tools/standalone-baseline/run.sh mysql
 tools/standalone-baseline/run.sh postgresql
 ```
 
-It builds the binary with `--features sqlite,mysql,postgresql`, starts the database empty, runs the fixtures in about
-20 seconds and removes the database again. It needs Node.js 24 or later and, except for SQLite, docker with the compose
-plugin. Nothing is installed: the harness only uses what Node.js ships with. The header of
+It builds the binary with `--features sqlite,mysql,postgresql`, starts the database empty, runs the fixtures in a little
+over a minute and removes the database again. It needs Node.js 24 or later and, except for SQLite, docker with the
+compose plugin. Nothing is installed: the harness only uses what Node.js ships with. The header of
 [`run.sh`](../../tools/standalone-baseline/run.sh) lists the options.
 
 Building needs the MariaDB and PostgreSQL client libraries. Where pkg-config doesn't find them, `MYSQLCLIENT_LIB_DIR`,

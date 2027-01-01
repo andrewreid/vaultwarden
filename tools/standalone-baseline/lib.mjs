@@ -75,9 +75,14 @@ async function freePort() {
     return port;
 }
 
-// Servers that are running, for when the run ends without stopping them
+// Servers that are running and their folders, for when the run ends without stopping them
 const children = new Set();
-process.once("exit", () => children.forEach((child) => child.kill("SIGKILL")));
+const dataFolders = new Set();
+process.once("exit", () => {
+    children.forEach((child) => child.kill("SIGKILL"));
+    dataFolders.forEach((folder) => rmSync(folder, { recursive: true, force: true, maxRetries: 3 }));
+});
+for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => process.exit(1));
 
 export class Server {
     log = "";
@@ -98,6 +103,7 @@ export class Server {
         server.port = await freePort();
         server.url = `http://127.0.0.1:${server.port}`;
         server.#dataFolder = mkdtempSync(join(tmpdir(), "vw-baseline-"));
+        dataFolders.add(server.#dataFolder);
         try {
             await server.#launch(env);
         } catch (e) {
@@ -158,7 +164,9 @@ export class Server {
 
     async stop() {
         await this.#kill();
-        if (this.#dataFolder) rmSync(this.#dataFolder, { recursive: true, force: true });
+        if (!this.#dataFolder) return;
+        rmSync(this.#dataFolder, { recursive: true, force: true });
+        dataFolders.delete(this.#dataFolder);
     }
 }
 

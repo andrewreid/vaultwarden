@@ -19,8 +19,10 @@ export const runs = (server, job) => server.log.split(`[DEBUG] ${JOBS[job]}\n`).
 export const jobsThatRan = (server) => Object.keys(JOBS).filter((job) => runs(server, job)).sort();
 
 // Runs the given jobs each second, so that none has to be waited for, and no others
+export const EAGER_PERIOD_MS = 1_000;
+export const EAGER_POLL_MS = 50;
 export const eager = (jobs) => ({
-    JOB_POLL_INTERVAL_MS: "50",
+    JOB_POLL_INTERVAL_MS: String(EAGER_POLL_MS),
     ...Object.fromEntries(Object.keys(JOBS).map((job) => [job, jobs.includes(job) ? "* * * * * *" : ""])),
 });
 export const eagerJobs = eager(Object.keys(JOBS));
