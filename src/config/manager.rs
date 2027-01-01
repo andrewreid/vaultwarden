@@ -6,10 +6,11 @@ use tokio::sync::Mutex;
 
 use super::{
     ConfigBuilder, ConfigItems, SKIP_CONFIG_VALIDATION,
+    release::{ReleaseError, validate_managed},
     store::{ConfigFileStatus, ConfigStore},
     validate_config,
 };
-use crate::error::Error;
+use crate::{error::Error, provider::Capability};
 
 /// The settings in effect, with where they came from. It never changes, a save or reset replaces it as a whole.
 pub(super) struct EffectiveConfig {
@@ -30,9 +31,12 @@ pub(super) struct ConfigManager<S> {
 }
 
 impl<S: ConfigStore> ConfigManager<S> {
-    /// Activates the environment with the settings in `store` on top. If those can't be loaded, this reports `location`
+    /// Activates the legacy environment with the settings in `store` on top. If those can't be loaded, this reports `location`
     /// and continues without them.
     pub(super) async fn load(env: ConfigBuilder, store: S, location: &str) -> Result<Self, Error> {
+        if store.capabilities().contains(&Capability::Managed) {
+            return Err(Error::new_msg("Managed configuration requires release assembly"));
+        }
         let (saved, status) = match store.load().await {
             Ok(loaded) => loaded,
             Err(e) => {
@@ -68,16 +72,40 @@ impl<S: ConfigStore> ConfigManager<S> {
             validate_config(&config, false)?;
         }
 
-        Ok(Self {
-            store,
+        Ok(Self::with_snapshot(
             env,
-            active: RwLock::new(Arc::new(EffectiveConfig {
+            store,
+            EffectiveConfig {
                 config,
                 overrides,
                 status,
-            })),
+            },
+        ))
+    }
+
+    /// Activates a preassembled release. Never reads a store or falls back to another builder.
+    #[allow(dead_code, reason = "pending managed startup integration")]
+    pub(super) fn activate(builder: ConfigBuilder, store: S, status: ConfigFileStatus) -> Result<Self, ReleaseError> {
+        let config = builder.build();
+        validate_managed(&config, builder.http_request_block_non_global_ips == Some(false))?;
+        Ok(Self::with_snapshot(
+            builder,
+            store,
+            EffectiveConfig {
+                config,
+                overrides: Vec::new(),
+                status,
+            },
+        ))
+    }
+
+    fn with_snapshot(env: ConfigBuilder, store: S, snapshot: EffectiveConfig) -> Self {
+        Self {
+            store,
+            env,
+            active: RwLock::new(Arc::new(snapshot)),
             changes: Mutex::new(()),
-        })
+        }
     }
 
     /// The snapshot that is active now. Keep it to read several settings that have to belong together.
@@ -99,7 +127,7 @@ impl<S: ConfigStore> ConfigManager<S> {
 
         let _change = self.changes.lock().await;
         self.store.save(config_json).await?;
-        self.activate(next);
+        self.publish(next);
         refresh();
         Ok(())
     }
@@ -109,7 +137,7 @@ impl<S: ConfigStore> ConfigManager<S> {
     pub(super) async fn reset(&self, refresh: impl FnOnce()) -> Result<(), Error> {
         let _change = self.changes.lock().await;
         self.store.delete().await?;
-        self.activate(self.assemble(&ConfigBuilder::default(), ConfigFileStatus::NotFound));
+        self.publish(self.assemble(&ConfigBuilder::default(), ConfigFileStatus::NotFound));
         refresh();
         Ok(())
     }
@@ -124,7 +152,7 @@ impl<S: ConfigStore> ConfigManager<S> {
         }
     }
 
-    fn activate(&self, next: EffectiveConfig) {
+    fn publish(&self, next: EffectiveConfig) {
         *self.active.write().unwrap() = Arc::new(next);
     }
 }

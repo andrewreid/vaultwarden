@@ -1,10 +1,17 @@
-use std::{env, error::Error as _, fs, future::ready, path::PathBuf, sync::Mutex};
+use std::{
+    env,
+    error::Error as _,
+    fs,
+    future::ready,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
-use super::{ConfigFileStatus, FixtureDir};
+use super::{ConfigFileStatus, FixtureDir, release};
 use crate::{
     config::{
         ConfigBuilder,
-        store::{ConfigStore, JsonFileConfigStore},
+        store::{ConfigStore, JsonFileConfigStore, ManagedJsonRelease, SelectedConfigStore},
     },
     error::Error,
     provider::Capability,
@@ -48,22 +55,44 @@ async fn assert_missing(store: &impl ConfigStore) {
     assert!(builder.domain.is_none());
 }
 
-async fn config_store_contract(store: &impl ConfigStore, capabilities: &[Capability]) {
-    assert_eq!(store.capabilities(), capabilities);
+async fn assert_loaded(store: &impl ConfigStore, signups_allowed: bool, domain: Option<&str>) {
+    let (builder, status) = store.load().await.unwrap();
+    assert!(matches!(status, ConfigFileStatus::Loaded));
+    assert_eq!(builder.signups_allowed, Some(signups_allowed));
+    assert_eq!(builder.domain.as_deref(), domain);
+}
+
+async fn config_store_contract(store: &impl ConfigStore, pinned_file: Option<(&Path, &[u8])>) {
+    let json = r#"{"signups_allowed":false,"domain":"https://fixture.example"}"#;
+    if let Some((path, bytes)) = pinned_file {
+        assert_eq!(store.capabilities(), &[Capability::Managed]);
+        let Err(error) = store.load().await else {
+            panic!("the missing managed release fell back to defaults");
+        };
+        assert!(error.to_string().contains("policy: no release at the configured location"));
+        assert!(!path.parent().unwrap().exists());
+
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+        assert_loaded(store, false, Some("https://fixture.example")).await;
+        let save = store.save(json.to_owned()).await;
+        assert_eq!(fs::read(path).unwrap(), bytes, "managed save reached the file");
+        assert!(save.unwrap_err().to_string().contains("Configuration is managed"));
+        let delete = store.delete().await;
+        assert_eq!(fs::read(path).unwrap(), bytes, "managed delete reached the file");
+        assert!(delete.unwrap_err().to_string().contains("Configuration is managed"));
+        assert_loaded(store, false, Some("https://fixture.example")).await;
+        return;
+    }
+
+    assert_eq!(store.capabilities(), &[]);
     assert_missing(store).await;
 
-    let json = r#"{"signups_allowed":false,"domain":"https://fixture.example"}"#;
     store.save(json.to_owned()).await.unwrap();
-    let (builder, status) = store.load().await.unwrap();
-    assert!(matches!(status, ConfigFileStatus::Loaded));
-    assert_eq!(builder.signups_allowed, Some(false));
-    assert_eq!(builder.domain.as_deref(), Some("https://fixture.example"));
+    assert_loaded(store, false, Some("https://fixture.example")).await;
 
     store.save(r#"{"signups_allowed":true}"#.to_owned()).await.unwrap();
-    let (builder, status) = store.load().await.unwrap();
-    assert!(matches!(status, ConfigFileStatus::Loaded));
-    assert_eq!(builder.signups_allowed, Some(true));
-    assert!(builder.domain.is_none());
+    assert_loaded(store, true, None).await;
 
     store.delete().await.unwrap();
     assert_missing(store).await;
@@ -73,7 +102,7 @@ async fn config_store_contract(store: &impl ConfigStore, capabilities: &[Capabil
 
 #[tokio::test]
 async fn in_memory_config_store_contract() {
-    config_store_contract(&InMemoryConfigStore::default(), &[]).await;
+    config_store_contract(&InMemoryConfigStore::default(), None).await;
 }
 
 pub(super) fn json_file_fixture() -> (FixtureDir, PathBuf, JsonFileConfigStore) {
@@ -88,7 +117,15 @@ pub(super) fn json_file_fixture() -> (FixtureDir, PathBuf, JsonFileConfigStore) 
 #[tokio::test]
 async fn json_file_config_store_contract() {
     let (_fixture, _, store) = json_file_fixture();
-    config_store_contract(&store, &[]).await;
+    config_store_contract(&SelectedConfigStore::Json(store), None).await;
+}
+
+#[tokio::test]
+async fn managed_json_release_config_store_contract() {
+    let (_fixture, path, _) = json_file_fixture();
+    let bytes = release::fixture_bytes();
+    let store = ManagedJsonRelease::new(path.to_str().unwrap().to_owned(), release::expectations(&bytes));
+    config_store_contract(&SelectedConfigStore::Managed(store), Some((&path, &bytes))).await;
 }
 
 #[tokio::test]
