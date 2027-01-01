@@ -20,9 +20,9 @@ tools/standalone-baseline/run.sh mysql
 tools/standalone-baseline/run.sh postgresql
 ```
 
-It builds the binary with `--features sqlite,mysql,postgresql`, starts the database empty, runs the fixtures in about
-20 seconds and removes the database again. It needs Node.js 24 or later and, except for SQLite, docker with the compose
-plugin. Nothing is installed: the harness only uses what Node.js ships with. The header of
+It builds the binary with `--features sqlite,mysql,postgresql`, starts the database empty, runs the fixtures in one to
+two minutes and removes the database again. It needs Node.js 24 or later and, except for SQLite, docker with the
+compose plugin. Nothing is installed: the harness only uses what Node.js ships with. The header of
 [`run.sh`](../../tools/standalone-baseline/run.sh) lists the options.
 
 Building needs the MariaDB and PostgreSQL client libraries. Where pkg-config doesn't find them, `MYSQLCLIENT_LIB_DIR`,
@@ -59,6 +59,7 @@ doesn't count, that of a list does.
 | Notifications | The handshake and who may connect; the messages that each of a series of changes sends, on both devices of the account and not on another account's; an organization's edits at a member; login with device, on the account's hub and the anonymous one; the logout when all sessions are ended | `notifications.*.json` |
 | Scheduling | Which jobs run by default, and with organization events on; that each job follows its own schedule, and doesn't run when that is empty; that `JOB_POLL_INTERVAL_MS=0` turns them off; that an expired Send is kept until the job runs and then purged | `jobs.json`, `standalone.test.mjs` |
 | Restart | Access and refresh tokens, and the vault, outlive a restart on the same data | `standalone.test.mjs` |
+| Identity | Second factors, passkeys, approvals, refresh and revocation, and what clients are told when the database fails: see [IAM-01](IAM-01-authentication-state.md) | `identity.*.json` |
 
 The accounts are synthetic. What a client would encrypt is derived from a label: it has the form of an encrypted string,
 but doesn't decrypt to anything, and there are no secrets. Real client encryption is covered by the Playwright and SDK
@@ -66,7 +67,7 @@ tests below.
 
 That a job ran shows in the log. It is the only thing that all jobs have in common and that is visible from the outside,
 so those fixtures compare one complete log message per job, and have to follow when such a message changes. The effect
-of a job is only checked for the Send purge. JOB-01 is to cover the others.
+of a job is only checked for the Send purge here. [JOB-01](JOB-01-schedule-inventory.md) checks them all.
 
 ### Default schedules
 
