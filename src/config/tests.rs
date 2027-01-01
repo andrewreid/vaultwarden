@@ -9,6 +9,7 @@ use super::{Config, ConfigFileStatus};
 mod admin;
 mod classification;
 mod manager;
+mod release;
 mod s3;
 mod store;
 
