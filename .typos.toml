@@ -26,3 +26,7 @@ extend-ignore-re = [
     # Ignore Punycode/IDN tests
     "xn--.+"
 ]
+
+[default.extend-identifiers]
+# HA campaign Foundations package IDs (FND-01, etc.)
+FND = "FND"
