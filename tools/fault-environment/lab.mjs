@@ -152,6 +152,25 @@ class Postgres {
         return this.#control("resume", () => this.#setPaused(false));
     }
 
+    // A backend stopped with STOP keeps its locks, through a shutdown too, until CONT.
+    signalBackend(pid, signal) {
+        assert.ok(Number.isSafeInteger(pid) && pid > 1 && ["STOP", "CONT"].includes(signal));
+        return this.#control(`backend-${signal}`, async () => {
+            await this.runtime.exec([], ["sh", "-c", `kill -${signal} ${pid}`], 8_000);
+            return { pid };
+        });
+    }
+
+    // The first half of stop(): the same fast shutdown signal, sent from inside. The container still accepts commands
+    // while backends remain, which Apple container refuses once its own stop has begun. Finish with stop().
+    beginStop() {
+        this.#endpoint.forwardTo(undefined);
+        return this.#control("begin-stop", async () => {
+            await this.runtime.exec([], ["sh", "-c", 'kill -INT "$(head -n 1 "$PGDATA/postmaster.pid")"'], 8_000);
+            return {};
+        });
+    }
+
     async terminateSessions() {
         const severed = Number(await this.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name IN ('vw-A','vw-B') AND pg_terminate_backend(pid)"));
         this.event("postgres-fault", { fault: "terminate-sessions", severed });

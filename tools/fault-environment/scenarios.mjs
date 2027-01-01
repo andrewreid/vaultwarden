@@ -164,9 +164,10 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
             FROM ciphers WHERE uuid = ${sqlLiteral(id)}`;
     }
 
-    function writeCipher(ledger, replica, { marker = randomUUID(), id, notes = null } = {}) {
+    function writeCipher(ledger, replica, { marker = randomUUID(), id, notes = null, expectedRejection } = {}) {
         const json = { type: 2, name: encrypted(marker), notes, favorite: false, secureNote: { type: 0 } };
-        const effect = { kind: "cipher", marker, id, object: `cipher:${marker}`, content: fingerprint(cipherFields(json)) };
+        const effect = { kind: "cipher", marker, id, object: `cipher:${marker}`, content: fingerprint(cipherFields(json)),
+            expectedRejection };
         return mutate(ledger, replica, effect, id ? "PUT" : "POST", id ? `/api/ciphers/${id}` : "/api/ciphers", { json },
             async (body) => {
                 assert.equal(fingerprint(cipherFields(body)), effect.content, "response contains the requested cipher");
@@ -174,6 +175,16 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
                 assert.ok(row, "acknowledged cipher has a SQL row");
                 return { id: body.id, digest: cipherSnapshot(body), storedDigest: sha256(row) };
             });
+    }
+
+    // A separate session that blocks writes to a table until the drill ends it. `ended` is true if the session was cut off.
+    async function lockTable(table) {
+        const ended = lab.db.sql(`BEGIN; LOCK TABLE ${table} IN SHARE MODE; SELECT pg_sleep(40); COMMIT;`,
+            { application: "fault-lock", timeout: 45_000 }).then(() => false, () => true);
+        let pid;
+        await until("the table lock is held", async () => pid = await lab.db.sql(
+            "SELECT pid FROM pg_stat_activity WHERE application_name = 'fault-lock' AND wait_event = 'PgSleep'"));
+        return { pid: Number(pid), ended };
     }
 
     async function sync(replica) {
@@ -422,18 +433,20 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
     await drill("restart PostgreSQL while both pools have blocked mutations", async () => {
         const ledger = lab.ledger("postgres-restart");
         for (const replica of ["A", "B"]) expectStatus(await writeCipher(ledger, replica), 200, "before database restart");
-        const blocker = lab.db.sql("BEGIN; LOCK TABLE ciphers IN SHARE MODE; SELECT pg_sleep(40); COMMIT;",
-            { application: "fault-lock", timeout: 45_000 }).then(() => false, () => true);
-        await until("the table lock is held", async () => await lab.db.sql(
-            "SELECT 1 FROM pg_stat_activity WHERE application_name = 'fault-lock' AND wait_event = 'PgSleep'") === "1");
+        const blocker = await lockTable("ciphers");
         const pending = ["A", "B"].map((replica) => writeCipher(ledger, replica));
         try {
             await until("both replica writes wait for the table lock", async () => await lab.db.sql(
                 "SELECT count(DISTINCT application_name) FROM pg_stat_activity WHERE application_name IN ('vw-A','vw-B') AND wait_event_type = 'Lock'") === "2");
+            // The shutdown ends all sessions at once. If the lock holder ended first, a blocked insert could commit before
+            // its own session ended. The stopped holder keeps the lock until both writes have their answer.
+            await lab.db.signalBackend(blocker.pid, "STOP");
             lab.event("postgres-stop", { blockedReplicas: ["A", "B"] });
-            await lab.db.stop();
-            assert.equal(await blocker, true, "the lock holder lost its connection");
+            await lab.db.beginStop();
             const interrupted = await Promise.all(pending);
+            await lab.db.signalBackend(blocker.pid, "CONT");
+            await lab.db.stop();
+            assert.equal(await blocker.ended, true, "the lock holder lost its connection");
             for (const answer of interrupted) assert.notEqual(answer.outcome, "acknowledged");
             const down = await Promise.all(["A", "B"].map((replica) => lab.call(replica, "GET", "/api/sync", auth)));
             assert.ok(down.every(({ status }) => status >= 400), "both database-backed probes fail during the outage");
@@ -458,6 +471,24 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
             // The timed lock session is also terminated by lab teardown if the drill fails before the stop.
             await Promise.allSettled(pending);
         }
+    });
+
+    await drill("a write refused after its cipher row committed is reported as rejected but present", async () => {
+        const ledger = lab.ledger("refused-after-commit");
+        // Creating a cipher commits its row, and later deletes any archive entry for it. Cut that second statement off.
+        const blocker = await lockTable("archives");
+        const pending = writeCipher(ledger, "A", { expectedRejection: true });
+        try {
+            await until("A waits for the table lock after its insert", async () => await lab.db.sql(
+                "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'vw-A' AND wait_event_type = 'Lock'") === "1");
+            assert.equal(await lab.db.sql(`SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+                WHERE application_name = 'vw-A' AND wait_event_type = 'Lock'`), "1");
+            assert.equal((await pending).outcome, "rejected");
+        } finally {
+            await lab.db.sql(`SELECT pg_terminate_backend(${blocker.pid})`);
+            await Promise.allSettled([pending, blocker.ended]);
+        }
+        await record("refused-after-commit", ledger, ["rejected-but-present"]);
     });
 
     await drill("mail rejection, push failure and a file write fault leave distinguishable effects", async () => {
