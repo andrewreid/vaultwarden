@@ -1,0 +1,128 @@
+{
+  "attachment, reserve": {
+    "roundTrips": 13,
+    "statements": 11,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 2,
+    "waits": 2,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "SELECT ciphers",
+      "SELECT ciphers_collections",
+      "INSERT attachments",
+      "UPDATE users",
+      "SELECT attachments",
+      "SELECT ciphers_collections",
+      "SELECT folders_ciphers",
+      "SELECT favorites",
+      "SELECT archives"
+    ]
+  },
+  "attachment, upload": {
+    "roundTrips": 8,
+    "statements": 6,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 0,
+    "waits": 0,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "SELECT attachments",
+      "2 x (SELECT ciphers)",
+      "SELECT ciphers_collections"
+    ]
+  },
+  "attachment, grant": {
+    "roundTrips": 6,
+    "statements": 4,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 0,
+    "waits": 0,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "SELECT ciphers",
+      "SELECT attachments"
+    ]
+  },
+  "attachment, application-served download": {
+    "roundTrips": 0,
+    "statements": 0,
+    "pings": 0,
+    "prepared": 0,
+    "commits": 0,
+    "waits": 0,
+    "sequence": []
+  },
+  "file Send, reserve": {
+    "roundTrips": 7,
+    "statements": 5,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 2,
+    "waits": 2,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "SELECT org_policies",
+      "UPDATE users",
+      "INSERT sends"
+    ]
+  },
+  "file Send, upload": {
+    "roundTrips": 7,
+    "statements": 5,
+    "pings": 2,
+    "prepared": 0,
+    "commits": 1,
+    "waits": 1,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT devices",
+      "SELECT users",
+      "-- a connection from the pool",
+      "SELECT sends",
+      "SELECT org_policies",
+      "UPDATE users"
+    ]
+  },
+  "file Send, access token": {
+    "roundTrips": 2,
+    "statements": 1,
+    "pings": 1,
+    "prepared": 0,
+    "commits": 0,
+    "waits": 0,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT sends"
+    ]
+  },
+  "file Send, grant": {
+    "roundTrips": 5,
+    "statements": 4,
+    "pings": 1,
+    "prepared": 0,
+    "commits": 3,
+    "waits": 3,
+    "sequence": [
+      "-- a connection from the pool",
+      "SELECT sends",
+      "UPDATE users",
+      "UPDATE sends",
+      "UPDATE users"
+    ]
+  }
+}
