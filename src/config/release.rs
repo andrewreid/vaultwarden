@@ -257,8 +257,8 @@ pub(super) fn assemble(
             _ => {}
         }
     }
-    if !invalid_env_vars.is_empty() {
-        return Err(ReleaseError::policy("invalid configuration value in the environment"));
+    if let Some(name) = invalid_env_vars.first() {
+        return Err(ReleaseError::policy(format!("{name} contains an invalid value in the environment")));
     }
 
     let merged = schema::apply_site_overrides(builder_fields(&release.into_policy()), local)

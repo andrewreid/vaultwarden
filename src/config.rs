@@ -31,6 +31,8 @@ mod tests;
 use manager::ConfigManager;
 pub use store::ConfigFileStatus;
 use store::JsonFileConfigStore;
+#[allow(unused_imports, reason = "pending provider integration")]
+pub(crate) use store::ManagedJsonRelease;
 
 pub static SKIP_CONFIG_VALIDATION: AtomicBool = AtomicBool::new(false);
 
@@ -132,7 +134,9 @@ macro_rules! make_config {
     ( @generated $name:ident, generated ) => { true };
     ( @generated $name:ident, $none_action:ident ) => { false };
 
-    ( @policy_value Secret, $value:expr, option ) => { serde_json::Value::Bool($value.is_some()) };
+    ( @policy_value Secret, $value:expr, option ) => {
+        serde_json::Value::Bool($value.as_ref().is_some_and(|value| !value.is_empty()))
+    };
     ( @policy_value Secret, $value:expr, $none_action:ident ) => { serde_json::Value::Bool(!$value.is_empty()) };
     ( @policy_value $sensitivity:ident, $value:expr, $none_action:ident ) => {
         serde_json::to_value(&$value).expect("configuration fields serialize to JSON")

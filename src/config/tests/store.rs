@@ -7,7 +7,7 @@ use std::{
     sync::Mutex,
 };
 
-use super::{ConfigFileStatus, FixtureDir};
+use super::{ConfigFileStatus, FixtureDir, release};
 use crate::{
     config::{
         ConfigBuilder,
@@ -16,9 +16,6 @@ use crate::{
     error::Error,
     provider::Capability,
 };
-
-#[path = "release.rs"]
-mod release;
 
 #[derive(Default)]
 pub(super) struct InMemoryConfigStore {

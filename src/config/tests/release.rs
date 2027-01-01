@@ -1,8 +1,8 @@
-use std::{fs, num::NonZeroU32};
+use std::{env, fs, num::NonZeroU32};
 
 use serde_json::{Value, json};
 
-use super::{super::run_isolated, json_file_fixture};
+use super::{assert_child_output, store::json_file_fixture, with_fixture};
 use crate::{
     config::{
         ConfigBuilder, ConfigFileStatus, FIELD_METADATA,
@@ -109,6 +109,27 @@ fn revision_is_verified_before_parsing() {
 }
 
 #[test]
+fn revision_requires_all_lowercase_hex_digits_to_match() {
+    let bytes = fixture_bytes();
+    let mut pin = expectations(&bytes);
+    let last = pin.revision.pop().unwrap();
+    pin.revision.push(if last == '0' {
+        '1'
+    } else {
+        '0'
+    });
+    assert_refusal(Release::from_bytes(&bytes, &pin), 12, &format!("the release is not revision {}", pin.revision));
+
+    let valid = expectations(&bytes).revision;
+    let uppercase = format!("sha256:{}", valid["sha256:".len()..].to_ascii_uppercase());
+    assert_ne!(uppercase, valid);
+    for invalid in [uppercase, "sha256:fixture-secret".to_owned()] {
+        pin.revision = invalid;
+        assert_refusal(Release::from_bytes(&bytes, &pin), 12, "invalid revision pin");
+    }
+}
+
+#[test]
 fn release_rejects_missing_malformed_and_extended_metadata() {
     let malformed = "invalid JSON or $release object";
     let mut no_header = fixture();
@@ -119,14 +140,26 @@ fn release_rejects_missing_malformed_and_extended_metadata() {
     extra_provider["$release"]["providers"]["database"] = json!("fixture-secret");
     let mut missing_contract = fixture();
     missing_contract["$release"]["contracts"].as_object_mut().unwrap().remove("auth_state");
+    let mut extra_contract = fixture();
+    extra_contract["$release"]["contracts"]["unrecognized"] = json!(1);
+    let mut positional_contracts = fixture();
+    positional_contracts["$release"]["contracts"] = json!([1, 1, 1, 1, 1, 1]);
     let mut positional_providers = fixture();
     positional_providers["$release"]["providers"] = json!(["json", "local", "local", "standalone"]);
     let mut positional_header = fixture();
     let header = &fixture()["$release"];
     positional_header["$release"] = json!([1, "fixture", "standalone", header["providers"], header["contracts"]]);
 
-    for document in [no_header, extra_header, extra_provider, missing_contract, positional_providers, positional_header]
-    {
+    for document in [
+        no_header,
+        extra_header,
+        extra_provider,
+        missing_contract,
+        extra_contract,
+        positional_contracts,
+        positional_providers,
+        positional_header,
+    ] {
         assert_refusal(decode(&serde_json::to_vec(&document).unwrap()), 12, malformed);
     }
 }
@@ -165,7 +198,6 @@ fn release_rejects_unknown_null_bootstrap_generated_and_invalid_fields() {
         ("fixture-secret", json!(true), "unknown field"),
         ("vW_hA_sItE_iD", json!("fixture-secret"), "unknown field"),
         ("signups_allowed", Value::Null, "signups_allowed can't be null in a release"),
-        ("database_url", json!("fixture-secret"), "database_url is a bootstrap input and can't be part of a release"),
         ("domain_set", json!(true), "domain_set is generated and can't be part of a release"),
         ("_icon_service_url", json!("fixture-secret"), "_icon_service_url is generated and can't be part of a release"),
         ("job_poll_interval_ms", json!("fixture-secret"), "invalid configuration field value"),
@@ -173,6 +205,16 @@ fn release_rejects_unknown_null_bootstrap_generated_and_invalid_fields() {
         let mut changed = valid.clone();
         changed[field] = value;
         assert_refusal(decode(&serde_json::to_vec(&changed).unwrap()), 12, reason);
+    }
+    let defaults = serde_json::to_value(ConfigBuilder::default().build()).unwrap();
+    for field in FIELD_METADATA.iter().filter(|field| field.scope == Scope::Bootstrap) {
+        let mut changed = valid.clone();
+        changed[field.name] = defaults[field.name].clone();
+        assert_refusal(
+            decode(&serde_json::to_vec(&changed).unwrap()),
+            12,
+            &format!("{} is a bootstrap input and can't be part of a release", field.name),
+        );
     }
     for path in ["icon_cache_folder", "attachments_folder", "sends_folder", "templates_folder", "rsa_key_filename"] {
         let mut changed = valid.clone();
@@ -191,23 +233,29 @@ fn release_rejects_unknown_null_bootstrap_generated_and_invalid_fields() {
 
 #[test]
 fn managed_environment_refuses_shared_and_invalid_values() {
-    for signups_allowed in [false, true] {
+    let defaults = serde_json::to_value(ConfigBuilder::default().build()).unwrap();
+    for field in FIELD_METADATA.iter().filter(|field| field.scope == Scope::Shared) {
+        let value = &defaults[field.name];
+        let env: ConfigBuilder = if value.is_null() {
+            // An unset optional field has no type in the effective JSON. Try the supported scalar types.
+            [json!("fixture"), json!(true), json!(1)]
+                .into_iter()
+                .find_map(|value| serde_json::from_value(json!({(field.name): value})).ok())
+                .unwrap_or_else(|| panic!("no test value for {}", field.name))
+        } else {
+            serde_json::from_value(json!({(field.name): value})).unwrap()
+        };
+        assert!(!serde_json::to_value(&env).unwrap()[field.name].is_null(), "{}", field.name);
         assert_refusal(
-            assemble_fixture(
-                &ConfigBuilder {
-                    signups_allowed: Some(signups_allowed),
-                    ..ConfigBuilder::default()
-                },
-                &[],
-            ),
+            assemble_fixture(&env, &[]),
             12,
-            "SIGNUPS_ALLOWED is shared policy and can't be set in the environment",
+            &format!("{} is shared policy and can't be set in the environment", field.name.to_ascii_uppercase()),
         );
     }
     assert_refusal(
         assemble_fixture(&ConfigBuilder::default(), &["JOB_POLL_INTERVAL_MS"]),
         12,
-        "invalid configuration value in the environment",
+        "JOB_POLL_INTERVAL_MS contains an invalid value in the environment",
     );
 }
 
@@ -250,7 +298,11 @@ fn two_sites_with_distinct_bootstrap_have_identical_policy() {
 
 #[test]
 fn fingerprint_hashes_canonical_effective_shared_policy() {
-    let builder = assemble_fixture(&ConfigBuilder::default(), &[]).unwrap();
+    let builder = ConfigBuilder {
+        admin_token: Some(String::new()),
+        sso_client_secret: Some(String::new()),
+        ..assemble_fixture(&ConfigBuilder::default(), &[]).unwrap()
+    };
     let effective = builder.build();
     let raw = serde_json::to_value(&effective).unwrap();
     let expected: std::collections::BTreeMap<_, _> = FIELD_METADATA
@@ -291,6 +343,7 @@ fn fingerprint_tracks_only_whether_a_secret_is_set() {
         effective_policy_fingerprint(&builder.build())
     };
     let unset = fingerprint(None, None);
+    assert_eq!(fingerprint(Some(""), Some("")), unset);
     let with_secrets = fingerprint(Some("first-token"), Some("first-client-secret"));
     assert_ne!(fingerprint(Some("first-token"), None), unset);
     assert_ne!(fingerprint(None, Some("first-client-secret")), unset);
@@ -303,9 +356,14 @@ async fn managed_load_refuses_storage_failure_and_has_no_legacy_fallback() {
     let bytes = fixture_bytes();
     let store = || ManagedJsonRelease::new(path.to_str().unwrap().to_owned(), expectations(&bytes));
     assert_refusal(store().load_release().await, 12, "no release at the configured location");
-    assert!(
-        ConfigManager::load(ConfigBuilder::default(), SelectedConfigStore::Managed(store()), "fixture").await.is_err()
-    );
+    let env = ConfigBuilder {
+        database_url: Some(bootstrap("test", 3, 5).database_url),
+        ..ConfigBuilder::default()
+    };
+    let Err(error) = ConfigManager::load(env, SelectedConfigStore::Managed(store()), "fixture").await else {
+        panic!("the legacy loader activated a managed store");
+    };
+    assert!(error.to_string().contains("Managed configuration requires release assembly"), "{error}");
     fs::create_dir_all(&path).unwrap();
     assert_refusal(store().load_release().await, 1, "store unavailable");
     fs::remove_dir(&path).unwrap();
@@ -363,17 +421,30 @@ async fn activation_validates_the_assembled_builder_without_rereading_the_store(
 async fn managed_s3_paths_require_the_feature() {
     let bytes = fixture_bytes();
     let path = "s3://fixture/attachments?region=us-east-1&secret_access_key=fixture-secret".to_owned();
-    let builder = ConfigBuilder {
-        attachments_folder: Some(path.clone()),
-        ..assemble_fixture(&ConfigBuilder::default(), &[]).unwrap()
-    };
     let (_fixture, local_path, _) = json_file_fixture();
-    let store = ManagedJsonRelease::new(local_path.to_str().unwrap().to_owned(), expectations(&bytes));
-    let result = ConfigManager::activate(builder, store, ConfigFileStatus::Loaded);
-    if cfg!(s3) {
-        assert!(result.is_ok());
-    } else {
-        assert_refusal(result, 12, "ATTACHMENTS_FOLDER requires the s3 feature");
+    let valid = serde_json::to_value(assemble_fixture(&ConfigBuilder::default(), &[]).unwrap()).unwrap();
+    for field in [
+        "data_folder",
+        "icon_cache_folder",
+        "attachments_folder",
+        "sends_folder",
+        "tmp_folder",
+        "templates_folder",
+        "rsa_key_filename",
+        "web_vault_folder",
+    ] {
+        let mut fields = valid.clone();
+        fields[field] = json!(path);
+        let builder = serde_json::from_value(fields).unwrap();
+        let store = ManagedJsonRelease::new(local_path.to_str().unwrap().to_owned(), expectations(&bytes));
+        let result = ConfigManager::activate(builder, store, ConfigFileStatus::Loaded);
+        if cfg!(s3) {
+            assert!(result.is_ok(), "{field}");
+        } else {
+            assert_refusal(result, 12, &format!("{} requires the s3 feature", field.to_ascii_uppercase()));
+        }
+    }
+    if !cfg!(s3) {
         let store = ManagedJsonRelease::new(path, expectations(&bytes));
         assert_refusal(store.load_release().await, 12, "CONFIG_FILE requires the s3 feature");
     }
@@ -381,28 +452,52 @@ async fn managed_s3_paths_require_the_feature() {
 
 #[test]
 fn outbound_proxy_requires_explicit_policy_permission() {
-    run_isolated(
+    const PROXY_NAME: &str = "MANAGED_PROXY_FIXTURE";
+    with_fixture(
         |_, command| {
-            command.env("https_proxy", "http://fixture-secret@proxy.example:1234");
+            for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                command.env(PROXY_NAME, name).env(name, "http://fixture-secret@proxy.example:1234");
+                assert_child_output(&command.output().unwrap(), 0, "1 passed; 0 failed");
+                command.env_remove(name);
+            }
         },
         async || {
+            let name = env::var(PROXY_NAME).unwrap().to_ascii_uppercase();
+            let reason = format!("{name} would bypass http_request_block_non_global_ips");
             let mut builder = assemble_fixture(&ConfigBuilder::default(), &[]).unwrap();
             let bytes = fixture_bytes();
             let store = || ManagedJsonRelease::new("unused.json".to_owned(), expectations(&bytes));
             builder.http_request_block_non_global_ips = None;
-            assert_refusal(
-                ConfigManager::activate(builder.clone(), store(), ConfigFileStatus::Loaded),
-                12,
-                "HTTPS_PROXY would bypass http_request_block_non_global_ips",
-            );
+            assert_refusal(ConfigManager::activate(builder.clone(), store(), ConfigFileStatus::Loaded), 12, &reason);
             builder.icon_blacklist_non_global_ips = Some(false);
-            assert_refusal(
-                ConfigManager::activate(builder.clone(), store(), ConfigFileStatus::Loaded),
-                12,
-                "HTTPS_PROXY would bypass http_request_block_non_global_ips",
-            );
+            assert_refusal(ConfigManager::activate(builder.clone(), store(), ConfigFileStatus::Loaded), 12, &reason);
             builder.http_request_block_non_global_ips = Some(false);
             assert!(ConfigManager::activate(builder, store(), ConfigFileStatus::Loaded).is_ok());
+        },
+    );
+}
+
+#[test]
+fn managed_activation_refuses_invalid_feature_flags_without_printing_values() {
+    const INVALID_FLAG: &str = "fixture-private-feature-flag";
+    with_fixture(
+        |_, command| {
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(!stdout.contains(INVALID_FLAG), "managed validation printed the flag value: {stdout}");
+            assert_child_output(&output, 0, "1 passed; 0 failed");
+        },
+        async || {
+            let builder = ConfigBuilder {
+                experimental_client_feature_flags: Some(INVALID_FLAG.to_owned()),
+                ..assemble_fixture(&ConfigBuilder::default(), &[]).unwrap()
+            };
+            let store = ManagedJsonRelease::new("unused.json".to_owned(), expectations(&fixture_bytes()));
+            assert_refusal(
+                ConfigManager::activate(builder, store, ConfigFileStatus::Loaded),
+                12,
+                "invalid effective configuration",
+            );
         },
     );
 }

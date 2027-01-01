@@ -81,7 +81,7 @@ impl ConfigStore for JsonFileConfigStore {
 }
 
 #[allow(dead_code, reason = "pending managed startup integration")]
-pub(super) struct ManagedJsonRelease {
+pub(crate) struct ManagedJsonRelease {
     path: String,
     expected: ExpectedRelease,
 }
