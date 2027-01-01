@@ -17,7 +17,7 @@ fn fixture() -> (FixtureDir, PathBuf) {
 }
 
 async fn check_load(store: &impl ConfigStore, path: &Path) {
-    assert!(store.capabilities().is_empty());
+    assert_eq!(store.capabilities(), []);
 
     let parent = path.parent().unwrap();
     let (builder, status) = store.load().await.unwrap();
@@ -94,19 +94,19 @@ async fn json_file_config_store_contract() {
 #[cfg(unix)]
 #[tokio::test]
 async fn local_save_overwrites_in_place_with_existing_permissions() {
-    use std::{io::Read, os::unix::fs::PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let (_fixture, path) = fixture();
     let store = JsonFileConfigStore::new(path.to_str().unwrap().to_owned());
     store.save(r#"{"signups_allowed":false}"#.to_owned()).await.unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let mut original = fs::File::open(&path).unwrap();
+    let original = fs::File::open(&path).unwrap();
     store.save("{}".to_owned()).await.unwrap();
 
-    let mut contents = String::new();
-    original.read_to_string(&mut contents).unwrap();
-    assert_eq!(contents, "{}");
-    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    let updated = fs::metadata(&path).unwrap();
+    assert_eq!(updated.ino(), original.metadata().unwrap().ino());
+    assert_eq!(updated.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&path).unwrap(), b"{}");
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
 }
