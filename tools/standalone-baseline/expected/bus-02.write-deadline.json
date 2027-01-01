@@ -1,0 +1,3 @@
+{
+  "log": "[vaultwarden::api::notifications][WARN] Closing WS connection that stopped reading"
+}
