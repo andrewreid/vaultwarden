@@ -16,6 +16,43 @@ fn admin_setting<'a>(settings: &'a Value, name: &str) -> &'a Value {
 }
 
 #[test]
+fn standalone_admin_and_support_keep_the_existing_secret_display() {
+    run_isolated(
+        |root, command| {
+            fs::write(root.join("token"), "env-test-token\n").unwrap();
+            fs::write(root.join("data/config.json"), r#"{"admin_token":"saved-test-token"}"#).unwrap();
+            command
+                .env("ADMIN_TOKEN_FILE", "token")
+                .env("PUSH_INSTALLATION_KEY", "test-push-key")
+                .env("DATABASE_URL", "sqlite://data/db")
+                .env("SIGNUPS_DOMAINS_WHITELIST", "alpha.test,beta.test")
+                .env("ICON_CACHE_FOLDER", "s3://test-bucket/icons?secret_access_key=synthetic");
+        },
+        async || {
+            let config = Config::load().await.unwrap();
+            let support = config.get_support_json();
+            assert_eq!(support["admin_token"], "***");
+            assert_eq!(support["push_installation_key"], "***");
+            assert_eq!(support["smtp_password"], Value::Null);
+            assert_eq!(support["smtp_username"], Value::Null);
+            assert_eq!(support["database_url"], "******://*******");
+            assert_eq!(support["signups_domains_whitelist"], "**********,*********");
+            assert_eq!(support["icon_cache_folder"], "s3://test-bucket/icons?secret_access_key=synthetic");
+
+            let settings = config.prepare_json();
+            let token = admin_setting(&settings, "admin_token");
+            assert_eq!(token["type"], "password");
+            assert_eq!(token["value"], "saved-test-token");
+            assert_eq!(token["default"], "env-test-token");
+            let database = admin_setting(&settings, "database_url");
+            assert_eq!(database["type"], "text"); // The template sets the read-only input to password.
+            assert_eq!(database["value"], "sqlite://data/db");
+            assert_eq!(admin_setting(&settings, "push_installation_key")["type"], "password");
+        },
+    );
+}
+
+#[test]
 fn admin_save_and_reset_keep_the_existing_json_format() {
     run_isolated(
         |root, command| {
