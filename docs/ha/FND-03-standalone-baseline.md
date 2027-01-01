@@ -38,6 +38,8 @@ killed can leave its containers behind: they are in a compose project named `vw-
   doesn't trust there is `NODE_EXTRA_CA_CERTS`. A server that stops answering fails a fixture after 15 seconds.
 - `--test-update-snapshots` records what the server does now. The change to `expected/` is then part of the review: a
   compatibility refactor should have none.
+- `VW_BASELINE_DEADLINE_SECONDS=<seconds>` is how long the test run may take, 900 by default. A run that hangs is then
+  killed and fails.
 
 The `Standalone baseline` workflow runs all four on every pull request that changes the server.
 
