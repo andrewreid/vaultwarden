@@ -49,11 +49,24 @@ async function freePort() {
     return port;
 }
 
-function tcpReady(port) {
+function tcpReady(port, postgres) {
     return new Promise((resolve) => {
         const socket = connect(port, loopback);
         const finish = (ready) => { socket.destroy(); resolve(ready); };
-        socket.once("connect", () => finish(true));
+        if (postgres) {
+            // PostgreSQL replies S or N to an SSLRequest before authentication.
+            const request = Buffer.alloc(8);
+            request.writeInt32BE(request.length);
+            request.writeInt32BE(80877103, 4);
+            socket.once("connect", () => socket.write(request));
+        }
+        // MySQL and MariaDB send a greeting first. The Apple forwarder accepts connections even
+        // when the guest port is closed, so require a response through the published port.
+        socket.once("data", (data) => {
+            const reply = data.toString("ascii", 0, 1);
+            finish(!postgres || reply === "S" || reply === "N");
+        });
+        socket.once("close", () => finish(false));
         socket.once("error", () => finish(false));
         socket.setTimeout(750, () => finish(false));
     });
@@ -213,7 +226,7 @@ export function createDatabase(runtime, project, database, { fault = false, diag
             await poll(`${service} health check and TCP listener`, async () => {
                 try {
                     await exec([], config.command, 2_000);
-                    return await tcpReady(port);
+                    return await tcpReady(port, database.prefix === "POSTGRES");
                 } catch {
                     return false;
                 }

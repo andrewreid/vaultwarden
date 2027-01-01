@@ -41,15 +41,15 @@ Linux CI use Docker Compose. SQLite and external-server runs need neither engine
 - Apple allocates 2 CPUs and 2 GiB per database by default. Set `VW_CONTAINER_CPUS` or `VW_CONTAINER_MEMORY`
   to override those allocations. It reuses the default Apple network and keeps data in the per-run writable layer.
 - The Apple runner reads the fixture image, database environment, health command and port override from the
-  manifests. It polls the health command and loopback TCP. The [supported Compose subset](../../tools/standalone-baseline/database-service.mjs)
+  manifests. It polls the health command and waits for a database response through the published loopback port. The [supported Compose subset](../../tools/standalone-baseline/database-service.mjs)
   rejects changes to service properties it cannot apply. Docker continues to run the service through Compose.
 - Docker uses the loopback-published port and pins the Docker context for the run when `DOCKER_HOST` is
   unset. Use `DOCKER_CONTEXT=colima VW_CONTAINER_RUNTIME=docker` to select an existing local Colima daemon.
 
 Cleanup waits for a database startup request in flight before removing the named `vw-baseline-*` container or
 Compose project. HUP, INT and TERM return 129, 130 and 143. If the supervisor itself is killed with SIGKILL,
-use the recorded project name with `container rm --force` or `docker compose down --volumes` with the same files
-and project arguments as the runner.
+find the run name by its supervisor PID and use `container rm --force` or `docker compose down --volumes` with
+the same files and project arguments as the runner.
 
 - `VW_BASELINE_BIN=<path>` tests a binary that is already built, such as a release build.
 - `VW_BASELINE_URL=<url>` runs the client fixtures against a server that is already running, such as one chosen replica.
