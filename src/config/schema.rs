@@ -63,6 +63,7 @@ pub(crate) struct Field {
     pub(crate) refresh: Refresh,
     pub(crate) consistency: Consistency,
     pub(crate) editable: bool,
+    pub(crate) generated: bool,
 }
 
 impl Field {
@@ -87,6 +88,29 @@ impl std::fmt::Display for OverrideError {
 }
 
 impl std::error::Error for OverrideError {}
+
+pub(super) fn validate_release(policy: &Map<String, Value>) -> Result<(), String> {
+    for (key, value) in policy {
+        let field = super::FIELD_METADATA.iter().find(|field| field.name == key).ok_or("unknown field")?;
+        if field.scope == Scope::Bootstrap {
+            return Err(format!("{} is a bootstrap input and can't be part of a release", field.name));
+        }
+        if field.generated {
+            return Err(format!("{} is generated and can't be part of a release", field.name));
+        }
+        if value.is_null() {
+            return Err(format!("{} can't be null in a release", field.name));
+        }
+    }
+
+    // These Shared defaults depend on the local DATA_FOLDER.
+    for path in ["icon_cache_folder", "attachments_folder", "sends_folder", "templates_folder", "rsa_key_filename"] {
+        if !policy.contains_key(path) {
+            return Err(format!("{path} must be stated in a release"));
+        }
+    }
+    Ok(())
+}
 
 /// Validate canonical field names before deserializing into the permissive `ConfigBuilder`.
 /// Both local scopes are accepted here. The caller checks the source's specific scope and
