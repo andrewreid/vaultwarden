@@ -22,12 +22,12 @@ In order of what is at stake.
 | 1 | Key rotation stops between its writes (`accounts.rs:1717-1902`) | Items under the new key, account under the old one. Before the last write **nothing in the vault can be read with the stored key**, and every refresh token is replaced | An error, then items that don't decrypt. Repeating the rotation needs the readable items, so only a client that still holds both keys can repair it | DB-05 |
 | 2 | Another device adds or edits an item during a rotation | The rotation succeeds, and that item is under the old key for good | Both requests succeed. One item doesn't decrypt | DB-05 |
 | 3 | A failed query reads as "there is none" ([list](#errors-that-are-read-as-an-answer)) | A sync without folders, organizations or favorites, with status 200. An enabled organization policy that isn't enforced | The client replaces its copy with the incomplete one | No package names it, see [gaps](#gaps-in-the-plan) |
-| 4 | A failed query in a guard or a refresh reads as bad credentials | Nothing | 401 or `invalid_grant`. The client logs out and erases its vault | IAM-04 |
+| 4 | A failed query in a guard or a refresh reads as bad credentials | Nothing | 401 or `invalid_grant`. A client may take that for the end of its session, and log out | IAM-04 |
 | 5 | An item is deleted while the connection is lost (`cipher.rs:605-620`) | The item stays. Its folder, favorite, collections, attachment rows **and files** are gone | An error, then an item without attachments. An organization's item without collections is only visible to those with access to all | DB-06, FIL-03 |
 | 6 | An item is edited while the connection is lost (`ciphers.rs:655-771`) | The new attachment names and keys with the old item, or the new item without a folder or favorite | An error. Saving again repairs it, unless the client gives up. An attachment key that is wrapped with a new item key can't be opened | DB-06 |
 | 7 | The revision is written apart from its data, and a failure is only logged (`user.rs:542-579`) | Stored changes that no client is told to fetch | 200, and other devices stay behind until something else moves the revision. Also for a **revoked member**, who gets no notification either | DB-04 |
 | 8 | The revision is written before its data | A device that syncs in between has the old data and the new revision | It doesn't sync again | DB-04 |
-| 9 | Password change, security stamp: sessions end before the account is saved (`accounts.rs:1040-1095`) | The old password, with no valid refresh token | An error, and the other devices are told to log out | Not named in any package, suggest DB-05 |
+| 9 | Change of the password or the address, security stamp: sessions end before the account is saved (`accounts.rs:1040-1095`) | The old password, with no valid refresh token | An error, and the other devices are told to log out | Not named in any package, suggest DB-05 |
 | 10 | Organizations, collections and groups are written one row at a time (`organizations.rs:209`, `:545`, `:620`) | An organization without members or collections, or a grant for some of the chosen members | An error. An organization without members can't be reached or removed by its creator | DB-06 |
 | 11 | Effects before the write: removal of a member, confirmation, emergency access | A notification, an event or a mail about something that didn't happen | Misleading, harmless to the data | DB-06, BUS-04 |
 | 12 | Files and rows: the file of a Send goes before its row, that of an attachment after it. An upload is stored without a mark that it is complete | A Send that is listed and has no file, or a file without a row | An error on download | FIL-03 |
@@ -69,7 +69,7 @@ loses them too.
 | Update of a collection; rows of an invitation; edit of a member; creation and update of a group | `organizations.rs:753`, `:1405`, `:1896`, `:3465` |
 | Account recovery keys after an upgrade | `organizations.rs:3956` |
 | Purge of an organization's vault | `cipher.rs:634` |
-| Rows of a membership when it is deleted | `collection.rs:552`, `organization.rs:1100-1157`, a transaction of Diesel instead of the helper |
+| Rows of a membership when it is deleted; the members' own collections | `organization.rs:1100-1157`, `collection.rs:552`. Transactions of Diesel instead of the helper |
 
 ## Operations
 
@@ -101,8 +101,8 @@ Every request starts with `SELECT devices`, `SELECT users`, and for an organizat
 | SSO, after `DELETE sso_auth` | The code is used and there is no session | Start the login again | Low | IAM-04 |
 | Login, after the mail | A mail about a login that didn't happen | None needed | Low | IAM-04 |
 | Login, `SELECT devices` fails | The device counts as unknown and a new row replaces the stored one, with another refresh token | Its other session logs in again | Medium | IAM-04 |
-| Refresh, any of its first three statements fails | Nothing. The answer is `invalid_grant` | **The client logs out** | High | IAM-04 |
-| Any guard read fails | Nothing. The answer is 401 | **The client logs out** | High | IAM-04 |
+| Refresh, any of its first three statements fails | Nothing. The answer is `invalid_grant` | **The client may log out** | High | IAM-04 |
+| Any guard read fails | Nothing. The answer is 401 | **The client may log out** | High | IAM-04 |
 | Sync, a read fails that defaults to nothing | Nothing. The answer is 200 and lacks folders, favorites, archived state, collections or organizations | The next complete sync. Until then the client shows, and can edit, items without their folder | High | Gap |
 | Sync, another request writes in between | Nothing. Items and collections of different moments | The next revision, if it is later | Low | DB-04 |
 
@@ -150,7 +150,7 @@ tries again on its next run.
 | Operation | Sequence |
 |---|---|
 | Rotation (`accounts.rs:1717`) | reads and checks → per folder: **R**, `INSERT folders` → per emergency contact: **R**, `INSERT emergency_access` → per organization with recovery: **R**, `INSERT users_organizations` → `UPDATE webauthn_credentials` → trusted devices: `INSERT devices` → per Send: **R**, `INSERT sends` → per item: the sequence of an edit → all devices: `INSERT devices`, new refresh tokens → [`INSERT user_signature_key_pairs`] → `INSERT users`, the new account key → *log others out* |
-| Password (`accounts.rs:1040`) | [*event*] → all devices: `INSERT devices`, new refresh tokens → `INSERT users` → *log others out*, **also when that failed** |
+| Password, email address (`accounts.rs:1040`, `:2077`) | [*event*] → all devices: `INSERT devices`, new refresh tokens → `INSERT users` → *log others out*, **also when that failed** |
 | KDF (`accounts.rs:1200`) | `INSERT users` → *log out*, *notify*. The sessions stay, so this is one write |
 | Security stamp (`accounts.rs:1987`) | `INSERT devices` → `INSERT users` → *log out* → `DELETE devices` |
 | Recovery by an organization (`organizations.rs:3731`) | *mail* → `INSERT devices` → `DELETE twofactor` → `UPDATE devices`, forgets remembered ones → `INSERT users` → *log out* → *event* |
@@ -162,7 +162,7 @@ tries again on its next run.
 | Rotation, before `INSERT users` | Everything under the new key, which is stored nowhere. Every other session has ended | **Only the client that rotated has the key, in memory** | High | DB-05 |
 | Rotation, another device writes meanwhile | Its item is under the old key, and the rotation succeeds | The old key is gone | High | DB-05 |
 | Rotation, the answer to the last write is lost | The rotation is complete, the client got an error and wasn't told which key is valid | Log in with the new password | Medium | DB-05 |
-| Password or stamp, before `INSERT users` | The old password, no valid refresh token | Log in again | Medium | Gap |
+| Password, address or stamp, before `INSERT users` | The old password and address, no valid refresh token | Log in again | Medium | Gap |
 | Recovery, before `INSERT users` | A mail about it, no two-factor login, the old password | Repeat | **High**: the account has lost its second factor | Gap |
 
 What a rotation checks, it checks before its first write, with rows that it doesn't lock. The comparison of the key id
@@ -293,8 +293,8 @@ to the caller. The lines are those of the call that drops the error.
 
 | Lines | Consequence |
 |---|---|
-| `device.rs:273`, `user.rs:621` | In the guard, 401. **The client logs out** |
-| `device.rs:310` | In a refresh, `invalid_grant`. **The client logs out** |
+| `device.rs:273`, `user.rs:621` | In the guard, 401. **The client may log out** |
+| `device.rs:310` | In a refresh, `invalid_grant`. **The client may log out** |
 | `user.rs:617` | "Username or password is incorrect" at login, and an account that seems free at registration |
 | `device.rs:273`, `:296`, `:320` | At login, an unknown device: it is stored again and a mail may be sent. The other two: no push token to clear, and no last activity |
 | `organization.rs:792`, `:810`, `:1235`, `:1246`, `:1513`, `:1529`, `:1651`, `:1663`, `:1695` | No such organization or member, or no access. In `OrgHeaders` 401 |
@@ -493,7 +493,7 @@ Three hazards have no package that names them in its acceptance criteria:
 
 1. **Failed reads that make a sync incomplete.** FND-01 requires the whole answer to fail. IAM-04 is about guards, login
    and refresh. It changes the same lookups, so it is the natural owner.
-2. **Password and security stamp changes, recovery by an organization, and taking over an account.** DB-05 is only
+2. **Changes of the password, address and security stamp, recovery by an organization, and taking over an account.** DB-05 is only
    about rotation. They share `set_password` and the order of the writes with it, so they fit there.
 3. **Policies that aren't enforced when their lookup fails.** The same change as the first.
 
