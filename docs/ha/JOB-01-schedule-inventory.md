@@ -83,8 +83,10 @@ granted without a reminder.
 ### Order between jobs
 
 - **4 and 5.** The comment at `src/main.rs:691-693` says that timeouts should run before reminders, and registers them
-  so. By default they don't: reminders are at minute 3 and timeouts at minute 7. This is harmless, as 5 itself skips a
-  request past its deadline (**F**), so neither order sends a reminder for a request that is ready to be granted.
+  so. By default they don't: reminders are at minute 3 and timeouts at minute 7. 5 itself skips a
+  request that is past its deadline at the time that the run takes once, before its first request (**F**). That narrows
+  the effect of the order, but doesn't remove it: while a run is held up by mail or the database, a request can reach its
+  deadline and still get a reminder, in either order.
 - **1 and 10.** Purging a Send removes its email codes as well, so either can go first.
 - **1 and 8.** The Send purge writes events, which the event cleanup removes after their retention time.
 
@@ -102,6 +104,7 @@ change of the clock, or at the default schedules.
 
 > **For JOB-02:** put the clock behind the scheduler interface, and add unit tests with a controlled one: a row at, just
 > before and just after each limit, the clock going back and forth between two ticks, and the default schedules over a day.
+> Also give the tests a marker for the end of a run, so that they can wait until every run that started has ended.
 
 A clock for the binary is possible without a dependency: on Linux, a few lines of C that replace `clock_gettime`, compiled
 by the job and loaded with `LD_PRELOAD`. This is an idea that wasn't tried. Libfaketime does the same as a dependency.
@@ -109,17 +112,18 @@ by the job and loaded with `LD_PRELOAD`. This is an idea that wasn't tried. Libf
 **Nothing happened.** With the jobs off, nothing tells that they didn't run. The fixtures wait for five times as long as
 an enabled scheduler needs for its first run, one period of its schedule and one poll, counted from when the server
 answers, which is after the scheduler started. Each then starts the same server on the same data with the jobs on, and
-fails unless the job does its work within that same time.
+fails unless the job does its work within that same time. This covers the 5.25 seconds after the server answers and
+nothing later: a scheduler that logs that it is disabled, and starts after 5.75 seconds, passes. Only the clock of JOB-02
+can rule that out.
 
-**A run has ended.** The log only shows that a run starts. For the emergency jobs, the fixtures add a request with a wait
-that is out of bounds, which the jobs log and skip, and which they come to last. Once each run that started has logged it,
-all of them have dealt with the other requests. The cleanup jobs have no such mark: there, two more runs give them the
-time to remove too much.
+**Nothing more happened.** The log shows that a run starts, but not that it ends. The fixtures wait for the effects that
+they expect, and then watch until two more runs have started before they compare rows and count mails. This is a bounded
+observation: what a run that is held up for longer does after that isn't seen.
 
 Rows are made through the API where a client can make them. `database.mjs` then changes their dates, or adds rows that
-only a login leaves behind. All dates of a row are changed together, to ones that the server could have written: with the SQLite of Node.js, or the client in the database's container. `mail.mjs` is an
-SMTP server on the loopback address that keeps all mail, and can hold up or refuse it. All accounts and contents are
-synthetic.
+only a login leaves behind. All dates of a row are changed together, to ones that the server could have
+written. It uses the SQLite of Node.js, or the client in the database's container. `mail.mjs` is an SMTP server on the
+loopback address that keeps all mail, and can hold up or refuse it. All accounts and contents are synthetic.
 
 | Test | Asserts |
 |---|---|
@@ -147,6 +151,7 @@ reminder's date by 1.4 s, so that both runs send both reminders. It passes.
 | `Event::clean_events`: go by a limit 10 minutes earlier | cleanup: `EVENT_CLEANUP_SCHEDULE` |
 | `SsoAuth::delete_expired`: go by `updated_at` | cleanup: `PURGE_INCOMPLETE_SSO_AUTH` |
 | `SendOTP::delete_expired`: remove what expires before its `revision_date`, which is none | cleanup: `PURGE_SENDS_OTP` |
+| `SendOTP::delete_expired`: only for Sends that don't ask for an email address | cleanup: `PURGE_SENDS_OTP` |
 | `Send::delete`: leave the file | cleanup: `SEND_PURGE_SCHEDULE` |
 | `is_recovery_allowed`: an hour early | emergency access requests |
 | `update_access_status_and_save`: also accept a request that is already approved | a run doesn't wait |
@@ -211,7 +216,7 @@ These are pinned or recorded as they are. None is fixed here.
 
 What follows for the next packages:
 
-- **JOB-02**: owes the tests with a controlled clock. Keep runs spawned and not awaited, UTC, no run at startup, one run for several missed occurrences, and no
+- **JOB-02**: owes the tests with a controlled clock, and a test-visible marker for the end of a run. Keep runs spawned and not awaited, UTC, no run at startup, one run for several missed occurrences, and no
   thread at a poll interval of 0. Waiting for a run to end would be an improvement, but it fails "a run doesn't wait for
   the one before it". That test is to change on purpose, not along the way.
 - **JOB-03**: what is due depends on the clock of the process, not that of the database. A claim by database time doesn't

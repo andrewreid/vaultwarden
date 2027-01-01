@@ -46,13 +46,14 @@ const BASE_ENV = {
 // For the database client libraries, which may need to find their files.
 const PASSED_ENV = ["PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "MARIADB_PLUGIN_DIR"];
 
-// Polls `check` until it returns something truthy.
+// Polls `check` until it returns something truthy, which it has to do before the timeout.
 export async function until(description, check, timeout = TIMEOUT_MS) {
-    const deadline = Date.now() + timeout;
+    const deadline = performance.now() + timeout;
     for (;;) {
         const result = await check();
-        if (result) return result;
-        if (Date.now() > deadline) throw new Error(`Timed out waiting until ${description}`);
+        const late = performance.now() > deadline;
+        if (result && !late) return result;
+        if (late) throw new Error(`Timed out waiting until ${description}`);
         await new Promise((resolve) => setTimeout(resolve, 25));
     }
 }

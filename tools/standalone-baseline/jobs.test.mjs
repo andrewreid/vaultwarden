@@ -80,8 +80,8 @@ async function withServer(body) {
     }
 }
 
-// Gives the job the chance to go too far, or to repeat what it did. The log only shows that a run starts, so this is
-// no proof that the earlier ones have ended: see `drained` for that.
+// Watches for as long as two more runs take to start, in case the job goes too far or repeats what it did. This is a
+// bounded observation and no proof: the log only shows that a run starts, so an earlier one may still be at work.
 async function runsAgain(server, job) {
     const before = runs(server, job);
     await until(`${job} has run again`, () => runs(server, job) >= before + 2);
@@ -111,7 +111,7 @@ function recorded(mails, recorder) {
 // The rows are dated as a whole: each date is one that the server could have written, given the others.
 
 const addSend = ({ alice }, extra) =>
-    alice.ok("POST", `/api/sends${extra ? "/file/v2" : ""}`, {
+    alice.ok("POST", `/api/sends${extra?.file ? "/file/v2" : ""}`, {
         type: 0,
         authType: 2,
         key: encrypted("Send key"),
@@ -253,18 +253,26 @@ const CLEANUPS = {
         table: "sends_otp",
         id: "email",
         age: 0,
+        // The server issues the codes itself, which takes mail. Then they and their Send are dated back.
         async add(context, time) {
-            context.send ??= (await addSend(context)).id;
-            const email = `${crypto.randomUUID()}@baseline.example`;
-            await insert(context.server, "sends_otp", {
-                send_uuid: context.send,
-                email,
-                code: "123456",
-                // As `SendOTP::new` does
-                creation_date: timestamp(time - 5 * MINUTE),
-                revision_date: timestamp(time - 5 * MINUTE),
-                expiration_date: timestamp(time),
+            const { server, recorder, mail } = context;
+            if (!context.send) {
+                await server.restart({ ...optedOut([]), ...SETTINGS, ...mail.env });
+                context.emails = [crypto.randomUUID(), crypto.randomUUID()].map((name) => `${name}@baseline.example`);
+                context.send = await addSend(context, { authType: 0, emails: context.emails.join(",") });
+                const made = timestamp(Date.now() - DAY / 2);
+                await sql(server, `UPDATE sends SET creation_date = '${made}', revision_date = '${made}' WHERE uuid = '${context.send.id}'`);
+            }
+            const email = context.emails.shift();
+            await recorder.call("anyone", "POST", "/identity/connect/token", {
+                form: { grant_type: "send_access", client_id: "send", scope: "api.send.access", send_id: context.send.accessId, email },
             });
+            const issued = timestamp(time - 5 * MINUTE);
+            await sql(
+                server,
+                `UPDATE sends_otp SET creation_date = '${issued}', revision_date = '${issued}', expiration_date = '${timestamp(time)}'
+                WHERE send_uuid = '${context.send.id}' AND email = '${email}'`,
+            );
             return email;
         },
     },
@@ -321,41 +329,6 @@ async function requestAccess({ server, recorder, bob }, name, { type = 0, waitTi
     return path;
 }
 
-// Adds a request that both emergency jobs log and skip, as its wait is out of bounds, and that they come to last. So
-// each run tells when it has dealt with all others.
-async function addSentinel(context) {
-    const { server, bob } = context;
-    const { id } = await bob.ok("GET", "/api/accounts/profile");
-    context.sentinel = `ffffffff-ffff-4fff-bfff-${id.slice(-12)}`;
-    await insert(server, "emergency_access", {
-        uuid: context.sentinel,
-        grantor_uuid: id,
-        atype: 0,
-        status: INITIATED,
-        wait_time_days: 0,
-        recovery_initiated_at: ago(0),
-        updated_at: ago(0),
-        created_at: ago(0),
-    });
-    // The jobs don't ask for an order. SQLite has that of insertion, and MySQL that of the id. PostgreSQL has one on disk.
-    if (process.env.VW_BASELINE_DATABASE_URL?.startsWith("postgresql:")) {
-        await sql(server, "CLUSTER emergency_access USING emergency_access_pkey");
-    }
-    const order = await sql(server, `SELECT uuid FROM emergency_access WHERE status = ${INITIATED} AND recovery_initiated_at IS NOT NULL`);
-    // Those of earlier tests may come after it
-    assert.ok(order.slice(order.indexOf(context.sentinel)).every((uuid) => uuid.startsWith("ffffffff-")), `${order}`);
-}
-
-// Until all runs of an emergency job that have started have ended, at least one of which started just now
-async function drained({ server, sentinel }, job) {
-    const skipped = job === REMINDER ? "Invalid deadline for emergency access" : "Failed to check if recovery is allowed for";
-    const before = runs(server, job);
-    await until(`every run of ${job} has ended`, () => {
-        const started = runs(server, job);
-        return started > before && server.log.split(`${skipped} '${sentinel}'`).length - 1 === started;
-    });
-}
-
 // The status of each request, by the name of who it asks
 async function statuses(bob) {
     const { data } = await bob.ok("GET", "/api/emergency-access/granted");
@@ -368,7 +341,7 @@ const PAST_DEADLINE = { initiated: 7 * DAY + MARGIN };
 
 fixture("emergency access requests get one reminder, and are granted at their deadline", async (t) => {
     await withServer(async (context) => {
-        const { recorder, mails } = context;
+        const { server, recorder, mails } = context;
         const bob = (context.bob = await signUp(recorder, "bob"));
         const requests = {
             "reminder-view": DUE_FOR_REMINDER,
@@ -385,7 +358,6 @@ fixture("emergency access requests get one reminder, and are granted at their de
         const path = Object.fromEntries(names.map((name, i) => [name, paths[i]]));
         const access = async (name) => (await bob.call("POST", `${path[name]}/${requests[name].type ? "takeover" : "view"}`)).status;
         const waiting = Object.fromEntries(names.map((name) => [name, INITIATED]));
-        await addSentinel(context);
 
         await optOut(context, [REMINDER, TIMEOUT]);
         assert.deepEqual(await statuses(bob), waiting);
@@ -393,12 +365,12 @@ fixture("emergency access requests get one reminder, and are granted at their de
         assert.equal(await access("past-takeover"), 400);
 
         await turnOn(context, [REMINDER], "the reminders are sent", () => mails().length >= 2);
-        await drained(context, REMINDER);
+        await runsAgain(server, REMINDER);
         const reminders = mails();
         assert.deepEqual(await statuses(bob), waiting);
 
         await turnOn(context, [TIMEOUT], "the grants are sent", () => mails().length >= reminders.length + 4);
-        await drained(context, TIMEOUT);
+        await runsAgain(server, TIMEOUT);
         assert.deepEqual(await statuses(bob), { ...waiting, "past-view": APPROVED, "past-takeover": APPROVED });
         assert.equal(await access("past-view"), 200);
         assert.equal(await access("past-takeover"), 200);
@@ -433,7 +405,6 @@ fixture("a run doesn't wait for the one before it", async () => {
         await requestAccess(context, "reminder-2", DUE_FOR_REMINDER);
         await requestAccess(context, "past-1", PAST_DEADLINE);
         await requestAccess(context, "past-2", PAST_DEADLINE);
-        await addSentinel(context);
 
         // Each run is held up by its first mail, so two mails are from two runs
         const release = mail.hold();
@@ -443,8 +414,12 @@ fixture("a run doesn't wait for the one before it", async () => {
             return sum(incomplete) >= 2 && sum(reminders) >= 2 && sum(grantors) >= 2;
         });
         release();
-        await drained(context, REMINDER);
-        await drained(context, TIMEOUT);
+        await until("a reminder is repeated, and every grant is sent", () => {
+            const { reminders, grantors, grantees } = count(mails());
+            return reminders.at(-1) >= 2 && sum(grantors) >= 2 && sum(grantees) >= 2;
+        });
+        await runsAgain(server, REMINDER);
+        await runsAgain(server, TIMEOUT);
 
         const { incomplete, reminders, grantors, grantees } = count(mails());
         // The login is only forgotten after its mail is sent, so each run that started before that has sent one
@@ -473,7 +448,6 @@ fixture("only the mail about an incomplete login is tried again when it is refus
         const logins = () => sql(server, `SELECT device_uuid FROM twofactor_incomplete WHERE device_uuid = '${login}'`);
         await requestAccess(context, "reminder", DUE_FOR_REMINDER);
         await requestAccess(context, "past", PAST_DEADLINE);
-        await addSentinel(context);
         const once = { reminders: [1], grantors: [1], grantees: [1] };
         const emergency = () => {
             const { incomplete: _, ...others } = count(mails());
@@ -486,16 +460,16 @@ fixture("only the mail about an incomplete login is tried again when it is refus
             const { incomplete, reminders, grantees } = count(mails());
             return sum(incomplete) >= 2 && sum(reminders) >= 1 && sum(grantees) >= 1;
         });
-        await drained(context, REMINDER);
-        await drained(context, TIMEOUT);
+        await runsAgain(server, REMINDER);
+        await runsAgain(server, TIMEOUT);
         assert.deepEqual(emergency(), once);
         assert.deepEqual(await logins(), [login]);
         assert.deepEqual(await statuses(context.bob), { reminder: INITIATED, past: APPROVED });
 
         mail.refuse = false;
         await until("the login is reported", async () => !(await logins()).length);
-        await drained(context, REMINDER);
-        await drained(context, TIMEOUT);
+        await runsAgain(server, REMINDER);
+        await runsAgain(server, TIMEOUT);
         assert.deepEqual(emergency(), once);
     });
 });
