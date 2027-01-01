@@ -265,12 +265,20 @@ impl Device {
     }
 
     pub async fn find_by_uuid_and_user(uuid: &DeviceId, user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
+        Self::try_find_by_uuid_and_user(uuid, user_uuid, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_uuid_and_user(
+        uuid: &DeviceId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
             devices::table
                 .filter(devices::uuid.eq(uuid))
                 .filter(devices::user_uuid.eq(user_uuid))
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
@@ -286,10 +294,11 @@ impl Device {
     }
 
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
-        conn.run(move |conn| {
-            devices::table.filter(devices::user_uuid.eq(user_uuid)).load::<Self>(conn).expect("Error loading devices")
-        })
-        .await
+        Self::try_find_by_user(user_uuid, conn).await.expect("Error loading devices")
+    }
+
+    pub(crate) async fn try_find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
+        conn.run(move |conn| devices::table.filter(devices::user_uuid.eq(user_uuid)).load::<Self>(conn)).await
     }
 
     pub async fn find_by_uuid(uuid: &DeviceId, conn: &DbConn) -> Option<Self> {
@@ -306,9 +315,11 @@ impl Device {
         })
         .await
     }
-    pub async fn find_by_refresh_token(refresh_token: &str, conn: &DbConn) -> Option<Self> {
-        conn.run(move |conn| devices::table.filter(devices::refresh_token.eq(refresh_token)).first::<Self>(conn).ok())
-            .await
+    pub(crate) async fn find_by_refresh_token(refresh_token: &str, conn: &DbConn) -> QueryResult<Option<Self>> {
+        conn.run(move |conn| {
+            devices::table.filter(devices::refresh_token.eq(refresh_token)).first::<Self>(conn).optional()
+        })
+        .await
     }
 
     pub async fn find_latest_active_by_user(user_uuid: &UserId, conn: &DbConn) -> Option<Self> {

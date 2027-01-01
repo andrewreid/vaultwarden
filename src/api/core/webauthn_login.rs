@@ -209,11 +209,11 @@ async fn assert_credential(
     let Ok((user_uuid, credential_id)) = webauthn.identify_discoverable_authentication(response) else {
         err!("Invalid credential", format!("IP: {ip}."))
     };
-    let Some(user) = User::find_by_uuid(&UserId::from(user_uuid.to_string()), conn).await else {
+    let Some(user) = User::try_find_by_uuid(&UserId::from(user_uuid.to_string()), conn).await? else {
         err!("Invalid credential", format!("IP: {ip}."))
     };
     let credential_id = data_encoding::BASE64URL_NOPAD.encode(credential_id);
-    let Some(credential) = WebauthnCredential::find_by_user_and_credential_id(&user.uuid, &credential_id, conn).await
+    let Some(credential) = WebauthnCredential::find_by_user_and_credential_id(&user.uuid, &credential_id, conn).await?
     else {
         err!("Invalid credential", format!("IP: {ip}."))
     };
@@ -416,13 +416,13 @@ async fn delete_credential(
 }
 
 /// `None` without any, so that the field is left out.
-pub async fn sync_prf_options(user_uuid: &UserId, conn: &DbConn) -> Option<Value> {
-    let options: Vec<Value> = WebauthnCredential::find_by_user(user_uuid, conn)
-        .await
+pub async fn sync_prf_options(user_uuid: &UserId, conn: &DbConn) -> diesel::QueryResult<Option<Value>> {
+    let options: Vec<Value> = WebauthnCredential::try_find_by_user(user_uuid, conn)
+        .await?
         .iter()
         .filter_map(WebauthnCredential::to_sync_prf_option)
         .collect();
-    (!options.is_empty()).then_some(Value::Array(options))
+    Ok((!options.is_empty()).then_some(Value::Array(options)))
 }
 
 pub async fn rotation_key_data(user_uuid: &UserId, conn: &DbConn) -> Vec<Value> {

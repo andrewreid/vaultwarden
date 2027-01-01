@@ -119,8 +119,9 @@ pub async fn validate_totp_code(
         err!("Invalid TOTP secret")
     };
 
-    let mut twofactor = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Authenticator, conn)
+    let mut twofactor = TwoFactor::try_find_by_user_and_type(user_id, TwoFactorType::Authenticator, conn)
         .await
+        .map_err(crate::error::Error::auth_storage)?
         .unwrap_or_else(|| TwoFactor::new(user_id.clone(), TwoFactorType::Authenticator, secret.to_owned()));
 
     // The amount of steps back and forward in time

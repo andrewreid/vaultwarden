@@ -255,6 +255,8 @@ export class Recorder {
         let body = text;
         if (response.headers.get("content-type")?.includes("json")) body = sortKeys(JSON.parse(text));
         const recorded = Object.fromEntries(RECORDED_HEADERS.map((header) => [header, response.headers.get(header)]));
+        const retryAfter = response.headers.get("retry-after");
+        if (retryAfter !== null) recorded["retry-after"] = retryAfter;
         this.calls.push({ name, request: `${method} ${path}`, status: response.status, headers: recorded, body });
         return { status: response.status, headers: recorded, body };
     }

@@ -27,6 +27,7 @@ use crate::{
             SendOptionsPolicyData, TwoFactor, TwoFactorType, User, UserId, custom_roles_enabled,
         },
     },
+    error::Error,
     mail,
     sso::FAKE_SSO_IDENTIFIER,
     util::{NumberOrString, convert_json_key_lcase_first, is_valid_enc_string},
@@ -647,7 +648,9 @@ async fn post_bulk_access_collections(
             err_code!("One or more collections not found.", Status::NotFound.code)
         };
 
-        let manageable = member_may(CollectionAction::Edit, &headers.membership, &collection.uuid, &conn).await
+        let manageable = member_may(CollectionAction::Edit, &headers.membership, &collection.uuid, &conn)
+            .await
+            .map_err(Error::auth_storage)?
             || (headers.membership.has_custom_permission(CustomPermission::ManageUsers)
                 && headers.membership.has_custom_permission(CustomPermission::ManageGroups));
         if !manageable {
@@ -801,7 +804,7 @@ async fn saved_collection_json(
     conn: DbConn,
 ) -> JsonResult {
     if let Some(member) = Membership::find_confirmed_by_user_and_org(&headers.user.uuid, &org_id, &conn).await
-        && member_may(CollectionAction::Read, &member, &collection.uuid, &conn).await
+        && member_may(CollectionAction::Read, &member, &collection.uuid, &conn).await.map_err(Error::auth_storage)?
     {
         let headers = CollectionReadHeaders {
             host: headers.host,
@@ -1032,7 +1035,7 @@ async fn get_org_details_impl(
     include_member_items: bool,
     only_in: Option<&HashSet<CollectionId>>,
     conn: &DbConn,
-) -> Result<Value, crate::Error> {
+) -> Result<Value, Error> {
     let mut ciphers = Cipher::find_by_org(org_id, conn).await;
     if !include_member_items {
         // Like upstream, leave out the items that are only in the members' My Items collections
@@ -4422,7 +4425,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(request.validate(&org.uuid, &conn).await.is_ok(), org_id == &org.uuid);
                 assert!(!Collection::can_access_collection(&member, &collection.uuid, &conn).await);
-                assert!(!member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
+                assert!(!member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await.unwrap());
             }
             let group = Group::new(org.uuid.clone(), "Group".into(), true, None);
             let omitted: GroupRequest =

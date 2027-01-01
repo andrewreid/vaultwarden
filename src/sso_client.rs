@@ -58,7 +58,7 @@ pub type CustomClient = openidconnect::Client<
 >;
 
 pub type RefreshTokenResponse = (Option<String>, String, Option<Duration>);
-// The error carries the HTTP status to answer with, see `refresh_error_status`.
+// The error carries the HTTP status to answer with, see `token_error_status`.
 type RefreshResult = Result<RefreshTokenResponse, (u16, String)>;
 
 #[derive(Clone)]
@@ -124,10 +124,10 @@ impl Client {
         let client_id = ClientId::new(CONFIG.sso_client_id());
         let client_secret = ClientSecret::new(CONFIG.sso_client_secret());
 
-        let issuer_url = CONFIG.sso_issuer_url()?;
+        let issuer_url = CONFIG.sso_issuer_url().map_err(|err| err.with_code(503))?;
 
         let http_client = match OidcHttpClient::new() {
-            Err(err) => err!(format!("Failed to build http client: {err}")),
+            Err(err) => err_code!(format!("Failed to build http client: {err}"), 503),
             Ok(client) => client,
         };
 
@@ -276,7 +276,7 @@ impl Client {
         }
 
         match exchange.request_async(&self.http_client).await {
-            Err(err) => err!(format!("Failed to contact token endpoint: {err}")),
+            Err(err) => err_code!(format!("Failed to contact token endpoint: {err}"), token_error_status(&err)),
             Ok(token_response) => {
                 let oidc_nonce = Nonce::new(sso_auth.nonce.clone());
 
@@ -318,15 +318,12 @@ impl Client {
         }
     }
 
-    // At login the single-use authorization code is already redeemed when userinfo is asked and
-    // `auth_response` is only saved after userinfo succeeds, so retrying the same request sends the
-    // spent code again and fails: keep the plain 400 like the token endpoint does.
     pub async fn login_user_info(
         &self,
         access_token: AccessToken,
         expected_subject: SubjectIdentifier,
     ) -> ApiResult<CoreUserInfoClaims> {
-        self.user_info(access_token, Some(expected_subject)).await.map_err(|err| err.with_code(400))
+        self.user_info(access_token, Some(expected_subject)).await
     }
 
     pub async fn check_validity(access_token: String) -> EmptyResult {
@@ -362,8 +359,15 @@ impl Client {
         let client = Self::cached().await?;
 
         REFRESH_CACHE
-            .get_with(refresh_token.clone(), async move { client.exchange_refresh_token_impl(refresh_token).await })
+            .try_get_with(refresh_token.clone(), async move {
+                match client.exchange_refresh_token_impl(refresh_token).await {
+                    // Keep successful exchanges single-flight without caching a temporary outage.
+                    Err(err @ (503, _)) => Err(err),
+                    result => Ok(result),
+                }
+            })
             .await
+            .unwrap_or_else(|err| Err((*err).clone()))
             .map_err(|(code, msg)| Error::new_msg(msg).with_code(code))
     }
 
@@ -373,7 +377,7 @@ impl Client {
         match self.core_client.exchange_refresh_token(&rt).request_async(&self.http_client).await {
             Err(err) => {
                 error!("Request to exchange_refresh_token endpoint failed: {err}");
-                let code = refresh_error_status(&err);
+                let code = token_error_status(&err);
                 Err((code, format!("Request to exchange_refresh_token endpoint failed: {err}")))
             }
             Ok(token_response) => Ok((
@@ -400,7 +404,7 @@ impl<'a, AD: AuthDisplay, P: AuthPrompt, RT: ResponseType> AuthorizationRequestE
     }
 }
 
-fn refresh_error_status<RE>(err: &RequestTokenError<RE, StandardErrorResponse<CoreErrorResponseType>>) -> u16
+fn token_error_status<RE>(err: &RequestTokenError<RE, StandardErrorResponse<CoreErrorResponseType>>) -> u16
 where
     RE: std::error::Error + 'static,
 {
@@ -594,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn test_login_user_info_stays_400() {
+    fn test_login_user_info_distinguishes_rejection_and_outage() {
         test_db::run(async |_| {
             let subject = SubjectIdentifier::new("subject".to_owned());
             let status = |base: String| {
@@ -605,8 +609,9 @@ mod tests {
                     result.map_or_else(|err| err.get_code(), |_| 200)
                 }
             };
-            assert_eq!(status(mock_provider(response("502 Bad Gateway", "text/plain", ""))).await, 400);
-            assert_eq!(status(unreachable_provider()).await, 400);
+            assert_eq!(status(mock_provider(response("502 Bad Gateway", "text/plain", ""))).await, 503);
+            assert_eq!(status(mock_provider(response("401 Unauthorized", "text/plain", ""))).await, 400);
+            assert_eq!(status(unreachable_provider()).await, 503);
         });
     }
 

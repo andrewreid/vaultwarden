@@ -283,6 +283,16 @@ impl OrgPolicy {
         policy_type: OrgPolicyType,
         conn: &DbConn,
     ) -> Vec<Self> {
+        Self::try_find_accepted_and_confirmed_by_user_and_active_policy(user_uuid, policy_type, conn)
+            .await
+            .expect("Error loading org_policy")
+    }
+
+    pub(crate) async fn try_find_accepted_and_confirmed_by_user_and_active_policy(
+        user_uuid: &UserId,
+        policy_type: OrgPolicyType,
+        conn: &DbConn,
+    ) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             org_policies::table
                 .inner_join(
@@ -296,7 +306,6 @@ impl OrgPolicy {
                 .filter(org_policies::enabled.eq(true))
                 .select(org_policies::all_columns)
                 .load::<Self>(conn)
-                .expect("Error loading org_policy")
         })
         .await
     }

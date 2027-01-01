@@ -35,7 +35,7 @@ use crate::{
             TwoFactor, TwoFactorIncomplete, TwoFactorType, User, UserId, WebauthnCredential,
         },
     },
-    error::MapResult,
+    error::{Error, MapResult},
     mail, sso,
     sso::{OIDCCode, OIDCCodeChallenge, OIDCCodeVerifier, OIDCState},
     util,
@@ -125,7 +125,8 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
                 &client_header.ip,
                 &conn,
             )
-            .await?;
+            .await
+            .map_err(Error::auth_storage)?;
             return Ok(Json(tokens.to_json()));
         }
         t => err!("Invalid type", t.escape_debug().to_string()),
@@ -156,12 +157,12 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
         }
     }
 
-    login_result
+    login_result.map_err(Error::auth_storage)
 }
 
 // Clients log out on 400 invalid_grant, so a provider outage keeps its 5xx code.
 // The provider details only go to the log, the client gets a generic message.
-fn refresh_failed<T>(err: &crate::error::Error) -> ApiResult<T> {
+fn refresh_failed<T>(err: &Error) -> ApiResult<T> {
     if err.is_server_error() {
         err_code!("Unable to refresh login credentials, try again later", err.message(), err.get_code())
     }
@@ -185,7 +186,7 @@ async fn verify_refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -
     // ---
     // let members = Membership::find_confirmed_by_user(&user.uuid, conn).await;
     match auth::verify_refresh(ip, &refresh_token, conn).await {
-        Err(err) => refresh_failed(&err),
+        Err(err) => refresh_failed(&Error::auth_storage(err)),
         Ok(verified) => Ok(IdentityProof::refresh(verified, data.client_id)),
     }
 }
@@ -220,8 +221,8 @@ async fn verify_sso_login(
     };
 
     let (sso_auth, user_infos) = sso::exchange_code(code, code_verifier, conn).await?;
-    let user_with_sso = match SsoUser::find_by_identifier(&user_infos.identifier, conn).await {
-        None => match SsoUser::find_by_mail(&user_infos.email, conn).await {
+    let user_with_sso = match SsoUser::find_by_identifier(&user_infos.identifier, conn).await? {
+        None => match SsoUser::try_find_by_mail(&user_infos.email, conn).await? {
             None => None,
             Some((user, Some(_))) => {
                 error!(
@@ -240,7 +241,7 @@ async fn verify_sso_login(
                     && !CONFIG.sso_signups_allowed()
                     && !CONFIG.is_email_domain_allowed(&user.email)
                     && !CONFIG.mail_enabled()
-                    && Invitation::find_by_mail(&user.email, conn).await.is_none() =>
+                    && Invitation::try_find_by_mail(&user.email, conn).await?.is_none() =>
             {
                 error!(
                     "Login failure ({}), no invitation with email ({}) was found",
@@ -416,7 +417,7 @@ async fn verify_password_login(
     // Get the user
     let username = data.username.as_ref().unwrap().trim();
     let log_username = username.escape_debug();
-    let Some(mut user) = User::find_by_mail(username, conn).await else {
+    let Some(mut user) = User::try_find_by_mail(username, conn).await? else {
         err!("Username or password is incorrect. Try again", format!("IP: {}. Username: {log_username}.", ip.ip))
     };
 
@@ -427,7 +428,7 @@ async fn verify_password_login(
 
     // If we get an auth request, we don't check the user's password, but the access code of the auth request
     let (method, expires_at) = if let Some(ref auth_request_id) = data.auth_request {
-        let Some(auth_request) = AuthRequest::find_by_uuid_and_user(auth_request_id, &user.uuid, conn).await else {
+        let Some(auth_request) = AuthRequest::find_by_uuid_and_user(auth_request_id, &user.uuid, conn).await? else {
             err!(
                 "Auth request not found. Try again.",
                 format!("IP: {}. Username: {log_username}.", ip.ip),
@@ -574,7 +575,7 @@ async fn verify_passkey_login(
 
     // The authenticator's user verification replaces two-step login, but an organization's two-step login policy still
     // applies, as for passwords
-    if TwoFactor::find_by_user(&user.uuid, conn).await.is_empty() {
+    if TwoFactor::try_find_by_user(&user.uuid, conn).await?.is_empty() {
         enforce_2fa_policy(&user, &user.uuid, device.atype, &ip.ip, false, conn).await?;
     }
 
@@ -626,7 +627,7 @@ fn check_client_version(user: &User, client_header: &ClientHeaders) -> EmptyResu
     ) else {
         return Ok(());
     };
-    Err(crate::error::Error::from((
+    Err(Error::from((
         // Escaped: on a first SSO login the email comes from the provider and isn't validated yet
         format!("IP: {}. Username: {}. {error}", client_header.ip.ip, user.email.escape_debug()),
         json!({
@@ -888,12 +889,12 @@ async fn authenticated_response(
     // Save to update `device.updated_at` to track usage and toggle new status
     device.save(true, conn).await?;
 
-    let master_password_policy = identity_master_password_policy(user, conn).await;
+    let master_password_policy = identity_master_password_policy(user, conn).await?;
 
     let user_decryption_options =
-        super::user_decryption::build_token_user_decryption_options(user, device, sso_login, conn).await;
+        super::user_decryption::build_token_user_decryption_options(user, device, sso_login, conn).await?;
 
-    let account_keys = user.account_keys_json(conn).await;
+    let account_keys = user.try_account_keys_json(conn).await?;
 
     let mut result = json!({
         "access_token": auth_tokens.access_token(),
@@ -964,7 +965,7 @@ async fn verify_user_api_key_login(
         err!("Malformed client_id", format!("IP: {}.", ip.ip))
     };
     let client_user_id: UserId = client_user_id.into();
-    let Some(user) = User::find_by_uuid(&client_user_id, conn).await else {
+    let Some(user) = User::try_find_by_uuid(&client_user_id, conn).await? else {
         err!("Invalid client_id", format!("IP: {}.", ip.ip))
     };
 
@@ -1024,12 +1025,12 @@ async fn issue_user_api_key(
     // Save to update `device.updated_at` to track usage and toggle new status
     device.save(true, conn).await?;
 
-    info!("User {} logged in successfully via API key. IP: {}", user.email, ip.ip);
-
     let user_decryption_options =
-        super::user_decryption::build_token_user_decryption_options(&user, &device, false, conn).await;
+        super::user_decryption::build_token_user_decryption_options(&user, &device, false, conn).await?;
 
-    let account_keys = user.account_keys_json(conn).await;
+    let account_keys = user.try_account_keys_json(conn).await?;
+
+    info!("User {} logged in successfully via API key. IP: {}", user.email, ip.ip);
 
     // Note: No refresh_token is returned. The CLI just repeats the
     // client_credentials login flow when the existing token expires.
@@ -1064,7 +1065,7 @@ async fn verify_organization_api_key_login(
         err!("Malformed client_id", format!("IP: {}.", ip.ip))
     };
     let org_id: OrganizationId = org_id.to_owned().into();
-    let Some(org_api_key) = OrganizationApiKey::find_by_org_uuid(&org_id, conn).await else {
+    let Some(org_api_key) = OrganizationApiKey::try_find_by_org_uuid(&org_id, conn).await? else {
         err!("Invalid client_id", format!("IP: {}.", ip.ip))
     };
 
@@ -1101,7 +1102,7 @@ async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult
     let device_name = data.device_name.clone().expect("No device name provided");
 
     // Find device or create new
-    if let Some(device) = Device::find_by_uuid_and_user(&device_id, &user.uuid, conn).await {
+    if let Some(device) = Device::try_find_by_uuid_and_user(&device_id, &user.uuid, conn).await? {
         Ok(device)
     } else {
         let mut device = Device::new(device_id, user.uuid.clone(), device_name, device_type);
@@ -1118,7 +1119,7 @@ async fn twofactor_auth(
     ip: &ClientIp,
     conn: &DbConn,
 ) -> ApiResult<SecondFactorProof> {
-    let twofactors = TwoFactor::find_by_user(&user.uuid, conn).await;
+    let twofactors = TwoFactor::try_find_by_user(&user.uuid, conn).await?;
 
     // No twofactor token if twofactor is disabled
     if twofactors.is_empty() {
@@ -1222,15 +1223,15 @@ async fn twofactor_auth(
                 )
             }
 
-            // Remove all twofactors from the user
-            TwoFactor::delete_all_by_user(&user.uuid, conn).await?;
+            // Enforce the organization policy before removing any factors. A failed policy
+            // lookup must leave the account's second-factor requirement in place.
+            enforce_2fa_policy(user, &user.uuid, device.atype, &ip.ip, true, conn).await?;
 
-            // No device may keep skipping 2FA once every second factor is gone.
-            // `device` is cleared in memory too, since saving it later would restore its token.
+            // Clear remembered proofs before removing the last factor. Clear `device` in
+            // memory too, since saving it later would restore its token.
             Device::clear_twofactor_remember_by_user(&user.uuid, conn).await?;
             device.delete_twofactor_remember();
-
-            enforce_2fa_policy(user, &user.uuid, device.atype, &ip.ip, true, conn).await?;
+            TwoFactor::delete_all_by_user(&user.uuid, conn).await?;
 
             log_user_event(EventType::UserRecovered2fa, &user.uuid, device.atype, &ip.ip, conn).await;
 
@@ -1275,7 +1276,7 @@ async fn json_err_twofactor(providers: &[i32], user: &User, data: &ConnectData, 
         "error_description" : "Two factor required.",
         "TwoFactorProviders" : providers.iter().map(ToString::to_string).collect::<Vec<String>>(),
         "TwoFactorProviders2" : {}, // { "0" : null }
-        "MasterPasswordPolicy": identity_master_password_policy(user, conn).await,
+        "MasterPasswordPolicy": identity_master_password_policy(user, conn).await?,
     });
 
     for provider in providers {
@@ -1302,7 +1303,7 @@ async fn json_err_twofactor(providers: &[i32], user: &User, data: &ConnectData, 
             }
 
             Some(tf_type @ TwoFactorType::YubiKey) => {
-                let Some(twofactor) = TwoFactor::find_by_user_and_type(user_id, tf_type, conn).await else {
+                let Some(twofactor) = TwoFactor::try_find_by_user_and_type(user_id, tf_type, conn).await? else {
                     err!("No YubiKey devices registered")
                 };
 
@@ -1314,7 +1315,7 @@ async fn json_err_twofactor(providers: &[i32], user: &User, data: &ConnectData, 
             }
 
             Some(tf_type @ TwoFactorType::Email) => {
-                let Some(twofactor) = TwoFactor::find_by_user_and_type(user_id, tf_type, conn).await else {
+                let Some(twofactor) = TwoFactor::try_find_by_user_and_type(user_id, tf_type, conn).await? else {
                     err!("No twofactor email registered")
                 };
 
@@ -1605,7 +1606,7 @@ async fn oidcsignin_redirect(
 ) -> ApiResult<Redirect> {
     let state = sso::decode_state(&base64_state)?;
 
-    let Some(mut sso_auth) = SsoAuth::find(&state, conn).await else {
+    let Some(mut sso_auth) = SsoAuth::find(&state, conn).await.map_err(Error::auth_storage)? else {
         err!(format!("Cannot retrieve sso_auth for {}", state.escape_debug()))
     };
 
@@ -1617,13 +1618,13 @@ async fn oidcsignin_redirect(
         (Some(expected), Some(actual)) if crypto::ct_eq(expected, actual) => {}
         _ => err!(format!("SSO session binding mismatch for {}", state.escape_debug())),
     }
-    cookies
-        .remove(Cookie::build(SSO_BINDING_COOKIE).path(format!("{}/identity/connect/", CONFIG.domain_path())).build());
-
     sso_auth.code_response = Some(code.clone());
     sso_auth.code_response_error = error;
     sso_auth.updated_at = Utc::now().naive_utc();
-    sso_auth.save(conn).await?;
+    sso_auth.save(conn).await.map_err(Error::auth_storage)?;
+
+    cookies
+        .remove(Cookie::build(SSO_BINDING_COOKIE).path(format!("{}/identity/connect/", CONFIG.domain_path())).build());
 
     let mut url = match url::Url::parse(&sso_auth.redirect_uri) {
         Ok(url) => url,
@@ -1686,8 +1687,9 @@ async fn authorize(data: AuthorizeData, cookies: &CookieJar<'_>, secure: Secure,
     let binding_token = data_encoding::BASE64URL_NOPAD.encode(&crypto::get_random_bytes::<32>());
     let binding_hash = crypto::sha256_hex(binding_token.as_bytes());
 
-    let auth_url =
-        sso::authorize_url(state, code_challenge, &client_id, &redirect_uri, Some(binding_hash), conn).await?;
+    let auth_url = sso::authorize_url(state, code_challenge, &client_id, &redirect_uri, Some(binding_hash), conn)
+        .await
+        .map_err(Error::auth_storage)?;
 
     cookies.add(
         Cookie::build((SSO_BINDING_COOKIE, binding_token))
@@ -1807,13 +1809,12 @@ mod tests {
 
     #[test]
     fn test_refresh_failed() {
-        let outage =
-            refresh_failed::<()>(&crate::error::Error::new_msg("provider detail").with_code(503)).err().unwrap();
+        let outage = refresh_failed::<()>(&Error::new_msg("provider detail").with_code(503)).err().unwrap();
         assert_eq!(outage.get_code(), 503);
         assert!(outage.to_string().contains("try again later"));
         assert!(!outage.to_string().contains("provider detail"));
 
-        let rejected = refresh_failed::<()>(&crate::error::Error::new_msg("provider detail")).err().unwrap();
+        let rejected = refresh_failed::<()>(&Error::new_msg("provider detail")).err().unwrap();
         assert_eq!(rejected.get_code(), 400);
         assert!(rejected.to_string().contains("invalid_grant"));
     }

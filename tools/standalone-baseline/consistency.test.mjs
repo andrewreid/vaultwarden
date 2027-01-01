@@ -32,8 +32,8 @@ const NOW = {
     "sync between a revision and its data": CURRENT, // DB-04
     "file Send delete, interrupted": CURRENT, // FIL-03
     "sync, query failed": CURRENT, // IAM-04, which has to take it on: no package names it
-    "session, query failed": CURRENT, // IAM-04
-    "session, write failed": CURRENT, // IAM-04
+    "session, query failed": TARGET, // IAM-04
+    "session, write failed": TARGET, // IAM-04
     "policy, query failed": CURRENT, // IAM-04, which has to take it on: no package names it
     "emergency contacts, query failed": CURRENT, // IAM-04, which has to take it on: no package names it
 };
@@ -536,7 +536,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             const token = await accessToken(send.accessId);
             const access = () => recorder.call("anyone", "POST", "/api/sends/access", { token });
             const { status } = await interrupted(["cut-after", /^UPDATE "sends"/, { completed: "UPDATE 1" }], access);
-            assert.equal(status, 400);
+            assert.equal(status, 503);
             // Nobody saw it and nobody will. That is the side to fail on, so there is no other target.
             assert.equal((await alice.ok("GET", `/api/sends/${send.id}`)).accessCount, 1);
             assert.equal((await access()).status, 404);

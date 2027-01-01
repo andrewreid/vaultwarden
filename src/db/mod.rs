@@ -902,7 +902,10 @@ pub mod test_db {
                 member.status = status;
                 member.save(&conn).await.unwrap();
                 let allowed = status == 2 && crate::CONFIG.org_groups_enabled();
-                assert_eq!(member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await, allowed);
+                assert_eq!(
+                    member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await.unwrap(),
+                    allowed
+                );
                 let sync = CipherSyncData::new(&user.uuid, CipherSyncType::User, &conn).await;
                 for cached in [None, Some(&sync)] {
                     assert_eq!(
@@ -917,7 +920,7 @@ pub mod test_db {
             member.status = 2;
             member.save(&conn).await.unwrap();
             CollectionUser::save(&user.uuid, &collection.uuid, false, false, true, &conn).await.unwrap();
-            assert!(member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
+            assert!(member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await.unwrap());
         });
     }
 }

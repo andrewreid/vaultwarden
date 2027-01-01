@@ -113,7 +113,17 @@ async fn verify_yubikey_otp(otp: String) -> EmptyResult {
     let client = HttpClientTransport::new()?;
     let verifier = Verifier::with_client(config, client)?;
 
-    verifier.verify(otp).await.map_res("Failed to verify OTP")
+    match verifier.verify(otp).await {
+        Err(
+            YubicoError::Transport(_)
+            | YubicoError::HTTPStatus(408 | 429 | 500..=599)
+            | YubicoError::BackendError
+            | YubicoError::NotEnoughAnswers,
+        ) => {
+            err_code!("Yubico verification service unavailable", 503)
+        }
+        result => result.map_res("Failed to verify OTP"),
+    }
 }
 
 #[post("/two-factor/get-yubikey", data = "<data>")]

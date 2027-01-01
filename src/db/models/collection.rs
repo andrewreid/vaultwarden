@@ -395,13 +395,21 @@ impl Collection {
     }
 
     pub async fn find_by_uuid_and_org(uuid: &CollectionId, org_uuid: &OrganizationId, conn: &DbConn) -> Option<Self> {
+        Self::try_find_by_uuid_and_org(uuid, org_uuid, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_uuid_and_org(
+        uuid: &CollectionId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
             collections::table
                 .filter(collections::uuid.eq(uuid))
                 .filter(collections::org_uuid.eq(org_uuid))
                 .select(collections::all_columns)
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
@@ -794,6 +802,14 @@ impl Collection {
     }
 
     pub async fn is_coll_manageable_by_user(uuid: &CollectionId, user_uuid: &UserId, conn: &DbConn) -> bool {
+        Self::try_is_coll_manageable_by_user(uuid, user_uuid, conn).await.unwrap_or_default()
+    }
+
+    pub(crate) async fn try_is_coll_manageable_by_user(
+        uuid: &CollectionId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> QueryResult<bool> {
         let uuid = uuid.to_string();
         let user_uuid = user_uuid.to_string();
         let groups_enabled = CONFIG.org_groups_enabled();
@@ -846,9 +862,7 @@ impl Collection {
                 )
                 .count()
                 .first::<i64>(conn)
-                .ok()
-                .unwrap_or(0)
-                != 0
+                .map(|count| count != 0)
         })
         .await
     }
@@ -874,6 +888,14 @@ impl Collection {
         user_uuid: &UserId,
         conn: &DbConn,
     ) -> Vec<CollectionId> {
+        Self::try_find_explicitly_manageable_by_user(org_uuid, user_uuid, conn).await.unwrap_or_default()
+    }
+
+    pub(crate) async fn try_find_explicitly_manageable_by_user(
+        org_uuid: &OrganizationId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> QueryResult<Vec<CollectionId>> {
         let org_uuid = org_uuid.to_string();
         let user_uuid = user_uuid.to_string();
         let groups_enabled = CONFIG.org_groups_enabled();
@@ -909,7 +931,6 @@ impl Collection {
                 .select(collections::uuid)
                 .distinct()
                 .load::<CollectionId>(conn)
-                .unwrap_or_default()
         })
         .await
     }

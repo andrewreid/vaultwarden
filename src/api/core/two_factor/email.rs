@@ -62,7 +62,7 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
     let sso_token = data.sso_email_2fa_session_token.as_ref().filter(|t| !t.is_empty());
 
     let user = if let Some(email) = email {
-        let Some(user) = User::find_by_mail(email, &conn).await else {
+        let Some(user) = User::try_find_by_mail(email, &conn).await.map_err(Error::auth_storage)? else {
             err!(
                 "Username or password is incorrect. Try again",
                 format!("IP: {}. Username: {}.", client_headers.ip.ip, email.escape_debug())
@@ -81,7 +81,9 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
             let Some(code) = &data.auth_request_access_code else {
                 err!("no auth request access code")
             };
-            let Some(auth_request) = AuthRequest::find_by_uuid_and_user(auth_request_id, &user.uuid, &conn).await
+            let Some(auth_request) = AuthRequest::find_by_uuid_and_user(auth_request_id, &user.uuid, &conn)
+                .await
+                .map_err(Error::auth_storage)?
             else {
                 err!("AuthRequest doesn't exist", "Invalid auth request or does not belong to user")
             };
@@ -110,7 +112,11 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
         } else if let Some(device_identifier) = &data.device_identifier {
             // iOS/Android SSO logins send the email and device id but no password hash,
             // so accept a device that has a pending 2FA login for this user
-            if TwoFactorIncomplete::find_by_user_and_device(&user.uuid, device_identifier, &conn).await.is_none() {
+            if TwoFactorIncomplete::find_by_user_and_device(&user.uuid, device_identifier, &conn)
+                .await
+                .map_err(Error::auth_storage)?
+                .is_none()
+            {
                 err!(
                     "Username or password is incorrect. Try again",
                     format!("IP: {}. Username: {}.", client_headers.ip.ip, email.escape_debug())
@@ -131,7 +137,9 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
             err!("No device identifier has been submitted.")
         };
         // SSO login only sends device id, so we get the user by the most recently used device
-        let Some(user) = User::find_by_device_for_email2fa(device_identifier, &conn).await else {
+        let Some(user) =
+            User::find_by_device_for_email2fa(device_identifier, &conn).await.map_err(Error::auth_storage)?
+        else {
             err!(
                 "Username or password is incorrect. Try again",
                 format!("IP: {}. Device: {}.", client_headers.ip.ip, device_identifier.to_string().escape_debug())
@@ -141,13 +149,14 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
         user
     };
 
-    send_token(&user.uuid, &conn).await
+    send_token(&user.uuid, &conn).await.map_err(Error::auth_storage)
 }
 
 /// Generate the token, save the data for later verification and send email to user
 pub async fn send_token(user_id: &UserId, conn: &DbConn) -> EmptyResult {
-    let mut twofactor =
-        TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Email, conn).await.map_res("Two factor not found")?;
+    let mut twofactor = TwoFactor::try_find_by_user_and_type(user_id, TwoFactorType::Email, conn)
+        .await?
+        .map_res("Two factor not found")?;
 
     let generated_token = crypto::generate_email_token(CONFIG.email_token_size());
 
@@ -287,8 +296,9 @@ pub async fn validate_email_code_str(
     conn: &DbConn,
 ) -> ApiResult<i64> {
     let mut email_data = EmailTokenData::from_json(data)?;
-    let mut twofactor =
-        TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Email, conn).await.map_res("Two factor not found")?;
+    let mut twofactor = TwoFactor::try_find_by_user_and_type(user_id, TwoFactorType::Email, conn)
+        .await?
+        .map_res("Two factor not found")?;
     let Some(issued_token) = &email_data.last_token else {
         err!(
             format!("No token available! IP: {ip}"),

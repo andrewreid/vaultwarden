@@ -177,7 +177,8 @@ async fn sync(data: SyncData, headers: Headers, client_version: Option<ClientVer
         api::core::get_eq_domains(&headers, true).into_inner()
     };
 
-    let user_decryption = api::user_decryption::build_sync_user_decryption(&headers.user, &headers.device, &conn).await;
+    let user_decryption =
+        api::user_decryption::build_sync_user_decryption(&headers.user, &headers.device, &conn).await?;
 
     Ok(Json(json!({
         "profile": user_json,

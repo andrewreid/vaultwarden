@@ -19,6 +19,7 @@ import {
     PASSWORD_HASH,
     Recorder,
     Server,
+    boundedFetch,
     encrypted,
     matchesExpected,
     normalize,
@@ -28,6 +29,7 @@ import {
     upgradeStatus,
 } from "./lib.mjs";
 import { createOrganization, join as joinOrganization } from "./through-proxy.mjs";
+import { expectUnavailable } from "./iam04-client.mjs";
 
 const server = sharedServer();
 
@@ -1118,23 +1120,6 @@ test("a login that continues on another process", ownServer, (t) =>
     }),
 );
 
-// The settings that the server makes up for an address that it doesn't know: one of these, picked by a hash of it
-const MADE_UP_KDF = [
-    [0, 600_000, null, null],
-    [0, 100_000, null, null],
-    [0, 5_000, null, null],
-    [1, 3, 64, 4],
-    [1, 6, 32, 4],
-].map(([kdf, kdfIterations, kdfMemory, kdfParallelism]) => ({
-    kdf,
-    kdfIterations,
-    kdfMemory,
-    kdfParallelism,
-    kdfSettings: { iterations: kdfIterations, kdfType: kdf, memory: kdfMemory, parallelism: kdfParallelism },
-    salt: null,
-}));
-const madeUp = (body) => ({ "made-up settings": MADE_UP_KDF.some((settings) => isDeepStrictEqual({ ...body }, settings)) });
-
 // A table that is renamed makes its statements fail, like a connection that is lost after it was taken from the pool.
 test("what a failing database looks like to a client", sqliteOnly, (t) =>
     withFolder(async (folder) => {
@@ -1162,7 +1147,10 @@ test("what a failing database looks like to a client", sqliteOnly, (t) =>
             const without = async (table, body) => {
                 db.exec(`ALTER TABLE ${table} RENAME TO unavailable`);
                 try {
-                    await body((step, answer, success) => steps.add(`without ${table}: ${step}`, answer, success));
+                    await body((step, answer) => {
+                        expectUnavailable(answer, `without ${table}: ${step}`);
+                        steps.add(`without ${table}: ${step}`, answer);
+                    });
                 } finally {
                     db.exec(`ALTER TABLE unavailable RENAME TO ${table}`);
                 }
@@ -1196,7 +1184,7 @@ test("what a failing database looks like to a client", sqliteOnly, (t) =>
                 add("login", await login(alice));
                 add("login with the API key", await key());
                 add("login with a passkey", await passkey());
-                add("prelogin", await prelogin(), madeUp);
+                add("prelogin", await prelogin());
                 add("API", await profile(alice));
                 const savedAt = () => db.prepare("SELECT updated_at FROM devices WHERE uuid = ?").get(alice.id).updated_at;
                 const before = savedAt();
@@ -1207,7 +1195,7 @@ test("what a failing database looks like to a client", sqliteOnly, (t) =>
                 add("login", await login(alice));
                 add("API", await profile(alice));
                 add("refresh", await alice.refresh());
-                add("is this device known", await knownDevice(), (known) => ({ known }));
+                add("is this device known", await knownDevice());
             });
             await without("twofactor", async (add) => add("login", await login(alice)));
             await without("auth_requests", async (add) => {
@@ -1222,7 +1210,9 @@ test("what a failing database looks like to a client", sqliteOnly, (t) =>
             db.exec("BEGIN IMMEDIATE");
             try {
                 steps.add("without writes: API", await profile(alice));
-                steps.add("without writes: refresh", await alice.refresh());
+                const answer = await alice.refresh();
+                expectUnavailable(answer, "without writes: refresh");
+                steps.add("without writes: refresh", answer);
             } finally {
                 db.exec("ROLLBACK");
             }
@@ -1234,7 +1224,129 @@ test("what a failing database looks like to a client", sqliteOnly, (t) =>
             steps.add("an approval after 6 minutes: response", await phone.call("GET", response), approval);
             steps.add("an approval after 6 minutes: login", await login(phone, withRequest(request)));
             db.close();
-            steps.matches(t, "database-failures");
+            steps.matches(t, "iam04-database-failures");
+        });
+    }),
+);
+
+test("authentication guards and grants fail closed on an unavailable SQL lookup", sqliteOnly, () =>
+    withFolder(async (folder) => {
+        const { DatabaseSync } = await import("node:sqlite");
+        const path = join(folder, "db.sqlite3");
+        await withServer({ DATABASE_URL: `sqlite://${path}` }, async (_own, recorder) => {
+            const owner = await signUp(recorder, "outage-owner");
+            const outsider = await signUp(recorder, "outage-outsider");
+            const { id: org } = await createOrganization(owner);
+            const orgPath = `/api/organizations/${org}`;
+            const { data: [collection] } = await owner.ok("GET", `${orgPath}/collections`);
+            const collectionPath = `${orgPath}/collections/${collection.id}`;
+            const probes = [
+                ["OrgMemberHeaders", "GET", `${orgPath}/billing/vnext/warnings`],
+                ["OwnerHeaders", "GET", orgPath],
+                ["AdminHeaders", "GET", `${orgPath}/users/keys/pending-v2-upgrades`],
+                ["ManagePoliciesHeaders", "GET", `${orgPath}/policies/0`],
+                ["AccessEventLogsHeaders", "GET", `${orgPath}/events?start=2026-01-01&end=2026-01-02`],
+                ["ManagerHeadersLoose", "GET", `${orgPath}/collections`],
+                ["CollectionReadHeaders", "GET", `${collectionPath}/details`],
+                ["CollectionUsersReadHeaders", "GET", `${collectionPath}/users`],
+            ];
+            const db = new DatabaseSync(path);
+            db.exec("PRAGMA legacy_alter_table = ON; PRAGMA busy_timeout = 5000");
+            const without = async (table, run) => {
+                db.exec(`ALTER TABLE ${table} RENAME TO unavailable`);
+                try {
+                    await run();
+                } finally {
+                    db.exec(`ALTER TABLE unavailable RENAME TO ${table}`);
+                }
+            };
+            try {
+                for (const [name, method, url] of probes) {
+                    assert.equal((await owner.call(method, url)).status, 200, name);
+                    assert.equal((await outsider.call(method, url)).status, 401, name);
+                }
+                await without("users_organizations", async () => {
+                    for (const [name, method, url] of probes) {
+                        expectUnavailable(await owner.call(method, url), name);
+                    }
+                });
+                await without("collections", async () => {
+                    for (const [name, method, url] of probes.slice(-2)) {
+                        expectUnavailable(await owner.call(method, url), name);
+                    }
+                    expectUnavailable(await owner.call("PUT", collectionPath, {}), "ManagerHeaders");
+                    expectUnavailable(await owner.call("DELETE", collectionPath), "CollectionDeleteHeaders");
+                });
+
+                await without("users_collections", async () => {
+                    expectUnavailable(await owner.call("GET", `${collectionPath}/details`), "collection assignment lookup");
+                });
+
+                const approvalRequest = () => owner.call("POST", "/api/auth-requests", {
+                    email: owner.account.email, deviceIdentifier: owner.id, publicKey: "a2V5", accessCode: ACCESS_CODE,
+                });
+                const approvalId = (await approvalRequest()).body.id;
+                assert.ok(approvalId);
+                await without("devices", async () => expectUnavailable(await approvalRequest(), "approval device lookup"));
+                await without("auth_requests", async () => {
+                    expectUnavailable(await approvalRequest(), "approval creation");
+                    expectUnavailable(await owner.call("GET", "/api/auth-requests/pending"), "pending approvals");
+                    expectUnavailable(await owner.call("GET", `/api/auth-requests/${approvalId}`), "approval read");
+                    expectUnavailable(await answerRequest(owner, approvalId, true), "approval authorization");
+                });
+                assert.equal((await owner.call("GET", `/api/auth-requests/${approvalId}`)).status, 200);
+
+                const { apiKey } = await owner.ok("POST", `${orgPath}/api-key`, secret);
+                const orgGrant = (key = apiKey) => owner.tokenRequest({
+                    grant_type: "client_credentials", client_id: `organization.${org}`, client_secret: key, scope: "api.organization",
+                });
+                const grant = await orgGrant();
+                assert.equal(grant.status, 200);
+                assertRefused(await orgGrant("wrong-key"), "Incorrect client_secret");
+                const directory = (token) => recorder.call("directory", "POST", "/api/public/organization/import", {
+                    token, json: { groups: [], members: [], overwriteExisting: false },
+                });
+                assert.equal((await directory(grant.body.access_token)).status, 200);
+                assert.equal((await directory("invalid-token")).status, 401);
+                await without("organization_api_key", async () => {
+                    expectUnavailable(await orgGrant(), "organization API-key grant");
+                    expectUnavailable(await directory(grant.body.access_token), "PublicToken guard");
+                });
+
+                const send = await owner.ok("POST", "/api/sends", {
+                    type: 0, authType: 2, key: encrypted("key"), name: encrypted("name"),
+                    text: { text: encrypted("text"), hidden: false }, deletionDate: recorder.inOneWeek.toISOString(), disabled: false,
+                });
+                const sendGrant = () => owner.tokenRequest({
+                    grant_type: "send_access", client_id: "send", scope: "api.send.access", send_id: send.accessId,
+                });
+                const sendToken = (await sendGrant()).body.access_token;
+                const access = (token) => recorder.call("send", "POST", "/api/sends/access", { token });
+                assert.equal((await access(sendToken)).status, 200);
+                assert.equal((await access("invalid-send-token")).status, 401);
+                await without("sends", async () => {
+                    expectUnavailable(await sendGrant(), "Send access grant");
+                    expectUnavailable(await access(sendToken), "SendHeaders and Send authority lookup");
+                });
+                assert.equal((await access(sendToken)).status, 200);
+
+                await enableTotp(owner);
+                const challenge = await login(owner);
+                assert.equal(challenge.status, 400);
+                assert.equal(challenge.body.error, "invalid_grant");
+                await without("twofactor", async () => {
+                    expectUnavailable(await login(owner), "second-factor requirement could not be read");
+                });
+
+                const { code } = await owner.ok("POST", "/api/two-factor/get-recover", secret);
+                await without("org_policies", async () => {
+                    expectUnavailable(await login(owner, second(PROVIDER.recovery, code)), "2FA recovery cannot verify policy");
+                });
+                assert.equal((await login(owner)).body.error, "invalid_grant", "the factor is still required");
+                assert.equal((await login(owner, second(PROVIDER.recovery, code))).status, 200, "the recovery proof can still be used");
+            } finally {
+                db.close();
+            }
         });
     }),
 );
@@ -1247,6 +1359,8 @@ test("a pool without a free connection", sqliteOnly, (t) =>
         const env = {
             DATABASE_URL: `sqlite://${path}`,
             DATABASE_CONN_INIT: "PRAGMA busy_timeout = 0;",
+            DISABLE_ADMIN_TOKEN: "false",
+            ADMIN_TOKEN: "synthetic admin token",
             ...{ DATABASE_MIN_CONNS: "1", DATABASE_MAX_CONNS: "1", DATABASE_TIMEOUT: "1" },
         };
         await withServer(env, async (own, recorder) => {
@@ -1254,6 +1368,13 @@ test("a pool without a free connection", sqliteOnly, (t) =>
             const alice = await signUp(recorder, "alice");
             const phone = recorder.device(alice.account, "phone");
             await login(phone);
+            const adminLogin = await boundedFetch(`${own.url}/admin`, {
+                method: "POST", body: new URLSearchParams({ token: env.ADMIN_TOKEN }),
+            });
+            await adminLogin.text();
+            const cookie = adminLogin.headers.get("set-cookie")?.split(";")[0];
+            assert.match(cookie, /^VW_ADMIN=.+/);
+            const adminUsers = () => boundedFetch(`${own.url}/admin/users`, { headers: { Cookie: cookie } });
             const db = new DatabaseSync(path);
             db.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE");
             let held;
@@ -1264,16 +1385,32 @@ test("a pool without a free connection", sqliteOnly, (t) =>
                     const answer = await profile(phone);
                     return answer.status !== 200 && answer;
                 });
+                expectUnavailable(refused, "guard without a free connection");
                 steps.add("API", refused);
-                steps.add("refresh", await phone.refresh());
+                const otherGrants = ["password", "client_credentials", "authorization_code", "webauthn", "send_access"];
+                const [refresh, ...poolFailures] = await Promise.all([
+                    phone.refresh(),
+                    ...otherGrants.map((grant_type) => phone.tokenRequest({ grant_type })),
+                ]);
+                expectUnavailable(refresh, "refresh without a free connection");
+                steps.add("refresh", refresh);
+                for (const [i, answer] of poolFailures.entries()) expectUnavailable(answer, otherGrants[i]);
+                const adminOutage = await adminUsers();
+                assert.equal(adminOutage.headers.get("set-cookie"), null, "pool failure preserves the admin cookie");
+                expectUnavailable({
+                    status: adminOutage.status, headers: Object.fromEntries(adminOutage.headers), body: await adminOutage.json(),
+                }, "admin route without a free connection");
             } finally {
                 db.exec("ROLLBACK");
                 await held;
                 db.close();
             }
+            const adminRestored = await adminUsers();
+            assert.equal(adminRestored.status, 200, "the original admin cookie is still usable");
+            await adminRestored.text();
             steps.add("API once one is free", await profile(phone));
             steps.add("refresh once one is free", await phone.refresh());
-            steps.matches(t, "pool-exhausted");
+            steps.matches(t, "iam04-pool-exhausted");
         });
     }),
 );

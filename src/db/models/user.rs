@@ -354,8 +354,26 @@ impl User {
 
     /// The `accountKeys` object (upstream's `PrivateKeysResponseModel`), null without a key pair
     pub async fn account_keys_json(&self, conn: &DbConn) -> Value {
+        let key_pair = if self.private_key.is_some() {
+            self.v2_signature_key_pair(conn).await
+        } else {
+            None
+        };
+        self.account_keys_with(key_pair)
+    }
+
+    pub(crate) async fn try_account_keys_json(&self, conn: &DbConn) -> QueryResult<Value> {
+        let key_pair = if self.private_key.is_some() && self.is_v2() {
+            UserSignatureKeyPair::try_find_by_user(&self.uuid, conn).await?
+        } else {
+            None
+        };
+        Ok(self.account_keys_with(key_pair))
+    }
+
+    fn account_keys_with(&self, key_pair: Option<UserSignatureKeyPair>) -> Value {
         if self.private_key.is_some() {
-            let (signed_public_key, signature_key_pair, security_state) = match self.v2_signature_key_pair(conn).await {
+            let (signed_public_key, signature_key_pair, security_state) = match key_pair {
                 Some(key_pair) => (
                     json!(self.signed_public_key),
                     key_pair.to_json(),
@@ -613,15 +631,26 @@ impl User {
     }
 
     pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {
+        Self::try_find_by_mail(mail, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_mail(mail: &str, conn: &DbConn) -> QueryResult<Option<Self>> {
         let lower_mail = mail.to_lowercase();
-        conn.run(move |conn| users::table.filter(users::email.eq(lower_mail)).first::<Self>(conn).ok()).await
+        conn.run(move |conn| users::table.filter(users::email.eq(lower_mail)).first::<Self>(conn).optional()).await
     }
 
     pub async fn find_by_uuid(uuid: &UserId, conn: &DbConn) -> Option<Self> {
-        conn.run(move |conn| users::table.filter(users::uuid.eq(uuid)).first::<Self>(conn).ok()).await
+        Self::try_find_by_uuid(uuid, conn).await.ok().flatten()
     }
 
-    pub async fn find_by_device_for_email2fa(device_uuid: &DeviceId, conn: &DbConn) -> Option<Self> {
+    pub(crate) async fn try_find_by_uuid(uuid: &UserId, conn: &DbConn) -> QueryResult<Option<Self>> {
+        conn.run(move |conn| users::table.filter(users::uuid.eq(uuid)).first::<Self>(conn).optional()).await
+    }
+
+    pub(crate) async fn find_by_device_for_email2fa(
+        device_uuid: &DeviceId,
+        conn: &DbConn,
+    ) -> QueryResult<Option<Self>> {
         if let Some(user_uuid) = conn
             .run(move |conn| {
                 twofactor_incomplete::table
@@ -629,13 +658,13 @@ impl User {
                     .order_by(twofactor_incomplete::login_time.desc())
                     .select(twofactor_incomplete::user_uuid)
                     .first::<UserId>(conn)
-                    .ok()
+                    .optional()
             })
-            .await
+            .await?
         {
-            return Self::find_by_uuid(&user_uuid, conn).await;
+            return Self::try_find_by_uuid(&user_uuid, conn).await;
         }
-        None
+        Ok(None)
     }
 
     pub async fn get_all(conn: &DbConn) -> Vec<(Self, Option<SsoUser>)> {
@@ -704,9 +733,15 @@ impl Invitation {
     }
 
     pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {
+        Self::try_find_by_mail(mail, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_mail(mail: &str, conn: &DbConn) -> QueryResult<Option<Self>> {
         let lower_mail = mail.to_lowercase();
-        conn.run(move |conn| invitations::table.filter(invitations::email.eq(lower_mail)).first::<Self>(conn).ok())
-            .await
+        conn.run(move |conn| {
+            invitations::table.filter(invitations::email.eq(lower_mail)).first::<Self>(conn).optional()
+        })
+        .await
     }
 
     pub async fn take(mail: &str, conn: &DbConn) -> bool {
@@ -776,19 +811,23 @@ impl SsoUser {
         }
     }
 
-    pub async fn find_by_identifier(identifier: &str, conn: &DbConn) -> Option<(User, Self)> {
+    pub(crate) async fn find_by_identifier(identifier: &str, conn: &DbConn) -> QueryResult<Option<(User, Self)>> {
         conn.run(move |conn| {
             users::table
                 .inner_join(sso_users::table)
                 .select(<(User, Self)>::as_select())
                 .filter(sso_users::identifier.eq(identifier))
                 .first::<(User, Self)>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
 
     pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<(User, Option<Self>)> {
+        Self::try_find_by_mail(mail, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_mail(mail: &str, conn: &DbConn) -> QueryResult<Option<(User, Option<Self>)>> {
         let lower_mail = mail.to_lowercase();
 
         conn.run(move |conn| {
@@ -797,7 +836,7 @@ impl SsoUser {
                 .select(<(User, Option<Self>)>::as_select())
                 .filter(users::email.eq(lower_mail))
                 .first::<(User, Option<Self>)>(conn)
-                .ok()
+                .optional()
         })
         .await
     }

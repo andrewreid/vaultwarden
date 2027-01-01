@@ -218,8 +218,11 @@ fn to_user_duo_data(twofactor: &TwoFactor) -> DuoStatus {
 
 // let (ik, sk, host) = get_duo_keys_email();
 pub(crate) async fn get_duo_keys_email(email: &str, conn: &DbConn) -> ApiResult<(String, String, String)> {
-    let data = match User::find_by_mail(email, conn).await {
-        Some(u) => get_user_duo_data(&u.uuid, conn).await.data(),
+    let data = match User::try_find_by_mail(email, conn).await? {
+        Some(u) => match TwoFactor::try_find_by_user_and_type(&u.uuid, TwoFactorType::Duo, conn).await? {
+            Some(twofactor) => to_user_duo_data(&twofactor).data(),
+            None => None,
+        },
         _ => DuoData::global(),
     }
     .map_res("Can't fetch Duo Keys")?;

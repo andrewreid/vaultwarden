@@ -171,6 +171,16 @@ impl Error {
         matches!(self.code, 500..=599)
     }
 
+    /// Preserve typed database failures at authentication boundaries.
+    pub(crate) fn auth_storage(error: impl Into<Self>) -> Self {
+        let error = error.into();
+        if matches!(error.kind, ErrorKind::Db(_)) {
+            error.with_code(Status::ServiceUnavailable.code)
+        } else {
+            error
+        }
+    }
+
     #[must_use]
     pub fn with_event(mut self, event: ErrorEvent) -> Self {
         self.event = Some(event);
@@ -340,9 +350,30 @@ impl Responder<'_, 'static> for Error {
         }
 
         let code = Status::from_code(self.code).unwrap_or(Status::BadRequest);
+        if code == Status::ServiceUnavailable {
+            return unavailable_response();
+        }
         let body = self.to_string();
         Response::build().status(code).header(ContentType::JSON).sized_body(Some(body.len()), Cursor::new(body)).ok()
     }
+}
+
+// Rocket discards request-guard errors' bodies. Use the same response for the
+// pool, authentication guards, and dependency failures returned by handlers.
+#[catch(503)]
+pub(crate) fn service_unavailable() -> Error {
+    Error::new_msg("Authentication dependency unavailable").with_code(Status::ServiceUnavailable.code)
+}
+
+fn unavailable_response() -> response::Result<'static> {
+    const BODY: &str = r#"{"error":"temporarily_unavailable"}"#;
+    Response::build()
+        .status(Status::ServiceUnavailable)
+        .header(ContentType::JSON)
+        .raw_header("Retry-After", "5")
+        .raw_header("Cache-Control", "no-cache, no-store, max-age=0")
+        .sized_body(Some(BODY.len()), Cursor::new(BODY))
+        .ok()
 }
 
 //

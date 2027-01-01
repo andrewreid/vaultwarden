@@ -109,11 +109,15 @@ impl UserSignatureKeyPair {
 
     /// The user's key pair. There is at most one, enforced by a unique index on `user_uuid`.
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
+        Self::try_find_by_user(user_uuid, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
             user_signature_key_pairs::table
                 .filter(user_signature_key_pairs::user_uuid.eq(user_uuid))
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
