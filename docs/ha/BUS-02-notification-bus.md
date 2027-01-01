@@ -1,0 +1,43 @@
+# BUS-02 Notification bus and local delivery
+
+[BUS-02 acceptance criteria](https://github.com/andrewreid/vaultwarden/wiki/HA-Notifications#bus-02-define-notificationbus-and-preserve-local-delivery) · [Provider rules](FND-05-provider-rules.md) · [Standalone behavior](BUS-01-notification-behavior.md)
+
+## Contract
+
+```rust
+pub(crate) trait NotificationBus {
+    fn capabilities(&self) -> &'static [crate::provider::Capability];
+    fn publish(&self, envelope: NotificationEnvelope<'_>);
+}
+```
+
+`LocalNotificationBus` is the sole implementation and declares `&[]`. Publication is synchronous and best effort. It returns after trying to enqueue local updates, without waiting for queue capacity or delivery. The internal version-1 envelope carries a fresh event UUID, the process `INSTANCE_ID` and a typed event. Authenticated events carry the update type, a typed payload, the resolved user IDs and optional acting device. Anonymous approval carries the user ID and request ID. Organization IDs and collection IDs describe the payload. The existing recipient resolution still determines which user IDs receive it, at the same point in each handler.
+
+| Subscription lifecycle | Contract and local behavior |
+|---|---|
+| Independent subscription | Each subscribed process receives its own stream of hints. Delivery permits duplicates, loss and reordering. Standalone dispatches inline to this process. Each matching local socket has its own queue and receives the same frame, including the acting device. |
+| Readiness | A provider is ready once its independent subscription can receive hints. Local delivery is ready when Rocket serves the hubs with their existing registries. |
+| Gap | Signal a known discontinuity so consumers can refresh from authoritative state. In standalone, an evicted socket disconnects and the client recovers through its existing reconnect flow. A transport gap signal applies to the independent provider stream. |
+| Shutdown | Stop a subscription, release its resources and finish without waiting on readers. Standalone uses Rocket's existing connection shutdown and socket guards. |
+
+The two methods above are the producer interface. BUS-03 will bind the subscription lifecycle to the external listener. SignalR framing, queue eviction, keep-alives, handshake and capacity belong to local WebSocket delivery. Mobile push still runs on the producer path, including account deletion via `push_logout_to_relay`. Switching off WebSockets continues to leave push enabled when configured.
+
+## Extraction and evidence
+
+| Before at `1b54d2de` | After |
+|---|---|
+| `notifications.rs:271` and `notifications.rs:632`, SignalR encoders | [`local.rs:103`](../../src/api/notifications/local.rs#L103) and [`local.rs:154`](../../src/api/notifications/local.rs#L154) |
+| `notifications.rs:339`, `:359` and `:606`, queue fan-out and eviction | [`local.rs:207`](../../src/api/notifications/local.rs#L207) |
+| `notifications.rs:741`, upstream stalled-queue test | [`local.rs:260`](../../src/api/notifications/local.rs#L260), with its imports adjusted |
+| `notifications.rs:373` and `:619`, producer helpers | [`notifications.rs:370`](../../src/api/notifications.rs#L370) and [`notifications.rs:623`](../../src/api/notifications.rs#L623) publish typed events at the previous dispatch points |
+
+| Preserved behavior | Test |
+|---|---|
+| All 16 update types, framing, timestamps, nulls, actor context and logout order | `bus-01.test.mjs`, FND-03 `notifications.test.mjs` and `local_bus_delivers_each_event_to_matching_sockets`. The unit fixture fixes UUID and timestamp bodies in 23 previously captured BUS-01 frames and compares all bytes. |
+| Personal and organization recipient isolation, collection access, acting device delivery and anonymous approval once per matching socket | `bus-01.test.mjs` and the local bus frame test. The black-box fixture also covers denied requests, query-name compatibility and approval lookup. |
+| Handshake, SignalR echo, 15 s pings and 30 s receive timeout | `bus-01.test.mjs`, `bus-01-slow.test.mjs` and the NET-01 probes. |
+| Non-blocking dispatch and eviction with the original log target, 25 anonymous slots per address, 429 and slot reuse | `bus-01-local.test.mjs`, the upstream stalled-queue test and `full_local_queues_are_evicted_without_blocking_publisher`. |
+| 30 s blocked write timeout and original warning target | `bus-02.test.mjs` with `VW_BASELINE_BUS_SLOW=1`. |
+| Push bodies, 31 submissions across the two processes, zero organization-cipher pushes, origin ownership and deletion logout | BUS-01 relay scenario and BUS-02's disabled-WebSocket run of the same scenario against the same relay snapshot. Both disabled hubs return 404. |
+
+BUS-03 owns listener sessions, transport encoding and payload limits. BUS-04 owns post-commit forwarding, origin echo suppression and transport duplicate handling. BUS-05 owns subscription recovery, refresh after a gap and pending-approval recovery.

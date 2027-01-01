@@ -59,7 +59,9 @@ test("BUS-01 stalled socket is evicted without delaying writes", {
     };
     await Promise.all([receiveAll(), writeAll()]);
     assert.deepEqual(recent, expected, "the healthy socket received every folder event in order");
-    const drops = origin.log.slice(logStart).match(/Dropping 1 WS connection\(s\) of user/g) ?? [];
+    const drops = origin.log.slice(logStart).match(
+        /\[vaultwarden::api::notifications\]\[WARN\] Dropping 1 WS connection\(s\) of user/g,
+    ) ?? [];
     assert.equal(drops.length, 1, "the server evicted the full subscriber exactly once");
     assert.equal(closed, false, "the blocked socket was still open at eviction");
     if (error) throw error;
