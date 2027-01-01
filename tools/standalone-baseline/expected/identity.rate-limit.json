@@ -1,0 +1,36 @@
+[
+  {
+    "step": "the first attempts",
+    "value": [
+      400,
+      400,
+      400
+    ]
+  },
+  {
+    "step": "one more",
+    "status": 429,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Too many login requests",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Too many login requests",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Too many login requests"
+        ]
+      }
+    }
+  },
+  {
+    "step": "after a restart",
+    "value": 400
+  }
+]

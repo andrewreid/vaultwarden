@@ -1,0 +1,60 @@
+[
+  {
+    "step": "the key, with a second factor on the account",
+    "status": 200,
+    "body": {
+      "has a refresh token": false
+    }
+  },
+  {
+    "step": "a wrong key",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Incorrect client_secret",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Incorrect client_secret",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Incorrect client_secret"
+        ]
+      }
+    }
+  },
+  {
+    "step": "an unknown account",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Invalid client_id",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Invalid client_id",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Invalid client_id"
+        ]
+      }
+    }
+  },
+  {
+    "step": "the key after all sessions were ended",
+    "status": 200,
+    "body": {
+      "has a refresh token": false
+    }
+  }
+]

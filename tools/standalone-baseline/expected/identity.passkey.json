@@ -1,0 +1,115 @@
+[
+  {
+    "step": "lifetime of the challenge in seconds",
+    "value": 1020
+  },
+  {
+    "step": "login, with a second factor on the account",
+    "status": 200,
+    "body": {
+      "remembers the device": false
+    }
+  },
+  {
+    "step": "the same answer again",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Invalid credential",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Invalid credential",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Invalid credential"
+        ]
+      }
+    }
+  },
+  {
+    "step": "an unknown passkey",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Invalid credential",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Invalid credential",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Invalid credential"
+        ]
+      }
+    }
+  },
+  {
+    "step": "without a challenge",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "The token associated with your request is invalid or has expired. A valid token is required to continue.",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "The token associated with your request is invalid or has expired. A valid token is required to continue.",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "The token associated with your request is invalid or has expired. A valid token is required to continue."
+        ]
+      }
+    }
+  },
+  {
+    "step": "the newer of two challenges",
+    "status": 200,
+    "body": {
+      "remembers the device": false
+    }
+  },
+  {
+    "step": "the older one after it",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Invalid credential",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Invalid credential",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Invalid credential"
+        ]
+      }
+    }
+  },
+  {
+    "step": "a challenge from before a restart",
+    "status": 200,
+    "body": {
+      "remembers the device": false
+    }
+  }
+]

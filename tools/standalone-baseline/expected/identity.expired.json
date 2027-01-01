@@ -1,0 +1,83 @@
+[
+  {
+    "step": "lifetimes in seconds",
+    "value": {
+      "access": 7200,
+      "refresh": 2592000
+    }
+  },
+  {
+    "step": "claims",
+    "value": {
+      "access": [
+        "amr",
+        "client_id",
+        "device",
+        "devicetype",
+        "email",
+        "email_verified",
+        "exp",
+        "iss",
+        "name",
+        "nbf",
+        "premium",
+        "scope",
+        "sstamp",
+        "sub"
+      ],
+      "refresh": [
+        "device_token",
+        "exp",
+        "iss",
+        "nbf",
+        "sub",
+        "token"
+      ]
+    }
+  },
+  {
+    "step": "API with an access token that the key reissued",
+    "status": 200
+  },
+  {
+    "step": "API with an expired access token",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "hub with an expired access token",
+    "value": 401
+  },
+  {
+    "step": "API with the security stamp of before",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "hub with the security stamp of before",
+    "value": 101
+  },
+  {
+    "step": "API with a device that doesn't exist",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "hub with a device that doesn't exist",
+    "value": 101
+  },
+  {
+    "step": "refresh with an expired token",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  },
+  {
+    "step": "refresh with a token that no device has",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  }
+]

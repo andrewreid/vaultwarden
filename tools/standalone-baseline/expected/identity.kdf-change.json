@@ -1,0 +1,42 @@
+[
+  {
+    "step": "change the KDF settings",
+    "status": 200
+  },
+  {
+    "step": "API on the acting device",
+    "status": 200
+  },
+  {
+    "step": "passkeys on the acting device",
+    "status": 200
+  },
+  {
+    "step": "refresh on the acting device",
+    "status": 200
+  },
+  {
+    "step": "API on the other device",
+    "status": 200
+  },
+  {
+    "step": "passkeys on the other device",
+    "status": 200
+  },
+  {
+    "step": "refresh on the other device",
+    "status": 200
+  },
+  {
+    "step": "messages on the connection of the other device",
+    "value": [
+      11,
+      10,
+      7
+    ]
+  },
+  {
+    "step": "a new connection with the old token of the other device",
+    "value": 101
+  }
+]

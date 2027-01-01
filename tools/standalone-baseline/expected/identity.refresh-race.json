@@ -1,0 +1,14 @@
+[
+  {
+    "step": "refresh",
+    "status": 200
+  },
+  {
+    "step": "API with the new token",
+    "status": 200
+  },
+  {
+    "step": "refresh again",
+    "status": 200
+  }
+]

@@ -1,0 +1,113 @@
+[
+  {
+    "step": "login",
+    "status": 400,
+    "body": {
+      "MasterPasswordPolicy": {
+        "Object": "masterPasswordPolicy"
+      },
+      "TwoFactorProviders": [
+        "7"
+      ],
+      "TwoFactorProviders2": {
+        "7": {
+          "allowCredentials": [
+            {
+              "id": "<credential>",
+              "type": "public-key"
+            }
+          ],
+          "challenge": "<challenge>",
+          "extensions": {
+            "appid": "http://localhost/app-id.json"
+          },
+          "rpId": "localhost",
+          "timeout": 60000,
+          "userVerification": "discouraged"
+        }
+      },
+      "error": "invalid_grant",
+      "error_description": "Two factor required."
+    }
+  },
+  {
+    "step": "the signed challenge",
+    "status": 200,
+    "body": {
+      "remembers the device": false
+    }
+  },
+  {
+    "step": "the signed challenge again",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Can't recover login challenge",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Can't recover login challenge",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Can't recover login challenge"
+        ]
+      }
+    }
+  },
+  {
+    "step": "the first challenge of two",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Webauthn",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Webauthn",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Webauthn"
+        ]
+      }
+    }
+  },
+  {
+    "step": "the last challenge of two, after that",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Can't recover login challenge",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Can't recover login challenge",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Can't recover login challenge"
+        ]
+      }
+    }
+  },
+  {
+    "step": "a challenge from before a restart",
+    "status": 200,
+    "body": {
+      "remembers the device": false
+    }
+  }
+]

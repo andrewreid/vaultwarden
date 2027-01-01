@@ -336,6 +336,11 @@ export class Hub {
         return hub;
     }
 
+    // How many messages have arrived that weren't looked at yet.
+    get pending() {
+        return this.#messages.length;
+    }
+
     // The next message, decoded.
     async next() {
         return decodeMessage(await until("the hub sends a message", () => this.#messages.shift()));

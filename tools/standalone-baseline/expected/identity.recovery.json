@@ -1,0 +1,47 @@
+[
+  {
+    "step": "a wrong code",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Two-step token is invalid. Try again.",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Two-step token is invalid. Try again.",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Two-step token is invalid. Try again."
+        ]
+      }
+    }
+  },
+  {
+    "step": "the right code",
+    "status": 200,
+    "body": {
+      "remembers the device": false
+    }
+  },
+  {
+    "step": "a login without a second factor",
+    "status": 200,
+    "body": {
+      "remembers the device": false
+    }
+  },
+  {
+    "step": "the sessions from before",
+    "status": 200,
+    "body": {
+      "continuationToken": null,
+      "data": [],
+      "object": "list"
+    }
+  }
+]

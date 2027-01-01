@@ -1,0 +1,296 @@
+[
+  {
+    "step": "a request by a device that never logged in",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "AuthRequest doesn't exist",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "AuthRequest doesn't exist",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "AuthRequest doesn't exist"
+        ]
+      }
+    }
+  },
+  {
+    "step": "a request for an unknown account",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "AuthRequest doesn't exist",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "AuthRequest doesn't exist",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "AuthRequest doesn't exist"
+        ]
+      }
+    }
+  },
+  {
+    "step": "login before the approval",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Username or access code is incorrect. Try again",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Username or access code is incorrect. Try again",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Username or access code is incorrect. Try again"
+        ]
+      }
+    }
+  },
+  {
+    "step": "response before the approval",
+    "status": 200,
+    "body": {
+      "requestApproved": false
+    }
+  },
+  {
+    "step": "approval by another account",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "AuthRequest doesn't exist",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "AuthRequest doesn't exist",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "AuthRequest doesn't exist"
+        ]
+      }
+    }
+  },
+  {
+    "step": "approval",
+    "status": 200,
+    "body": {
+      "requestApproved": true
+    }
+  },
+  {
+    "step": "a second approval",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "An authentication request with the same device already exists",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "An authentication request with the same device already exists",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "An authentication request with the same device already exists"
+        ]
+      }
+    }
+  },
+  {
+    "step": "response with a wrong access code",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "AuthRequest doesn't exist",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "AuthRequest doesn't exist",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "AuthRequest doesn't exist"
+        ]
+      }
+    }
+  },
+  {
+    "step": "response",
+    "status": 200,
+    "body": {
+      "requestApproved": true
+    }
+  },
+  {
+    "step": "response again",
+    "status": 200,
+    "body": {
+      "requestApproved": true
+    }
+  },
+  {
+    "step": "login with a wrong access code",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Username or access code is incorrect. Try again",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Username or access code is incorrect. Try again",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Username or access code is incorrect. Try again"
+        ]
+      }
+    }
+  },
+  {
+    "step": "login with the master password as the access code",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Username or access code is incorrect. Try again",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Username or access code is incorrect. Try again",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Username or access code is incorrect. Try again"
+        ]
+      }
+    }
+  },
+  {
+    "step": "login",
+    "status": 200
+  },
+  {
+    "step": "login again",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Username or access code is incorrect. Try again",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Username or access code is incorrect. Try again",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Username or access code is incorrect. Try again"
+        ]
+      }
+    }
+  },
+  {
+    "step": "response after the login",
+    "status": 200,
+    "body": {
+      "requestApproved": true
+    }
+  },
+  {
+    "step": "denial",
+    "status": 200,
+    "body": {
+      "requestApproved": false
+    }
+  },
+  {
+    "step": "login after the denial",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Auth request not found. Try again.",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Auth request not found. Try again.",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Auth request not found. Try again."
+        ]
+      }
+    }
+  },
+  {
+    "step": "login on another device than the one that asked",
+    "status": 200
+  },
+  {
+    "step": "login without the second factor",
+    "status": 400,
+    "body": {
+      "MasterPasswordPolicy": {
+        "Object": "masterPasswordPolicy"
+      },
+      "TwoFactorProviders": [
+        "0"
+      ],
+      "TwoFactorProviders2": {
+        "0": null
+      },
+      "error": "invalid_grant",
+      "error_description": "Two factor required."
+    }
+  },
+  {
+    "step": "login with the second factor",
+    "status": 200,
+    "body": {
+      "remembers the device": false
+    }
+  }
+]

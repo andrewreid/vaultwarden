@@ -1,0 +1,36 @@
+[
+  {
+    "step": "clearing the push token",
+    "status": 200
+  },
+  {
+    "step": "deactivating the device",
+    "status": 404,
+    "body": {
+      "error": {
+        "code": 404,
+        "description": "The requested resource could not be found.",
+        "reason": "Not Found"
+      }
+    }
+  },
+  {
+    "step": "deleting the device",
+    "status": 404,
+    "body": {
+      "error": {
+        "code": 404,
+        "description": "The requested resource could not be found.",
+        "reason": "Not Found"
+      }
+    }
+  },
+  {
+    "step": "API after that",
+    "status": 200
+  },
+  {
+    "step": "refresh after that",
+    "status": 200
+  }
+]

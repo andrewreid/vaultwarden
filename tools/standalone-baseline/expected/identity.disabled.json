@@ -1,0 +1,77 @@
+[
+  {
+    "step": "the admin disables it",
+    "status": 200
+  },
+  {
+    "step": "wrong password",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Username or password is incorrect. Try again",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Username or password is incorrect. Try again",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Username or password is incorrect. Try again"
+        ]
+      }
+    }
+  },
+  {
+    "step": "right password",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "This user has been disabled",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "This user has been disabled",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "This user has been disabled"
+        ]
+      }
+    }
+  },
+  {
+    "step": "API",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
+    "step": "refresh",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  },
+  {
+    "step": "the admin enables it",
+    "status": 200
+  },
+  {
+    "step": "refresh with the token from before",
+    "status": 400,
+    "body": {
+      "error": "invalid_grant"
+    }
+  },
+  {
+    "step": "right password again",
+    "status": 200
+  }
+]
