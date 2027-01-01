@@ -1,0 +1,42 @@
+{
+  "calls": [
+    {
+      "name": "alice first",
+      "request": "POST /api/accounts/security-stamp",
+      "status": 200,
+      "body": ""
+    },
+    {
+      "name": "alice second",
+      "request": "GET /api/accounts/profile",
+      "status": 401,
+      "body": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"utf-8\">\n    <meta name=\"color-scheme\" content=\"light dark\">\n    <title>401 Unauthorized</title>\n</head>\n<body align=\"center\">\n    <div role=\"main\" align=\"center\">\n        <h1>401: Unauthorized</h1>\n        <p>The request requires user authentication.</p>\n        <hr />\n    </div>\n    <div role=\"contentinfo\" align=\"center\">\n        <small>Rocket</small>\n    </div>\n</body>\n</html>"
+    },
+    {
+      "name": "alice second",
+      "request": "POST /identity/connect/token",
+      "status": 400,
+      "body": {
+        "error": "invalid_grant"
+      }
+    }
+  ],
+  "messages": [
+    [
+      1,
+      {},
+      null,
+      "ReceiveMessage",
+      [
+        {
+          "ContextId": null,
+          "Type": 11,
+          "Payload": {
+            "UserId": "<uuid:1>",
+            "Date": "<date>"
+          }
+        }
+      ]
+    ]
+  ]
+}

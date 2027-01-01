@@ -1,0 +1,72 @@
+name: Standalone baseline
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# Checks what a standalone server does against the expectations in tools/standalone-baseline, on every database.
+# See docs/ha/FND-03-standalone-baseline.md.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/standalone-baseline.yml"
+      - "tools/standalone-baseline/**"
+      - "playwright/docker-compose.yml"
+      - "playwright/test.env"
+      - "src/**"
+      - "migrations/**"
+      - "macros/**"
+      - "Cargo.*"
+      - "build.rs"
+      - "rust-toolchain.toml"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  standalone-baseline:
+    name: Standalone baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      VW_BASELINE_BIN: ${{ github.workspace }}/target/debug/vaultwarden
+    steps:
+      - name: "Install dependencies Ubuntu"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libmariadb-dev-compat libpq-dev libssl-dev pkg-config
+
+      - name: "Checkout"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: "Setup Node"
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: "Build"
+        run: |
+          rustup toolchain install
+          cargo build --locked --features sqlite,mysql,postgresql
+
+      - name: "SQLite"
+        if: ${{ !cancelled() }}
+        run: tools/standalone-baseline/run.sh sqlite
+
+      - name: "MariaDB"
+        if: ${{ !cancelled() }}
+        run: tools/standalone-baseline/run.sh mariadb
+
+      - name: "MySQL"
+        if: ${{ !cancelled() }}
+        run: tools/standalone-baseline/run.sh mysql
+
+      - name: "PostgreSQL"
+        if: ${{ !cancelled() }}
+        run: tools/standalone-baseline/run.sh postgresql

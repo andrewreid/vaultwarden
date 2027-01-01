@@ -1,0 +1,288 @@
+[
+  {
+    "name": "alice first",
+    "request": "POST /api/sends",
+    "status": 200,
+    "body": {
+      "accessCount": 0,
+      "accessId": "<accessId:1>",
+      "authType": 2,
+      "deletionDate": "<date>",
+      "disabled": false,
+      "emails": null,
+      "expirationDate": null,
+      "file": null,
+      "hideEmail": false,
+      "id": "<uuid:1>",
+      "key": "2.v8rGzcsLc8kcScEZ2lvybw==|qqyWUjbimjpLNxLAQPP215q4gzCKi+nSMKRZjcMzXkk=|bLBhYhvMTqqk8KxG+5BHkwvjFMDG6MrTfIo8gVPk7oI=",
+      "maxAccessCount": 2,
+      "name": "2.2iq37LSHlIBOlxqcxzG73A==|mEIy1aPXZW745FkZBm3SIm/31+GHjit8/Qe4PFZxF8k=|VaXucgfOp6Qveeg8DH/1suR+KC5U011+oKRW9EoAWd4=",
+      "notes": null,
+      "object": "send",
+      "password": null,
+      "revisionDate": "<date>",
+      "text": {
+        "hidden": false,
+        "text": "2.9hHrT4JU6zyjkvvnrRIIxg==|vvNil+Mpq9nwel/CNwMh5TdmhD3RGAhm3TbTzo46C+0=|sG+2p18MqLbEa3imxyP7m1ye7I4afSxe4XxEB+OjR5A="
+      },
+      "type": 0
+    }
+  },
+  {
+    "name": "alice first",
+    "request": "PUT /api/sends/<uuid:1>",
+    "status": 200,
+    "body": {
+      "accessCount": 0,
+      "accessId": "<accessId:1>",
+      "authType": 2,
+      "deletionDate": "<date>",
+      "disabled": false,
+      "emails": null,
+      "expirationDate": null,
+      "file": null,
+      "hideEmail": false,
+      "id": "<uuid:1>",
+      "key": "2.sfqZ5KHN0/G87VIaasA5DQ==|cOGqRXq5RDy/3ZkfkzurcRqdhMs7ZysvLICC1xG+Ahw=|mYZEVTsazG0egTHQpzU47mQ1OWJzP6jQIdsN9knbzh0=",
+      "maxAccessCount": 2,
+      "name": "2.XjbSELgXjE/eT5eQd1MHmA==|IszhDMu/QVErjwYgRI8pRNYrT4/C5+l3lc0ThuWfVwc=|HcMx8PBX3dxsC0qssJmFFjTxWPayxdhtEx5RNN9l+uk=",
+      "notes": null,
+      "object": "send",
+      "password": null,
+      "revisionDate": "<date>",
+      "text": {
+        "hidden": false,
+        "text": "2.e70iy704HVp4FQdcfKxxsw==|1yac6iMd0Dp2+GaTs105xsheu/RZ+Nu6eEMgJQe7lVg=|qoqWb7nNkGd/u4UGBj0ALkQflLcP4jCg5H/kbgrWB4E="
+      },
+      "type": 0
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "POST /identity/connect/token",
+    "status": 200,
+    "body": {
+      "access_token": "<jwt>",
+      "expires_in": 120,
+      "scope": "api.send.access",
+      "token_type": "Bearer"
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "POST /api/sends/access",
+    "status": 200,
+    "body": {
+      "creatorIdentifier": "alice@baseline.example",
+      "expirationDate": null,
+      "file": null,
+      "id": "<accessId:1>",
+      "name": "2.XjbSELgXjE/eT5eQd1MHmA==|IszhDMu/QVErjwYgRI8pRNYrT4/C5+l3lc0ThuWfVwc=|HcMx8PBX3dxsC0qssJmFFjTxWPayxdhtEx5RNN9l+uk=",
+      "object": "send-access",
+      "text": {
+        "hidden": false,
+        "text": "2.e70iy704HVp4FQdcfKxxsw==|1yac6iMd0Dp2+GaTs105xsheu/RZ+Nu6eEMgJQe7lVg=|qoqWb7nNkGd/u4UGBj0ALkQflLcP4jCg5H/kbgrWB4E="
+      },
+      "type": 0
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "POST /api/sends/access",
+    "status": 200,
+    "body": {
+      "creatorIdentifier": "alice@baseline.example",
+      "expirationDate": null,
+      "file": null,
+      "id": "<accessId:1>",
+      "name": "2.XjbSELgXjE/eT5eQd1MHmA==|IszhDMu/QVErjwYgRI8pRNYrT4/C5+l3lc0ThuWfVwc=|HcMx8PBX3dxsC0qssJmFFjTxWPayxdhtEx5RNN9l+uk=",
+      "object": "send-access",
+      "text": {
+        "hidden": false,
+        "text": "2.e70iy704HVp4FQdcfKxxsw==|1yac6iMd0Dp2+GaTs105xsheu/RZ+Nu6eEMgJQe7lVg=|qoqWb7nNkGd/u4UGBj0ALkQflLcP4jCg5H/kbgrWB4E="
+      },
+      "type": 0
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "POST /api/sends/access",
+    "status": 404,
+    "body": {
+      "message": "Send does not exist or is no longer available",
+      "validationErrors": {
+        "": [
+          "Send does not exist or is no longer available"
+        ]
+      },
+      "errorModel": {
+        "message": "Send does not exist or is no longer available",
+        "object": "error"
+      },
+      "error": "",
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "object": "error"
+    }
+  },
+  {
+    "name": "alice first",
+    "request": "POST /api/sends",
+    "status": 200,
+    "body": {
+      "accessCount": 0,
+      "accessId": "<accessId:2>",
+      "authType": 1,
+      "deletionDate": "<date>",
+      "disabled": false,
+      "emails": null,
+      "expirationDate": null,
+      "file": null,
+      "hideEmail": false,
+      "id": "<uuid:2>",
+      "key": "2.tIhLembe3EFh+cJgE1hR6w==|vzD5ddkwtUaUpf/2zQ0zL3ogtWoqRnqu9PKE+lnkCeo=|s2Hni5oxpDDQJyjx+s9zDoUii+A5BB5+OkceODDWecU=",
+      "maxAccessCount": 2,
+      "name": "2.nJnD6rF8Q0Gj1xC3amlIDw==|I5ZJazP9ldAR2gIPX/ysROix1RyCpK2jlILH64WtJkY=|iZ/UAF7riftGCn/7H4+1gf/ty+cVmdbOvA/bzIRyGL0=",
+      "notes": null,
+      "object": "send",
+      "password": "<hash>",
+      "revisionDate": "<date>",
+      "text": {
+        "hidden": false,
+        "text": "2.aVpSffh7f3MJE9o2pkdShg==|9ucOS9Oed3y96L6z6JOCot8+YZso7W91yPrwxFcoIXg=|OqS+uf/dxicdUQa25u3VE41HRLM/mSrrqzvfyntdRtE="
+      },
+      "type": 0
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "POST /identity/connect/token",
+    "status": 400,
+    "body": {
+      "error": "invalid_request",
+      "kind": "expected_server",
+      "send_access_error_type": "password_hash_b64_required"
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "POST /identity/connect/token",
+    "status": 404,
+    "body": {
+      "error": "invalid_grant",
+      "kind": "expected_server",
+      "send_access_error_type": "password_hash_b64_invalid"
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "POST /identity/connect/token",
+    "status": 200,
+    "body": {
+      "access_token": "<jwt>",
+      "expires_in": 120,
+      "scope": "api.send.access",
+      "token_type": "Bearer"
+    }
+  },
+  {
+    "name": "alice first",
+    "request": "POST /api/sends/file/v2",
+    "status": 200,
+    "body": {
+      "fileUploadType": 0,
+      "object": "send-fileUpload",
+      "sendResponse": {
+        "accessCount": 0,
+        "accessId": "<accessId:3>",
+        "authType": 2,
+        "deletionDate": "<date>",
+        "disabled": false,
+        "emails": null,
+        "expirationDate": null,
+        "file": {
+          "fileName": "2.KG5d9I36vQ9Bhsux0aT7og==|4zHYDwazESv4fw4pl46+wWlvEH6zgTudyWnYJnVWTCE=|R91mRs8cHGiTwWgwEnn9BjLJFvyYWCm89UH86S+s6Dc=",
+          "id": "<file:1>",
+          "size": "24",
+          "sizeName": "24.00 bytes"
+        },
+        "hideEmail": false,
+        "id": "<uuid:3>",
+        "key": "2.1mdwb+Hs4WGNpX2GNk1Uvg==|UNhZ8vH+QQie0SfmZ4v+56+WgiGBXLSiB6/fyk2Pt5w=|NfhNwqwrR5WZ30E0GBzd5UdMDNhoQQ1t7/8x+l2taeQ=",
+        "maxAccessCount": 2,
+        "name": "2.J+24hO98by94aZKXkmmbVg==|ihXuiXjTIvioVLyz81xmgHNsnCuNKDHWAoGIQ4iFepY=|d3jMAvnUC1xzYgUZ0eQDki2QQYJnwLqFJs1QopmJRaQ=",
+        "notes": null,
+        "object": "send",
+        "password": null,
+        "revisionDate": "<date>",
+        "text": null,
+        "type": 1
+      },
+      "url": "/sends/<uuid:3>/file/<file:1>"
+    }
+  },
+  {
+    "name": "alice first",
+    "request": "POST /api/sends/<uuid:3>/file/<file:1>",
+    "status": 200,
+    "body": ""
+  },
+  {
+    "name": "anyone",
+    "request": "POST /identity/connect/token",
+    "status": 200,
+    "body": {
+      "access_token": "<jwt>",
+      "expires_in": 120,
+      "scope": "api.send.access",
+      "token_type": "Bearer"
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "POST /api/sends/access/file/<file:1>",
+    "status": 200,
+    "body": {
+      "id": "<file:1>",
+      "object": "send-fileDownload",
+      "url": "<url>/api/sends/<uuid:3>/<file:1>?t=<jwt>"
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "GET <url>/api/sends/<uuid:3>/<file:1>?t=<jwt>",
+    "status": 200,
+    "body": "synthetic encrypted Send"
+  },
+  {
+    "name": "alice first",
+    "request": "DELETE /api/sends/<uuid:1>",
+    "status": 200,
+    "body": ""
+  },
+  {
+    "name": "alice first",
+    "request": "GET /api/sends/<uuid:1>",
+    "status": 404,
+    "body": {
+      "message": "Resource not found.",
+      "validationErrors": {
+        "": [
+          "Resource not found."
+        ]
+      },
+      "errorModel": {
+        "message": "Resource not found.",
+        "object": "error"
+      },
+      "error": "",
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "object": "error"
+    }
+  }
+]

@@ -1,0 +1,234 @@
+{
+  "changes": [
+    "alice first: POST /api/folders 200",
+    "alice first: PUT /api/folders/<uuid:1> 200",
+    "alice first: POST /api/ciphers 200",
+    "alice first: PUT /api/ciphers/<uuid:2> 200",
+    "alice first: POST /api/ciphers/<uuid:2>/attachment/v2 200",
+    "alice first: POST /api/ciphers/<uuid:2>/attachment/<file:1> 200",
+    "alice first: PUT /api/ciphers/<uuid:2>/delete 200",
+    "alice first: PUT /api/ciphers/<uuid:2>/restore 200",
+    "alice first: DELETE /api/ciphers/<uuid:2> 200",
+    "alice first: DELETE /api/folders/<uuid:1> 200",
+    "alice first: POST /api/sends 200",
+    "alice first: DELETE /api/sends/<uuid:3> 200",
+    "alice first: PUT /api/settings/domains 200"
+  ],
+  "messages": [
+    [
+      1,
+      {},
+      null,
+      "ReceiveMessage",
+      [
+        {
+          "ContextId": "<uuid:4>",
+          "Type": 7,
+          "Payload": {
+            "Id": "<uuid:1>",
+            "UserId": "<uuid:5>",
+            "RevisionDate": "<date>"
+          }
+        }
+      ]
+    ],
+    [
+      1,
+      {},
+      null,
+      "ReceiveMessage",
+      [
+        {
+          "ContextId": "<uuid:4>",
+          "Type": 8,
+          "Payload": {
+            "Id": "<uuid:1>",
+            "UserId": "<uuid:5>",
+            "RevisionDate": "<date>"
+          }
+        }
+      ]
+    ],
+    [
+      1,
+      {},
+      null,
+      "ReceiveMessage",
+      [
+        {
+          "ContextId": "<uuid:4>",
+          "Type": 1,
+          "Payload": {
+            "Id": "<uuid:2>",
+            "UserId": "<uuid:5>",
+            "OrganizationId": null,
+            "CollectionIds": null,
+            "RevisionDate": "<date>"
+          }
+        }
+      ]
+    ],
+    [
+      1,
+      {},
+      null,
+      "ReceiveMessage",
+      [
+        {
+          "ContextId": "<uuid:4>",
+          "Type": 0,
+          "Payload": {
+            "Id": "<uuid:2>",
+            "UserId": "<uuid:5>",
+            "OrganizationId": null,
+            "CollectionIds": null,
+            "RevisionDate": "<date>"
+          }
+        }
+      ]
+    ],
+    [
+      1,
+      {},
+      null,
+      "ReceiveMessage",
+      [
+        {
+          "ContextId": "<uuid:4>",
+          "Type": 0,
+          "Payload": {
+            "Id": "<uuid:2>",
+            "UserId": "<uuid:5>",
+            "OrganizationId": null,
+            "CollectionIds": null,
+            "RevisionDate": "<date>"
+          }
+        }
+      ]
+    ],
+    [
+      1,
+      {},
+      null,
+      "ReceiveMessage",
+      [
+        {
+          "ContextId": "<uuid:4>",
+          "Type": 0,
+          "Payload": {
+            "Id": "<uuid:2>",
+            "UserId": "<uuid:5>",
+            "OrganizationId": null,
+            "CollectionIds": null,
+            "RevisionDate": "<date>"
+          }
+        }
+      ]
+    ],
+    [
+      1,
+      {},
+      null,
+      "ReceiveMessage",
+      [
+        {
+          "ContextId": "<uuid:4>",
+          "Type": 0,
+          "Payload": {
+            "Id": "<uuid:2>",
+            "UserId": "<uuid:5>",
+            "OrganizationId": null,
+            "CollectionIds": null,
+            "RevisionDate": "<date>"
+          }
+        }
+      ]
+    ],
+    [
+      1,
+      {},
+      null,
+      "ReceiveMessage",
+      [
+        {
+          "ContextId": "<uuid:4>",
+          "Type": 2,
+          "Payload": {
+            "Id": "<uuid:2>",
+            "UserId": "<uuid:5>",
+            "OrganizationId": null,
+            "CollectionIds": null,
+            "RevisionDate": "<date>"
+          }
+        }
+      ]
+    ],
+    [
+      1,
+      {},
+      null,
+      "ReceiveMessage",
+      [
+        {
+          "ContextId": "<uuid:4>",
+          "Type": 3,
+          "Payload": {
+            "Id": "<uuid:1>",
+            "UserId": "<uuid:5>",
+            "RevisionDate": "<date>"
+          }
+        }
+      ]
+    ],
+    [
+      1,
+      {},
+      null,
+      "ReceiveMessage",
+      [
+        {
+          "ContextId": null,
+          "Type": 12,
+          "Payload": {
+            "Id": "<uuid:3>",
+            "UserId": "<uuid:5>",
+            "RevisionDate": "<date>"
+          }
+        }
+      ]
+    ],
+    [
+      1,
+      {},
+      null,
+      "ReceiveMessage",
+      [
+        {
+          "ContextId": null,
+          "Type": 14,
+          "Payload": {
+            "Id": "<uuid:3>",
+            "UserId": "<uuid:5>",
+            "RevisionDate": "<date>"
+          }
+        }
+      ]
+    ],
+    [
+      1,
+      {},
+      null,
+      "ReceiveMessage",
+      [
+        {
+          "ContextId": null,
+          "Type": 10,
+          "Payload": {
+            "UserId": "<uuid:5>",
+            "Date": "<date>"
+          }
+        }
+      ]
+    ]
+  ]
+}

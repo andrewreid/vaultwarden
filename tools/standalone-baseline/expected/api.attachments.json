@@ -1,0 +1,170 @@
+[
+  {
+    "name": "alice first",
+    "request": "POST /api/ciphers/<uuid:1>/attachment/v2",
+    "status": 200,
+    "body": {
+      "attachmentId": "<file:1>",
+      "cipherResponse": {
+        "archivedDate": null,
+        "attachments": [
+          {
+            "fileName": "2.1Z7VkIA8UMqQspYvrvtDCw==|Ryg2UOOj8ZoavfHLv6dB1CIVzuirwEBO0PlamC17kZg=|PRhWAjK37W2V+3VwxBsK/DxmS0pAZrQO+6yiSq4B8/U=",
+            "id": "<file:1>",
+            "key": "2.JijlgpAkGMD9R8f3hUfZiw==|5d2HiqURVYAcHgKjXKFHkKp6xpYw+lCWG7h1jIDaHFA=|xI8m53+PnUXwxXd5J4VpEu+tBTf+Nr/neeIyZxKSUXY=",
+            "object": "attachment",
+            "size": "30",
+            "sizeName": "30.00 bytes",
+            "url": "<url>/attachments/<uuid:1>/<file:1>"
+          }
+        ],
+        "bankAccount": null,
+        "card": null,
+        "collectionIds": [],
+        "creationDate": "<date>",
+        "deletedDate": null,
+        "driversLicense": null,
+        "edit": true,
+        "favorite": false,
+        "fields": null,
+        "folderId": null,
+        "id": "<uuid:1>",
+        "identity": null,
+        "key": null,
+        "login": {
+          "password": "2.Qq/TuigI934WSjZE3DgFlQ==|PxOJ2H6cLwhFQCnHtlMDHjWSpMnG9zUs8K7s7Vwat+0=|0ilPI9Z941MNPlMEBH2NzO9kvDqQnqxLOw7dnFWSzE0=",
+          "totp": null,
+          "uri": null,
+          "uris": null,
+          "username": "2.cljOumzKaJqy9OUGP1xs/Q==|S2ESGa353H9jMJ9I4xDtVmhS22ZaRD/haw/ddRgyW0g=|0b25THHZZCT+19tMctfsM975S6zYrjH0+afHZl7EeIU="
+        },
+        "name": "2.ZMv8lwgHPcQxrP8oNeOFUw==|OvNVrrpxT5B3WRQ56YwLouUCRfpOl8ucYLdEgmEhMN0=|18FM+ourPW3bTRTUdahDLKzMcpKLThbnRprYYMwwLTk=",
+        "notes": null,
+        "object": "cipherDetails",
+        "organizationId": null,
+        "organizationUseTotp": true,
+        "passport": null,
+        "passwordHistory": null,
+        "permissions": {
+          "delete": true,
+          "restore": true
+        },
+        "reprompt": 0,
+        "revisionDate": "<date>",
+        "secureNote": null,
+        "sshKey": null,
+        "type": 1,
+        "viewPassword": true
+      },
+      "fileUploadType": 0,
+      "object": "attachment-fileUpload",
+      "url": "/ciphers/<uuid:1>/attachment/<file:1>"
+    }
+  },
+  {
+    "name": "alice first",
+    "request": "GET /api/ciphers/<uuid:1>/attachment/<file:1>",
+    "status": 200,
+    "body": {
+      "fileName": "2.1Z7VkIA8UMqQspYvrvtDCw==|Ryg2UOOj8ZoavfHLv6dB1CIVzuirwEBO0PlamC17kZg=|PRhWAjK37W2V+3VwxBsK/DxmS0pAZrQO+6yiSq4B8/U=",
+      "id": "<file:1>",
+      "key": "2.JijlgpAkGMD9R8f3hUfZiw==|5d2HiqURVYAcHgKjXKFHkKp6xpYw+lCWG7h1jIDaHFA=|xI8m53+PnUXwxXd5J4VpEu+tBTf+Nr/neeIyZxKSUXY=",
+      "object": "attachment",
+      "size": "30",
+      "sizeName": "30.00 bytes",
+      "url": "<url>/attachments/<uuid:1>/<file:1>?token=<jwt>"
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "GET <url>/attachments/<uuid:1>/<file:1>?token=<jwt>",
+    "status": 404,
+    "body": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"utf-8\">\n    <meta name=\"color-scheme\" content=\"light dark\">\n    <title>404 Not Found</title>\n</head>\n<body align=\"center\">\n    <div role=\"main\" align=\"center\">\n        <h1>404: Not Found</h1>\n        <p>The requested resource could not be found.</p>\n        <hr />\n    </div>\n    <div role=\"contentinfo\" align=\"center\">\n        <small>Rocket</small>\n    </div>\n</body>\n</html>"
+  },
+  {
+    "name": "alice first",
+    "request": "POST /api/ciphers/<uuid:1>/attachment/<file:1>",
+    "status": 200,
+    "body": ""
+  },
+  {
+    "name": "alice first",
+    "request": "GET /api/ciphers/<uuid:1>/attachment/<file:1>",
+    "status": 200,
+    "body": {
+      "fileName": "2.1Z7VkIA8UMqQspYvrvtDCw==|Ryg2UOOj8ZoavfHLv6dB1CIVzuirwEBO0PlamC17kZg=|PRhWAjK37W2V+3VwxBsK/DxmS0pAZrQO+6yiSq4B8/U=",
+      "id": "<file:1>",
+      "key": "2.JijlgpAkGMD9R8f3hUfZiw==|5d2HiqURVYAcHgKjXKFHkKp6xpYw+lCWG7h1jIDaHFA=|xI8m53+PnUXwxXd5J4VpEu+tBTf+Nr/neeIyZxKSUXY=",
+      "object": "attachment",
+      "size": "30",
+      "sizeName": "30.00 bytes",
+      "url": "<url>/attachments/<uuid:1>/<file:1>?token=<jwt>"
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "GET <url>/attachments/<uuid:1>/<file:1>?token=<jwt>",
+    "status": 200,
+    "body": "synthetic encrypted attachment"
+  },
+  {
+    "name": "anyone",
+    "request": "GET <url>/attachments/<uuid:1>/<file:1>?token=invalid",
+    "status": 404,
+    "body": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"utf-8\">\n    <meta name=\"color-scheme\" content=\"light dark\">\n    <title>404 Not Found</title>\n</head>\n<body align=\"center\">\n    <div role=\"main\" align=\"center\">\n        <h1>404: Not Found</h1>\n        <p>The requested resource could not be found.</p>\n        <hr />\n    </div>\n    <div role=\"contentinfo\" align=\"center\">\n        <small>Rocket</small>\n    </div>\n</body>\n</html>"
+  },
+  {
+    "name": "alice first",
+    "request": "DELETE /api/ciphers/<uuid:1>/attachment/<file:1>",
+    "status": 200,
+    "body": {
+      "cipher": {
+        "archivedDate": null,
+        "attachments": null,
+        "bankAccount": null,
+        "card": null,
+        "collectionIds": [],
+        "creationDate": "<date>",
+        "deletedDate": null,
+        "driversLicense": null,
+        "edit": true,
+        "favorite": false,
+        "fields": null,
+        "folderId": null,
+        "id": "<uuid:1>",
+        "identity": null,
+        "key": null,
+        "login": {
+          "password": "2.Qq/TuigI934WSjZE3DgFlQ==|PxOJ2H6cLwhFQCnHtlMDHjWSpMnG9zUs8K7s7Vwat+0=|0ilPI9Z941MNPlMEBH2NzO9kvDqQnqxLOw7dnFWSzE0=",
+          "totp": null,
+          "uri": null,
+          "uris": null,
+          "username": "2.cljOumzKaJqy9OUGP1xs/Q==|S2ESGa353H9jMJ9I4xDtVmhS22ZaRD/haw/ddRgyW0g=|0b25THHZZCT+19tMctfsM975S6zYrjH0+afHZl7EeIU="
+        },
+        "name": "2.ZMv8lwgHPcQxrP8oNeOFUw==|OvNVrrpxT5B3WRQ56YwLouUCRfpOl8ucYLdEgmEhMN0=|18FM+ourPW3bTRTUdahDLKzMcpKLThbnRprYYMwwLTk=",
+        "notes": null,
+        "object": "cipherDetails",
+        "organizationId": null,
+        "organizationUseTotp": true,
+        "passport": null,
+        "passwordHistory": null,
+        "permissions": {
+          "delete": true,
+          "restore": true
+        },
+        "reprompt": 0,
+        "revisionDate": "<date>",
+        "secureNote": null,
+        "sshKey": null,
+        "type": 1,
+        "viewPassword": true
+      }
+    }
+  },
+  {
+    "name": "anyone",
+    "request": "GET <url>/attachments/<uuid:1>/<file:1>?token=<jwt>",
+    "status": 404,
+    "body": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"utf-8\">\n    <meta name=\"color-scheme\" content=\"light dark\">\n    <title>404 Not Found</title>\n</head>\n<body align=\"center\">\n    <div role=\"main\" align=\"center\">\n        <h1>404: Not Found</h1>\n        <p>The requested resource could not be found.</p>\n        <hr />\n    </div>\n    <div role=\"contentinfo\" align=\"center\">\n        <small>Rocket</small>\n    </div>\n</body>\n</html>"
+  }
+]

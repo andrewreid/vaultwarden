@@ -1,0 +1,432 @@
+// Drives a real vaultwarden process as a client would, over HTTP and WebSocket, and records what it answers.
+// Only what Node.js ships with is used, so there is nothing to install.
+
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after } from "node:test";
+
+const TIMEOUT_MS = 15_000;
+
+// The client the requests identify as: the web vault that docker/DockerSettings.yaml pins at the baseline.
+export const CLIENT_VERSION = "2026.11.5";
+
+// Set to run the client fixtures against a server that is already running, such as one replica of several.
+export const EXTERNAL_URL = process.env.VW_BASELINE_URL?.replace(/\/$/, "");
+const BINARY = process.env.VW_BASELINE_BIN;
+
+// Everything the server is configured with. The environment of the caller isn't passed on, and the server runs in its
+// data folder so that it doesn't load a `.env` either. Everything else is at its default.
+const BASE_ENV = {
+    ROCKET_ADDRESS: "127.0.0.1",
+    // The API only, the web vault isn't part of this repository
+    WEB_VAULT_ENABLED: "false",
+    // Opens /admin/diagnostics/config, which reports the effective configuration, on the loopback address
+    DISABLE_ADMIN_TOKEN: "true",
+    // All requests come from one address, more often than the defaults allow
+    LOGIN_RATELIMIT_MAX_BURST: "1000",
+    UNAUTHENTICATED_RATELIMIT_MAX_BURST: "1000",
+    // The jobs only log that they run at this level
+    LOG_LEVEL: "info,vaultwarden=debug",
+    TZ: "UTC",
+};
+
+// For the database client libraries, which may need to find their files.
+const PASSED_ENV = ["PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "MARIADB_PLUGIN_DIR"];
+
+// Polls `check` until it returns something truthy.
+export async function until(description, check, timeout = TIMEOUT_MS) {
+    const deadline = Date.now() + timeout;
+    for (;;) {
+        const result = await check();
+        if (result) return result;
+        if (Date.now() > deadline) throw new Error(`Timed out waiting until ${description}`);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+}
+
+async function freePort() {
+    const server = createServer();
+    await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    await new Promise((resolve) => server.close(resolve));
+    return port;
+}
+
+export class Server {
+    log = "";
+    #child;
+    #dataFolder;
+
+    // Starts a server on an empty data folder. `env` adds to or replaces the baseline configuration.
+    static async start(env = {}) {
+        const server = new Server();
+        if (EXTERNAL_URL) {
+            server.url = EXTERNAL_URL;
+            return server;
+        }
+        server.port = await freePort();
+        server.url = `http://127.0.0.1:${server.port}`;
+        server.#dataFolder = mkdtempSync(join(tmpdir(), "vw-baseline-"));
+        try {
+            await server.#launch(env);
+        } catch (e) {
+            await server.stop();
+            throw e;
+        }
+        return server;
+    }
+
+    async #launch(env) {
+        if (!BINARY) throw new Error("VW_BASELINE_BIN isn't set, see run.sh");
+        this.log = "";
+        const child = spawn(BINARY, [], {
+            cwd: this.#dataFolder,
+            env: {
+                ...Object.fromEntries(PASSED_ENV.map((key) => [key, process.env[key]]).filter(([, value]) => value)),
+                ...BASE_ENV,
+                DATA_FOLDER: this.#dataFolder,
+                ROCKET_PORT: String(this.port),
+                DOMAIN: this.url,
+                ...(process.env.VW_BASELINE_DATABASE_URL && { DATABASE_URL: process.env.VW_BASELINE_DATABASE_URL }),
+                ...env,
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+        });
+        this.#child = child;
+        child.on("error", (e) => (this.log += e));
+        process.once("exit", () => child.kill("SIGKILL"));
+        child.stdout.on("data", (data) => (this.log += data));
+        child.stderr.on("data", (data) => (this.log += data));
+
+        await until("the server answers", async () => {
+            if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) {
+                throw new Error(`The server exited:\n${this.log}`);
+            }
+            return fetch(`${this.url}/alive`).then((r) => r.ok, () => false);
+        }, 60_000).catch((e) => {
+            throw new Error(`${e.message}\n${this.log}`);
+        });
+    }
+
+    // Starts it again on the same data, address and database.
+    async restart(env = {}) {
+        await this.#kill();
+        await this.#launch(env);
+    }
+
+    async #kill() {
+        const child = this.#child;
+        if (child?.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+        const exited = new Promise((resolve) => child.once("exit", resolve));
+        child.kill("SIGTERM");
+        const force = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
+        await exited;
+        clearTimeout(force);
+    }
+
+    async stop() {
+        await this.#kill();
+        if (this.#dataFolder) rmSync(this.#dataFolder, { recursive: true, force: true });
+    }
+}
+
+// One server for all tests of a file, started by the first that needs it: when none runs, nothing would stop it.
+export function sharedServer() {
+    let server;
+    after(async () => (await server)?.stop());
+    return () => (server ??= Server.start());
+}
+
+// Stands in for what a client encrypts. The server stores it without being able to read it, so it only has the form
+// of an `AesCbc256_HmacSha256_B64` string: it is derived from its label and doesn't decrypt to anything.
+export function encrypted(label) {
+    const bytes = (part, length) => createHash("sha512").update(`${part}:${label}`).digest().subarray(0, length);
+    return `2.${[bytes("iv", 16), bytes("ct", 32), bytes("mac", 32)].map((b) => b.toString("base64")).join("|")}`;
+}
+
+// Stands in for what a client derives from a master password.
+export const PASSWORD_HASH = createHash("sha256").update("synthetic master password").digest("base64");
+const PUBLIC_KEY = Buffer.from("synthetic public key").toString("base64");
+const KDF = { kdfType: 0, iterations: 600_000 };
+
+// Every call made through the devices of one recorder, in order, with the answers.
+export class Recorder {
+    calls = [];
+
+    constructor(server) {
+        this.server = server;
+        // The accounts of earlier runs may still be in the database
+        this.suffix = randomBytes(4).toString("hex");
+    }
+
+    async call(name, method, path, { token, headers, json, form, multipart } = {}) {
+        const response = await fetch(path.startsWith("http") ? path : this.server.url + path, {
+            method,
+            headers: {
+                "Bitwarden-Client-Name": "web",
+                "Bitwarden-Client-Version": CLIENT_VERSION,
+                "Device-Type": "9",
+                ...(token && { Authorization: `Bearer ${token}` }),
+                ...(json !== undefined && { "Content-Type": "application/json" }),
+                ...headers,
+            },
+            body: json !== undefined ? JSON.stringify(json) : form ? new URLSearchParams(form) : multipart,
+            signal: AbortSignal.timeout(TIMEOUT_MS),
+        });
+        const text = await response.text();
+        let body = text;
+        if (response.headers.get("content-type")?.includes("json")) body = JSON.parse(text);
+        this.calls.push({ name, request: `${method} ${path}`, status: response.status, body });
+        return { status: response.status, body };
+    }
+
+    device(account, name) {
+        return new Device(this, account, name);
+    }
+
+    account(name) {
+        return { name, email: `${name}-${this.suffix}@baseline.example` };
+    }
+}
+
+// An account logged in on one device.
+export class Device {
+    constructor(recorder, account, name) {
+        this.recorder = recorder;
+        this.account = account;
+        this.name = name;
+        this.id = crypto.randomUUID();
+    }
+
+    call(method, path, json, options) {
+        return this.recorder.call(`${this.account.name} ${this.name}`, method, path, {
+            token: this.token,
+            json,
+            ...options,
+        });
+    }
+
+    // Calls that have to succeed for the rest of a fixture to make sense.
+    async ok(...args) {
+        const { status, body } = await this.call(...args);
+        if (status >= 300) throw new Error(`${args[0]} ${args[1]}: ${status} ${JSON.stringify(body)}`);
+        return body;
+    }
+
+    async register() {
+        const { email, name } = this.account;
+        const token = await this.ok("POST", "/identity/accounts/register/send-verification-email", { email, name });
+        return this.ok("POST", "/identity/accounts/register/finish", {
+            email,
+            emailVerificationToken: token,
+            masterPasswordHint: null,
+            userAsymmetricKeys: { publicKey: PUBLIC_KEY, encryptedPrivateKey: encrypted("private key") },
+            masterPasswordAuthentication: { kdf: KDF, salt: email, masterPasswordAuthenticationHash: PASSWORD_HASH },
+            masterPasswordUnlock: { kdf: KDF, salt: email, masterKeyWrappedUserKey: encrypted("user key") },
+        });
+    }
+
+    tokenRequest(form) {
+        return this.call("POST", "/identity/connect/token", undefined, { token: undefined, form });
+    }
+
+    async login(password = PASSWORD_HASH) {
+        const answer = await this.tokenRequest({
+            grant_type: "password",
+            username: this.account.email,
+            password,
+            scope: "api offline_access",
+            client_id: "web",
+            deviceType: "9",
+            deviceIdentifier: this.id,
+            deviceName: this.name,
+        });
+        this.#use(answer);
+        return answer;
+    }
+
+    async refresh(refresh_token = this.refreshToken) {
+        const answer = await this.tokenRequest({ grant_type: "refresh_token", client_id: "web", refresh_token });
+        this.#use(answer);
+        return answer;
+    }
+
+    #use({ status, body }) {
+        if (status !== 200) return;
+        this.token = body.access_token;
+        this.refreshToken = body.refresh_token;
+    }
+
+    hub() {
+        return Hub.connect(`${this.recorder.server.url}/notifications/hub?access_token=${this.token}`);
+    }
+
+    upload(path, name, content) {
+        const multipart = new FormData();
+        multipart.append("data", new Blob([content]), name);
+        return this.call("POST", path, undefined, { multipart });
+    }
+}
+
+// A registered account, logged in on its first device.
+export async function signUp(recorder, name) {
+    const device = recorder.device(recorder.account(name), "first");
+    await device.register();
+    await device.login();
+    if (!device.token) throw new Error(`${name} couldn't log in: ${JSON.stringify(recorder.calls.at(-1))}`);
+    return device;
+}
+
+// A SignalR client for either notification hub.
+export class Hub {
+    #messages = [];
+    #socket;
+
+    static async connect(url) {
+        const hub = new Hub();
+        const socket = new WebSocket(url.replace(/^http/, "ws"));
+        hub.#socket = socket;
+        socket.binaryType = "arraybuffer";
+        socket.onmessage = ({ data }) => hub.#messages.push(Buffer.from(data));
+        await new Promise((resolve, reject) => {
+            socket.onopen = resolve;
+            socket.onerror = () => reject(new Error(`Couldn't connect to ${url.split("?")[0]}`));
+        });
+        socket.send('{"protocol":"messagepack","version":1}\x1e');
+        hub.handshake = (await until("the hub answers the handshake", () => hub.#messages.shift())).toString();
+        return hub;
+    }
+
+    // The next message, decoded.
+    async next() {
+        return decodeMessage(await until("the hub sends a message", () => this.#messages.shift()));
+    }
+
+    // Every message up to and including the first that satisfies `last`. Messages to one connection keep their order,
+    // so an event that is caused last proves that nothing else is still on its way.
+    async through(last) {
+        const messages = [];
+        do messages.push(await this.next());
+        while (!last(messages.at(-1)));
+        return messages;
+    }
+
+    close() {
+        this.#socket.close();
+    }
+}
+
+// The status a hub answers a WebSocket upgrade with.
+export function upgradeStatus(url) {
+    return new Promise((resolve, reject) => {
+        const request = httpRequest(url, {
+            headers: {
+                Connection: "Upgrade",
+                Upgrade: "websocket",
+                "Sec-WebSocket-Version": "13",
+                "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
+            },
+        });
+        request.on("response", (response) => {
+            response.resume();
+            resolve(response.statusCode);
+        });
+        request.on("upgrade", (response, socket) => {
+            socket.destroy();
+            resolve(response.statusCode);
+        });
+        request.on("error", reject);
+        request.end();
+    });
+}
+
+// Decodes a message of the SignalR MessagePack protocol: its length, then its MessagePack value.
+export function decodeMessage(buffer) {
+    let offset = 0;
+    let length = 0;
+    for (let shift = 0; ; shift += 7) {
+        const byte = buffer[offset++];
+        length += (byte & 0x7f) * 2 ** shift;
+        if (!(byte & 0x80)) break;
+    }
+    if (length !== buffer.length - offset) throw new Error(`The message has ${buffer.length - offset} bytes, not ${length}`);
+
+    const take = (count) => buffer.subarray(offset, (offset += count));
+    const uint = (bytes) => Number(BigInt(`0x${take(bytes).toString("hex")}`));
+    const array = (count) => Array.from({ length: count }, value);
+    const map = (count) => Object.fromEntries(Array.from({ length: count }, () => [value(), value()]));
+    const timestamp = () => {
+        // The 64-bit format: 30 bits of nanoseconds, then 34 bits of seconds
+        const type = take(1).readInt8();
+        if (type !== -1) throw new Error(`Unexpected extension type ${type}`);
+        const bits = take(8).readBigUInt64BE();
+        const seconds = new Date(Number(bits & 0x3ffffffffn) * 1000).toISOString().slice(0, 19);
+        return `${seconds}.${String((bits >> 34n) / 1000n).padStart(6, "0")}Z`;
+    };
+    function value() {
+        const type = take(1)[0];
+        if (type <= 0x7f) return type;
+        if (type <= 0x8f) return map(type & 0x0f);
+        if (type <= 0x9f) return array(type & 0x0f);
+        if (type <= 0xbf) return take(type & 0x1f).toString();
+        switch (type) {
+            case 0xc0: return null;
+            case 0xc2: return false;
+            case 0xc3: return true;
+            case 0xcc: return uint(1);
+            case 0xcd: return uint(2);
+            case 0xce: return uint(4);
+            case 0xd7: return timestamp();
+            case 0xd9: return take(uint(1)).toString();
+            case 0xda: return take(uint(2)).toString();
+            case 0xdc: return array(uint(2));
+            case 0xde: return map(uint(2));
+            default: throw new Error(`Unexpected MessagePack type 0x${type.toString(16)}`);
+        }
+    }
+    const message = value();
+    if (offset !== buffer.length) throw new Error("Unexpected data after the message");
+    return message;
+}
+
+// Replaces what differs between two runs with placeholders. Ids are numbered in the order they appear in, so that a
+// fixture still shows which of them are the same.
+export function normalize(value, recorder) {
+    const seen = { uuid: [], file: [], accessId: [] };
+    const numbered = (kind) => (match) => {
+        if (!seen[kind].includes(match)) seen[kind].push(match);
+        return `<${kind}:${seen[kind].indexOf(match) + 1}>`;
+    };
+    const text = (string) =>
+        string
+            .replaceAll(recorder.server.url, "<url>")
+            .replaceAll(`-${recorder.suffix}@`, "@")
+            .replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, "<jwt>")
+            .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, numbered("uuid"))
+            .replace(/\b(?:[0-9a-f]{64}|[0-9a-f]{20})\b/g, numbered("file"))
+            .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z/g, "<date>");
+    const walk = (item, key) => {
+        if (key === "gitHash") return "<gitHash>";
+        // The id of a Send as it is in its link
+        if (["accessId", "id"].includes(key) && /^[\w-]{22}$/.test(item)) return numbered("accessId")(item);
+        // The salted hash of a Send's password, which its owner gets to see
+        if (key === "password" && /^[\w-]{43}$/.test(item)) return "<hash>";
+        // Counts down from a multiple of ten
+        if (key === "expires_in") return Math.ceil(item / 10) * 10;
+        if (typeof item === "string") return text(item);
+        if (Array.isArray(item)) return item.map((i) => walk(i));
+        if (item === null || typeof item !== "object") return item;
+        return Object.fromEntries(Object.entries(item).map(([k, v]) => [k, walk(v, k)]));
+    };
+    return walk(value);
+}
+
+// Compares with expected/<name>.json, or writes it with `--test-update-snapshots`.
+export function matchesExpected(t, name, value) {
+    t.assert.fileSnapshot(value, join(import.meta.dirname, "expected", `${name}.json`));
+}
