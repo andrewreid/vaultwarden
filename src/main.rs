@@ -337,8 +337,13 @@ fn init_logging() -> Result<log::LevelFilter, Error> {
         );
     }
 
-    let mut logger = fern::Dispatch::new().level(level).chain(std::io::stdout());
+    let logger = fern::Dispatch::new().level(level).chain(std::io::stdout());
 
+    #[cfg(postgresql)]
+    let logger =
+        logger.filter(|metadata| metadata.target() != "tokio_postgres::query" || metadata.level() <= log::Level::Info);
+
+    let mut logger = logger;
     for (path, level) in default_levels {
         logger = logger.level_for(path.to_owned(), level);
     }

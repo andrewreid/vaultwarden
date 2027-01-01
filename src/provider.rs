@@ -18,7 +18,6 @@ pub(crate) enum Capability {
 }
 
 /// Identifies this process as bus origin and job owner. It is different after each start.
-#[allow(dead_code, reason = "pending provider integration")]
 pub(crate) static INSTANCE_ID: LazyLock<uuid::Uuid> = LazyLock::new(uuid::Uuid::new_v4);
 
 /// The provider and HA inputs, each with the only value that a standalone server accepts, if any.
