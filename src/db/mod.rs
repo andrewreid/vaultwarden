@@ -1,3 +1,4 @@
+pub(crate) mod bootstrap;
 mod query_logger;
 #[cfg(test)]
 mod tests;
@@ -12,7 +13,7 @@ use std::{
 };
 
 use diesel::{
-    Connection, RunQueryDsl,
+    RunQueryDsl,
     connection::SimpleConnection,
     r2d2::{CustomizeConnection, Pool, PooledConnection},
 };
@@ -73,22 +74,7 @@ impl DbConnManager {
 
     fn establish_connection(&self) -> Result<DbConnInner, diesel::r2d2::Error> {
         match DbConnType::from_url(&self.database_url) {
-            #[cfg(mysql)]
-            Ok(DbConnType::Mysql) => {
-                let conn = diesel::mysql::MysqlConnection::establish(&mysql_url(&self.database_url))?;
-                Ok(DbConnInner::Mysql(conn))
-            }
-            #[cfg(postgresql)]
-            Ok(DbConnType::Postgresql) => {
-                let conn = diesel::pg::PgConnection::establish(&self.database_url)?;
-                Ok(DbConnInner::Postgresql(conn))
-            }
-            #[cfg(sqlite)]
-            Ok(DbConnType::Sqlite) => {
-                let conn = diesel::sqlite::SqliteConnection::establish(&self.database_url)?;
-                Ok(DbConnInner::Sqlite(conn))
-            }
-
+            Ok(conn_type) => Ok(bootstrap::connect(&conn_type, &self.database_url)?),
             Err(e) => Err(diesel::r2d2::Error::ConnectionError(diesel::ConnectionError::InvalidConnectionUrl(
                 format!("Unable to estabilsh a connection: {e:?}"),
             ))),
@@ -196,7 +182,8 @@ impl Drop for DbPool {
 }
 
 impl DbPool {
-    // For the given database URL, guess its type, run migrations, create pool, and return it
+    /// The database bootstrap of a standalone server: for the configured database URL, guess its type, run migrations,
+    /// create pool, and return it. Each try of `retry_db` starts from the beginning.
     pub fn from_config() -> Result<Self, Error> {
         let db_url = CONFIG.database_url();
         let conn_type = DbConnType::from_url(&db_url)?;
@@ -209,23 +196,16 @@ impl DbPool {
             drop(diesel::connection::set_default_instrumentation(query_logger::simple_logger));
         }
 
-        match conn_type {
-            #[cfg(mysql)]
-            DbConnType::Mysql => {
-                mysql_migrations::run_migrations(&db_url)?;
-            }
-            #[cfg(postgresql)]
-            DbConnType::Postgresql => {
-                postgresql_migrations::run_migrations(&db_url)?;
-            }
-            #[cfg(sqlite)]
-            DbConnType::Sqlite => {
-                sqlite_migrations::run_migrations(&db_url)?;
-            }
-        }
+        // This connection is closed at the end of the statement, before the pool opens its own
+        bootstrap::migrate(&mut bootstrap::connect(&conn_type, &db_url)?, CONFIG.enable_db_wal());
 
+        Self::open(&db_url, conn_type)
+    }
+
+    /// Opens the configured number of connections to a database that is already migrated.
+    pub(crate) fn open(db_url: &str, conn_type: DbConnType) -> Result<Self, Error> {
         let max_conns = CONFIG.database_max_conns();
-        let manager = DbConnManager::new(&db_url);
+        let manager = DbConnManager::new(db_url);
         let pool = Pool::builder()
             .max_size(max_conns)
             .min_idle(Some(CONFIG.database_min_conns()))
@@ -278,6 +258,12 @@ fn mysql_url(url: &str) -> String {
 }
 
 impl DbConnType {
+    /// A standalone server needs no guarantees from its database, so none are declared yet.
+    #[allow(dead_code, clippy::unused_self, reason = "pending provider integration")]
+    pub(crate) fn capabilities(&self) -> &'static [crate::provider::Capability] {
+        &[]
+    }
+
     pub fn from_url(url: &str) -> Result<Self, Error> {
         // Mysql
         if url.starts_with("mysql:") || url.starts_with("mariadb:") {
@@ -503,6 +489,8 @@ pub mod models;
 /// MySQL/MariaDB and PostgreSQL are not supported.
 #[cfg(sqlite)]
 pub fn backup_sqlite() -> Result<String, Error> {
+    use diesel::Connection;
+
     let db_url = CONFIG.database_url();
     if DbConnType::from_url(&CONFIG.database_url()).is_ok_and(|t| t == DbConnType::Sqlite) {
         // Strip the sqlite:// prefix if present to get the raw file path
@@ -572,65 +560,51 @@ impl<'r> FromRequest<'r> for DbConn {
 // https://docs.rs/diesel_migrations/*/diesel_migrations/macro.embed_migrations.html
 #[cfg(sqlite)]
 mod sqlite_migrations {
-    use diesel::{Connection, RunQueryDsl};
+    use diesel::{RunQueryDsl, sqlite::SqliteConnection};
     use diesel_migrations::{EmbeddedMigrations, MigrationHarness};
     pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations/sqlite");
 
-    pub fn run_migrations(db_url: &str) -> Result<(), super::Error> {
-        // Establish a connection to the sqlite database (this will create a new one, if it does
-        // not exist, and exit if there is an error).
-        let mut connection = diesel::sqlite::SqliteConnection::establish(db_url)?;
-
-        // Run the migrations after successfully establishing a connection
+    pub fn run_migrations(connection: &mut SqliteConnection, enable_wal: bool) {
         // Disable Foreign Key Checks during migration
         // Scoped to a connection.
         diesel::sql_query("PRAGMA foreign_keys = OFF")
-            .execute(&mut connection)
+            .execute(connection)
             .expect("Failed to disable Foreign Key Checks during migrations");
 
         // Turn on WAL in SQLite
-        if crate::CONFIG.enable_db_wal() {
-            diesel::sql_query("PRAGMA journal_mode=wal").execute(&mut connection).expect("Failed to turn on WAL");
+        if enable_wal {
+            diesel::sql_query("PRAGMA journal_mode=wal").execute(connection).expect("Failed to turn on WAL");
         }
 
         connection.run_pending_migrations(MIGRATIONS).expect("Error running migrations");
-        Ok(())
     }
 }
 
 #[cfg(mysql)]
 mod mysql_migrations {
-    use diesel::{Connection, RunQueryDsl};
+    use diesel::{RunQueryDsl, mysql::MysqlConnection};
     use diesel_migrations::{EmbeddedMigrations, MigrationHarness};
     pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations/mysql");
 
-    pub fn run_migrations(db_url: &str) -> Result<(), super::Error> {
-        // Make sure the database is up to date (create if it doesn't exist, or run the migrations)
-        let mut connection = diesel::mysql::MysqlConnection::establish(&super::mysql_url(db_url))?;
-
+    pub fn run_migrations(connection: &mut MysqlConnection) {
         // Disable Foreign Key Checks during migration
         // Scoped to a connection/session.
         diesel::sql_query("SET FOREIGN_KEY_CHECKS = 0")
-            .execute(&mut connection)
+            .execute(connection)
             .expect("Failed to disable Foreign Key Checks during migrations");
 
         connection.run_pending_migrations(MIGRATIONS).expect("Error running migrations");
-        Ok(())
     }
 }
 
 #[cfg(postgresql)]
 mod postgresql_migrations {
-    use diesel::Connection;
+    use diesel::pg::PgConnection;
     use diesel_migrations::{EmbeddedMigrations, MigrationHarness};
     pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations/postgresql");
 
-    pub fn run_migrations(db_url: &str) -> Result<(), super::Error> {
-        // Make sure the database is up to date (create if it doesn't exist, or run the migrations)
-        let mut connection = diesel::pg::PgConnection::establish(db_url)?;
-
+    pub fn run_migrations(connection: &mut PgConnection) {
         connection.run_pending_migrations(MIGRATIONS).expect("Error running migrations");
-        Ok(())
     }
 }
 

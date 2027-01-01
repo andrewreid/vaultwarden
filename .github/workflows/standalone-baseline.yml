@@ -55,6 +55,14 @@ jobs:
           rustup toolchain install
           cargo build --locked --features sqlite,mysql,postgresql
 
+      # For the steps of the database bootstrap, see tools/standalone-baseline/00-bootstrap.test.mjs
+      - name: "Build the unit tests"
+        run: |
+          test_bin="$(cargo test --locked --features sqlite,mysql,postgresql --bin vaultwarden --no-run --message-format=json \
+            | jq -r 'select(.profile.test? and .executable?) | .executable')"
+          test -x "${test_bin}"
+          echo "VW_BASELINE_TEST_BIN=${test_bin}" | tee -a "${GITHUB_ENV}"
+
       - name: "SQLite"
         if: ${{ !cancelled() }}
         env:

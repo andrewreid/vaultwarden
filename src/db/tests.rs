@@ -46,6 +46,86 @@ fn urls_for_the_mysql_driver() {
     assert_eq!(mysql_url("mariadb://user@host/db?ssl_mode=required"), "mysql://user@host/db?ssl_mode=required");
 }
 
+/// The steps of an independent bootstrap, which are the same on each backend.
+fn assert_bootstraps_without_config(url: &str) {
+    use bootstrap::{DeploymentError, connect, migrate, verify_deployment};
+    use diesel::{dsl::sql, sql_types::BigInt};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let conn_type = DbConnType::from_url(url).unwrap();
+    assert_eq!(conn_type.capabilities(), []);
+
+    // The migrations have to succeed. The start stops at the first that doesn't.
+    let mut conn = connect(&conn_type, url).unwrap();
+    let read_only = match &conn {
+        #[cfg(mysql)]
+        DbConnInner::Mysql(_) => "SET SESSION TRANSACTION READ ONLY",
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(_) => "SET default_transaction_read_only = on",
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(_) => "PRAGMA query_only = ON",
+    };
+    conn.batch_execute(read_only).unwrap();
+    let panic = catch_unwind(AssertUnwindSafe(|| migrate(&mut conn, false))).unwrap_err();
+    let message = panic.downcast_ref::<String>().unwrap();
+    assert!(message.starts_with("Error running migrations: "), "{message}");
+
+    // The deployment is known before anything is migrated
+    let mut conn = connect(&conn_type, url).unwrap();
+    #[cfg(postgresql)]
+    if conn_type == DbConnType::Postgresql {
+        let comment = |conn: &mut DbConnInner, comment: &str| {
+            conn.batch_execute(&format!(
+                "DO $$ BEGIN EXECUTE format('COMMENT ON DATABASE %I IS {comment}', current_database()); END $$"
+            ))
+            .unwrap();
+        };
+        for (text, expected) in [
+            ("NULL", "missing"),
+            ("''synthetic-1''", "missing"),
+            ("''vaultwarden deployment synthetic-2''", "mismatch"),
+            ("''vaultwarden deployment synthetic-1 ''", "mismatch"),
+            ("''vaultwarden deployment ''", "mismatch"),
+            ("''vaultwarden deployment synthetic-1''", "verified"),
+        ] {
+            comment(&mut conn, text);
+            let found = match verify_deployment(&mut conn, "synthetic-1") {
+                Ok(()) => "verified",
+                Err(DeploymentError::Missing) => "missing",
+                Err(DeploymentError::Mismatch) => "mismatch",
+                Err(e) => panic!("{e:?}"),
+            };
+            assert_eq!(found, expected, "{text}");
+        }
+        comment(&mut conn, "NULL");
+
+        conn.batch_execute("BEGIN").unwrap();
+        conn.batch_execute("NONSENSE").unwrap_err();
+        assert!(matches!(verify_deployment(&mut conn, "synthetic-1"), Err(DeploymentError::Unavailable(_))));
+        conn.batch_execute("ROLLBACK").unwrap();
+    }
+    if !url.starts_with("postgres") {
+        assert!(matches!(verify_deployment(&mut conn, "synthetic-1"), Err(DeploymentError::Unsupported)));
+    }
+
+    // A second time changes nothing
+    let count = |conn: &mut DbConnInner| {
+        diesel::select(sql::<BigInt>("(SELECT COUNT(*) FROM __diesel_schema_migrations)")).get_result::<i64>(conn)
+    };
+    migrate(&mut conn, false);
+    let applied = count(&mut conn).unwrap();
+    assert!(applied > 50, "{applied}");
+    migrate(&mut conn, false);
+    assert_eq!(count(&mut conn), Ok(applied));
+}
+
+/// tools/standalone-baseline/00-bootstrap.test.mjs runs it, with a database and a config that can't be loaded.
+#[test]
+#[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+fn bootstrap_of_a_database_server_without_config() {
+    assert_bootstraps_without_config(&std::env::var("VW_BASELINE_DATABASE_URL").unwrap());
+}
+
 #[cfg(sqlite)]
 mod sqlite {
     use super::*;
@@ -83,6 +163,34 @@ mod sqlite {
             "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn bootstrap_without_config() {
+        // Loading this config would end the process
+        isolated(&[("ICON_CACHE_TTL", "not-a-number"), ("DATABASE_URL", "oracle://host/db")], async || {
+            let url = "sqlite://data/other.sqlite3";
+            assert_bootstraps_without_config(url);
+
+            // The write-ahead log is an argument, and the database keeps it
+            let mut conn = bootstrap::connect(&DbConnType::Sqlite, url).unwrap();
+            assert_eq!(journal_mode(&mut conn), "delete");
+            bootstrap::migrate(&mut conn, true);
+            assert_eq!(journal_mode(&mut conn), "wal");
+            // Why this connection must not serve requests
+            assert_eq!(pragma(&mut conn, "foreign_keys"), 0);
+        });
+    }
+
+    #[test]
+    fn a_connection_that_fails() {
+        for url in ["sqlite://missing-folder/db.sqlite3", "sqlite://missing.sqlite3?mode=rw"] {
+            let error = bootstrap::connect(&DbConnType::Sqlite, url).err().unwrap();
+            assert_eq!(error, diesel::ConnectionError::BadConnection("unable to open database file".to_owned()));
+            // That of the pool has the same cause
+            let error = DbConnManager::new(url).establish_connection().err().unwrap();
+            assert_eq!(error.to_string(), "unable to open database file");
+        }
     }
 
     #[derive(QueryableByName)]

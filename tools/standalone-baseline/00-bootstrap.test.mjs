@@ -4,15 +4,19 @@
 // The name puts this file before all others, as Node.js sorts them: the database is still empty then.
 
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { before, test } from "node:test";
+import { promisify } from "node:util";
 
 import { EXTERNAL_URL, Server, matchesExpected, until } from "./lib.mjs";
 import { PostgresProxy } from "./pg-proxy.mjs";
 
 const DATABASE_URL = process.env.VW_BASELINE_DATABASE_URL;
+// The unit tests, as `cargo test --no-run` builds them
+const TEST_BIN = process.env.VW_BASELINE_TEST_BIN;
 const backend = DATABASE_URL?.startsWith("postgresql:") ? "postgresql" : "mysql";
 const options = { skip: (EXTERNAL_URL || !DATABASE_URL) && "needs a server of its own on a database server" };
 
@@ -146,4 +150,12 @@ test("a failed migration ends the start", postgresql, async (t) => {
     assert.match(error.message, /panicked at 'Error running migrations: .*interrupted by the test.*': src\/db\/mod\.rs:\d+\n/);
     assert.doesNotMatch(error.message, /retrying|Job scheduler disabled/);
     assert.equal(events.filter(({ kind }) => kind === "connect").length, 1);
+});
+
+test("steps without the config", { skip: options.skip || (!TEST_BIN && "needs VW_BASELINE_TEST_BIN") }, async () => {
+    const args = ["--ignored", "--exact", "db::tests::bootstrap_of_a_database_server_without_config"];
+    // Loading this config would end the process
+    const env = { ...process.env, ICON_CACHE_TTL: "not-a-number", DATABASE_URL: "oracle://host/db" };
+    const { stdout } = await promisify(execFile)(TEST_BIN, args, { env });
+    assert.match(stdout, /1 passed; 0 failed/);
 });
