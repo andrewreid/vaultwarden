@@ -5,6 +5,7 @@
     "pings": 2,
     "prepared": 0,
     "commits": 2,
+    "waits": 2,
     "sequence": [
       "-- a connection from the pool",
       "SELECT devices",
@@ -27,6 +28,7 @@
     "pings": 2,
     "prepared": 0,
     "commits": 0,
+    "waits": 0,
     "sequence": [
       "-- a connection from the pool",
       "SELECT devices",
@@ -43,6 +45,7 @@
     "pings": 2,
     "prepared": 0,
     "commits": 0,
+    "waits": 0,
     "sequence": [
       "-- a connection from the pool",
       "SELECT devices",
@@ -58,6 +61,7 @@
     "pings": 0,
     "prepared": 0,
     "commits": 0,
+    "waits": 0,
     "sequence": []
   },
   "file Send, reserve": {
@@ -66,6 +70,7 @@
     "pings": 2,
     "prepared": 0,
     "commits": 2,
+    "waits": 2,
     "sequence": [
       "-- a connection from the pool",
       "SELECT devices",
@@ -82,6 +87,7 @@
     "pings": 2,
     "prepared": 0,
     "commits": 1,
+    "waits": 1,
     "sequence": [
       "-- a connection from the pool",
       "SELECT devices",
@@ -98,6 +104,7 @@
     "pings": 1,
     "prepared": 0,
     "commits": 0,
+    "waits": 0,
     "sequence": [
       "-- a connection from the pool",
       "SELECT sends"
@@ -109,6 +116,7 @@
     "pings": 1,
     "prepared": 0,
     "commits": 3,
+    "waits": 3,
     "sequence": [
       "-- a connection from the pool",
       "SELECT sends",

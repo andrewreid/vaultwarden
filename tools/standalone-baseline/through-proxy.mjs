@@ -21,8 +21,14 @@ export async function startThroughProxy(env = {}) {
     const proxy = await PostgresProxy.start(DATABASE_URL);
     try {
         // No job may run in between
-        const server = await Server.start({ DATABASE_URL: proxy.url, JOB_POLL_INTERVAL_MS: "0", ...env });
-        return { proxy, recorder: new Recorder(server), stop: () => server.stop().finally(() => proxy.stop()) };
+        const settings = { DATABASE_URL: proxy.url, JOB_POLL_INTERVAL_MS: "0", ...env };
+        const server = await Server.start(settings);
+        return {
+            proxy,
+            recorder: new Recorder(server),
+            restart: () => server.restart(settings),
+            stop: () => server.stop().finally(() => proxy.stop()),
+        };
     } catch (e) {
         await proxy.stop();
         // Without most of the log that it has. `--test-force-exit` can cut a long report off, and then Node.js never ends.

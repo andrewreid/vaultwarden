@@ -6,6 +6,7 @@
 
 import assert from "node:assert/strict";
 import { before, describe, test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 
 import { PASSWORD_HASH, encrypted, signUp } from "./lib.mjs";
 import {
@@ -32,11 +33,18 @@ const NOW = {
     "file Send delete, interrupted": CURRENT, // FIL-03
     "sync, query failed": CURRENT, // IAM-04, which has to take it on: no package names it
     "session, query failed": CURRENT, // IAM-04
+    "session, write failed": CURRENT, // IAM-04
+    "policy, query failed": CURRENT, // IAM-04, which has to take it on: no package names it
+    "emergency contacts, query failed": CURRENT, // IAM-04, which has to take it on: no package names it
 };
 
+// `states` has what is left today and at the target. The target can be a list, when there is more than one way to get there.
 function leaves(name, state, states) {
-    assert.notDeepEqual(states[CURRENT], states[TARGET]);
-    assert.deepEqual(state, states[NOW[name]], `${name}: not what it leaves at the ${NOW[name]}`);
+    const targets = [states[TARGET]].flat();
+    for (const target of targets) assert.notDeepEqual(states[CURRENT], target);
+    const expected = NOW[name] === CURRENT ? [states[CURRENT]] : targets;
+    if (expected.some((one) => isDeepStrictEqual(state, one))) return;
+    assert.deepEqual(state, expected[0], `${name}: not what it leaves at the ${NOW[name]}`);
 }
 
 // The statements to interrupt
@@ -55,18 +63,38 @@ async function start(t) {
     t.after(service.stop);
     return {
         ...service,
-        // Runs `action` with a fault, and returns its answer. The fault has to happen.
-        async interrupted([mode, sql, options], action) {
+        // Runs `action` with a fault, and returns its answer. The fault has to happen, and if it comes after the statement,
+        // PostgreSQL must have done what `completed` says.
+        async interrupted([mode, sql, { completed, ...options } = {}], action) {
             const fault = service.proxy.interrupt(mode, sql, options);
             try {
                 return await action();
             } finally {
                 service.proxy.clear();
                 assert.ok(fault.fired, `no statement matched ${sql}`);
+                assert.equal(fault.completed, completed);
+            }
+        },
+        // Calls `request`, and runs `action` while it waits at the statement. Returns what both return. Nothing here waits
+        // without an end: a request times out, and if it is answered without having been held, that is an error.
+        async whileHeld(sql, request, action) {
+            const fault = service.proxy.interrupt("hold", sql);
+            try {
+                const held = request();
+                const early = held.then(() => Promise.reject(new Error(`nothing was held at ${sql}`)));
+                await Promise.race([fault.held, early]);
+                const meanwhile = await action();
+                service.proxy.clear();
+                return [await held, meanwhile];
+            } finally {
+                service.proxy.clear();
             }
         },
     };
 }
+
+// What a client makes of an answer: that the server is in trouble, or whatever `details` finds in it
+const outcome = ({ status, body }, details = () => ({})) => (status >= 500 ? "outage" : { status, ...details(body) });
 
 const revisionOf = (device) => device.ok("GET", "/api/accounts/revision-date");
 const createFolder = (device, name) => device.ok("POST", "/api/folders", { name: encrypted(name) });
@@ -95,9 +123,16 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
     const ROTATED = ["folder", "first item", "second item"];
     const ageOf = (value, label) => [OLD, NEW].find((age) => value === encrypted(`${label}, ${age} key`));
 
-    // An account with one of each, encrypted with the old key, and the request that replaces that key
+    // An account with one of each, encrypted with the old key, and the request that replaces that key. Its device is a
+    // trusted one, so it has a copy of the account key that doesn't need the password.
     async function accountToRotate(recorder, name) {
         const device = await signUp(recorder, name);
+        const trusted = (age) => ({
+            encryptedUserKey: encrypted(`trusted device, ${age} key`),
+            encryptedPublicKey: encrypted(`public key, ${age} key`),
+        });
+        const deviceKeys = { ...trusted(OLD), encryptedPrivateKey: encrypted("device private key") };
+        await device.ok("PUT", `/api/devices/${device.id}/keys`, deviceKeys);
         const folder = await createFolder(device, `folder, ${OLD} key`);
         const items = [];
         for (const label of ["first item", "second item"]) items.push(await createItem(device, `${label}, ${OLD} key`));
@@ -115,7 +150,8 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
                         masterKeyEncryptedUserKey: encrypted(`account, ${NEW} key`),
                     },
                     ...{ emergencyAccessUnlockData: [], organizationAccountRecoveryUnlockData: [] },
-                    ...{ passkeyUnlockData: [], deviceKeyUnlockData: [], v2UpgradeToken: null },
+                    ...{ passkeyUnlockData: [], v2UpgradeToken: null },
+                    deviceKeyUnlockData: [{ deviceId: device.id, ...trusted(NEW) }],
                 },
                 accountKeys: {
                     userKeyEncryptedAccountPrivateKey: encrypted(`private key, ${NEW} key`),
@@ -130,8 +166,9 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         return { device, rotate };
     }
 
-    // Which key everything is encrypted with, as a client finds it that logs in afterwards
-    async function keysOf(device) {
+    // Which key everything is encrypted with, as a client finds it that logs in afterwards. `account` is the key that the
+    // password gives, `device` the one that the trusted device has.
+    async function keysOf(device, proxy) {
         const client = device.recorder.device(device.account, "afterwards");
         const { status } = await client.login();
         const account = status === 200 ? OLD : NEW;
@@ -141,71 +178,100 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         const items = ["first item", "second item"].map((label) =>
             ciphers.map(({ name }) => ageOf(name, label)).find(Boolean),
         );
-        return { account, folder: ageOf(folders[0].name, "folder"), send: ageOf(sends[0].key, "Send"), items };
+        const [[wrapped]] = await proxy.query(`SELECT encrypted_user_key FROM devices WHERE uuid = '${device.id}'`);
+        return {
+            ...{ account, device: ageOf(wrapped, "trusted device") },
+            ...{ folder: ageOf(folders[0].name, "folder"), send: ageOf(sends[0].key, "Send"), items },
+        };
     }
 
     test("key rotation", async (t) => {
-        const { recorder, interrupted } = await start(t);
-        const nothing = { account: OLD, folder: OLD, send: OLD, items: [OLD, OLD], refresh: 200 };
+        const { recorder, proxy, interrupted } = await start(t);
+        // `access` is whether the access token from before is still good, `refresh` the same for the refresh token
+        const nothing = {
+            ...{ account: OLD, device: OLD, folder: OLD, send: OLD, items: [OLD, OLD] },
+            ...{ access: 200, refresh: 200 },
+        };
         // In the order of the writes
         const stages = [
-            ["before the Send", ["cut", into("sends")], { ...nothing, folder: NEW }],
-            ["before the first item", ["cut", into("ciphers")], { ...nothing, folder: NEW, send: NEW }],
+            ["before the trusted device", ["cut", into("devices")], { ...nothing, folder: NEW }],
+            ["before the Send", ["cut", into("sends")], { ...nothing, folder: NEW, device: NEW }],
+            ["before the first item", ["cut", into("ciphers")], { ...nothing, folder: NEW, device: NEW, send: NEW }],
             [
                 "before the second item",
                 ["cut", into("ciphers"), { skip: 1 }],
-                { ...nothing, folder: NEW, send: NEW, items: [NEW, OLD] },
+                { ...nothing, folder: NEW, device: NEW, send: NEW, items: [NEW, OLD] },
             ],
             [
                 "before the sessions end",
-                ["cut", into("devices")],
-                { ...nothing, folder: NEW, send: NEW, items: [NEW, NEW] },
+                ["cut", into("devices"), { skip: 1 }],
+                { ...nothing, folder: NEW, device: NEW, send: NEW, items: [NEW, NEW] },
             ],
             [
-                // Nothing that is left can be read with the key that is left
+                // The password gives a key that can't read what is left. Only the trusted device has the key that can.
                 "before the account",
                 ["cut", into("users")],
-                { account: OLD, folder: NEW, send: NEW, items: [NEW, NEW], refresh: 400 },
+                { ...nothing, folder: NEW, device: NEW, send: NEW, items: [NEW, NEW], refresh: 400 },
             ],
         ];
         for (const [i, [stage, fault, current]] of stages.entries()) {
             await t.test(stage, async () => {
                 const { device, rotate } = await accountToRotate(recorder, `rotation-${i}`);
-                const { status } = await interrupted(fault, rotate);
-                assert.ok(status >= 400);
-                const state = { ...(await keysOf(device)), refresh: (await device.refresh()).status };
+                assert.equal((await interrupted(fault, rotate)).status, 400);
+                const state = {
+                    ...(await keysOf(device, proxy)),
+                    access: (await device.call("GET", "/api/accounts/revision-date")).status,
+                    refresh: (await device.refresh()).status,
+                };
                 leaves("rotation, interrupted", state, { current, target: nothing });
             });
         }
         await t.test("not interrupted", async () => {
             const { device, rotate } = await accountToRotate(recorder, "rotation");
             assert.equal((await rotate()).status, 200);
-            assert.deepEqual(await keysOf(device), { account: NEW, folder: NEW, send: NEW, items: [NEW, NEW] });
+            assert.deepEqual(await keysOf(device, proxy), {
+                ...{ account: NEW, device: NEW, folder: NEW, send: NEW, items: [NEW, NEW] },
+            });
+            assert.equal((await device.call("GET", "/api/accounts/revision-date")).status, 401);
+            assert.equal((await device.refresh()).status, 400);
         });
     });
 
     test("key rotation while another device adds an item", async (t) => {
-        const { recorder, proxy } = await start(t);
+        const { recorder, proxy, whileHeld } = await start(t);
         const { device, rotate } = await accountToRotate(recorder, "alice");
         const other = await secondDevice(device);
-        const fault = proxy.interrupt("hold", into("users"));
-        const rotation = rotate();
-        await fault.held;
-        const added = other.call("POST", "/api/ciphers", login(`added, ${OLD} key`));
-        // At the target it may have to wait for the rotation. It doesn't today, so this doesn't take the time.
-        let timer;
-        await Promise.race([added, new Promise((resolve) => (timer = setTimeout(resolve, 3000)))]);
-        clearTimeout(timer);
-        proxy.clear();
-        const answers = await Promise.all([rotation, added]);
-        assert.ok(answers.some(({ status }) => status === 200));
+        const name = "rotation, item added meanwhile";
+        const item = login(`added, ${OLD} key`);
+        // Today the item is added while the rotation is held. At the target it may have to wait for the rotation, and only
+        // then is there a limit to how long the rotation waits for it.
+        let adding;
+        const [rotation] = await whileHeld(into("users"), rotate, async () => {
+            adding = other.call("POST", "/api/ciphers", item);
+            if (NOW[name] === CURRENT) return adding;
+            let timer;
+            await Promise.race([adding, new Promise((resolve) => (timer = setTimeout(resolve, 3000)))]);
+            clearTimeout(timer);
+        });
+        const added = await adding;
 
-        const { account } = await keysOf(device);
+        const { account } = await keysOf(device, proxy);
         const client = recorder.device(device.account, "reader");
         await client.login(account === OLD ? PASSWORD_HASH : NEW_PASSWORD);
-        const { ciphers } = await sync(client);
-        const readable = ciphers.every(({ name }) => name !== encrypted(`added, ${OLD} key`)) || account === OLD;
-        leaves("rotation, item added meanwhile", { readable }, { current: { readable: false }, target: { readable: true } });
+        const stored = (await sync(client)).ciphers.find(({ name }) => name === item.name);
+        // What is stored is what was answered
+        assert.equal(account, rotation.status === 200 ? NEW : OLD);
+        assert.equal(stored?.id, added.status === 200 ? added.body.id : undefined);
+        if (stored) assert.equal(stored.login.password, item.login.password);
+        const answer = ({ status }) => (status >= 400 && status < 500 ? "refused" : status);
+        leaves(name, { rotation: answer(rotation), added: answer(added) }, {
+            // It is encrypted with a key that is gone
+            current: { rotation: 200, added: 200 },
+            target: [
+                { rotation: 200, added: "refused" },
+                { rotation: "refused", added: 200 },
+            ],
+        });
     });
 
     test("password change", async (t) => {
@@ -219,8 +285,9 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
                 ...{ newMasterPasswordHash: NEW_PASSWORD, key: encrypted(`account, ${NEW} key`) },
             }),
         );
-        assert.ok(status >= 400);
+        assert.equal(status, 400);
         assert.equal((await recorder.device(alice.account, "afterwards").login()).status, 200, "the password is the old one");
+        // This needs the access token of the second device, which is still good
         const loggedOut = (await notified(hub, second)).includes(LOG_OUT);
         leaves(
             "password change, interrupted",
@@ -233,40 +300,41 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         const { recorder, interrupted } = await start(t);
         const alice = await signUp(recorder, "alice");
         const folders = { [OLD]: await createFolder(alice, OLD), [NEW]: await createFolder(alice, NEW) };
-        const nothing = { revisionMoved: false, attachment: OLD, name: OLD, folder: OLD, favorite: false };
+        const nothing = { revisionMoved: false, attachment: [OLD, OLD], name: OLD, folder: OLD, favorite: false };
+        const attachment = [NEW, NEW];
         const stages = [
             // The attachment already has the name and the key that belong to the edit
-            ["before the item", ["cut", into("ciphers")], { ...nothing, revisionMoved: true, attachment: NEW }],
+            ["before the item", ["cut", into("ciphers")], { ...nothing, revisionMoved: true, attachment }],
             [
                 "between the folders",
                 ["cut", into("folders_ciphers")],
-                { revisionMoved: true, attachment: NEW, name: NEW, folder: null, favorite: false },
+                { revisionMoved: true, attachment, name: NEW, folder: null, favorite: false },
             ],
             [
                 "before the favorite",
                 ["cut", into("favorites")],
-                { revisionMoved: true, attachment: NEW, name: NEW, folder: NEW, favorite: false },
+                { revisionMoved: true, attachment, name: NEW, folder: NEW, favorite: false },
             ],
         ];
         for (const [stage, fault, current] of stages) {
             await t.test(stage, async () => {
                 const { id } = await createItem(alice, OLD, { folderId: folders[OLD].id });
                 const { attachmentId } = await alice.ok("POST", `/api/ciphers/${id}/attachment/v2`, {
-                    ...{ key: encrypted("key"), fileName: encrypted(OLD), fileSize: fileContent.length },
+                    ...{ key: encrypted(`${OLD} key`), fileName: encrypted(OLD), fileSize: fileContent.length },
                 });
                 const revision = await revisionOf(alice);
                 const { status } = await interrupted(fault, () =>
                     alice.call("PUT", `/api/ciphers/${id}`, {
                         ...login(NEW, { folderId: folders[NEW].id, favorite: true }),
-                        attachments2: { [attachmentId]: { fileName: encrypted(NEW), key: encrypted("new key") } },
+                        attachments2: { [attachmentId]: { fileName: encrypted(NEW), key: encrypted(`${NEW} key`) } },
                     }),
                 );
-                assert.ok(status >= 400);
+                assert.equal(status, 400);
                 const item = await alice.ok("GET", `/api/ciphers/${id}`);
-                const age = (value) => [OLD, NEW].find((name) => value === encrypted(name));
+                const age = (value, suffix = "") => [OLD, NEW].find((name) => value === encrypted(name + suffix));
                 const state = {
                     revisionMoved: (await revisionOf(alice)) !== revision,
-                    attachment: age(item.attachments[0].fileName),
+                    attachment: [age(item.attachments[0].fileName), age(item.attachments[0].key, " key")],
                     name: age(item.name),
                     folder: [OLD, NEW].find((name) => folders[name].id === item.folderId) ?? null,
                     favorite: item.favorite,
@@ -284,16 +352,18 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         const reserved = await alice.ok("POST", `/api/ciphers/${id}/attachment/v2`, {
             ...{ key: encrypted("key"), fileName: encrypted("file"), fileSize: fileContent.length },
         });
-        await alice.upload(`/api${reserved.url}`, "file", fileContent);
+        assert.equal((await alice.upload(`/api${reserved.url}`, "file", fileContent)).status, 200);
         const granted = await alice.ok("GET", `/api/ciphers/${id}/attachment/${reserved.attachmentId}`);
+        const download = async () => (await recorder.call("anyone", "GET", granted.url)).body;
+        assert.equal(await download(), fileContent);
         const { status } = await interrupted(["cut", deleteFrom("ciphers")], () => alice.call("DELETE", `/api/ciphers/${id}`));
-        assert.ok(status >= 400);
+        assert.equal(status, 400);
         const item = await alice.ok("GET", `/api/ciphers/${id}`);
         const state = {
             inFolder: item.folderId !== null,
             favorite: item.favorite,
             attachments: item.attachments?.length ?? 0,
-            file: (await recorder.call("anyone", "GET", granted.url)).body === fileContent,
+            file: (await download()) === fileContent,
         };
         leaves("item delete, interrupted", state, {
             current: { inFolder: false, favorite: false, attachments: 0, file: false },
@@ -302,22 +372,31 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
     });
 
     test("creation of an organization", async (t) => {
-        const { recorder, interrupted } = await start(t);
+        const { recorder, proxy, interrupted } = await start(t);
         const alice = await signUp(recorder, "alice");
         const { status } = await interrupted(["cut", into("collections")], () =>
             alice.call("POST", "/api/organizations", organizationData(alice)),
         );
-        assert.ok(status >= 400);
-        const { profile, collections } = await sync(alice);
+        assert.equal(status, 400);
+        // From the tables, as rows that the account can't see are left behind just the same
+        const org = `SELECT uuid FROM organizations WHERE billing_email = '${alice.account.email}'`;
+        const [counts] = await proxy.query(`SELECT (SELECT count(*) FROM (${org}) AS orgs),
+            (SELECT count(*) FROM users_organizations WHERE org_uuid IN (${org})),
+            (SELECT count(*) FROM collections WHERE org_uuid IN (${org}))`);
+        const [organizations, memberships, collections] = counts.map(Number);
+        const { profile } = await sync(alice);
         leaves(
             "organization creation, interrupted",
-            { organizations: profile.organizations.length, collections: collections.length },
-            { current: { organizations: 1, collections: 0 }, target: { organizations: 0, collections: 0 } },
+            { organizations, memberships, collections, seen: profile.organizations.length },
+            {
+                current: { organizations: 1, memberships: 1, collections: 0, seen: 1 },
+                target: { organizations: 0, memberships: 0, collections: 0, seen: 0 },
+            },
         );
     });
 
     test("membership and access", async (t) => {
-        const { recorder, interrupted } = await start(t);
+        const { recorder, proxy, interrupted } = await start(t);
         const alice = await signUp(recorder, "alice");
         const members = [await signUp(recorder, "bob"), await signUp(recorder, "carol")];
         const [bob] = members;
@@ -333,10 +412,16 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
                     users: ids.map((id) => ({ id, readOnly: false, hidePasswords: false, manage: false })),
                 }),
             );
-            assert.ok(status >= 400);
-            const seen = [];
-            for (const member of members) seen.push((await sync(member)).collections.some((c) => c.name === name));
-            leaves("collection access, interrupted", seen.filter(Boolean).length, { current: 1, target: 0 });
+            assert.equal(status, 400);
+            const [counts] = await proxy.query(`SELECT count(DISTINCT c.uuid), count(a.user_uuid) FROM collections c
+                LEFT JOIN users_collections a ON a.collection_uuid = c.uuid
+                WHERE c.org_uuid = '${org.id}' AND c.name = '${name}'`);
+            const [collections, members] = counts.map(Number);
+            leaves(
+                "collection access, interrupted",
+                { collections, members },
+                { current: { collections: 1, members: 1 }, target: { collections: 0, members: 0 } },
+            );
         });
 
         await t.test("removal that fails", async () => {
@@ -344,7 +429,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             const { status } = await interrupted(["fail", deleteFrom("users_organizations")], () =>
                 alice.call("DELETE", `/api/organizations/${org.id}/users/${ids[0]}`),
             );
-            assert.ok(status >= 400);
+            assert.equal(status, 400);
             assert.equal(await organizationsOf(bob), 1, "the member is still there");
             const announced = (await notified(hub, bob)).includes(SYNC_ORG_KEYS);
             leaves("member removal, failed", { announced }, { current: { announced: true }, target: { announced: false } });
@@ -386,7 +471,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             });
         });
         await t.test("that doesn't learn that it was committed", async () => {
-            leaves("import, answer to the commit lost", await importThree(["cut-after", COMMIT]), {
+            leaves("import, answer to the commit lost", await importThree(["cut-after", COMMIT, { completed: "COMMIT" }]), {
                 current: { ok: false, items: 3, revisionMoved: false },
                 target: { ok: false, items: 3, revisionMoved: true },
             });
@@ -394,17 +479,16 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
     });
 
     test("sync between a revision and its data", async (t) => {
-        const { recorder, proxy } = await start(t);
+        const { recorder, whileHeld } = await start(t);
         const alice = await signUp(recorder, "alice");
         const second = await secondDevice(alice);
-        const fault = proxy.interrupt("hold", into("folders"));
-        const created = createFolder(alice, "folder");
-        await fault.held;
-        const lastSync = Date.now();
-        const { folders } = await sync(second);
-        proxy.clear();
-        await created;
-        assert.equal(folders.length, 0);
+        let lastSync;
+        const [folder, before] = await whileHeld(into("folders"), () => createFolder(alice, "folder"), () => {
+            lastSync = Date.now();
+            return sync(second);
+        });
+        assert.equal(before.folders.length, 0);
+        assert.equal((await sync(second)).folders[0].id, folder.id);
         // A client only syncs again when the revision is later than the start of its last sync, by its own clock. So at
         // the target the revision isn't only stored with the data, but also taken late enough.
         // https://github.com/bitwarden/clients/blob/e1ebafd5dabb73fd26bf9c61dc512d414ed8ca80/libs/common/src/platform/sync/default-sync.service.ts#L260-L280
@@ -425,16 +509,18 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
 
         await t.test("delete of a file Send", async () => {
             const { url, sendResponse: send } = await alice.ok("POST", "/api/sends/file/v2", fileSendData(recorder));
-            await alice.upload(`/api${url}`, encrypted("file"), fileContent);
+            assert.equal((await alice.upload(`/api${url}`, encrypted("file"), fileContent)).status, 200);
             const token = await accessToken(send.accessId);
             const granted = await recorder.call("anyone", "POST", `/api/sends/access/file/${send.file.id}`, { token });
+            const download = async () => (await recorder.call("anyone", "GET", granted.body.url)).body;
+            assert.equal(await download(), fileContent);
             const { status } = await interrupted(["cut", deleteFrom("sends")], () =>
                 alice.call("DELETE", `/api/sends/${send.id}`),
             );
-            assert.ok(status >= 400);
+            assert.equal(status, 400);
             const state = {
                 listed: (await sync(alice)).sends.length === 1,
-                file: (await recorder.call("anyone", "GET", granted.body.url)).body === fileContent,
+                file: (await download()) === fileContent,
             };
             leaves("file Send delete, interrupted", state, {
                 current: { listed: true, file: false },
@@ -446,11 +532,11 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             const send = await alice.ok("POST", "/api/sends", sendData(recorder, { maxAccessCount: 1 }));
             const token = await accessToken(send.accessId);
             const access = () => recorder.call("anyone", "POST", "/api/sends/access", { token });
-            const { status } = await interrupted(["cut-after", /^UPDATE "sends"/], access);
-            assert.ok(status >= 400);
+            const { status } = await interrupted(["cut-after", /^UPDATE "sends"/, { completed: "UPDATE 1" }], access);
+            assert.equal(status, 400);
             // Nobody saw it and nobody will. That is the side to fail on, so there is no other target.
             assert.equal((await alice.ok("GET", `/api/sends/${send.id}`)).accessCount, 1);
-            assert.ok((await access()).status >= 400);
+            assert.equal((await access()).status, 404);
         });
     });
 
@@ -461,38 +547,113 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         await createItem(alice, "item", { folderId: folder.id });
         await createOrganization(alice);
         const before = await sync(alice);
-        assert.equal(before.ciphers[0].folderId, folder.id);
-        assert.equal(before.profile.organizations.length, 1);
-        const isOutage = ({ status }) => ({ isOutage: status >= 500 });
-        const states = { current: { isOutage: false }, target: { isOutage: true } };
 
         // The client replaces what it has by this
+        const folders = ({ ciphers }) => ({ items: ciphers.length, folder: ciphers[0]?.folderId });
+        const organizations = ({ profile }) => ({ organizations: profile.organizations.length });
+        assert.deepEqual(folders(before), { items: 1, folder: folder.id });
+        assert.deepEqual(organizations(before), { organizations: 1 });
         await t.test("folders of a sync", async () => {
             const answer = await interrupted(["fail", from("folders_ciphers")], () => alice.call("GET", "/api/sync"));
-            leaves("sync, query failed", isOutage(answer), states);
-            if (answer.status === 200) assert.equal(answer.body.ciphers[0].folderId, null);
+            leaves("sync, query failed", outcome(answer, folders), {
+                current: { status: 200, items: 1, folder: null },
+                target: "outage",
+            });
         });
         await t.test("organizations of a sync", async () => {
             const fault = ["fail", from("users_organizations"), { always: true }];
             const answer = await interrupted(fault, () => alice.call("GET", "/api/sync"));
-            leaves("sync, query failed", isOutage(answer), states);
-            if (answer.status === 200) assert.equal(answer.body.profile.organizations.length, 0);
+            leaves("sync, query failed", outcome(answer, organizations), {
+                current: { status: 200, organizations: 0 },
+                target: "outage",
+            });
         });
+
+        const error = ({ error }) => ({ error });
         for (const table of ["devices", "users"]) {
             await t.test(`${table} of an authenticated request`, async () => {
                 const answer = await interrupted(["fail", from(table)], () => alice.call("GET", "/api/accounts/revision-date"));
-                leaves("session, query failed", isOutage(answer), states);
-                if (answer.status < 500) assert.equal(answer.status, 401);
+                leaves("session, query failed", outcome(answer), { current: { status: 401 }, target: "outage" });
             });
             await t.test(`${table} of a refresh`, async () => {
                 const answer = await interrupted(["fail", from(table)], () => alice.refresh());
-                leaves("session, query failed", isOutage(answer), states);
-                if (answer.status < 500) assert.equal(answer.body.error, "invalid_grant");
+                leaves("session, query failed", outcome(answer, error), {
+                    current: { status: 400, error: "invalid_grant" },
+                    target: "outage",
+                });
             });
         }
         await t.test("account of a login", async () => {
             const answer = await interrupted(["fail", from("users")], () => alice.login());
-            leaves("session, query failed", isOutage(answer), states);
+            leaves("session, query failed", outcome(answer, ({ message }) => ({ message })), {
+                current: { status: 400, message: "Username or password is incorrect. Try again" },
+                target: "outage",
+            });
+        });
+    });
+
+    test("refresh that can't store its device", async (t) => {
+        const { recorder, interrupted } = await start(t);
+        const alice = await signUp(recorder, "alice");
+        // It stores it twice. Each is tried again for a few seconds.
+        for (const [which, skip, error] of [["first", 0, "invalid_grant"], ["second", 1, ""]]) {
+            await t.test(`the ${which} time`, async () => {
+                const fault = ["fail", into("devices"), { skip, always: true }];
+                const answer = await interrupted(fault, () => alice.refresh());
+                leaves("session, write failed", outcome(answer, ({ error }) => ({ error })), {
+                    current: { status: 400, error },
+                    target: "outage",
+                });
+                assert.equal((await alice.refresh()).status, 200, "the session is still there");
+            });
+        }
+    });
+
+    test("policy that can't be read", async (t) => {
+        const { recorder, interrupted } = await start(t);
+        const alice = await signUp(recorder, "alice");
+        const bob = await signUp(recorder, "bob");
+        const org = await createOrganization(alice);
+        const [id] = await join(alice, org.id, [], [bob]);
+        // That members need a second factor. It revokes those that don't have one.
+        const policy = { enabled: true, data: null };
+        await alice.ok("PUT", `/api/organizations/${org.id}/policies/0`, { policy });
+        const isMember = async () => (await sync(bob)).profile.organizations.length === 1;
+        const restore = () => alice.call("PUT", `/api/organizations/${org.id}/users/${id}/restore`, {});
+        assert.equal(await isMember(), false);
+        assert.equal((await restore()).status, 400);
+        assert.equal(await isMember(), false);
+
+        const answer = await interrupted(["fail", /^SELECT .* FROM "org_policies" WHERE/s], restore);
+        leaves("policy, query failed", { answer: outcome(answer), isMember: await isMember() }, {
+            current: { answer: { status: 200 }, isMember: true },
+            target: { answer: "outage", isMember: false },
+        });
+    });
+
+    test("emergency contact that can't be read", async (t) => {
+        const { recorder, interrupted } = await start(t);
+        const grantors = [await signUp(recorder, "alice"), await signUp(recorder, "bob")];
+        const [alice, bob] = grantors;
+        const { email } = recorder.account("contact");
+        for (const grantor of grantors) {
+            await grantor.ok("POST", "/api/emergency-access/invite", { email, type: 0, waitTimeDays: 7 });
+        }
+        const list = (grantor) => grantor.call("GET", "/api/emergency-access/trusted");
+        const count = ({ data }) => ({ contacts: data.length });
+        for (const grantor of grantors) assert.deepEqual(outcome(await list(grantor), count), { status: 200, contacts: 1 });
+        const revision = await revisionOf(bob);
+
+        const answer = await interrupted(["fail", /^SELECT .* FROM "users" WHERE \("users"."email"/s], () => list(alice));
+        const state = {
+            answer: outcome(answer, count),
+            invitations: [count((await list(alice)).body).contacts, count((await list(bob)).body).contacts],
+            revisionOfBobMoved: (await revisionOf(bob)) !== revision,
+        };
+        leaves("emergency contacts, query failed", state, {
+            // Listing the contacts of one account took back the invitations of both
+            current: { answer: { status: 200, contacts: 0 }, invitations: [0, 0], revisionOfBobMoved: true },
+            target: { answer: "outage", invitations: [1, 1], revisionOfBobMoved: false },
         });
     });
 });

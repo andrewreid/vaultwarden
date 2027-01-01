@@ -5,6 +5,7 @@
     "pings": 2,
     "prepared": 0,
     "commits": 0,
+    "waits": 0,
     "sequence": [
       "-- a connection from the pool",
       "SELECT devices",
@@ -35,6 +36,7 @@
     "pings": 2,
     "prepared": 0,
     "commits": 0,
+    "waits": 0,
     "sequence": [
       "-- a connection from the pool",
       "SELECT devices",

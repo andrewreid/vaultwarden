@@ -7,6 +7,8 @@
 
 import { connect, createServer } from "node:net";
 
+import { until } from "./lib.mjs";
+
 const SSL_REQUEST = 80877103;
 const GSS_REQUEST = 80877104;
 
@@ -33,10 +35,40 @@ const message = (type, body) => {
 // aborted as it is by any other failed statement.
 const FAILING_QUERY = message("Q", "DO $$ BEGIN RAISE EXCEPTION 'interrupted by the test'; END $$\0");
 
+// Calls `handle(type, bytes)` for each whole message of a stream, all but the first messages of a client have this form
+function messageReader(handle) {
+    let pending = Buffer.alloc(0);
+    return (data) => {
+        pending = Buffer.concat([pending, data]);
+        while (pending.length >= 5) {
+            const length = 1 + pending.readInt32BE(1);
+            if (pending.length < length) return;
+            const bytes = pending.subarray(0, length);
+            pending = pending.subarray(length);
+            handle(String.fromCharCode(bytes[0]), bytes);
+        }
+    };
+}
+
+// The values of a row
+function columnsOf(bytes) {
+    const columns = [];
+    for (let offset = 7; columns.length < bytes.readInt16BE(5); ) {
+        const length = bytes.readInt32BE(offset);
+        offset += 4;
+        columns.push(length < 0 ? null : bytes.toString("utf8", offset, offset + length));
+        offset += Math.max(length, 0);
+    }
+    return columns;
+}
+
+const textOf = (bytes) => bytes.subarray(5).toString("utf8").split("\0");
+
 export class PostgresProxy {
     #server;
     #upstream;
     #sockets = new Set();
+    #connections = new Set();
     #trips;
     #fault;
 
@@ -59,9 +91,21 @@ export class PostgresProxy {
         await new Promise((resolve) => this.#server.close(resolve));
     }
 
-    // Every round trip while `action` runs, as `{ kind, sql, summary }`. The kind is "prepare" when the statement is
-    // only parsed, which happens the first time that a connection uses it, "execute" when it runs, and "ping" when the
-    // pool checks the connection that it hands out.
+    // The rows that `sql` returns, as arrays of strings. It runs on a connection of the server while that is idle, so
+    // there is no need to log in. Only for when no request is under way.
+    async query(sql) {
+        const isIdle = ({ idle, query }) => idle && !query;
+        const connection = await until("a connection of the server is idle", () => [...this.#connections].find(isIdle));
+        return new Promise((resolve, reject) => {
+            connection.query = { rows: [], resolve, reject };
+            connection.server.write(message("Q", `${sql}\0`));
+        });
+    }
+
+    // Every round trip while `action` runs, as `{ kind, sql, summary, result }`. The kind is "prepare" when the
+    // statement is only parsed, which happens the first time that a connection uses it, "execute" when it runs, and
+    // "ping" when the pool checks the connection that it hands out. The result is what PostgreSQL says it did, such as
+    // "UPDATE 1".
     async record(action) {
         const trips = (this.#trips = []);
         try {
@@ -74,9 +118,10 @@ export class PostgresProxy {
 
     // Interrupts the next statement that matches `sql`, once `skip` of those have run:
     // - "cut": the connection is lost before the statement arrives. PostgreSQL rolls an open transaction back.
-    // - "cut-after": PostgreSQL runs the statement, and the connection is lost before its answer arrives.
+    // - "cut-after": PostgreSQL runs the statement, and the connection is lost before its answer arrives. `completed` is
+    //   then what PostgreSQL said that it did.
     // - "fail": PostgreSQL answers with an error, and the connection stays. With `always`, to all that match from then on.
-    // - "hold": it waits until `release()` is called. `held` resolves once it does.
+    // - "hold": it waits until `release()` is called. `held` resolves once it waits.
     // Returns the fault. `fault.fired` tells whether it happened. `clear()` takes it away, and releases it.
     interrupt(mode, sql, { skip = 0, always = false } = {}) {
         const fault = { mode, sql, skip, always, fired: false };
@@ -111,13 +156,34 @@ export class PostgresProxy {
             socket.on("error", cut);
             socket.on("close", () => {
                 this.#sockets.delete(socket);
+                this.#connections.delete(connection);
                 cut();
             });
         }
 
-        // Set while the answer to a statement must not reach the client
-        let swallow = false;
-        server.on("data", (data) => (swallow ? cut() : client.write(data)));
+        const connection = { server, idle: false };
+        this.#connections.add(connection);
+        // The statement that is under way, and the fault whose answer must not reach the client
+        let current;
+        let swallow;
+        server.on("data", messageReader((type, bytes) => {
+            const { query } = connection;
+            if (query) {
+                if (type === "D") query.rows.push(columnsOf(bytes));
+                if (type === "E") query.error = new Error(textOf(bytes).join(" "));
+                if (type !== "Z") return;
+                connection.query = undefined;
+                return query.error ? query.reject(query.error) : query.resolve(query.rows);
+            }
+            if (type === "C" && current) [current.result] = textOf(bytes);
+            // It is done, and ready for the next
+            if (type === "Z") connection.idle = String.fromCharCode(bytes[5]) === "I";
+            if (!swallow) return client.write(bytes);
+            if (type === "Z") {
+                swallow.completed = current.result;
+                cut();
+            }
+        }));
 
         const statements = new Map();
         let started = false;
@@ -129,12 +195,13 @@ export class PostgresProxy {
         const endTrip = async (kind) => {
             const buffer = Buffer.concat(trip);
             if (kind === "execute" && /^\s*SELECT 1\s*;?\s*$/.test(sql)) kind = "ping";
-            const current = { kind, sql, summary: summary(sql) };
+            current = { kind, sql, summary: summary(sql) };
+            connection.idle = false;
             trip = [];
             this.#trips?.push(current);
             const fault = this.#matchingFault(current);
             if (fault?.mode === "cut") return cut();
-            if (fault?.mode === "cut-after") swallow = true;
+            if (fault?.mode === "cut-after") swallow = fault;
             if (fault?.mode === "fail") return server.write(FAILING_QUERY);
             if (fault?.mode === "hold") {
                 fault.onHeld();
@@ -143,50 +210,40 @@ export class PostgresProxy {
             server.write(buffer);
         };
 
+        const readMessages = messageReader((type, bytes) => {
+            // The password messages
+            if (type === "p") return server.write(bytes);
+            trip.push(bytes);
+            if (type === "P") {
+                const [name, text] = textOf(bytes);
+                statements.set(name, text);
+                sql = text;
+                parsed = true;
+            } else if (type === "B") {
+                sql = statements.get(textOf(bytes)[1]);
+                parsed = false;
+            } else if (type === "Q") {
+                [sql] = textOf(bytes);
+                endTrip("execute");
+            } else if (type === "S") {
+                endTrip(parsed ? "prepare" : "execute");
+            } else if (type === "X") {
+                server.end(Buffer.concat(trip));
+            }
+        });
+        // The first messages have no type
         client.on("data", (data) => {
+            if (started) return readMessages(data);
             pending = Buffer.concat([pending, data]);
-            for (;;) {
-                // The first messages have no type
-                const header = started ? 1 : 0;
-                if (pending.length < header + 4) return;
-                const length = header + pending.readInt32BE(header);
-                if (pending.length < length) return;
-                const bytes = pending.subarray(0, length);
-                pending = pending.subarray(length);
-                if (!started) {
-                    const code = bytes.readInt32BE(4);
-                    if (code === SSL_REQUEST || code === GSS_REQUEST) {
-                        client.write("N");
-                    } else {
-                        started = true;
-                        server.write(bytes);
-                    }
-                    continue;
-                }
-                const type = String.fromCharCode(bytes[0]);
-                const strings = () => bytes.subarray(5).toString("latin1").split("\0");
-                // The password messages
-                if (type === "p") {
+            while (!started && pending.length >= 8 && pending.length >= pending.readInt32BE(0)) {
+                const bytes = pending.subarray(0, pending.readInt32BE(0));
+                pending = pending.subarray(bytes.length);
+                if ([SSL_REQUEST, GSS_REQUEST].includes(bytes.readInt32BE(4))) {
+                    client.write("N");
+                } else {
+                    started = true;
                     server.write(bytes);
-                    continue;
-                }
-                trip.push(bytes);
-                if (type === "P") {
-                    const [name, text] = strings();
-                    statements.set(name, text);
-                    sql = text;
-                    parsed = true;
-                } else if (type === "B") {
-                    sql = statements.get(strings()[1]);
-                    parsed = false;
-                } else if (type === "Q") {
-                    [sql] = strings();
-                    endTrip("execute");
-                } else if (type === "S") {
-                    endTrip(parsed ? "prepare" : "execute");
-                } else if (type === "X") {
-                    server.end(Buffer.concat(trip));
-                    return;
+                    readMessages(pending);
                 }
             }
         });

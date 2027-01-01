@@ -41,20 +41,26 @@ async function warm(proxy, action) {
     return summarize(await proxy.record(action));
 }
 
-// `commits` are the ones that may have to wait for a standby: of a transaction, and of each write outside of one. A write
-// that turns out to change no row, such as the `DELETE archives` of an edit, is among them but doesn't have to wait.
+// `commits` are the statements that could have to wait for a standby: the commit of a transaction, and each write outside
+// of one. `waits` are those of them that changed a row, going by what PostgreSQL answered. Only these do wait.
 function summarize(trips) {
     const count = (kind) => trips.filter((trip) => trip.kind === kind).length;
     const statements = [];
-    let commits = 0;
+    let [commits, waits] = [0, 0];
     let transaction = false;
-    for (const { kind, summary } of trips) {
+    let changes = false;
+    for (const { kind, summary, result } of trips) {
         if (kind === "ping") statements.push("-- a connection from the pool");
         if (kind !== "execute") continue;
         statements.push(summary);
-        if (summary === "BEGIN") transaction = true;
+        if (summary === "BEGIN") [transaction, changes] = [true, false];
+        if (/^(INSERT|UPDATE|DELETE)/.test(result) && !result.endsWith(" 0")) changes = true;
         if (summary === "COMMIT") transaction = false;
-        if (summary === "COMMIT" || (!transaction && /^(INSERT|UPDATE|DELETE)/.test(summary))) commits++;
+        if (!transaction && /^(INSERT|UPDATE|DELETE|COMMIT)/.test(summary)) {
+            commits++;
+            if (changes) waits++;
+            changes = false;
+        }
     }
     return {
         roundTrips: trips.length,
@@ -62,6 +68,7 @@ function summarize(trips) {
         pings: count("ping"),
         prepared: count("prepare"),
         commits,
+        waits,
         sequence: folded(statements),
     };
 }
@@ -109,7 +116,7 @@ describe("round trips", { ...needsPostgres, concurrency: true }, () => {
         withoutGroups.recorder.suffix = recorder.suffix;
         const again = withoutGroups.recorder.device(bob.account, "without groups");
         await again.login();
-        counts["sync, S-org, groups disabled"] = await warm(withoutGroups.proxy, syncs(again));
+        counts["sync, S-org, without groups"] = await warm(withoutGroups.proxy, syncs(again));
         matchesExpected(t, "round-trips.sync", counts);
     });
 
@@ -126,6 +133,19 @@ describe("round trips", { ...needsPostgres, concurrency: true }, () => {
         counts["sync, S-large at a tenth"] = await warm(proxy, () => sync(dave));
         counts["sync, S-large at a tenth, as the owner"] = await warm(proxy, () => sync(carol));
         matchesExpected(t, "round-trips.sync-large", counts);
+    });
+
+    test("of the first sync on a new connection", async (t) => {
+        const { proxy, recorder, restart } = await start(t);
+        const counts = {};
+        const alice = await signUp(recorder, "alice");
+        const first = async () => summarize(await proxy.record(() => sync(alice)));
+        await restart();
+        counts["sync, no items, first request after a restart"] = await first();
+        await restart();
+        await alice.login();
+        counts["sync, no items, after a restart and a login"] = await first();
+        matchesExpected(t, "round-trips.cold", counts);
     });
 
     test("of a session, an edit and an import", async (t) => {
@@ -165,8 +185,16 @@ describe("round trips", { ...needsPostgres, concurrency: true }, () => {
         const shared = await filledOrganization(carol, 2, 1);
         const { data } = await carol.ok("GET", `/api/ciphers/organization-details?organizationId=${shared.id}`);
         const editShared = () => carol.ok("PUT", `/api/ciphers/${data[0].id}`, login("edited", { organizationId: shared.id }));
-        await join(carol, shared.id, shared.collections, [members.pop()]);
+        const [dave] = await join(carol, shared.id, shared.collections, [members.pop()]);
         counts["edit, shared with 2 members"] = await warm(proxy, editShared);
+        // The members with access of their own and those with access through a group are two lists. Who is in both, is
+        // written to for each.
+        const group = await carol.ok("POST", `/api/organizations/${shared.id}/groups`, {
+            ...{ name: "Synthetic group", externalId: null, users: [dave] },
+            collections: shared.collections.map((id) => ({ id, readOnly: false, hidePasswords: false, manage: false })),
+        });
+        counts["edit, shared with 2 members, one also through a group"] = await warm(proxy, editShared);
+        await carol.ok("DELETE", `/api/organizations/${shared.id}/groups/${group.id}`);
         await join(carol, shared.id, shared.collections, members);
         counts["edit, shared with 11 members"] = await warm(proxy, editShared);
         matchesExpected(t, "round-trips.shared", counts);
