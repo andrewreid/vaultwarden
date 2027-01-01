@@ -135,9 +135,9 @@ Delivery is counted at the intended client, against a fixed committed revision R
 
 | ID | Objective | Target | Owner | Rationale |
 | --- | --- | --- | --- | --- |
-| J0 | Lease parameters | Lease 60 s from the last successful renewal. Renewal attempts 20 s and 40 s after it. The worker stops durable work and new external submissions at the earlier of boundary B or 50 s after it. | Pending · C5 | Two attempts precede the stop. 10 s separates the stop from the earliest takeover. |
+| J0 | Lease parameters | Lease 60 s from the last successful renewal. Renewal attempts 20 s and 40 s after it. The worker stops durable work and new external submissions at min(B, last successful renewal + 50 s), so the 50 s stop applies even while authority stays healthy. | Pending · C5 | Two attempts precede the stop. 10 s separates the stop from the earliest takeover. |
 | J1 | Takeover after worker or node loss | Another worker commits a claim with a higher generation ≤ 120 s after the fault | Pending · C5 | Up to 60 s of lease + 30 s poll + 30 s margin. |
-| J2 | Takeover after an authority change | Claims made before the change grant nothing after it. The first claim carries a higher generation whatever lease time is left, ≤ 60 s after workers become eligible. Workers become eligible with the row's API restore, never before. From the fault: 120 s for an in-site writer change, 180 s for a P3 writer or writer-site loss, 16 min for a P2 forced failover, 31 min for P3 authority lost. | Pending | Poll 30 s + 30 s margin. Does not depend on lease expiry. |
+| J2 | Takeover after an authority change | Claims made before the change grant nothing after it. The first claim carries a higher generation whatever lease time is left, ≤ 60 s after workers become eligible. Workers become eligible with the row's API restore, never before. From the fault: 120 s for an in-site writer change, 180 s for a P3 writer loss or a P3 writer-site loss where authority and required copies remain, 16 min for a P2 forced failover, 31 min for P3 authority lost. | Pending | Poll 30 s + 30 s margin. Does not depend on lease expiry. |
 | J3 | Stale worker | 0 accepted progress, completion or handler writes from a superseded generation. 0 external submissions after its stop deadline. | Pending | FND-01 lease and generation fence. |
 | J4 | Start lag without faults | Due run claimed ≤ 60 s after its scheduled instant. Exactly one run per job, instant and partition. | Pending | Two poll intervals. |
 | J5 | Missed runs after an outage | At most one catch-up run per cleanup job. Emergency timeouts evaluated before reminders. | Pending | Coalescing rule from the architecture. |
@@ -214,7 +214,7 @@ A drill runs under the steady workload with mutations in progress and a ledger o
 | API restore | Row's clock start | Start of the first 30 s window in which a probe per column performs a real operation at 1 per second, reads it back, and ≥ 99 % succeed | Public origin | ≤ target. Config probe refused throughout in managed mode. |
 | WS upgrade readiness | Row's clock start | Upgrade succeeds on both hubs | Test client | ≤ row's WS target |
 | WS fresh hint, rows where Write is S | Row's clock start | Hint for a fresh commit received | Test client | ≤ row's WS target |
-| WS degraded, rows where WS is D | Fault | End of the degraded period | Test clients and replica status | Existing sockets stay open and upgrades succeed. Degraded status visible ≤ 10 s. Same-replica hints still arrive where Write is S. No hint is required while commits are fenced. Listener recovery is N2. |
+| WS degraded, rows where WS is D | Fault | End of the degraded period | Test clients and replica status | On replicas that stay admitted through the fault, existing sockets stay open and upgrades succeed. Sockets on a lost node or a withdrawn side are expected to drop and are judged by upgrade readiness and N3. Degraded status visible ≤ 10 s. Same-replica hints still arrive where Write is S. No hint is required while commits are fenced. Listener recovery is N2. |
 | Push restore | Row's clock start | Exactly one submission for a fresh eligible commit | Push relay double | ≤ target |
 | Blocked commits | Fault | Read and existing Bytes probes for unbroken success. Mutation probes for refusal. | Public origin | Reads and existing Bytes never fail. 0 mutations acknowledged before the operator declaration. |
 | Strict rule restored | Qualifying copy at zero lag | First commit acknowledged under the strict rule | Database controller and ledger | ≤ 60 s, 0 failed requests. Resumption confirmed in the declaration record. |
@@ -278,16 +278,17 @@ This page resolves the FND-01 open decision assigned to FND-02.
 
 | Package | What it takes from here |
 | --- | --- |
-| DB-01 | Pin the sequential round-trip count of sync per cohort. The P3 remote budgets assume 21, 25 and 23, and the stated ceilings for other classes. |
+| DB-01 | Pin the sequential round-trip count for every qualified cohort and class. The P3 remote budgets assume 21, 25 and 23, and the stated ceilings for other classes. |
 | DB-06, NET-05 | Import needs batching or writer-local execution before the P3 remote column can be qualified. |
 | DB-07 | Writer restore 60 s (120 s in P3). Fast failure split 2 s + 2 s + reply within 5 s, including in-flight requests. Ambiguous outcomes listed, never replayed. |
 | FIL-05 | Required object copies per profile, completed-upload definition, expected state at the recovery point, 15 min asynchronous window, old signed URLs and presigned download latency |
+| LAB-02, DB-07, FIL-05, OBS-01 | Prove the clock-error allowance and the fence across open SQL sessions, uploads in flight and running workers. Retain the old writer's evidence so that a commit absent from the promoted history is observable. |
 | OBS-01 | The [measurement definitions](#measurement-definitions) are the objectives to map. Thresholds: lag 5 s, authority check lapse 15 s, withdrawal 30 s, policy age 120 s, lease 60 s. |
 | BUS-05, CFG-08 | N1 to N5, counted at the client. Convergence within 60 s without hints or replay. |
 | JOB-04 to JOB-06 | J0 to J5. Claims void after an authority change. Stop rule for external submissions. Worker eligibility follows API restore. |
 | AVL-03 to AVL-05 | Zero-escape rule, withdrawal deadlines, 5 s retryable errors, A1, A4, A7. Any stale-tolerant class needs owner approval. |
 | CFG-09 | A3: drain before activation, zero admissions under superseded restrictions |
-| NET-01 | Confirm the two client timing assumptions. N3 and C4 change if they differ. |
+| NET-01 | Verify dead-server detection and reconnect timing for each supported client. N3 and C4 change if they differ. |
 | LAB-01 to LAB-04 | Workload and cohorts, repetition count, backup rebuild clock, re-entry deadlines |
 | LAB-02 | Record the authority deadline D, the clock-error allowance and whether promotion waits for D or for positive fencing. The two-site layout cannot exercise "passive site, required copies remain". Placement may change, the acknowledgement rule may not. |
 | LAB-07 | P3 remote-site column and the ingress-only fallback rule |
