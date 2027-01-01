@@ -80,8 +80,6 @@ fi
 # The runner itself can hang too, such as on a truncated report, which only a deadline outside Node.js ends. It runs in
 # a process group of its own, led by a subshell that reports how Node.js exited and then stays until the group is killed,
 # so that the group's id can't be another's by then. Ctrl-C and a cancelled job only reach this script, which kills it.
-mkfifo "${scratch}/exit"
-exec 3<>"${scratch}/exit"
 signal=0
 trap 'signal=129' HUP
 trap 'signal=130' INT
@@ -92,24 +90,24 @@ set -m
   set +e +m
   export TMPDIR="${scratch}"
   node --test --test-concurrency=1 --test-timeout=120000 --test-force-exit "$@" "${fixtures[@]}"
-  echo "$?" >&3
+  echo "$?" >"${scratch}/exit-status"
   while kill -0 "$$"; do sleep 1; done
 ) </dev/null &
 runner=$!
 set +m
 
-# After the deadline there is one more read, so that a run that has finished keeps its own result
+# A run that has finished keeps its own result, even if this script only gets to see that after the deadline
 end=$((SECONDS + deadline))
-expired=""
 status=""
-while ((!signal)) && ! read -r -t 1 status <&3; do
-  if [[ -n "${expired}" ]]; then
+while ((!signal)) && [[ ! -s "${scratch}/exit-status" ]]; do
+  if ((SECONDS > end)) && [[ ! -s "${scratch}/exit-status" ]]; then
     echo "The tests did not finish within ${deadline} seconds (VW_BASELINE_DEADLINE_SECONDS) and were killed" >&2
     status=124
     break
   fi
-  ((SECONDS < end)) || expired=1
+  sleep 0.2
 done
+[[ -n "${status}" ]] || ((signal)) || status="$(<"${scratch}/exit-status")"
 # Also when Node.js has exited, as it can leave servers behind
 kill -KILL -- "-${runner}" 2>/dev/null || true
 wait "${runner}" 2>/dev/null || true
