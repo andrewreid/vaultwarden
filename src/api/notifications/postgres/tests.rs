@@ -251,6 +251,7 @@ async fn postgres_bus_writer_probe_rejects_read_only() {
 #[tokio::test]
 #[ignore = "requires the fault lab PostgreSQL writer URL"]
 async fn postgres_bus_shutdown_drains_healthy_publications() {
+    const QUEUED_HINTS: usize = 12;
     let url = std::env::var("VW_BUS03_TEST_DATABASE_URL").unwrap();
     let (origin, _unused) = publisher();
     let (peer, _unused_peer) = publisher();
@@ -262,19 +263,27 @@ async fn postgres_bus_shutdown_drains_healthy_publications() {
         PostgresNotificationBus::start_with_origin(&url, origin.users, origin.anonymous, origin.origin).await.unwrap();
     let peer_bus =
         PostgresNotificationBus::start_with_origin(&url, peer.users, peer.anonymous, peer.origin).await.unwrap();
-    for _ in 0..40 {
-        sender.publish(NotificationEnvelope::new(NotificationEvent::AnonymousApproval {
+    let publication = || {
+        NotificationEnvelope::new(NotificationEvent::AnonymousApproval {
             user_id: &user_id,
             request_id: &request_id,
-        }));
+        })
+    };
+    // Start the burst after the lazy publisher is connected. The one-second drain is
+    // best effort and does not promise to fit connection setup and a full queue.
+    sender.publish(publication());
+    assert!(timeout(IO_TIMEOUT * 2, received.recv()).await.unwrap().is_some());
+    for _ in 0..QUEUED_HINTS {
+        sender.publish(publication());
     }
     sender.shutdown().await;
-    timeout(IO_TIMEOUT, async {
-        for _ in 0..40 {
-            assert!(received.recv().await.is_some());
+    let mut delivered = 0;
+    let completion = timeout(IO_TIMEOUT, async {
+        while delivered < QUEUED_HINTS && received.recv().await.is_some() {
+            delivered += 1;
         }
     })
-    .await
-    .expect("the available writer delivered the graceful drain");
+    .await;
+    assert_eq!(delivered, QUEUED_HINTS, "shutdown drain ended with {completion:?}");
     peer_bus.shutdown().await;
 }

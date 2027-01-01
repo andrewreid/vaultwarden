@@ -16,6 +16,7 @@ use tokio_postgres::{
     AsyncMessage, Client, Config, Socket,
     config::{SslMode, SslNegotiation, TargetSessionAttrs},
     tls::MakeTlsConnect,
+    types::Type,
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
@@ -356,7 +357,11 @@ async fn publish(
                     return;
                 }
                 while let Some((payload, gap)) = &pending {
-                    let sent = timeout(IO_TIMEOUT, client.query_one(PUBLISH, &[&CHANNEL, &payload.as_str()])).await;
+                    let sent = timeout(
+                        IO_TIMEOUT,
+                        client.query_typed_one(PUBLISH, &[(&CHANNEL, Type::TEXT), (&payload.as_str(), Type::TEXT)]),
+                    )
+                    .await;
                     if !matches!(sent, Ok(Ok(_))) {
                         return;
                     }

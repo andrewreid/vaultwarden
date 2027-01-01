@@ -91,7 +91,7 @@ The listener delivers remote hints through the same SignalR encoder and 100-mess
 | BUS-04 post-commit forwarding, origin echo and duplicates | The adapter is best-effort and ignores its own origin. The real rollback drill covers the shared-cipher commit boundary. BUS-04 owns all-writer post-commit and actor filtering qualification, DB-04 revision ordering, and any additional duplicate policy. |
 | BUS-05 subscription and pending-approval recovery | Keep anonymous sockets for future approvals. BUS-05 owns rechecking pending approvals from SQL, refresh jitter and N1/N2/N4 convergence evidence with NET-03/LAB-01. V1 carries no sequence number, so events lost on origin crash are generally undetectable. |
 | DB-02 bootstrap and writer binding | Transfer deployment identity validation on every connection and reconnection to CFG-05, using the identity contract settled in DB-03. |
-| OBS transport costs | The driver prepares the publication statement on each send. OBS can measure the cost and decide whether to reuse it. |
+| OBS transport costs | Each publication binds typed parameters in one round trip. PostgreSQL still parses the statement on each send. OBS can measure that cost and evaluate statement reuse. |
 | CFG-05 activation | Validate the URI and coverage above, require uniform `ENABLE_WEBSOCKET`, and verify deployment identity before transport use. |
 
 ## Reproduce
