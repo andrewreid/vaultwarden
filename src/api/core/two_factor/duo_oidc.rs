@@ -484,3 +484,29 @@ pub async fn validate_duo_login(
         }
     }
 }
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use super::*;
+    use crate::db::test_db;
+
+    #[test]
+    fn a_context_is_extracted_once_and_before_its_deadline() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let store = state::store(&conn);
+            for (state, ttl, valid) in [("current", 20, true), ("expired", -1, false)] {
+                store.save_duo_context(state, "user@example.test", "nonce", ttl).await.unwrap();
+                let context = extract_context(state, &conn).await.unwrap();
+                assert_eq!(context.is_some(), valid, "{state}");
+                if let Some(context) = context {
+                    assert_eq!((context.state.as_str(), context.nonce.as_str()), (state, "nonce"));
+                    assert_eq!(context.user_email, "user@example.test");
+                }
+                // Either way, it is gone
+                assert!(store.find_duo_context(state).await.unwrap().is_none(), "{state}");
+                assert!(extract_context(state, &conn).await.unwrap().is_none(), "{state}");
+            }
+        });
+    }
+}

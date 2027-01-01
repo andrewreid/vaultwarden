@@ -237,3 +237,7 @@ impl AuthenticationStateStore for SqlAuthenticationStateStore<'_> {
         TwoFactorIncomplete::mark_complete(user_id, device_id, self.conn).await
     }
 }
+
+#[cfg(test)]
+#[path = "state/tests.rs"]
+mod tests;
