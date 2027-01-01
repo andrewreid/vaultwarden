@@ -93,19 +93,20 @@ impl Fixture {
 
     /// Waits until the process writes `marker` to stdout. Returns the status if it exits without doing so.
     fn wait_for(&mut self, marker: &str) -> Option<ExitStatus> {
-        self.poll(|stdout| stdout.contains(marker))
+        self.poll(|stdout, _| stdout.contains(marker))
     }
 
     /// Waits until the process exits.
     fn wait(&mut self) -> ExitStatus {
-        self.poll(|_| false).unwrap()
+        self.poll(|_, _| false).unwrap()
     }
 
-    fn poll(&mut self, done: impl Fn(&str) -> bool) -> Option<ExitStatus> {
+    /// Calls `done` with stdout so far and whether the process still runs, until it is or the process has exited.
+    fn poll(&mut self, done: impl Fn(&str, bool) -> bool) -> Option<ExitStatus> {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let status = self.child.as_mut().unwrap().try_wait().unwrap();
-            if done(&self.stream("stdout")) {
+            if done(&self.stream("stdout"), status.is_none()) {
                 return None;
             }
             if status.is_some() {
@@ -117,10 +118,14 @@ impl Fixture {
     }
 
     /// Runs a process that has to exit by itself, without serving.
-    fn exit_code(&mut self) -> Option<i32> {
+    fn run(&mut self) -> ExitStatus {
         self.spawn();
         let status = self.wait_for("Rocket has launched");
-        status.unwrap_or_else(|| panic!("it serves:\n{}", self.stream("stdout"))).code()
+        status.unwrap_or_else(|| panic!("it serves:\n{}", self.stream("stdout")))
+    }
+
+    fn exit_code(&mut self) -> Option<i32> {
+        self.run().code()
     }
 
     fn stream(&self, name: &str) -> String {
@@ -354,6 +359,15 @@ fn dotenv_does_not_hide_inputs_that_are_not_unicode() {
         assert_eq!(fixture.stream("stdout"), missing);
         assert_eq!(fixture.stream("stderr"), "");
     }
+
+    // Without a dotenv file nothing is replaced, but the encoding still comes before the conflict
+    for (name, other) in [("VW_PROVIDER_JOBS", "VW_PROVIDER_JOBS_FILE"), ("VW_PROVIDER_JOBS_FILE", "VW_PROVIDER_JOBS")]
+    {
+        assert_server_rejected(&format!("{name} is not valid Unicode"), |fixture| {
+            fixture.write("input", "local");
+            fixture.command.env(name, OsStr::from_bytes(b"postgresql\xff")).env(other, "input");
+        });
+    }
 }
 
 #[test]
@@ -366,11 +380,12 @@ fn inputs_are_rejected_when_nobody_reads_stderr() {
     assert_eq!(fixture.stream("stdout"), banner());
 }
 
-#[test]
-fn conflict_on_the_dotenv_file_still_panics() {
+/// Runs `--version` with both forms of `key`, which panics, and checks what that writes to stderr.
+fn run_conflict(key: &str, others: &[(&str, &str)]) -> (ExitStatus, String) {
+    let key_file = format!("{key}_FILE");
     let mut fixture = Fixture::new(&["--version"]);
-    fixture.command.env("ENV_FILE", "a").env("ENV_FILE_FILE", "b").env("VW_PROVIDER_JOBS", "postgresql");
-    let code = fixture.exit_code();
+    fixture.command.env(key, "a").env(&key_file, "b").envs(others.iter().copied());
+    let status = fixture.run();
 
     // The thread ID and the position in the file vary
     let stderr = fixture.stream("stderr");
@@ -380,16 +395,32 @@ fn conflict_on_the_dotenv_file_still_panics() {
     assert_eq!(mask_digits(site).trim_end_matches(['0', ':']), "src/util.rs", "{stderr}");
     assert_eq!(
         message,
-        "You should not define both ENV_FILE and ENV_FILE_FILE!\n\
-        note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+        format!(
+            "You should not define both {key} and {key_file}!\n\
+            note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+        )
     );
-    // A panic ends the process right away in the profiles with `panic = "abort"`
-    match code {
-        Some(code) => {
-            assert_eq!(code, 12);
-            assert_eq!(fixture.stream("stdout"), "Error loading config:\n  Any { .. }\n\n");
-        }
-        None => assert_eq!(fixture.stream("stdout"), ""),
+    (status, fixture.stream("stdout"))
+}
+
+#[test]
+fn conflict_on_the_dotenv_file_still_panics() {
+    // The profile of the binary decides how a panic ends it. One in the config itself, after the guard, shows which it is.
+    let (control, _) = run_conflict("DOMAIN", &[]);
+    #[cfg(unix)]
+    let aborts = std::os::unix::process::ExitStatusExt::signal(&control) == Some(6);
+    #[cfg(not(unix))]
+    let aborts = control.code() != Some(12);
+
+    let (status, stdout) = run_conflict("ENV_FILE", &[("VW_PROVIDER_JOBS", "postgresql")]);
+    if aborts {
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(6), "{status}");
+        assert_eq!(status.code(), control.code());
+        assert_eq!(stdout, "");
+    } else {
+        assert_eq!((control.code(), status.code()), (Some(12), Some(12)));
+        assert_eq!(stdout, "Error loading config:\n  Any { .. }\n\n");
     }
 }
 
@@ -418,8 +449,10 @@ fn backup_without_inputs() {
         panic!("{created:?}");
     };
     let name = backup.file_name().unwrap().to_str().unwrap();
-    assert_eq!(mask_digits(name), "db_00000000_000000.sqlite0");
-    assert_eq!(fixture.stream("stdout"), format!("Backup to 'data/{name}' was successful\n"));
+    let time = name.strip_prefix("db_").and_then(|name| name.strip_suffix(".sqlite3"));
+    assert_eq!(time.map(mask_digits).as_deref(), Some("00000000_000000"), "{name}");
+    let path = Path::new("data").join(name);
+    assert_eq!(fixture.stream("stdout"), format!("Backup to '{}' was successful\n", path.display()));
     assert_eq!(fixture.stream("stderr"), "");
 }
 
@@ -438,13 +471,15 @@ fn commands_that_load_the_config_reject_inputs() {
 }
 
 #[test]
-fn help_ignores_rejected_inputs() {
-    let mut fixture = Fixture::new(&["--help"]);
-    fixture.command.env("VW_PROVIDER_JOBS", "postgresql");
-    assert_eq!(fixture.exit_code(), Some(0));
+fn help_is_the_same_with_rejected_inputs() {
     let version = VERSION.unwrap_or("(Version info from Git not present)");
-    assert_eq!(fixture.stream("stdout"), format!("Vaultwarden {version}\n{}\n", golden("help.stdout")));
-    assert_eq!(fixture.stream("stderr"), "");
+    for jobs in [None, Some("postgresql")] {
+        let mut fixture = Fixture::new(&["--help"]);
+        fixture.command.envs(jobs.map(|jobs| ("VW_PROVIDER_JOBS", jobs)));
+        assert_eq!(fixture.exit_code(), Some(0));
+        assert_eq!(fixture.stream("stdout"), format!("Vaultwarden {version}\n{}\n", golden("help.stdout")));
+        assert_eq!(fixture.stream("stderr"), "");
+    }
 }
 
 #[cfg(not(sqlite))]
@@ -541,9 +576,9 @@ mod server {
         #[cfg(unix)]
         {
             let pid = fixture.child.as_ref().unwrap().id().to_string();
-            fixture.poll(|stdout| {
+            fixture.poll(|stdout, running| {
                 let received = stdout.contains("Received SIGTERM");
-                if !received {
+                if !received && running {
                     Command::new("kill").args(["-TERM", &pid]).status().unwrap();
                 }
                 received
