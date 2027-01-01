@@ -10,15 +10,15 @@
 
 ## Modes
 
-These are local serving states. Classify the side reached after routing, including a LAN path. Another surviving site evaluates its own evidence. Apply in this order.
+First distinguish external reachability from local admission. A client without a path sees O. Each running replica evaluates one of I, R, D and N for its own requests and jobs, including direct LAN traffic. A different site can have a different state.
 
 | ID | State | Entry and exit |
 | --- | --- | --- |
-| O | Offline | Process/site unavailable or no path to it. No server answer on that path. A running process unreachable by one client still evaluates its own authority for other requests and jobs. A stopped process restarts in R. |
-| I | Isolated | Reachable side has lost or cannot prove authority, is positively fenced, or cannot bound its authority clock. Withdraw, close both hubs, stop effects even over existing connections. A reachable local database or IdP cannot lift this fence. Restored connectivity leads only to R. |
-| R | Recovering | Alive but unadmitted. Includes startup, passive standby, drain, incompatible identity or release, expired policy and re-entry. A standby with no serving grant stays private. Loss of authority during recovery returns an activating side to I. |
-| D | Degraded | Already admitted, still authoritative, with at least one impaired capability, including a blocked commit path or a lost peer. Apply the tests below independently. A global fence moves it to I or R. |
-| N | Online | Admitted with all selected capabilities verified. Disabled features stay disabled. A secondary failure moves it to D. |
+| O | Offline | External observation only. No process, site or network path to answer. A process unreachable from one client can still serve others or run jobs. A stopped process does no work. |
+| I | Isolated | Positive fence in force, or this side held a serving grant and lost it (including unverifiable authority or an unbounded grant clock). Latch the fence, withdraw, close both hubs and stop effects. Neither local SQL nor restored connectivity clears it. Explicit release into private re-entry leads to R. |
+| R | Recovering | No isolation latch and unadmitted. Includes startup or passive standby with no grant since start, private re-entry after a cleared fence, activation checks, drain and withdrawal for key or policy failure. An activating side losing a held grant enters I. |
+| D | Degraded | Admitted with valid A, T, K and C but at least one impaired selected capability, missed distributed pull within bounds or lost peer. AVL-03 supplies peer loss from the controller's admitted membership and health observations. Peer loss alone changes mode, not required keys. Re-evaluate copy and transport evidence separately. |
+| N | Online | Admitted with valid A, T, K and C and no D condition. Disabled features stay disabled. |
 
 The wiki diagram also uses offline for the user experience after isolation. A reachable fenced side still returns I here. **No historical server data** in any mode (A6). Local unlock of an existing device cache is outside admission, with unknown age and no new trust, refresh, edits for replay or assurance of availability. See [client evidence](#client-evidence).
 
@@ -33,14 +33,15 @@ The proposed verified evaluator is synchronous. Observers supply evidence bound 
 | A | Infrastructure controller identifies this serving side and current writer history, with old sessions and credentials fenced and a live grant. DB-07 verifies endpoint identity, role and timeline on the pool too. A ping, DNS change or writable session alone is insufficient. | I for lost authority. A verified writer lacking a required synchronous copy instead loses W. |
 | T | Controller time correlated with monotonic elapsed time and a measured error bound inside the profile allowance. Check database time for leases and trusted time for JWTs, one-time codes, signed URLs and policy. | I if the grant cannot be bounded. If only a specific proof or deadline is uncertain, fail its key (for example F for a one-time code or AR for an attachment expiry that cannot be verified). |
 | K | NET-02 and CFG-05 compare trusted deployment, exact PEM identity, origin including path, web release, secret versions, compatible build and schema. No per-node key creation. | R on mismatch. Never report a local key error as an invalid user token. |
-| C | Managed release matched against trusted inputs, including normalized restrictions and schedule. A5 allows only declared compatible overlap. For a future distributed store verify the active revision, original expiry and activation barrier, independently of hints. | R on drift, unknown active restrictions or expiry. See below for bounded verification age. |
-| Q | Application connection to the verified writer can obtain a complete authorized result within deadline. Include guard, membership, device, policy, revision and serialization queries. AVL-03 probes a real read and distinguishes a pool failure from leadership loss. | Deny Q and W. One failed query vetoes that response even if the pool probe passed. No standby, empty substitute or partial success. |
+| C | Managed release matched against trusted inputs, including normalized restrictions and schedule. A5 allows only declared compatible overlap. For a future distributed store verify the active revision, original expiry and activation barrier, independently of hints. | Stay valid through missed pulls **before** the cutoff below while A3 holds. Enter R at cutoff, drift, supersession or unknown restrictions. |
+| Q | Application connection to the verified writer can obtain a complete authorized result within deadline. Include guard, membership, device, policy, revision and serialization queries. AVL-03 probes a real read and distinguishes a pool failure from leadership loss. | Deny Q and W. One failed required query vetoes that response even if the pool probe passed. A transfer verified independently under V needs no query. No standby, empty substitute or partial success. |
 | W | Q plus write permission, controller evidence of the profile's required copies and bounded durable commit progress on that history. Confirm at commit. Include blocked synchronous waits even when the writer answers reads. | Fence mutations, new grants, push and workers. Independently verified reads and existing Bytes may continue. Both hubs degrade. |
-| AR, SR | For attachments or Sends respectively, FIL-02/04 verify the intended namespace, credentials, client path and exact readable version against trusted completion evidence. An existing grant must independently bind scope, version and expiry. | No affected Grant or application Bytes. No inference from signing success or object existence alone. |
+| AR, SR | For attachments or Sends respectively, FIL-02/04 verify the intended namespace, credentials, client path and exact readable version against trusted completion evidence. For Bytes the version must match the grant using Q or V below. | No affected Grant or application Bytes. No inference from signing success or object existence alone. |
+| V | Independent, authenticated binding of an existing application grant to its exact immutable version, scope and expiry, verifiable without SQL. Check against the version actually served. | Require Q to verify the grant-to-version mapping. No effect on new grants. |
 | AW, SW | Per namespace, cross-replica visibility, usable write and cleanup path, recoverable versions, fenced old credentials and profile durability proved by backend status and cross-replica probes. Check scratch separately for uploads. | No affected Reserve, Upload, Delete or Purge. With copy loss alone AR or SR can still pass. Total namespace loss clears both bits for that namespace. |
 | U | Writable local multipart scratch with enough capacity and valid limits. Check on allocation and through transfer. | Stop upload. Independent reservation and download need no scratch. |
 | B | Dedicated current-writer listener subscribed, publish path healthy and gap checks passing for both hubs. BUS-03/05 observe reconnects, missing probes and incompatible envelopes. | Local delivery only, signal gap, resubscribe, request sync and check approvals separately. |
-| H | Local upgrade, channel and recipient checks work for the requested hub. Probe each handshake independently and observe queue eviction. | Reject affected upgrade or close affected connection. No effect on SQL admission. |
+| H | Local upgrade, channel and recipient checks work for the requested hub. Probe each handshake independently and observe queue eviction. | Reject affected upgrades and suppress unchecked delivery. Retain established transports when possible. No effect on SQL admission. |
 | P | Selected identity provider usable for this stage, with correct issuer, discovery, credentials and required exchange or userinfo response. Observe bounded request outcomes. | Only dependent SSO stages fail. An explicit, authoritative refusal differs from a timeout or provider configuration failure. |
 | F | Current factor requirements known, required method usable and its state readable and conditionally consumable. Include configured origins, factor secrets, Duo health/exchange, Yubico response or other selected verifier. | Deny that proof. Unknown requirements never mean no MFA. |
 | M | Configured mail transport usable, with bounded submission and positive acceptance when required. Probe transport and check actual submission. | Required mail fails the operation. Optional notice may be lost. No promise of inbox delivery. |
@@ -52,132 +53,223 @@ The proposed verified evaluator is synchronous. Observers supply evidence bound 
 
 Use [profile copy rules](FND-02-service-objectives.md#profiles-and-fixed-assumptions) with C1 for SQL and C6 for files, independently. No automatic downgrade. If C10 permits and an operator records single-site operation, retest against P1 and record the joint point and review deadline. Otherwise keep the affected bits false until copies return. Restore the strict rule when qualified. C8, C9, C12 and C13 affect workload and latency qualification only. Keep imports writer-local under the reference proposal. Forwarding alone leaves REL-03 open.
 
-**Policy age.** Managed policy has no cache-age exception. For REL-04 only, poll at startup, reconnect and A2 (proposed 30 s), prepare or drain before activation (A3), preserve original expiry over restart (A4). Proposed conservative rule for a missed pull while still admitted and guaranteed covered by the activation barrier: until the earlier of original expiry and last verification plus A1 (**C3 policy age**), allow only the rows marked `~` using that last verified policy. Their SQL data and authorization must still be current. At the cutoff or any evidence of supersession fence all public and worker rows. Never start or re-enter on cached verification. This narrower allowance needs owner approval. Default to strict current verification. On failure enter R, except when testing this bounded option in D. See [A1–A7](FND-02-service-objectives.md#policy-and-configuration-age).
+**Policy age.** Managed policy uses A5 release compatibility, with no cached-policy allowance. For REL-04 distributed policy, pull on startup, reconnect and A2 (proposed 30 s). The cutoff is `min(original expiry, last successful active-revision verification + A1 age selected by C3)`. Under A3 every admitted replica and worker must prepare or drain before activation. While this guarantee holds, a missed pull moves an admitted replica to D but **C stays true for every row strictly before cutoff**. Only verification age is bounded this way. No stale SQL, permissions or superseded restrictions. At or after cutoff C fails, as it does immediately on loss of the activation guarantee or known supersession. Withdraw into R, including workers, unless I already applies. Restart never renews age or expiry (A4). Always verify afresh before admission or re-entry (A7). See [A1–A7](FND-02-service-objectives.md#policy-and-configuration-age), [one lost pull](FND-02-service-objectives.md#consistency-checks) and [FND-05](FND-05-provider-rules.md#capabilities-and-combinations).
 
 ## Decision table
 
-The 74 rows give 370 HA cells and 74 standalone controls. Each cell ID is `AVL01.<row>.<column>`, for example `AVL01.LOGIN.D`. S is the standalone control. N, D, I, R and O are the five modes. Append a sorted list of failed keys to identify subcases, for example `AVL01.LOGIN.D.B+P`. Qualify conditional branches by the selected flow, such as `LOGIN.email.issue` or `LOGIN.totp.verify`. Row IDs survive route renames.
+The 74 rows give 370 HA cells and 74 standalone controls. Expanding 23 conditional rows into 58 branches gives 109 distinct operation cases, or 436 local HA decisions across N, D, I and R before injecting faults.
 
-1. S returns **=**, unchanged legacy dispatch for every input, even an outage. See [standalone](#standalone-control-and-gaps). **–** means no such standalone operation.
-2. For HA take the mode cell. **A** allows the attempt, **T** refuses with the FND-01 temporary service error (proposed HTTP 503, no credential error, no cache), **E** is terminal for this feature/profile, **O** means unreachable. **D** in a cell evaluates the requirements column. **J** allows a due worker step, **F** defers it without effects, **S** skips an optional effect without replay. **H** allows a degraded hub. **V** returns private capability status, including negative readiness. A stopped worker/side does no work. No client mutation is queued.
-3. For a **D** cell, require every listed key. W includes Q. A, T (clock), K and C are global except for private probes. `~` marks eligibility for the bounded policy rule above. `0` means no further key. Missing any requirement or required current verification yields **T** for requests, **F** for workers, **S** for optional effects. Otherwise use N. For admitted hubs with Q and H, missing B or W yields **H** instead of A. A failed required check outranks degradation. Any global fence wins. Close an existing socket on T. Private probes and permanent exclusions have literal cells.
-4. Select by actual effect before doing it. Combine requirements for nested work and all possible branches until narrowed authoritatively. A failed lookup cannot narrow them. An outage discovered after admission uses the same failed-key result as D. `?` on a key means apply the branch rules below. A dependency absent from the resolved set cannot veto the operation. Evaluate independent optional effects separately after commit. A column turning unsafe mid-request stops further effects. Use T if a response is still possible, otherwise terminate the stream and record ambiguity.
-5. These cells assume an enabled route, valid input and an entitled caller. A permits the existing protocol checks, never bypasses them. Only a verified rejection yields the existing terminal credential, permission, conflict or validation response. Missing user input for a working challenge yields the usual challenge, no session. Unavailable evidence needed to decide yields T, including on failure paths. E uses a definitive unsupported/managed response, proposed 400 for an authenticated admin action, no public test routes. Never synthesize an outage as a denial, redirect to login, logout frame or successful empty response.
+Preserve the base ID `AVL01.<row>.<column>`. The columns are S (standalone), N, D, I, R and O. For rows marked `branch` use `AVL01.<row>.<branch>.<column>` for the exact case. The branch table lists each `row.branch`. A base ID on such a row names a family. Append a dot and sorted failed keys joined by `+` for a fault case, for example `AVL01.LOGIN.factor.D.B+F`. Row and branch IDs survive route renames. Single letters in **requirements** are evidence keys. Outcomes use words throughout.
 
-The last column indexes [client evidence](#client-evidence). The operation description gives the effect that requires each check. The [route index](#route-index) assigns the whole source surface.
+1. **Standalone** bypasses policy entirely. `legacy` means unchanged dispatch even during outages. `absent` means no such operation. See [standalone](#standalone-control-and-gaps). All 74 O cells are external expectations (`unreachable`), outside the evaluator. Test them at the path or process boundary.
+2. **Read the column.** `allow` admits an attempt, `run` a due worker step, `report` private capability status including negative readiness. `temp_error` is the FND-01 retryable service error (proposed HTTP 503, no credential error, no cache). `unsupported` is terminal for this profile (proposed 400 on authenticated managed actions, no public test routes). `defer` suspends work until eligible again. `skip` drops an optional effect without replay. Queue no client mutations.
+3. **Resolve `check` in D.** Require all listed keys or the exact branch set below. W implies Q. `0` adds no requirement. Use either Q or V where marked. V is an alternative proof, so its absence alone with Q verified does not impair service. A, T, K and C gate admission globally, except private probes. Missing any required key means `temp_error` for requests, `defer` for jobs or `skip` for optional effects. Otherwise use N, subject to the socket rule. Use the literal outcome outside `check` except for the explicit `keep` override below. Reclassify immediately on global failure, even during D.
+4. **Sockets.** For either hub, `open` requires Q and H. With both, loss of B or W gives `degraded` (connect with a delivery gap). For `keep`, retain an existing connection in D, `degraded` if any of Q, H, B or W fails. Suppress delivery without current recipient checks, revalidate before resuming and signal gaps. Do not force reconnect for a transient pool failure. In I or R `temp_error` applies to new upgrades and `close` replaces it for `keep`. Close on confirmed revocation or expired authorization in any mode. Ordinary transport loss remains possible.
+5. **Choose by effect before dispatch.** Resolve branches from trusted state, never from a failed lookup. If a required selector cannot be determined, use the missing-key result. Combine requirements for nested steps. Test independent notices separately after commit. A key absent from the resolved set cannot veto the operation. Re-evaluate if evidence changes in flight. Stop further unsafe effects, return `temp_error` if possible, otherwise terminate the stream and record ambiguity.
+6. **Protocol checks remain mandatory.** Assume enabled features and eligible callers in the tables. Only verified rejection yields normal credential, permission, conflict or validation errors. A working challenge without an answer yields the ordinary prompt, no session. Missing evidence yields `temp_error` even on failure paths. Never synthesize a denial, login redirect, logout frame or successful empty response from an outage.
+
+The last column indexes [client evidence](#client-evidence). The [route index](#route-index) assigns handlers to rows.
 
 ### Identity and accounts
 
 | Row | Operation and reason | Required in D | S | N | D | I | R | O | Client |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| PRE | Prelogin KDF, known device, registration link check | Q | = | A | D | T | T | O | Login |
-| CHAL | Sign passkey login options or SSO prevalidation | W F? P? | = | A | D | T | T | O | Login |
-| LOGIN | Password, device creation and session | W F? M? | = | A | D | T | T | O | Login |
-| DEVICE | Password grant with approved device request, consume once | W F? M? | = | A | D | T | T | O | Login |
-| PASSKEY | WebAuthn grant, consume assertion and update credential | W F M? | = | A | D | T | T | O | Login |
-| PERSONAL | Personal API key, issue device access token | W M? | = | A | D | T | T | O | Login |
-| ORGKEY | Organization API key, issue organization token | W | = | A | D | T | T | O | Login |
-| START | OIDC authorization, record state and set binding | W P | = | A | D | T | T | O | Login |
-| CALLBACK | OIDC success or error callback, record result and clear binding | W | = | A | D | T | T | O | Login |
-| SSO | Authorization code, verify provider proof, link and redeem | W P F? M? | = | A | D | T | T | O | Login |
-| MFA | Challenge preparation, factor verification and recovery during login | W F M? | = | A | D | T | T | O | Login |
-| REFRESH | Native session renewal, including SSO authentication only | W | = | A | D | T | T | O | Refresh |
-| FEDERATED | Provider-bound refresh or userinfo, persist session | W P | = | A | D | T | T | O | Refresh |
-| REQUEST | Create, approve or deny device request | W | = | A | D | T | T | O | Approval |
-| POLL | Request status, list or response, verify requester | Q ~ | = | A | D | T | T | O | Approval |
-| REGISTER | Registration token, finish, initial password or JIT completion | W F? M? | = | A | D | T | T | O | Login |
-| MAIL | Verification, recovery, email change, mailed hint or OTP issue | W M? | = | A | D | T | T | O | Action |
-| PROOF | Protected lookup, key retrieval, OTP check, enrollment options | W F? | = | A | D | T | T | O | Action |
-| FACTOR | Factor and passkey management including challenge state | W F? M? | = | A | D | T | T | O | Action |
-| ACCOUNT | Account, trust, key ID, password, stamp, settings and revocation changes | W M? | = | A | D | T | T | O | Action |
-| ROTATE | Rewrap vault and keys, serialize against concurrent edits | W | = | A | D | T | T | O | Action |
-| RELAY | Explicit push registration or removal with local state | W L? | = | A | D | T | T | O | Action |
+| PRE | Prelogin KDF, known device, registration link check | Q | legacy | allow | check | temp_error | temp_error | unreachable | Login |
+| CHAL | Sign passkey login options or SSO prevalidation | branch | legacy | allow | check | temp_error | temp_error | unreachable | Login |
+| LOGIN | Password, device creation and session | branch | legacy | allow | check | temp_error | temp_error | unreachable | Login |
+| DEVICE | Password grant with approved device request, consume once | branch | legacy | allow | check | temp_error | temp_error | unreachable | Login |
+| PASSKEY | WebAuthn grant, consume assertion and update credential | branch | legacy | allow | check | temp_error | temp_error | unreachable | Login |
+| PERSONAL | Personal API key, issue device access token | branch | legacy | allow | check | temp_error | temp_error | unreachable | Login |
+| ORGKEY | Organization API key, issue organization token | W | legacy | allow | check | temp_error | temp_error | unreachable | Login |
+| START | OIDC authorization, record state and set binding | W P | legacy | allow | check | temp_error | temp_error | unreachable | Login |
+| CALLBACK | OIDC success or error callback, record result and clear binding | W | legacy | allow | check | temp_error | temp_error | unreachable | Login |
+| SSO | Authorization code, verify provider proof, link and redeem | branch | legacy | allow | check | temp_error | temp_error | unreachable | Login |
+| MFA | Challenge preparation, factor verification and recovery during login | branch | legacy | allow | check | temp_error | temp_error | unreachable | Login |
+| REFRESH | Native session renewal, including SSO authentication only | W | legacy | allow | check | temp_error | temp_error | unreachable | Refresh |
+| FEDERATED | Provider-bound refresh or userinfo, persist session | W P | legacy | allow | check | temp_error | temp_error | unreachable | Refresh |
+| REQUEST | Create, approve or deny device request | W | legacy | allow | check | temp_error | temp_error | unreachable | Approval |
+| POLL | Request status, list or response, verify requester | Q | legacy | allow | check | temp_error | temp_error | unreachable | Approval |
+| REGISTER | Registration token, finish, initial password or JIT completion | branch | legacy | allow | check | temp_error | temp_error | unreachable | Login |
+| MAIL | Verification, recovery, email change, mailed hint or OTP issue | branch | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| PROOF | Protected lookup, key retrieval, OTP check, enrollment options | branch | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| FACTOR | Factor and passkey management including challenge state | branch | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| ACCOUNT | Account, trust, key ID, password, stamp, settings and revocation changes | W | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| ROTATE | Rewrap vault and keys, serialize against concurrent edits | W | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| RELAY | Explicit push registration or removal with local state | branch | legacy | allow | check | temp_error | temp_error | unreachable | Action |
 
 ### Data and administration
 
 | Row | Operation and reason | Required in D | S | N | D | I | R | O | Client |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| SYNC | Complete vault and revision check | Q ~ | = | A | D | T | T | O | Sync |
-| READ | Other authorized metadata, vault, export and policy reads | Q ~ | = | A | D | T | T | O | Action |
-| EDIT | Single personal edit, create, folder, archive or soft delete | W | = | A | D | T | T | O | Action |
-| COMPOUND | Multiple items or coupled metadata, folder and favorite changes | W | = | A | D | T | T | O | Action |
-| SHARED | Shared edit, share or collection assignment, all recipient revisions | W | = | A | D | T | T | O | Action |
-| IMPORT | Personal or organization vault import | W | = | A | D | T | T | O | Action |
-| ORG | Organization, membership, policy, group, collection, role and key changes | W M? | = | A | D | T | T | O | Action |
-| INVITE | Organization invitations or directory import with possible user cleanup | W M? AW? SW? | = | A | D | T | T | O | Action |
-| RECOVER | Organization recovery including mandatory notice | W M | = | A | D | T | T | O | Action |
-| CONTACT | Emergency trusted list and detail, conditional cleanup | W | = | A | D | T | T | O | Action |
-| VIEW | Emergency granted list, policies, approved view or takeover material | Q ~ | = | A | D | T | T | O | Action |
-| EMERGENCY | Emergency grant transitions or takeover password change | W M? | = | A | D | T | T | O | Action |
-| EVENTS | Collect enabled client events | W | = | A | D | T | T | O | Action |
-| ADMINREAD | Admin pages, diagnostics, lists and details | Q | = | A | D | T | T | O | Admin |
-| ADMIN | Admin cookie login/logout, SMTP test, user or organization action | W M? | = | A | D | T | T | O | Admin |
-| CONFIG | Managed policy save and reset disabled in application | excluded | = | E | E | T | T | O | Admin |
-| BACKUP | SQLite admin backup, absent in HA | excluded | = | E | E | T | T | O | Admin |
-| TEST | Unsafe test seeder excluded from HA builds | excluded | = | E | E | E | E | O | None |
+| SYNC | Complete vault and revision check | Q | legacy | allow | check | temp_error | temp_error | unreachable | Sync |
+| READ | Other authorized metadata, vault, export and policy reads | Q | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| EDIT | Single personal edit, create, folder, archive or soft delete | W | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| COMPOUND | Multiple items or coupled metadata, folder and favorite changes | W | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| SHARED | Shared edit, share or collection assignment, all recipient revisions | W | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| IMPORT | Personal or organization vault import | W | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| ORG | Organization, membership, policy, group, collection, role and key changes | branch | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| INVITE | Organization invitations or directory import with possible user cleanup | branch | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| RECOVER | Organization recovery including mandatory notice | W M | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| CONTACT | Emergency trusted list and detail, conditional cleanup | W | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| VIEW | Emergency granted list, policies, approved view or takeover material | Q | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| EMERGENCY | Emergency grant transitions or takeover password change | branch | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| EVENTS | Collect enabled client events | W | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| ADMINREAD | Admin pages, diagnostics, lists and details | Q | legacy | allow | check | temp_error | temp_error | unreachable | Admin |
+| ADMIN | Admin cookie login/logout, SMTP test, user or organization action | branch | legacy | allow | check | temp_error | temp_error | unreachable | Admin |
+| CONFIG | Managed policy save and reset disabled in application | excluded | legacy | unsupported | unsupported | temp_error | temp_error | unreachable | Admin |
+| BACKUP | SQLite admin backup, absent in HA | excluded | legacy | unsupported | unsupported | temp_error | temp_error | unreachable | Admin |
+| TEST | Unsafe test seeder excluded from HA builds | excluded | legacy | unsupported | unsupported | unsupported | unsupported | unreachable | None |
 
 ### Files and Sends
 
 | Row | Operation and reason | Required in D | S | N | D | I | R | O | Client |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| SEND | Text creation, owner changes and proven text-only removal | W | = | A | D | T | T | O | Action |
-| RECIPIENT | Send token, password or email code issue and consumption | W M? | = | A | D | T | T | O | Send |
-| TEXT | Recipient reads text, consume a use | W | = | A | D | T | T | O | Send |
-| META | Recipient reads file metadata, advance revision without counting | W | = | A | D | T | T | O | Send |
-| ARES | Reserve attachment metadata and quota | W AW | = | A | D | T | T | O | File |
-| SRES | Reserve Send metadata and quota | W SW | = | A | D | T | T | O | File |
-| AUP | Attachment completion, legacy upload or replacement | W AW AR U | = | A | D | T | T | O | File |
-| SUP | Send completion and mismatch cleanup | W SW SR U | = | A | D | T | T | O | File |
-| AGRANT | New attachment URL including admin or emergency | W AR | = | A | D | T | T | O | File |
-| SGRANT | New file Send URL, consume a use | W SR | = | A | D | T | T | O | Send |
-| ABYTES | Existing scoped attachment token at app | AR ~ | = | A | D | T | T | O | File |
-| SBYTES | Existing scoped Send token at app | SR ~ | = | A | D | T | T | O | File |
-| ADEL | Attachment, hard cipher, vault purge or organization cascade | W AW | = | A | D | T | T | O | Action |
-| SDEL | Delete file Send or Send of unresolved type | W SW | = | A | D | T | T | O | Action |
-| USERDEL | Delete account including both cascades | W AW SW | = | A | D | T | T | O | Action |
+| SEND | Text creation, owner changes and proven text-only removal | W | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| RECIPIENT | Send token, password or email code issue and consumption | branch | legacy | allow | check | temp_error | temp_error | unreachable | Send |
+| TEXT | Recipient reads text, consume a use | W | legacy | allow | check | temp_error | temp_error | unreachable | Send |
+| META | Recipient reads file metadata, advance revision without counting | W | legacy | allow | check | temp_error | temp_error | unreachable | Send |
+| ARES | Reserve attachment metadata and quota | W AW | legacy | allow | check | temp_error | temp_error | unreachable | File |
+| SRES | Reserve Send metadata and quota | W SW | legacy | allow | check | temp_error | temp_error | unreachable | File |
+| AUP | Attachment completion, legacy upload or replacement | W AW AR U | legacy | allow | check | temp_error | temp_error | unreachable | File |
+| SUP | Send completion and mismatch cleanup | W SW SR U | legacy | allow | check | temp_error | temp_error | unreachable | File |
+| AGRANT | New attachment URL including admin or emergency | W AR | legacy | allow | check | temp_error | temp_error | unreachable | File |
+| SGRANT | New file Send URL, consume a use | W SR | legacy | allow | check | temp_error | temp_error | unreachable | Send |
+| ABYTES | Existing scoped attachment token at app | AR (Q or V) | legacy | allow | check | temp_error | temp_error | unreachable | File |
+| SBYTES | Existing scoped Send token at app | SR (Q or V) | legacy | allow | check | temp_error | temp_error | unreachable | File |
+| ADEL | Attachment, hard cipher, vault purge or organization cascade | W AW | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| SDEL | Delete file Send or Send of unresolved type | W SW | legacy | allow | check | temp_error | temp_error | unreachable | Action |
+| USERDEL | Delete account including both cascades | W AW SW | legacy | allow | check | temp_error | temp_error | unreachable | Action |
 
 ### Delivery, jobs and service endpoints
 
 | Row | Operation and reason | Required in D | S | N | D | I | R | O | Client |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| HUB | Authenticated upgrade, retain socket, check recipient | Q H ~ | = | A | D | T | T | O | Socket |
-| ANON | Anonymous approval subscription and addressing | Q H ~ | = | A | D | T | T | O | Approval |
-| LOCAL | Deliver eligible local committed hints | W H | = | A | D | S | S | O | Socket |
-| BUS | Publish and receive remote hints | W B | – | A | D | S | S | O | Socket |
-| PUSH | Eligible origin push or incidental login registration | W L | = | A | D | S | S | O | Socket |
-| NOTICE | Optional mail submission | W M | = | A | D | S | S | O | None |
-| JP | Send purge | W J SW | = | J | D | F | F | O | Job |
-| JT | Trash purge | W J AW | = | J | D | F | F | O | Job |
-| JM | Incomplete two-factor warning, then retire record | W J M | = | J | D | F | F | O | Job |
-| JA | Due emergency approval, optional notices | W J | = | J | D | F | F | O | Job |
-| JR | Eligible emergency reminder after timeouts | W J M? | = | J | D | F | F | O | Job |
-| JC | Expired SQL state or event retention | W J | = | J | D | F | F | O | Job |
-| ALIVE | Existing public database-backed health routes | Q ~ | = | A | D | T | T | O | Probe |
-| LIVE | Private process liveness | 0 | – | A | A | A | A | O | Probe |
-| READY | Private readiness by capability | report | – | V | V | V | V | O | Probe |
-| INFO | Public metadata, preflight and static protocol answers | 0 ~ | = | A | D | T | T | O | Web |
-| WEB | Static web vault, CSS and supporting assets | X ~ | = | A | D | T | T | O | Web |
-| ICON | External redirect or internal cached lookup and fill | X W? | = | A | D | T | T | O | Web |
-| BREACH | Authorized breach lookup or configured manual response | Q X? | = | A | D | T | T | O | Action |
+| HUB | Authenticated upgrade, retain socket, check recipient | branch | legacy | allow | check | temp_error | temp_error | unreachable | Socket |
+| ANON | Anonymous approval subscription and addressing | branch | legacy | allow | check | temp_error | temp_error | unreachable | Approval |
+| LOCAL | Deliver eligible local committed hints | W H | legacy | allow | check | skip | skip | unreachable | Socket |
+| BUS | Publish and receive remote hints | W B | absent | allow | check | skip | skip | unreachable | Socket |
+| PUSH | Eligible origin push or incidental login registration | W L | legacy | allow | check | skip | skip | unreachable | Socket |
+| NOTICE | Optional mail submission | branch | legacy | allow | check | skip | skip | unreachable | None |
+| JP | Send purge | W J SW | legacy | run | check | defer | defer | unreachable | Job |
+| JT | Trash purge | W J AW | legacy | run | check | defer | defer | unreachable | Job |
+| JM | Incomplete two-factor warning, then retire record | W J M | legacy | run | check | defer | defer | unreachable | Job |
+| JA | Due emergency approval, optional notices | W J | legacy | run | check | defer | defer | unreachable | Job |
+| JR | Eligible emergency reminder after timeouts | branch | legacy | run | check | defer | defer | unreachable | Job |
+| JC | Expired SQL state or event retention | W J | legacy | run | check | defer | defer | unreachable | Job |
+| ALIVE | Existing public database-backed health routes | Q | legacy | allow | check | temp_error | temp_error | unreachable | Probe |
+| LIVE | Private process liveness | 0 | absent | allow | allow | allow | allow | unreachable | Probe |
+| READY | Private readiness by capability | report | absent | report | report | report | report | unreachable | Probe |
+| INFO | Public metadata, preflight and static protocol answers | 0 | legacy | allow | check | temp_error | temp_error | unreachable | Web |
+| WEB | Static web vault, CSS and supporting assets | X | legacy | allow | check | temp_error | temp_error | unreachable | Web |
+| ICON | External redirect or internal cached lookup and fill | branch | legacy | allow | check | temp_error | temp_error | unreachable | Web |
+| BREACH | Authorized breach lookup or configured manual response | branch | legacy | allow | check | temp_error | temp_error | unreachable | Action |
 
 ## Branch rules and acknowledgements
+
+Each branch replaces the whole requirements field. The last column applies to **each** missing listed key. Keys are scoped to the selected operation. A conditional branch never relaxes policy because its provider failed.
+
+### Login and account branches
+
+For LOGIN, DEVICE and SSO use two facts at the selected step.
+
+- **Factor** means a required second proof, including a prompt, remembered trust or recovery. An unknown requirement yields `temp_error`. Existing-account SSO applies local MFA. No additional factor for an explicitly permitted factor-free path. PASSKEY always needs user verification. PERSONAL uses its own proof.
+- **Mail** means issuing a session for a new device when `REQUIRE_DEVICE_EMAIL` is set, or completing SSO with a changed provider address and mail enabled. Do not require a later issuance notice just to prompt. If required device mail is misconfigured, M fails. Optional new-device notices, automatic verification resends on a rejected login and recovery warnings use NOTICE. A separate request to issue an email factor uses `MFA.issue`. See `src/api/identity.rs:364-398,487-510,560-579,678-732,836-855,1031-1054,1123-1132`.
+
+| Branch ID | Selector | Keys | On loss |
+| --- | --- | --- | --- |
+| CHAL.passkey | Passkey assertion options | W F | temp_error |
+| CHAL.sso | SSO prevalidation | W P | temp_error |
+| LOGIN.plain | Neither factor nor mail | W | temp_error |
+| LOGIN.factor | Factor only | W F | temp_error |
+| LOGIN.mail | Mail only | W M | temp_error |
+| LOGIN.both | Factor and mail | W F M | temp_error |
+| DEVICE.plain | Neither factor nor mail | W | temp_error |
+| DEVICE.factor | Factor only | W F | temp_error |
+| DEVICE.mail | Mail only | W M | temp_error |
+| DEVICE.both | Factor and mail | W F M | temp_error |
+| PASSKEY.normal | No required device mail | W F | temp_error |
+| PASSKEY.mail | Required device mail | W F M | temp_error |
+| PERSONAL.normal | No required device mail | W | temp_error |
+| PERSONAL.mail | Required device mail | W M | temp_error |
+| SSO.plain | Neither factor nor mail | W P | temp_error |
+| SSO.factor | Factor only | W P F | temp_error |
+| SSO.mail | Mail only | W P M | temp_error |
+| SSO.both | Factor and mail | W P F M | temp_error |
+| MFA.issue | Send email login code | W F M | temp_error |
+| MFA.prove | All other prompts or checks, including a previously issued email code | W F | temp_error |
+| REGISTER.mail | Mail-enabled verification request with signup verification, or mail-enabled initial password or JIT completion | W M | temp_error |
+| REGISTER.enroll | Registration finish with mandatory factor activation | W F | temp_error |
+| REGISTER.local | All other registration paths, including finish with only optional welcome mail | W | temp_error |
+| MAIL.send | Mail-enabled address change token, verification, deletion link, hint or protected OTP request | W M | temp_error |
+| MAIL.local | Intentionally local address token or displayed hint with mail disabled | W | temp_error |
+| PROOF.verify | Protected OTP validation or passkey options with either proof method | W F | temp_error |
+| PROOF.password | Other protected lookups with password, including standalone password check | W | temp_error |
+| FACTOR.issue | Send enrollment email code | W F M | temp_error |
+| FACTOR.verify | All other challenge generation, activation, credential creation or update, or credential deletion with protected OTP | W F | temp_error |
+| FACTOR.remove | Disable or delete with independently valid management token or password | W | temp_error |
+| RELAY.remote | Enabled push registration on a push device with nonempty token, or enabled clear with stored relay ID | W L | temp_error |
+| RELAY.local | All other accepted registration or clearing paths, including a configured no-op | W | temp_error |
+
+### Access, jobs and auxiliary branches
+
+In this table **enabled** mail is a configuration fact. An outage still selects the mail-enabled branch. For INVITE choose the mixed case first. For a batch needing invitation delivery, one possible account cascade requires the full cleanup set.
+
+| Branch ID | Selector | Keys | On loss |
+| --- | --- | --- | --- |
+| ORG.mail | Mail enabled and reinvite, accept or confirm, including bulk variants | W M | temp_error |
+| ORG.local | Every other ORG action, including revoke, leave, demote, remove and policy enforcement | W | temp_error |
+| INVITE.mixed | Directory import combines access removal with mailed invitations, under the post-commit rule below | W | temp_error |
+| INVITE.cleanup | Mailed invitation with possible new-user deletion on failure | W M AW SW | temp_error |
+| INVITE.mail | Mailed invitation with account cascade excluded through commit | W M | temp_error |
+| INVITE.local | No mailed invitations, including directory revocation or overwrite alone | W | temp_error |
+| EMERGENCY.reject | Reject initiated or approved recovery, with or without mail | W | temp_error |
+| EMERGENCY.mail | Mail enabled and invite, reinvite, accept, confirm, initiate or approve | W M | temp_error |
+| EMERGENCY.local | Edit, remove, takeover password change, or any remaining non-mail transition except rejection | W | temp_error |
+| ADMIN.mail | Mail-enabled invite, resend or SMTP test | W M | temp_error |
+| ADMIN.local | All other ADMIN actions, including disable, deauthorize, remove factor or unlink | W | temp_error |
+| RECIPIENT.issue | Send recipient needs a fresh email code issued | W M | temp_error |
+| RECIPIENT.check | Other Send token paths, including password, checking an existing code or waiting within resend suppression | W | temp_error |
+| JR.mail | Reminder job with mail enabled | W J M | defer |
+| JR.local | Reminder date handling with mail intentionally disabled | W J | defer |
+| NOTICE.request | Optional notice from a request | W M | skip |
+| NOTICE.worker | Optional notice from a worker with current claim | W J M | skip |
+| HUB.open | New authenticated upgrade | Q H | temp_error |
+| HUB.keep | Existing authenticated transport | 0 | Use socket rule |
+| ANON.open | New anonymous upgrade | Q H | temp_error |
+| ANON.keep | Existing anonymous transport | 0 | Use socket rule |
+| ICON.redirect | External handler, X checks redirect configuration | X | temp_error |
+| ICON.read | Internal hit or definitive local miss without cache changes, X checks cache read | X | temp_error |
+| ICON.fill | Any internal fetch, fill or removal, X checks the selected fetch and cache operations | X | temp_error |
+| BREACH.remote | HIBP API key configured | Q X | temp_error |
+| BREACH.manual | No HIBP key configured | Q | temp_error |
+
+### Mail and access reduction
+
+**An action removing or denying access never waits for notification mail.** Commit rejection under W, then evaluate `NOTICE.request`. In S rejection persists before awaited mail can fail, whereas JA updates a still-initiated request before best-effort notices (`src/api/core/emergency_access.rs:546-578,808-880`). Making rejection depend on M would leave an unwanted request eligible for approval. Serialize the two transitions. A committed rejection must defeat a later timeout check, including one based on an earlier scan. JA remains runnable, with notices evaluated as `NOTICE.worker`.
+
+Mail audit for the target (the citations establish the current paths).
+
+- **Directory and organization.** Directory imports can revoke, overwrite membership or replace group access as well as invite (`src/api/core/public.rs:63-180`). For `INVITE.mixed` require DB-06 to commit coherent SQL changes with new invitations pending, never auto-accepted because of mail failure. Send only as post-commit notices, with detectable undelivered invitations and no account deletion on delivery failure. This needs a change from S. For ordinary invitations retain cleanup fences (`src/api/core/organizations.rs:1357-1443`). Reinvitation, acceptance and confirmation may require M. Policy removals only notify (`src/api/core/mod.rs:269-296`, `src/api/core/organizations.rs:1541-1548,1591-1613,1768-1780,2796-2804,2880-2888`).
+- **Account and admin.** ACCOUNT has no required mail. Password, stamp, trust and address confirmation remain independent of transport. Mailing a deletion link requires M, using one does not. Registration verification, initial password welcome, email changes, hints, protected code issuance, admin invitations and SMTP tests have separate selectors above (`src/api/identity.rs:1191-1236`, `src/api/core/accounts.rs:682-695,828-851,2024-2054,2101-2109,2128-2143,2180-2257,2283-2315`, `src/api/core/two_factor/protected_actions.rs:64-95`, `src/api/admin.rs:312-351,482-581`).
+- **Proof and delivery.** Enrollment and login code issuance, mandatory session notices and fresh Send codes gate new access. Removing factors, clearing remembered trust and revoking memberships need no delivery. A login that also issues a new session must still meet its own issuance gates. Incomplete-login warnings and mailed reminders defer independently of timeouts (`src/api/core/two_factor/email.rs:144-159,198-222`, `src/api/core/two_factor/mod.rs:125-215,223-269`, `src/auth/send.rs:118-153`, `src/api/core/emergency_access.rs:273-285,314-327,385-388,441-444,493-501,537-540,882-968`).
+- **One exception.** RECOVER changes another user's credentials and can replace access even when it also revokes sessions. Keep mandatory advance notice as an explicit safeguard. Failed submission blocks the reset (`src/api/core/organizations.rs:3792-3816`). Administrative deauthorization remains available separately.
 
 ### Login, sessions and effects
 
 - **IdP loss preserves permitted native use.** P applies to SSO prevalidation (proposed early gate), START, SSO and FEDERATED. CALLBACK records an already returned result without another exchange. It grants no session. REFRESH includes `SSO_AUTH_ONLY_NOT_SESSION` where still permitted. FEDERATED covers both provider refresh and the no-refresh-token userinfo path. No substitution across methods or session types. Existing valid access tokens require current local authorization, no live IdP call unless policy requires one. Preserve SSO-only restrictions. The current password and WebAuthn guard is not a blanket API-key prohibition (`src/api/identity.rs:66-115,769-791`, `src/auth.rs:1582-1596`).
-- **Missing required MFA blocks that login.** Resolve F for every required proof, including challenge production, state consumption and verification. Password, approval and existing-account SSO compose with MFA when required. A working challenge with no answer yet prompts. A missing verifier, unknown policy, unavailable consumption state or unavailable required mail gives T. A verified wrong answer follows ordinary protocol rejection. No issue on any of those branches. Another explicitly permitted factor can be chosen and checked independently. Never infer that one was satisfied. TOTP needs trusted time and shared replay state, WebAuthn the right origin and challenge, Duo its context and external service, YubiKey its verifier. Remember and recovery require current device or recovery state and their own policy checks. For CHAL require F on passkey options and P on SSO prevalidation. Passkey user verification is F for PASSKEY. For PROOF require F on passkey challenge generation or OTP verification, scoped to that method. Keep the distinct API-key and passkey semantics in [IAM-01](IAM-01-authentication-state.md#who-issues-what). REGISTER needs F for mandatory factor enrollment, including email activation. The current activation error can be ignored (`src/api/core/accounts.rs:682-694`, IAM-04). FACTOR needs F when creating/verifying a factor challenge or validating a provider, not when deleting a factor using independent valid proof.
-- M applies when **issuing** email codes or links, mailing hints, testing SMTP, requiring new-device mail or performing organization recovery. It also applies to invitations, registration, SSO address changes, account and emergency transitions on branches requiring successful mail. Proposed precise default for incidental notices: require M when the selected path propagates submission failure, use NOTICE for logged/ignored or spawned delivery. Treat explicit requests to send as required even if currently swallowed. Suppress account-existence differences. No M for checking an already issued code, or an intentionally non-mail path. Never turn a configured mail outage into mail-disabled behavior. For JR require M when mail enabled. JA may commit without it. Any worker notice also requires J. Reconcile ambiguous submissions separately, never promise exactly-once delivery.
+- **Missing required MFA blocks that login.** Resolve F for every required proof, including challenge production, state consumption and verification. Password, approval and existing-account SSO compose with MFA when required. A working challenge with no answer yet prompts. A missing verifier, unknown policy, unavailable consumption state or unavailable required mail gives `temp_error`. A verified wrong answer follows ordinary protocol rejection. None of these outcomes issues a session. Another explicitly permitted factor can be chosen and checked independently. Never infer that one was satisfied. TOTP needs trusted time and shared replay state, WebAuthn the right origin and challenge, Duo its context and external service, YubiKey its verifier. Remember and recovery require current device or recovery state and their own policy checks. Keep the distinct API-key and passkey semantics in [IAM-01](IAM-01-authentication-state.md#who-issues-what). REGISTER needs F for mandatory factor enrollment, including email activation. The current handler ignores activation failure (`src/api/core/accounts.rs:682-694`, IAM-04).
+- Preserve account-existence protections on mail requests. Never convert an outage into disabled-mail behavior. Reconcile ambiguous submissions separately, with no exactly-once promise.
 - A successful login needs the selected proof, policy, replay checks, session persistence where applicable and current signing identity. No client token before success. W on ORGKEY, CHAL, non-OTP RECIPIENT, admin login and AGRANT is an **issuance fence** even when the handler writes no SQL. W also fences external submissions and operational admin actions. Distinguish a genuine rejection from uncertainty after a provider may have consumed a code or rotated a token.
 - **Bus loss permits durable writes.** SQL and the selected file copies decide durability. B only gates BUS. Neither B, H nor L gates an edit or normal session. Send eligible hints after commit, at most one eligible push from the origin, no subscriber push or republish. Suppress echoes and enforce actor exclusions. L applies to RELAY only on branches contacting the relay. Confirm both required effects before reporting registration success. PUSH as an optional login action must not undo authentication. A queue failure, gap or failed relay never rolls back data.
 
 ### Database, files and jobs
 
 - Read complete current data. Apply the same tests to the request guard and later queries. Revalidate permissions, security stamp, expected versions and conflict predicates through commit. Commit related data, events required for success and affected revisions together. A shared compound edit must satisfy both classes. Rotation is all old or all new including concurrent edits. Subsequent authorization reflects revocation regardless of hints. No claim of erasing offline copies.
-- SQL metadata alone can remain available during file loss. Require proven namespace separation. Otherwise take the union of affected fences. No exemption for a hard cascade based on a preliminary empty list. For INVITE include both AW and SW when cleanup could delete a newly created user on mail failure, unless absence of file references is protected through commit. ADMIN and organization deletions use the cascade rows. Only a transactionally proven text Send can take SEND instead of SDEL. Keep both scheduled purges fenced by their respective namespace even for an apparently empty scan.
+- SQL metadata alone can remain available during file loss. Require proven namespace separation. Otherwise take the union of affected fences. No exemption for a hard cascade based on a preliminary empty list. For INVITE use the cleanup branch whenever delivery failure could delete a newly created user. Use the mail branch only when that cascade is excluded through commit. ADMIN and organization deletions use the cascade rows. Only a transactionally proven text Send can take SEND instead of SDEL. Keep both scheduled purges fenced by their respective namespace even for an apparently empty scan.
 - Reserve acknowledges only quota, metadata and a location. For upload, check U (usable scratch, permissions, capacity and request limits), lock the intended version, verify matching readable bytes **after** writing, and acknowledge only with durable copies and committed completion. AR/SR on upload test readability of the namespace before starting and the new version before success. A version need not exist before upload. Include Delete for replacement and mismatch cleanup. Withdraw new access at deletion commit, then remove bytes or record detectable pending cleanup with rollback-safe versions. No success for a partial transfer, silent overwrite or dangling reference.
-- Check current access, validity and exact version before a grant. Count text access or a file Send grant conditionally on one history, at most one last use. A granted URL promises scoped permission only. Bytes without Q require independently verifiable version and expiry, otherwise T. **Direct presigned fetches bypass the application** and can outlive all five server states until storage enforcement or expiry. They are outside ABYTES/SBYTES. FIL-05 must measure that exposure separately.
-- J at claim means ability to commit a unique claim. Only a committed claim permits work. Use database time for due checks, renewals and generation fences. Stop at the earlier of the authority boundary and last successful renewal plus the C5 stop interval, also immediately on known claim loss. Use [J0–J5](FND-02-service-objectives.md#job-takeover) for C5 renewal, lease and takeover, authority-change invalidation, lag and catch-up. Poll independently of B. No claims with opt-out, empty schedule or inactive feature. After an outage coalesce cleanup, evaluate deadlines before reminders and recheck status at use. F means re-evaluate when eligible, not unconditional replay.
-- LIVE reports only a functioning process. READY returns a private capability vector, all public/worker bits false in I/R. Keep ingress away from ineligible operations and recheck at the app even on direct connections. ALIVE stays a database check. Keep public preflights and error rendering behind the fence. X on WEB checks the requested asset or renderer. ICON redirects need valid configured routing, cache hits a valid unexpired entry. Require W for a path that can fetch, fill or remove cache entries, or refuse that path. X on BREACH applies only to configured network lookup. Do not convert a provider outage into a clean result.
+- Check current access, validity and exact version before a grant. Count text access or a file Send grant conditionally on one history, at most one last use. A granted URL promises scoped permission only. Existing application Bytes require AR or SR and either Q or V. Under Q verify the signed scope and expiry and read a trusted, unambiguous mapping from that grant to the completed version on the writer. A current filename alone cannot establish this after replacement. Without Q require V. Neither proof overrides a confirmed mismatch or revocation. Missing both gives `temp_error`. Choose V independently before SQL lookup, never as a fallback after a required mapping query fails. Current tokens identify the cipher or Send and file with a validity window, without a version (`src/auth.rs:438-461,580-588`). FIL-03 owns the durable mapping and immutable versions. FIL-05 with IAM-04 owns any compatible grant or token change and old-grant handling. Do not assume V from today's tokens. **Direct presigned fetches bypass the application** and can outlive all five server states until storage enforcement or expiry. They are outside ABYTES/SBYTES. FIL-05 must measure that exposure separately.
+- J at claim means ability to commit a unique claim. Only a committed claim permits work. Use database time for due checks, renewals and generation fences. Stop at the earlier of the authority boundary and last successful renewal plus the C5 stop interval, also immediately on known claim loss. Use [J0–J5](FND-02-service-objectives.md#job-takeover) for C5 renewal, lease and takeover, authority-change invalidation, lag and catch-up. Poll independently of B. No claims with opt-out, empty schedule or inactive feature. After an outage coalesce cleanup, evaluate deadlines before reminders and recheck status at use. On `defer` re-evaluate when eligible without unconditional replay.
+- LIVE reports only a functioning process. READY returns a private capability vector, all public/worker bits false in I/R. Keep ingress away from ineligible operations and recheck at the app even on direct connections. ALIVE stays a database check. Keep public preflights and error rendering behind the fence. X on WEB checks the requested asset or renderer. ICON redirects need valid configured routing, cache hits a valid unexpired entry. An isolated icon cache uses X even when W fails. No shared vault data or authority-bearing state may be written through it. X on BREACH applies only to configured network lookup. Do not convert a provider outage into a clean result.
 
 ## Route index
 
@@ -280,7 +372,7 @@ Use [N1–N5](FND-02-service-objectives.md#notification-convergence) for eligibl
 
 ## Standalone control and gaps
 
-**S is identity dispatch**, not a simulation of N. With omitted or explicit defaults, do not query new evidence, open another connection, alter guards, add a log line, start extra work or remap responses. Keep disabled routes, limits, cookies, redirects, status/body, ordering and failures. No new selector at REL-00 (`src/provider.rs:21-64`, [FND-05 extraction ownership](FND-05-provider-rules.md#extraction-ownership)). LIVE, READY and BUS do not exist in S. All other rows run their source handlers with legacy configuration and build gates. A dead process serves nothing. Use [FND-03 expectations](FND-03-standalone-baseline.md#what-is-recorded) and [NET-01 ingress contract](NET-01-client-proxy-requirements.md#ingress-contract) as the wire oracle. Below are intentional differences to keep visible until separately fixed.
+**S is identity dispatch.** With omitted or explicit defaults, do not query new evidence, open another connection, alter guards, add a log line, start extra work or remap responses. Keep disabled routes, limits, cookies, redirects, status/body, ordering and failures. No new selector at REL-00 (`src/provider.rs:21-64`, [FND-05 extraction ownership](FND-05-provider-rules.md#extraction-ownership)). LIVE, READY and BUS do not exist in S. All other rows run their source handlers with legacy configuration and build gates. A dead process serves nothing. Use [FND-03 expectations](FND-03-standalone-baseline.md#what-is-recorded) and [NET-01 ingress contract](NET-01-client-proxy-requirements.md#ingress-contract) as the wire oracle. Below are intentional differences to keep visible until separately fixed.
 
 | Scope | S today and evidence | Target owner |
 | --- | --- | --- |
@@ -295,36 +387,55 @@ Use [N1–N5](FND-02-service-objectives.md#notification-convergence) for eligibl
 
 ## Test vectors and hand-off
 
-Use one success fixture for each applicable branch of every row, then remove each evidence key independently, repeat with unknown evidence and with the listed combinations. Absence of one optional provider must not change unrelated cells. For each switch, test just before, at and after its cutoff including work already dispatched. Use an active eligible worker with valid ownership for batch cases. Below, keys in the first column are false unless stated. All other applicable evidence passes. D is an already admitted replica. These are expected results, not drill observations.
+Generate a success fixture for each applicable branch, then fail each key independently and as unknown. Test boundaries on both sides and at equality, including work in flight. Use eligible jobs with valid claims unless testing claim failure. These are expected results, not drill observations. Each vector ID is prefixed by `AVL01.case.` and every cell by `AVL01.` (both omitted below). Each list has one expected outcome after `=`. Each cell is a separate fixture with the named fault and its own selector facts. Unlisted keys pass. Loss of Q implies loss of W. In D the replica was admitted. For cutoff vectors run both orders of the two deadlines and a tie.
 
-| Case | Expected cells and reasons |
-| --- | --- |
-| B | `EDIT.D`, `SHARED.D`, `SYNC.D`, `LOCAL.D`, `PUSH.D`, `POLL.D` A. `BUS.D` S. `HUB.D`, `ANON.D` H. `JC.D` J. |
-| P | `LOGIN.D` with permitted password and working required proof, `REFRESH.D`, `SYNC.D`, `CALLBACK.D` A. `START.D`, `SSO.D`, `FEDERATED.D` T. SSO-only still denies prohibited native login. |
-| F | `LOGIN.D`, `DEVICE.D` and `SSO.D` needing that factor T. Independent permitted password with no factor requirement A. A verified bad factor with working evidence receives ordinary rejection. |
-| M | Required new-device mail, email code issue, `RECOVER.D` T. Existing valid email code check without other mail A. `JM.D` F, `JA.D` J, `NOTICE.D` S. |
-| L | Enabled relay operation `RELAY.D` T. `PUSH.D` S. `EDIT.D` and otherwise valid `LOGIN.D` A. |
-| W with A and Q true | `SYNC.D`, `POLL.D`, `ABYTES.D`, `SBYTES.D` A. Hubs H. New grants, all session issues, `CONTACT.D`, `PROOF.D`, `META.D` and refresh T. Jobs F. Push S. |
-| Q with independent A and AR | Also clear W. `ALIVE.D`, `SYNC.D` and hub upgrade T. `ABYTES.D` A only with independent binding. Loss of A instead forces I even with successful SQL pings. |
-| AW alone | `ARES.D`, `AUP.D`, `ADEL.D`, `USERDEL.D` T, `JT.D` F. `AGRANT.D`, `ABYTES.D` A on a verified version. With AR also false both T. Independent `SRES.D` and `SYNC.D` A. Repeat symmetrically for SW/SR and JP. |
-| B + SW + SR | `EDIT.D`, `META.D`, `AGRANT.D` A. `SGRANT.D` T before counting. `HUB.D` H. `JP.D` F. |
-| J or stale generation | All affected job steps F even if SQL is writable. `EDIT.D` A. Superseded worker cannot resume after store recovery. |
-| Missed pull with proposed bounded rule enabled | Before expiry under A3, `SYNC.D` A using last verified policy, `LOGIN.D` T. At expiry `SYNC.R` T, `JP.R` F. Restart and a fresh network path alone leave R unchanged. |
-| A or unbounded clock | `SYNC.I`, `ABYTES.I`, `ADMIN.I` T, existing sockets close, `JP.I` F, `NOTICE.I` S. `LIVE.I` A, `READY.I` V with no serving capabilities. A key mismatch with authority intact instead requires R. |
+| Vector ID | Missing keys or transition | Expected cells |
+| --- | --- | --- |
+| bus | B | `EDIT.D SHARED.D SYNC.D LOCAL.D PUSH.D POLL.D ABYTES.D SBYTES.D = allow`, `BUS.D = skip`, `HUB.open.D ANON.open.D HUB.keep.D = degraded`, `JC.D = run` |
+| provider | P | `LOGIN.factor.D DEVICE.plain.D PASSKEY.normal.D PERSONAL.normal.D ORGKEY.D CHAL.passkey.D REFRESH.D SYNC.D CALLBACK.D = allow`, `START.D SSO.plain.D FEDERATED.D CHAL.sso.D = temp_error` |
+| factor | F | `LOGIN.factor.D DEVICE.factor.D SSO.factor.D PASSKEY.normal.D MFA.prove.D = temp_error`, `LOGIN.plain.D DEVICE.plain.D SSO.plain.D PERSONAL.normal.D = allow` |
+| mail | M | `LOGIN.mail.D LOGIN.both.D MFA.issue.D RECOVER.D EMERGENCY.mail.D INVITE.mail.D INVITE.cleanup.D = temp_error`, `MFA.prove.D RECIPIENT.check.D EMERGENCY.reject.D INVITE.local.D INVITE.mixed.D ACCOUNT.D = allow`, `JA.D JR.local.D = run`, `JM.D JR.mail.D = defer`, `NOTICE.request.D NOTICE.worker.D = skip` |
+| session-mail | M | `DEVICE.mail.D DEVICE.both.D PASSKEY.mail.D PERSONAL.mail.D SSO.mail.D SSO.both.D = temp_error`, `DEVICE.factor.D PERSONAL.normal.D SSO.factor.D = allow` |
+| account-mail | M | `REGISTER.mail.D MAIL.send.D = temp_error`, `REGISTER.local.D REGISTER.enroll.D MAIL.local.D PROOF.verify.D = allow` |
+| enrollment | F | `REGISTER.enroll.D PROOF.verify.D FACTOR.verify.D = temp_error`, `REGISTER.local.D PROOF.password.D FACTOR.remove.D = allow` |
+| removal | M | `ORG.local.D FACTOR.remove.D ADMIN.local.D USERDEL.D EMERGENCY.local.D = allow`, `ORG.mail.D FACTOR.issue.D ADMIN.mail.D RECIPIENT.issue.D = temp_error` |
+| relay | L | `RELAY.remote.D = temp_error`, `PUSH.D = skip`, `RELAY.local.D EDIT.D LOGIN.plain.D = allow` |
+| blocked | W only | `SYNC.D POLL.D ABYTES.D SBYTES.D ICON.fill.D = allow`, `HUB.open.D ANON.keep.D = degraded`, `AGRANT.D SGRANT.D LOGIN.plain.D CONTACT.D PROOF.password.D META.D REFRESH.D = temp_error`, `JP.D = defer`, `PUSH.D = skip` |
+| pool | Q with V | `ALIVE.D SYNC.D HUB.open.D ANON.open.D = temp_error`, `HUB.keep.D ANON.keep.D = degraded`, `LOCAL.D = skip`, `ABYTES.D SBYTES.D = allow` |
+| binding | Q and V | `ABYTES.D SBYTES.D = temp_error` |
+| mapping | B and V, Q verifies the exact grant version | `ABYTES.D SBYTES.D = allow` |
+| local-hub | H for both hubs | `HUB.open.D ANON.open.D = temp_error`, `HUB.keep.D ANON.keep.D = degraded`, `LOCAL.D = skip`, `EDIT.D = allow` |
+| scratch | U | `AUP.D SUP.D = temp_error`, `ARES.D SRES.D ABYTES.D SBYTES.D = allow` |
+| auxiliary | X for each tested path | `ICON.fill.D ICON.read.D ICON.redirect.D WEB.D BREACH.remote.D = temp_error`, `BREACH.manual.D SYNC.D = allow` |
+| attachment-copy | AW | `ARES.D AUP.D ADEL.D USERDEL.D INVITE.cleanup.D = temp_error`, `JT.D = defer`, `AGRANT.D ABYTES.D SRES.D SYNC.D INVITE.mail.D = allow` |
+| attachment-read | AR | `AGRANT.D ABYTES.D AUP.D = temp_error`, `ARES.D SBYTES.D = allow` |
+| send-copy | SW | `SRES.D SUP.D SDEL.D USERDEL.D = temp_error`, `JP.D = defer`, `SGRANT.D SBYTES.D ARES.D = allow` |
+| combined | B, SW and SR | `EDIT.D META.D AGRANT.D = allow`, `SGRANT.D SBYTES.D = temp_error`, `HUB.open.D = degraded`, `JP.D = defer` |
+| claim | J, including stale generation | `JP.D JT.D JM.D JA.D JR.mail.D JC.D = defer`, `NOTICE.worker.D = skip`, `EDIT.D = allow` |
+| peer | Peer lost, copies and other keys intact | `EDIT.D SYNC.D = allow`, `JC.D = run` |
+| before | Missed pull, just before cutoff under A3 | `SYNC.D LOGIN.plain.D EDIT.D = allow`, `JP.D = run` |
+| cutoff | At cutoff, C fails | `SYNC.R LOGIN.plain.R EDIT.R = temp_error`, `JP.R = defer`, `HUB.keep.R = close` |
+| after | After cutoff without re-entry, even on restart | `SYNC.R LOGIN.plain.R EDIT.R = temp_error`, `JP.R = defer`, `LIVE.R = allow` |
+| superseded | Before cutoff but A3 no longer assured | `SYNC.R = temp_error`, `JC.R = defer` |
+| identity | K fails while in D, immediately enter R | `SYNC.R ADMIN.local.R ALIVE.R = temp_error`, `ANON.keep.R = close`, `JP.R = defer`, `LIVE.R = allow`, `READY.R = report` |
+| isolation | A lost or T unbounded on a grant holder | `SYNC.I ABYTES.I ADMIN.local.I ALIVE.I = temp_error`, `HUB.keep.I ANON.keep.I = close`, `JP.I = defer`, `NOTICE.request.I = skip`, `LIVE.I = allow`, `READY.I = report` |
+| standby | Never granted, no positive fence | `ALIVE.R = temp_error`, `LIVE.R = allow`, `READY.R = report`, `JC.R = defer` |
 
-**AVL-02** owns the synchronous test-only policy under [FND-05 parallel work rules](FND-05-provider-rules.md#rel-00-parallel-work-rules). Assert S leaves every legacy decision untouched even with empty evidence, then run the unchanged startup, CFG-01, standalone and provider fixtures. No runtime wiring in that extraction.
+Also assert that a verified bad factor keeps its normal rejection, SSO-only restrictions survive provider loss, a rejected recovery cannot be approved by a stale scan, and a superseded worker cannot resume its old claim. For both hub types a verified revocation closes the socket even during degraded delivery.
 
-**AVL-03** supplies current evidence and separate liveness and readiness. Exercise pingable standby, blocked commit, lost listener, job store, storage, policy and keys. **AVL-04/05** enforce at use, withdrawal and re-entry. Extend [FND-04](FND-04-fault-environment.md#off-system-ledger) with per-cell IDs and [OBS-01](OBS-01-measurements-and-evidence.md#measurement-map) evidence for old sessions, in-flight effects, rollback, reconciliation and clocks. The current lab has one authority. It cannot qualify promotion or partitions. Record redacted outcomes, no tokens, vault contents or signed URLs.
+**AVL-02** owns the synchronous test-only policy under [FND-05 parallel work rules](FND-05-provider-rules.md#rel-00-parallel-work-rules). Assert zero policy consultations in S, including on outages. A policy call returning `allow` would fail this control. Run the unchanged startup, CFG-01, standalone and provider fixtures. No runtime wiring in that extraction.
 
-**IAM-04** maps guard, nested lookup, factor, mail and provider failures to T without erasing usable caches. Keep true rejections and test both refresh saves. **NET-02** verifies identical origin, web release, signing bytes and compatible secrets including rotation before admission. NET-03 preserves the [NET-01 ingress contract](NET-01-client-proxy-requirements.md#ingress-contract) including requester address, cookie scope, both upgrades, upload limits and no replay. **ISO-01** starts with no eligible server reads. With IAM-06 and CFG-04, obtain an explicit exposure decision for identity, policy, authorization and data age including unseen revocation. Stop if immediate revocation is required. Even approval needs a separate viewer and REL-05.
+**AVL-03** supplies current evidence and separate liveness and readiness. Configure HA container liveness against private LIVE and routing against private READY. Public `/alive` returns `temp_error` in I and R and would cause unnecessary restarts on a healthy standby. In S keep existing probes. Exercise pingable standby, blocked commit, lost listener, job store, storage, policy and keys. **AVL-04/05** enforce at use, withdrawal and re-entry. Extend [FND-04](FND-04-fault-environment.md#off-system-ledger) with per-cell IDs and [OBS-01](OBS-01-measurements-and-evidence.md#measurement-map) evidence for old sessions, in-flight effects, rollback, reconciliation and clocks. The current lab has one authority. It cannot qualify promotion or partitions. Record redacted outcomes, no tokens, vault contents or signed URLs.
+
+**IAM-04** maps guard, nested lookup, factor, mail and provider failures to `temp_error` without erasing usable caches. Keep true rejections and test both refresh saves. **NET-02** verifies identical origin, web release, signing bytes and compatible secrets including rotation before admission. NET-03 preserves the [NET-01 ingress contract](NET-01-client-proxy-requirements.md#ingress-contract) including requester address, cookie scope, both upgrades, upload limits and no replay. **ISO-01** starts with no eligible server reads. With IAM-06 and CFG-04, obtain an explicit exposure decision for identity, policy, authorization and data age including unseen revocation. Stop if immediate revocation is required. Even approval needs a separate viewer and REL-05.
 
 ## Open owner decisions
 
 These are recommendations for the target, not changes to S. Until approved, keep the stricter applicable FND-01 fence and no historical viewing.
 
-1. **Freshness.** Recommend no cached-policy exception initially. The optional `~` subset would preserve verified reads through a missed pull under A3 but requires proof that disconnected replicas cannot miss an activation. Fencing immediately costs read availability and simplifies that proof. C3 remains open.
-2. **Issuance and auxiliary paths.** Recommend the W fences above for new credentials, signed challenges and external administrative actions even where SQL is read-only. This can interrupt preparation earlier. Exempting stateless preparation could preserve a prompt but requires a separately justified read classification and cannot authorize a new session or download grant.
+1. **Freshness.** Recommend the proposed A1/C3 bound with A3 and original expiry. A shorter C3 window reduces tolerance for missed pulls. Changing A1 to fence on the first miss would stop all public requests and worker effects and close sockets on every affected replica, even before the current verification expires. That alternative needs a separate contract change.
+2. **Issuance and auxiliary paths.** Recommend the W fences above for new credentials, signed challenges and external administrative actions even where SQL is read-only. This can interrupt preparation earlier. Exempting stateless preparation could preserve a prompt but requires a separately justified read classification and cannot authorize a new session or download grant. Use X alone for an isolated icon cache. Requiring W there would unnecessarily stop icon fills during blocked SQL commits.
 3. **Side effects and atomicity.** Recommend moving invitation cleanup out of reads and assigning incomplete sync, policy lookup and cleanup errors to IAM-04. Extend DB-05 to password, address, stamp, organization recovery and takeover, and DB-06 to coherent bulk units. Separate packages could preserve narrower scope but leave those release risks open until landed. See [DB-01 gaps](DB-01-consistency-boundaries.md#gaps-in-the-plan).
-4. **External effects.** Recommend retaining required notice gates and distinguishing committed state from delivery failure, with JOB-05 defining deduplication and reconciliation. Making more notices optional improves availability but can omit user warnings. Requiring all mail blocks unrelated operations and still cannot guarantee delivery.
+4. **External effects.** Recommend independent rejection and revocation with post-commit notices, including pending invitations in mixed directory imports. Keep RECOVER as the advance-notice exception because it can transfer account control. Requiring all mail could block a rejection while timeout approval proceeds. Relaxing recovery notice would remove a safeguard. JOB-05 should define deduplication and reconciliation for undelivered notices.
 5. **Convergence and revocation.** Recommend C11's trigger-specific evidence, retain C4 pending client trials, and close superseded authenticated sockets with IAM-05. Universal convergence needs an additional proven trigger. Leaving sockets open avoids reconnects but needs equivalent recipient checks before each delivery. Resolve N5 actor suppression in BUS-04 while preserving S in BUS-02.
-6. **Profile selection.** Recommend starting qualification with the strict C1/C6 copy proposal and no automatic weakening. Asynchronous alternatives expose acknowledged losses. C10 declaration trades a bounded period without cross-site protection for faster restoration, otherwise writes wait for repaired copies. Decide C2/C7 restoration and C5 leases in the fault lab. Faster targets require stronger fencing or more frequent renewal. Decide C8/C9/C12/C13 on measured workload and latency, with writer-near routing until remote execution qualifies. No profile is released by this document.
+6. **Profile selection.** Recommend starting qualification with the strict C1/C6 copy proposal and no automatic weakening. Asynchronous alternatives expose acknowledged losses. C10 declaration trades a bounded period without cross-site protection for faster restoration, otherwise writes wait for repaired copies. Decide C2/C7 restoration and C5 leases in the fault lab. Faster targets require stronger fencing or more frequent renewal. Decide C8/C9/C12/C13 on measured workload and latency, with writer-near routing until remote execution qualifies. Approving this direction neither approves any C1–C13 number nor releases a profile.
