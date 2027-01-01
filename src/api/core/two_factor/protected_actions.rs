@@ -4,7 +4,10 @@ use rocket::{Route, serde::json::Json};
 use crate::{
     CONFIG,
     api::EmptyResult,
-    auth::Headers,
+    auth::{
+        Headers,
+        state::{self, AuthenticationStateStore, ChallengeKind},
+    },
     crypto,
     db::{
         DbConn,
@@ -72,7 +75,8 @@ async fn request_otp(headers: Headers, conn: DbConn) -> EmptyResult {
     let user = headers.user;
 
     // Only one Protected Action per user is allowed to take place, delete the previous one
-    if let Some(pa) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::ProtectedActions, &conn).await {
+    let store = state::store(&conn);
+    if let Some(pa) = store.find_challenge(&user.uuid, ChallengeKind::ProtectedAction).await? {
         let pa_data = ProtectedActionData::from_json(&pa.data)?;
         let elapsed = pa_data.time_since_sent().num_seconds();
         let delay = 30;
@@ -80,7 +84,7 @@ async fn request_otp(headers: Headers, conn: DbConn) -> EmptyResult {
             err!(format!("Please wait {} seconds before requesting another code.", (delay - elapsed)));
         }
 
-        pa.delete(&conn).await?;
+        store.consume_challenge(pa).await?;
     }
 
     let generated_token = crypto::generate_email_token(CONFIG.email_token_size());
@@ -88,7 +92,7 @@ async fn request_otp(headers: Headers, conn: DbConn) -> EmptyResult {
 
     // Uses EmailVerificationChallenge as type to show that it's not verified yet.
     let twofactor = TwoFactor::new(user.uuid, TwoFactorType::ProtectedActions, pa_data.to_json());
-    twofactor.save(&conn).await?;
+    store.save_challenge(&twofactor).await?;
 
     mail::send_protected_action_token(&user.email, &pa_data.token).await?;
 
@@ -117,8 +121,10 @@ async fn verify_otp(data: Json<ProtectedActionVerify>, headers: Headers, conn: D
 }
 
 pub async fn validate_protected_action_otp(otp: &str, user_id: &UserId, conn: &DbConn) -> EmptyResult {
-    let mut pa = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::ProtectedActions, conn)
-        .await
+    let store = state::store(conn);
+    let mut pa = store
+        .find_challenge(user_id, ChallengeKind::ProtectedAction)
+        .await?
         .map_res("Protected action token not found, try sending the code again or restart the process")?;
     let mut pa_data = ProtectedActionData::from_json(&pa.data)?;
 
@@ -131,7 +137,7 @@ pub async fn validate_protected_action_otp(otp: &str, user_id: &UserId, conn: &D
     // Check if the token has expired (Using the email 2fa expiration time)
     let max_time = i64::from(CONFIG.email_expiration_time());
     if pa_data.time_since_sent().num_seconds() > max_time {
-        pa.delete(conn).await?;
+        store.consume_challenge(pa).await?;
         err!("Token has expired")
     }
 
@@ -139,11 +145,11 @@ pub async fn validate_protected_action_otp(otp: &str, user_id: &UserId, conn: &D
         pa_data.add_attempt();
         pa.data = pa_data.to_json();
 
-        pa.save(conn).await?;
+        store.save_challenge(&pa).await?;
         err!("Token is invalid")
     }
 
-    pa.delete(conn).await?;
+    store.consume_challenge(pa).await?;
 
     Ok(())
 }

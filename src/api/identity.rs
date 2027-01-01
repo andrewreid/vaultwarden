@@ -25,14 +25,17 @@ use crate::{
         push::register_push_device,
     },
     auth,
-    auth::{AuthMethod, ClientHeaders, ClientIp, Secure, generate_organization_api_key_login_claims},
+    auth::{
+        AuthMethod, ClientHeaders, ClientIp, Secure, generate_organization_api_key_login_claims,
+        state::{self, AuthenticationStateStore},
+    },
     crypto,
     db::{
         DbConn,
         models::{
-            AuthRequest, AuthRequestId, Device, DeviceId, DeviceType, EventType, Invitation, OIDCAuthenticatedUser,
-            OIDCCodeResponseError, OrgApiKeyId, OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser,
-            TwoFactor, TwoFactorIncomplete, TwoFactorType, User, UserId, WebauthnCredential,
+            AuthRequestId, Device, DeviceId, DeviceType, EventType, Invitation, OIDCAuthenticatedUser,
+            OIDCCodeResponseError, OrgApiKeyId, OrganizationApiKey, OrganizationId, SendId, SsoUser, TwoFactor,
+            TwoFactorType, User, UserId, WebauthnCredential,
         },
     },
     error::MapResult,
@@ -427,7 +430,8 @@ async fn verify_password_login(
 
     // If we get an auth request, we don't check the user's password, but the access code of the auth request
     let (method, expires_at) = if let Some(ref auth_request_id) = data.auth_request {
-        let Some(auth_request) = AuthRequest::find_by_uuid_and_user(auth_request_id, &user.uuid, conn).await else {
+        let Some(auth_request) = state::store(conn).find_auth_request_of_user(auth_request_id, &user.uuid).await?
+        else {
             err!(
                 "Auth request not found. Try again.",
                 format!("IP: {}. Username: {log_username}.", ip.ip),
@@ -506,7 +510,7 @@ async fn verify_password_login(
 
     // Like upstream, an auth request can be used for one login only. Marked after 2FA so a 2FA prompt doesn't use it up.
     if let Some(ref auth_request_id) = data.auth_request
-        && !AuthRequest::set_authentication_date(auth_request_id, conn).await?
+        && !state::store(conn).consume_auth_request(auth_request_id).await?
     {
         err!(
             "Username or access code is incorrect. Try again",
@@ -1126,7 +1130,7 @@ async fn twofactor_auth(
         return Ok(SecondFactorProof::default());
     }
 
-    TwoFactorIncomplete::mark_incomplete(&user.uuid, &device.uuid, &device.name, device.atype, ip, conn).await?;
+    state::store(conn).mark_second_factor_pending(&user.uuid, &device.uuid, &device.name, device.atype, ip).await?;
 
     let twofactor_ids: Vec<_> = twofactors
         .iter()
@@ -1254,7 +1258,7 @@ async fn twofactor_auth(
         ),
     };
 
-    TwoFactorIncomplete::mark_complete(&user.uuid, &device.uuid, conn).await?;
+    state::store(conn).mark_second_factor_complete(&user.uuid, &device.uuid).await?;
 
     let remember = data.two_factor_remember.unwrap_or(0);
     Ok(SecondFactorProof::verified(
@@ -1604,8 +1608,9 @@ async fn oidcsignin_redirect(
     conn: &DbConn,
 ) -> ApiResult<Redirect> {
     let state = sso::decode_state(&base64_state)?;
+    let store = state::store(conn);
 
-    let Some(mut sso_auth) = SsoAuth::find(&state, conn).await else {
+    let Some(mut sso_auth) = store.find_sso_by_state(&state).await? else {
         err!(format!("Cannot retrieve sso_auth for {}", state.escape_debug()))
     };
 
@@ -1623,7 +1628,7 @@ async fn oidcsignin_redirect(
     sso_auth.code_response = Some(code.clone());
     sso_auth.code_response_error = error;
     sso_auth.updated_at = Utc::now().naive_utc();
-    sso_auth.save(conn).await?;
+    store.save_sso(&sso_auth).await?;
 
     let mut url = match url::Url::parse(&sso_auth.redirect_uri) {
         Ok(url) => url,

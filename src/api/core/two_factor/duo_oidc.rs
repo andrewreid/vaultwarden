@@ -11,6 +11,7 @@ use url::Url;
 use crate::{
     CONFIG,
     api::{ApiResult, core::two_factor::duo::get_duo_keys_email},
+    auth::state::{self, AuthenticationStateStore},
     crypto,
     db::{
         DbConn, DbPool,
@@ -313,15 +314,16 @@ struct DuoAuthContext {
 
 // Given a state string, retrieve the associated Duo auth context and
 // delete the retrieved state from the database.
-async fn extract_context(state: &str, conn: &DbConn) -> Option<DuoAuthContext> {
-    let ctx: TwoFactorDuoContext = match TwoFactorDuoContext::find_by_state(state, conn).await {
+async fn extract_context(state: &str, conn: &DbConn) -> ApiResult<Option<DuoAuthContext>> {
+    let store = state::store(conn);
+    let ctx: TwoFactorDuoContext = match store.find_duo_context(state).await? {
         Some(c) => c,
-        None => return None,
+        None => return Ok(None),
     };
 
     if ctx.exp < Utc::now().timestamp() {
-        ctx.delete(conn).await.ok();
-        return None;
+        store.consume_duo_context(&ctx).await.ok();
+        return Ok(None);
     }
 
     // Copy the context data, so that we can delete the context from
@@ -333,8 +335,8 @@ async fn extract_context(state: &str, conn: &DbConn) -> Option<DuoAuthContext> {
         exp: ctx.exp,
     };
 
-    ctx.delete(conn).await.ok();
-    Some(ret_ctx)
+    store.consume_duo_context(&ctx).await.ok();
+    Ok(Some(ret_ctx))
 }
 
 // Task to clean up expired Duo authentication contexts that may have accumulated in the database.
@@ -401,7 +403,7 @@ pub async fn get_duo_auth_url(
     let d: Digest = digest(&SHA512_256, format!("{nonce}{device_identifier}").as_bytes());
     let hash: String = HEXLOWER.encode(d.as_ref());
 
-    match TwoFactorDuoContext::save(state.as_str(), email, nonce.as_str(), CTX_VALIDITY_SECS, conn).await {
+    match state::store(conn).save_duo_context(state.as_str(), email, nonce.as_str(), CTX_VALIDITY_SECS).await {
         Ok(()) => client.make_authz_req_url(email, state, hash),
         Err(e) => err!(format!("Error saving Duo authentication context: {e:?}")),
     }
@@ -430,7 +432,7 @@ pub async fn validate_duo_login(
 
     // Get the context by the state reported by the client. If we don't have one,
     // it means the context is either missing or expired.
-    let Some(ctx) = extract_context(state, conn).await else {
+    let Some(ctx) = extract_context(state, conn).await? else {
         err!(
             "Error validating duo authentication",
             ErrorEvent {

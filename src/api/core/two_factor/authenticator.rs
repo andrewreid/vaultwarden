@@ -6,7 +6,11 @@ use crate::{
         ApiResult, EmptyResult, JsonResult, PasswordOrOtpData, core::log_user_event,
         core::two_factor::generate_recover_code,
     },
-    auth::{ClientIp, Headers, two_factor},
+    auth::{
+        ClientIp, Headers,
+        state::{self, AuthenticationStateStore},
+        two_factor,
+    },
     crypto,
     db::{
         DbConn,
@@ -119,7 +123,7 @@ pub async fn validate_totp_code(
         err!("Invalid TOTP secret")
     };
 
-    let mut twofactor = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Authenticator, conn)
+    let twofactor = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Authenticator, conn)
         .await
         .unwrap_or_else(|| TwoFactor::new(user_id.clone(), TwoFactorType::Authenticator, secret.to_owned()));
 
@@ -149,8 +153,7 @@ pub async fn validate_totp_code(
 
             // Save the last used time step so only totp time steps higher then this one are allowed.
             // This will also save a newly created twofactor if the code is correct.
-            twofactor.last_used = time_step;
-            twofactor.save(conn).await?;
+            state::store(conn).accept_totp_step(twofactor, time_step).await?;
             return Ok((time_step + steps + 1) * 30);
         } else if generated == totp_code && time_step <= twofactor.last_used {
             warn!("This TOTP or a TOTP code within {steps} steps back or forward has already been used!");

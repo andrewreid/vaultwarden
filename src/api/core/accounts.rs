@@ -17,7 +17,10 @@ use crate::{
         core::{accept_org_invite, log_user_event, two_factor::email},
         master_password_policy, push_logout_to_relay, register_push_device, unregister_push_device,
     },
-    auth::{ClientHeaders, ClientIp, Headers, decode_delete, decode_invite, decode_verify_email},
+    auth::{
+        ClientHeaders, ClientIp, Headers, decode_delete, decode_invite, decode_verify_email,
+        state::{self, AuthenticationStateStore},
+    },
     crypto,
     db::{
         DbConn, DbPool,
@@ -2682,7 +2685,7 @@ async fn post_auth_request(
         data.access_code,
         data.public_key,
     );
-    auth_request.save(&conn).await?;
+    state::store(&conn).save_auth_request(&auth_request).await?;
 
     nt.send_auth_request(&user.uuid, &auth_request.uuid, &device, &conn).await;
 
@@ -2700,7 +2703,8 @@ async fn post_auth_request(
 
 #[get("/auth-requests/<auth_request_id>")]
 async fn get_auth_request(auth_request_id: AuthRequestId, headers: Headers, conn: DbConn) -> JsonResult {
-    let Some(auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await
+    let Some(auth_request) =
+        state::store(&conn).find_auth_request_of_user(&auth_request_id, &headers.user.uuid).await?
     else {
         err!("AuthRequest doesn't exist", "Record not found or user uuid does not match")
     };
@@ -2727,8 +2731,8 @@ async fn put_auth_request(
     nt: Notify<'_>,
 ) -> JsonResult {
     let data = data.into_inner();
-    let Some(mut auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await
-    else {
+    let store = state::store(&conn);
+    let Some(mut auth_request) = store.find_auth_request_of_user(&auth_request_id, &headers.user.uuid).await? else {
         err!("AuthRequest doesn't exist", "Record not found or user uuid does not match")
     };
 
@@ -2748,7 +2752,7 @@ async fn put_auth_request(
         auth_request.enc_key = Some(data.key);
         auth_request.master_password_hash = data.master_password_hash;
         auth_request.response_device_id = Some(data.device_identifier.clone());
-        auth_request.save(&conn).await?;
+        store.save_auth_request(&auth_request).await?;
 
         ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid);
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
@@ -2763,7 +2767,7 @@ async fn put_auth_request(
         .await;
     } else {
         // If denied, there's no reason to keep the request
-        auth_request.delete(&conn).await?;
+        store.deny_auth_request(&auth_request).await?;
         log_user_event(
             EventType::OrganizationUserRejectedAuthRequest,
             &headers.user.uuid,
@@ -2786,7 +2790,7 @@ async fn get_auth_request_response(
 ) -> JsonResult {
     crate::ratelimit::check_limit_unauthenticated(&client_headers.ip.ip)?;
 
-    let Some(auth_request) = AuthRequest::find_by_uuid(&auth_request_id, &conn).await else {
+    let Some(auth_request) = state::store(&conn).find_auth_request(&auth_request_id).await? else {
         err!("AuthRequest doesn't exist", "User not found")
     };
 
@@ -2809,7 +2813,7 @@ async fn get_auth_requests(headers: Headers, conn: DbConn) -> JsonResult {
 
 #[get("/auth-requests/pending")]
 async fn get_auth_requests_pending(headers: Headers, conn: DbConn) -> JsonResult {
-    let auth_requests = AuthRequest::find_by_user(&headers.user.uuid, &conn).await;
+    let auth_requests = state::store(&conn).auth_requests_of_user(&headers.user.uuid).await?;
 
     Ok(Json(json!({
         "data": auth_requests

@@ -8,7 +8,10 @@ use crate::{
     CONFIG,
     api::ApiResult,
     auth,
-    auth::{AuthMethod, AuthTokens, BW_EXPIRATION, DEFAULT_REFRESH_VALIDITY, TokenWrapper},
+    auth::{
+        AuthMethod, AuthTokens, BW_EXPIRATION, DEFAULT_REFRESH_VALIDITY, TokenWrapper,
+        state::{self, AuthenticationStateStore},
+    },
     db::{
         DbConn,
         models::{Device, OIDCAuthenticatedUser, SsoAuth, SsoUser, User},
@@ -210,7 +213,7 @@ pub async fn authorize_url(
     };
 
     let (auth_url, sso_auth) = Client::authorize_url(state, client_challenge, redirect_uri, binding_hash).await?;
-    sso_auth.save(&conn).await?;
+    state::store(&conn).save_sso(&sso_auth).await?;
     Ok(auth_url)
 }
 
@@ -252,7 +255,8 @@ pub async fn exchange_code(
 ) -> ApiResult<(SsoAuth, OIDCAuthenticatedUser)> {
     use openidconnect::OAuth2TokenResponse;
 
-    let Some(mut sso_auth) = SsoAuth::find_by_code(code, conn).await else {
+    let store = state::store(conn);
+    let Some(mut sso_auth) = store.find_sso_by_code(code).await? else {
         err!("Invalid code cannot retrieve sso auth")
     };
 
@@ -269,11 +273,11 @@ pub async fn exchange_code(
                 re.error.escape_debug(),
                 re.error_description.as_deref().unwrap_or_default().escape_debug()
             );
-            sso_auth.delete(conn).await?;
+            store.consume_sso(sso_auth).await?;
             err!(error_msg);
         }
         (None, _) => {
-            sso_auth.delete(conn).await?;
+            store.consume_sso(sso_auth).await?;
             err!("Missing authorization provider return");
         }
     };
@@ -317,7 +321,7 @@ pub async fn exchange_code(
     }
     sso_auth.auth_response = Some(authenticated_user.clone());
     sso_auth.updated_at = Utc::now().naive_utc();
-    sso_auth.save(conn).await?;
+    store.save_sso(&sso_auth).await?;
 
     Ok((sso_auth, authenticated_user))
 }
@@ -330,7 +334,7 @@ pub(crate) async fn redeem(
     identifier: &OIDCIdentifier,
     conn: &DbConn,
 ) -> ApiResult<()> {
-    sso_auth.delete(conn).await?;
+    state::store(conn).consume_sso(sso_auth).await?;
 
     if sso_user.is_none() {
         let user_sso = SsoUser {

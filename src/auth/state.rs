@@ -1,0 +1,239 @@
+//! The state that an authentication keeps between its steps, and what makes each proof work once.
+//! See docs/ha/IAM-03-authentication-state-store.md.
+//!
+//! What makes an account or a device trusted, such as the factors, the remember tokens, the security stamp and the
+//! refresh tokens, isn't in here. It stays in its own rows, which are read each time.
+
+use webauthn_rs::prelude::Passkey;
+
+use crate::{
+    api::{ApiResult, EmptyResult},
+    auth::ClientIp,
+    db::{
+        DbConn,
+        models::{
+            AuthRequest, AuthRequestId, DeviceId, SsoAuth, TwoFactor, TwoFactorDuoContext, TwoFactorIncomplete,
+            TwoFactorType, UserId, WebauthnCredential,
+        },
+    },
+    provider::Capability,
+    sso::{OIDCCode, OIDCState},
+};
+
+/// What an account can have one pending of each, in a row of `twofactor`
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ChallengeKind {
+    /// The code of the email second factor. It shares its row with the address, which is a durable setting.
+    EmailCode,
+    /// The code for an action that needs the user verified, sent by email
+    ProtectedAction,
+    WebauthnLogin,
+    WebauthnRegistration,
+}
+
+impl From<ChallengeKind> for TwoFactorType {
+    fn from(kind: ChallengeKind) -> Self {
+        match kind {
+            ChallengeKind::EmailCode => Self::Email,
+            ChallengeKind::ProtectedAction => Self::ProtectedActions,
+            ChallengeKind::WebauthnLogin => Self::WebauthnLoginChallenge,
+            ChallengeKind::WebauthnRegistration => Self::WebauthnRegisterChallenge,
+        }
+    }
+}
+
+/// A `find` returns state without using it up. Except for SSO, which only finds what hasn't expired, the caller checks
+/// the age, as it does the owner where the lookup isn't limited to one.
+pub(crate) trait AuthenticationStateStore: Send + Sync {
+    #[allow(dead_code, reason = "pending provider integration")]
+    fn capabilities(&self) -> &'static [Capability];
+
+    /// Stores a new authorization, or what the provider answered to one.
+    fn save_sso(&self, sso_auth: &SsoAuth) -> impl Future<Output = EmptyResult> + Send;
+    fn find_sso_by_state(&self, state: &OIDCState) -> impl Future<Output = ApiResult<Option<SsoAuth>>> + Send;
+    fn find_sso_by_code(&self, code: &OIDCCode) -> impl Future<Output = ApiResult<Option<SsoAuth>>> + Send;
+    fn consume_sso(&self, sso_auth: SsoAuth) -> impl Future<Output = EmptyResult> + Send;
+
+    /// Stores a challenge in place of the one of the same kind that the account had.
+    fn save_challenge(&self, challenge: &TwoFactor) -> impl Future<Output = EmptyResult> + Send;
+    fn find_challenge(
+        &self,
+        user_id: &UserId,
+        kind: ChallengeKind,
+    ) -> impl Future<Output = ApiResult<Option<TwoFactor>>> + Send;
+    fn consume_challenge(&self, challenge: TwoFactor) -> impl Future<Output = EmptyResult> + Send;
+
+    /// Records the time step of an accepted code. It is global replay state, and stays in the row of the factor.
+    /// A factor that isn't stored yet is.
+    fn accept_totp_step(&self, factor: TwoFactor, time_step: i64) -> impl Future<Output = EmptyResult> + Send;
+
+    /// Records that a passkey answered the challenge that was issued at this time, with its new counter. False if it
+    /// did before, or answered a newer one.
+    fn consume_passkey_challenge(
+        &self,
+        credential: &WebauthnCredential,
+        issued_at: i64,
+        passkey: &Passkey,
+    ) -> impl Future<Output = ApiResult<bool>> + Send;
+
+    fn save_duo_context(
+        &self,
+        state: &str,
+        user_email: &str,
+        nonce: &str,
+        ttl: i64,
+    ) -> impl Future<Output = EmptyResult> + Send;
+    fn find_duo_context(&self, state: &str) -> impl Future<Output = ApiResult<Option<TwoFactorDuoContext>>> + Send;
+    fn consume_duo_context(&self, context: &TwoFactorDuoContext) -> impl Future<Output = EmptyResult> + Send;
+
+    /// Stores a request to log in with another device, or that it was approved.
+    fn save_auth_request(&self, auth_request: &AuthRequest) -> impl Future<Output = EmptyResult> + Send;
+    /// For who asked, who isn't logged in: the caller has to check the access code.
+    fn find_auth_request(&self, id: &AuthRequestId) -> impl Future<Output = ApiResult<Option<AuthRequest>>> + Send;
+    fn find_auth_request_of_user(
+        &self,
+        id: &AuthRequestId,
+        user_id: &UserId,
+    ) -> impl Future<Output = ApiResult<Option<AuthRequest>>> + Send;
+    fn auth_requests_of_user(&self, user_id: &UserId) -> impl Future<Output = ApiResult<Vec<AuthRequest>>> + Send;
+    fn deny_auth_request(&self, auth_request: &AuthRequest) -> impl Future<Output = EmptyResult> + Send;
+    /// False if it was used before.
+    fn consume_auth_request(&self, id: &AuthRequestId) -> impl Future<Output = ApiResult<bool>> + Send;
+
+    /// Records that a login passed its first step and waits for the second factor. A pending one keeps its time.
+    /// Does nothing if the server doesn't warn about these.
+    fn mark_second_factor_pending(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        device_name: &str,
+        device_type: i32,
+        ip: &ClientIp,
+    ) -> impl Future<Output = EmptyResult> + Send;
+    fn is_second_factor_pending(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> impl Future<Output = ApiResult<bool>> + Send;
+    fn mark_second_factor_complete(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> impl Future<Output = EmptyResult> + Send;
+}
+
+/// The state in the database of the server, where every process that shares the database finds it.
+///
+/// The models read a lookup that fails as one that finds nothing, so none of the `find` returns an error yet.
+pub(crate) struct SqlAuthenticationStateStore<'a> {
+    conn: &'a DbConn,
+}
+
+pub(crate) fn store(conn: &DbConn) -> SqlAuthenticationStateStore<'_> {
+    SqlAuthenticationStateStore {
+        conn,
+    }
+}
+
+impl AuthenticationStateStore for SqlAuthenticationStateStore<'_> {
+    fn capabilities(&self) -> &'static [Capability] {
+        &[]
+    }
+
+    async fn save_sso(&self, sso_auth: &SsoAuth) -> EmptyResult {
+        sso_auth.save(self.conn).await
+    }
+
+    async fn find_sso_by_state(&self, state: &OIDCState) -> ApiResult<Option<SsoAuth>> {
+        Ok(SsoAuth::find(state, self.conn).await)
+    }
+
+    async fn find_sso_by_code(&self, code: &OIDCCode) -> ApiResult<Option<SsoAuth>> {
+        Ok(SsoAuth::find_by_code(code, self.conn).await)
+    }
+
+    async fn consume_sso(&self, sso_auth: SsoAuth) -> EmptyResult {
+        sso_auth.delete(self.conn).await
+    }
+
+    async fn save_challenge(&self, challenge: &TwoFactor) -> EmptyResult {
+        challenge.save(self.conn).await
+    }
+
+    async fn find_challenge(&self, user_id: &UserId, kind: ChallengeKind) -> ApiResult<Option<TwoFactor>> {
+        Ok(TwoFactor::find_by_user_and_type(user_id, kind.into(), self.conn).await)
+    }
+
+    async fn consume_challenge(&self, challenge: TwoFactor) -> EmptyResult {
+        challenge.delete(self.conn).await
+    }
+
+    async fn accept_totp_step(&self, mut factor: TwoFactor, time_step: i64) -> EmptyResult {
+        factor.last_used = time_step;
+        factor.save(self.conn).await
+    }
+
+    async fn consume_passkey_challenge(
+        &self,
+        credential: &WebauthnCredential,
+        issued_at: i64,
+        passkey: &Passkey,
+    ) -> ApiResult<bool> {
+        credential.use_challenge(issued_at, passkey, self.conn).await
+    }
+
+    async fn save_duo_context(&self, state: &str, user_email: &str, nonce: &str, ttl: i64) -> EmptyResult {
+        TwoFactorDuoContext::save(state, user_email, nonce, ttl, self.conn).await
+    }
+
+    async fn find_duo_context(&self, state: &str) -> ApiResult<Option<TwoFactorDuoContext>> {
+        Ok(TwoFactorDuoContext::find_by_state(state, self.conn).await)
+    }
+
+    async fn consume_duo_context(&self, context: &TwoFactorDuoContext) -> EmptyResult {
+        context.delete(self.conn).await
+    }
+
+    async fn save_auth_request(&self, auth_request: &AuthRequest) -> EmptyResult {
+        auth_request.save(self.conn).await
+    }
+
+    async fn find_auth_request(&self, id: &AuthRequestId) -> ApiResult<Option<AuthRequest>> {
+        Ok(AuthRequest::find_by_uuid(id, self.conn).await)
+    }
+
+    async fn find_auth_request_of_user(&self, id: &AuthRequestId, user_id: &UserId) -> ApiResult<Option<AuthRequest>> {
+        Ok(AuthRequest::find_by_uuid_and_user(id, user_id, self.conn).await)
+    }
+
+    async fn auth_requests_of_user(&self, user_id: &UserId) -> ApiResult<Vec<AuthRequest>> {
+        Ok(AuthRequest::find_by_user(user_id, self.conn).await)
+    }
+
+    async fn deny_auth_request(&self, auth_request: &AuthRequest) -> EmptyResult {
+        auth_request.delete(self.conn).await
+    }
+
+    async fn consume_auth_request(&self, id: &AuthRequestId) -> ApiResult<bool> {
+        AuthRequest::set_authentication_date(id, self.conn).await
+    }
+
+    async fn mark_second_factor_pending(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        device_name: &str,
+        device_type: i32,
+        ip: &ClientIp,
+    ) -> EmptyResult {
+        TwoFactorIncomplete::mark_incomplete(user_id, device_id, device_name, device_type, ip, self.conn).await
+    }
+
+    async fn is_second_factor_pending(&self, user_id: &UserId, device_id: &DeviceId) -> ApiResult<bool> {
+        Ok(TwoFactorIncomplete::find_by_user_and_device(user_id, device_id, self.conn).await.is_some())
+    }
+
+    async fn mark_second_factor_complete(&self, user_id: &UserId, device_id: &DeviceId) -> EmptyResult {
+        TwoFactorIncomplete::mark_complete(user_id, device_id, self.conn).await
+    }
+}
