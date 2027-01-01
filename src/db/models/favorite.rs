@@ -37,34 +37,37 @@ impl Favorite {
         user_uuid: &UserId,
         conn: &DbConn,
     ) -> EmptyResult {
-        let (old, new) = (Self::is_favorite(cipher_uuid, user_uuid, conn).await, favorite);
-        match (old, new) {
-            (false, true) => {
-                User::update_uuid_revision(user_uuid, conn).await;
-                conn.run(move |conn| {
-                    diesel::insert_into(favorites::table)
-                        .values((favorites::user_uuid.eq(user_uuid), favorites::cipher_uuid.eq(cipher_uuid)))
+        conn.transaction(async || {
+            let (old, new) = (Self::is_favorite(cipher_uuid, user_uuid, conn).await, favorite);
+            match (old, new) {
+                (false, true) => {
+                    User::try_update_uuid_revision(user_uuid, conn).await?;
+                    conn.run(move |conn| {
+                        diesel::insert_into(favorites::table)
+                            .values((favorites::user_uuid.eq(user_uuid), favorites::cipher_uuid.eq(cipher_uuid)))
+                            .execute(conn)
+                            .map_res("Error adding favorite")
+                    })
+                    .await
+                }
+                (true, false) => {
+                    User::try_update_uuid_revision(user_uuid, conn).await?;
+                    conn.run(move |conn| {
+                        diesel::delete(
+                            favorites::table
+                                .filter(favorites::user_uuid.eq(user_uuid))
+                                .filter(favorites::cipher_uuid.eq(cipher_uuid)),
+                        )
                         .execute(conn)
-                        .map_res("Error adding favorite")
-                })
-                .await
+                        .map_res("Error removing favorite")
+                    })
+                    .await
+                }
+                // Otherwise, the favorite status is already what it should be.
+                _ => Ok(()),
             }
-            (true, false) => {
-                User::update_uuid_revision(user_uuid, conn).await;
-                conn.run(move |conn| {
-                    diesel::delete(
-                        favorites::table
-                            .filter(favorites::user_uuid.eq(user_uuid))
-                            .filter(favorites::cipher_uuid.eq(cipher_uuid)),
-                    )
-                    .execute(conn)
-                    .map_res("Error removing favorite")
-                })
-                .await
-            }
-            // Otherwise, the favorite status is already what it should be.
-            _ => Ok(()),
-        }
+        })
+        .await
     }
 
     // Delete all favorite entries associated with the specified cipher.

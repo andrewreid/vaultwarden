@@ -187,8 +187,7 @@ describe("round trips", { ...needsPostgres, concurrency: true }, () => {
         const editShared = () => carol.ok("PUT", `/api/ciphers/${data[0].id}`, login("edited", { organizationId: shared.id }));
         const [dave] = await join(carol, shared.id, shared.collections, [members.pop()]);
         counts["edit, shared with 2 members"] = await warm(proxy, editShared);
-        // The members with access of their own and those with access through a group are two lists. Who is in both, is
-        // written to for each.
+        // Overlapping direct and group grants must leave the revision write at one statement.
         const group = await carol.ok("POST", `/api/organizations/${shared.id}/groups`, {
             ...{ name: "Synthetic group", externalId: null, users: [dave] },
             collections: shared.collections.map((id) => ({ id, readOnly: false, hidePasswords: false, manage: false })),

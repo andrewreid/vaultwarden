@@ -15,7 +15,9 @@ use crate::{
     config::PathType,
     db::{
         DbConn, DbPool,
-        models::{Device, DeviceType, EventType, OrgPolicy, Send, SendAuthType, SendFileId, SendId, SendType, UserId},
+        models::{
+            Device, DeviceType, EventType, OrgPolicy, Send, SendAuthType, SendFileId, SendId, SendType, User, UserId,
+        },
     },
     util::{NumberOrString, save_temp_file},
 };
@@ -245,7 +247,7 @@ async fn post_send(data: Json<SendData>, headers: Headers, conn: DbConn, nt: Not
     nt.send_send_update(
         UpdateType::SyncSendCreate,
         &send,
-        &send.update_users_revision(&conn).await,
+        std::slice::from_ref(&send.user_uuid),
         &headers.device,
         &conn,
     )
@@ -392,7 +394,7 @@ async fn post_send_file_v2_data(
         nt.send_send_update(
             UpdateType::SyncSendDelete,
             &send,
-            &send.update_users_revision(&conn).await,
+            std::slice::from_ref(&send.user_uuid),
             &headers.device,
             &conn,
         )
@@ -402,11 +404,12 @@ async fn post_send_file_v2_data(
     }
 
     save_temp_file(&PathType::Sends, &file_path, data.data, false).await?;
+    User::update_uuid_revision(&send.user_uuid, &conn).await;
 
     nt.send_send_update(
         UpdateType::SyncSendCreate,
         &send,
-        &send.update_users_revision(&conn).await,
+        std::slice::from_ref(&send.user_uuid),
         &headers.device,
         &conn,
     )
@@ -429,6 +432,8 @@ async fn post_access(headers: SendHeaders, client: ClientHeaders, conn: DbConn, 
             err_code!(SEND_INACCESSIBLE_MSG, 404)
         }
         log_send_event(EventType::SendAccessedText, &send, client.device_type, Some(&client.ip.ip), &conn).await;
+    } else {
+        User::update_uuid_revision(&send.user_uuid, &conn).await;
     }
     process_access(send, conn, nt).await
 }
@@ -437,7 +442,7 @@ async fn process_access(send: Send, conn: DbConn, nt: Notify<'_>) -> JsonResult 
     nt.send_send_update(
         UpdateType::SyncSendUpdate,
         &send,
-        &send.update_users_revision(&conn).await,
+        std::slice::from_ref(&send.user_uuid),
         &ANON_PUSH_DEVICE,
         &conn,
     )
@@ -489,7 +494,7 @@ async fn process_access_file(
     nt.send_send_update(
         UpdateType::SyncSendUpdate,
         &send,
-        &send.update_users_revision(&conn).await,
+        std::slice::from_ref(&send.user_uuid),
         &ANON_PUSH_DEVICE,
         &conn,
     )
@@ -616,7 +621,7 @@ async fn update_send_from_data(
     enforce_send_policy(send, headers, conn).await?;
     send.save(conn).await?;
     if ut != UpdateType::None {
-        nt.send_send_update(ut, send, &send.update_users_revision(conn).await, &headers.device, conn).await;
+        nt.send_send_update(ut, send, std::slice::from_ref(&send.user_uuid), &headers.device, conn).await;
     }
     Ok(())
 }
@@ -631,7 +636,7 @@ async fn delete_send(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify
     nt.send_send_update(
         UpdateType::SyncSendDelete,
         &send,
-        &send.update_users_revision(&conn).await,
+        std::slice::from_ref(&send.user_uuid),
         &headers.device,
         &conn,
     )
@@ -656,7 +661,7 @@ async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt
     nt.send_send_update(
         UpdateType::SyncSendUpdate,
         &send,
-        &send.update_users_revision(&conn).await,
+        std::slice::from_ref(&send.user_uuid),
         &headers.device,
         &conn,
     )

@@ -14,6 +14,11 @@ const GSS_REQUEST = 80877104;
 
 // "SELECT users", "INSERT ciphers", "COMMIT": enough to follow what a request does, whatever the columns are
 function summary(sql) {
+    if (sql.startsWith("WITH locked AS (")) return "UPDATE users";
+    if (sql.startsWith("WITH changed AS (")) {
+        const data = sql.slice("WITH changed AS (".length, sql.lastIndexOf(" RETURNING 1)"));
+        return `UPDATE users (with ${summary(data)})`;
+    }
     const [verb] = sql.trim().split(/[\s;]/, 1);
     const table = {
         SELECT: /\bFROM\s+\(*"?(\w+)/i,

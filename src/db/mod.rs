@@ -1,7 +1,6 @@
 mod query_logger;
 
 use std::{
-    collections::HashSet,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -129,8 +128,8 @@ pub struct DbConn {
     conn: Arc<Mutex<Option<PooledConnection<DbConnManager>>>>,
     permit: Option<OwnedSemaphorePermit>,
     transaction_open: AtomicBool,
-    /// Inside `transaction`, the users whose revision it bumps once it commits.
-    deferred_revisions: std::sync::Mutex<Option<HashSet<UserId>>>,
+    /// Users whose revision the outer transaction writes before COMMIT.
+    deferred_revisions: std::sync::Mutex<Option<Vec<UserId>>>,
 }
 
 #[derive(Debug)]
@@ -364,19 +363,31 @@ impl DbConn {
     /// Run asynchronous model calls on this request's pooled connection in one transaction.
     /// Send external notifications only after this returns successfully.
     ///
-    /// User revision bumps made inside are written once per user after the commit, and dropped if it rolls back.
+    /// Nested model calls join the transaction. Propagate their errors to the outermost caller.
+    /// User revision bumps are written once per user before the commit.
     pub async fn transaction<F, Fut, T>(&self, operation: F) -> Result<T, Error>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, Error>>,
     {
+        if self.in_transaction() {
+            return operation().await;
+        }
+        if self.transaction_open.load(Ordering::Acquire) {
+            err!("Previous database transaction did not close")
+        }
+
         self.run(|conn| conn.batch_execute(begin_transaction_stmt(conn)))
             .await
             .map_res("Error starting database transaction")?;
         self.transaction_open.store(true, Ordering::Release);
         self.deferred_revisions().get_or_insert_default();
         let result = operation().await;
-        let revisions = self.deferred_revisions().take();
+        let revisions = self.deferred_revisions().take().expect("transaction has a revision queue");
+        let result = match result {
+            Ok(value) => User::write_revisions(revisions, self).await.map(|()| value),
+            Err(error) => Err(error),
+        };
         if result.is_ok() {
             let committed = self.run(|conn| conn.batch_execute("COMMIT")).await;
             let closed = committed.is_ok() || self.run(|conn| conn.batch_execute("ROLLBACK")).await.is_ok();
@@ -384,28 +395,28 @@ impl DbConn {
                 self.transaction_open.store(false, Ordering::Release);
             }
             committed.map_res("Error committing database transaction")?;
-            if let Some(users) = revisions {
-                User::try_update_uuid_revisions(users.into_iter().collect(), self).await?;
-            }
         } else if self.run(|conn| conn.batch_execute("ROLLBACK")).await.is_ok() {
             self.transaction_open.store(false, Ordering::Release);
         }
         result
     }
 
-    /// Inside `transaction`, records the users whose revision to bump once it commits, so that clients only sync
-    /// again when the change is stored, and returns true. Outside, returns false.
+    pub(crate) fn in_transaction(&self) -> bool {
+        self.deferred_revisions().is_some()
+    }
+
+    /// Queue a revision inside a transaction. Return false if the caller has to write it itself.
     pub(crate) fn defer_revisions(&self, users: &[UserId]) -> bool {
         match self.deferred_revisions().as_mut() {
             Some(deferred) => {
-                deferred.extend(users.iter().cloned());
+                deferred.extend_from_slice(users);
                 true
             }
             None => false,
         }
     }
 
-    fn deferred_revisions(&self) -> std::sync::MutexGuard<'_, Option<HashSet<UserId>>> {
+    fn deferred_revisions(&self) -> std::sync::MutexGuard<'_, Option<Vec<UserId>>> {
         self.deferred_revisions.lock().expect("deferred revisions lock poisoned")
     }
 
@@ -417,6 +428,11 @@ impl DbConn {
         } else {
             tries
         }
+    }
+
+    #[cfg(postgresql)]
+    pub async fn is_postgresql(&self) -> bool {
+        self.run(|conn| matches!(conn, DbConnInner::Postgresql(_))).await
     }
 
     pub async fn run<F, R>(&self, f: F) -> R
@@ -876,6 +892,35 @@ pub mod test_db {
             .await
             .unwrap();
             assert!(revision().await > before);
+        });
+    }
+
+    #[test]
+    fn dropping_a_request_rolls_back_data_and_revision() {
+        use super::models::Folder;
+        run(async |db| {
+            let mut user = User::new("cancelled@example.com", None);
+            let observer = db.conn();
+            user.save(&observer).await.unwrap();
+            let before = User::find_by_uuid(&user.uuid, &observer).await.unwrap().updated_at;
+            let conn = db.conn();
+            let owner = user.uuid.clone();
+            let (written, reached_write) = tokio::sync::oneshot::channel();
+            let request = tokio::spawn(async move {
+                conn.transaction(async || {
+                    Folder::new(owner, "cancelled folder".to_owned()).save(&conn).await?;
+                    written.send(()).unwrap();
+                    std::future::pending::<crate::api::EmptyResult>().await
+                })
+                .await
+            });
+            reached_write.await.unwrap();
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+
+            let reused = db.conn();
+            assert!(Folder::find_by_user(&user.uuid, &reused).await.is_empty());
+            assert_eq!(User::find_by_uuid(&user.uuid, &reused).await.unwrap().updated_at, before);
         });
     }
 

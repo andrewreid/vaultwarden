@@ -508,21 +508,21 @@ It acts on the statement itself, so nothing depends on timing.
 
 ### What they show
 
-| Test | Current, asserted today | Target | Package |
+| Test | DB-01 observation | Target | Package |
 |---|---|---|---|
 | Rotation, lost before each kind of write | The vault is under two keys, and finally all under one that the password doesn't give. The wrap that is stored for a trusted device is of the new key. Access tokens are still accepted | All old, and refresh tokens still work | DB-05 |
 | Rotation, another device adds an item | Both succeed, and the item is under the old key | One of them is refused | DB-05 |
 | Password change, lost before the account | Old password, other device logged out and its refresh token refused. Its access token is still accepted | Nothing changed | DB-05, owner to confirm |
-| Edit with folder, favorite and attachment, lost at three points | Each time a part, and a newer revision. First the name and the key of the attachment | Nothing changed | DB-06 |
-| Delete of an item, lost before its own row | An item without folder, favorite, attachment and file | Nothing changed | DB-06 |
+| Edit with folder, favorite and attachment, lost at three points | Each time a part, and a newer revision. First the name and the key of the attachment | DB-06 · SQL target verified by DB-04 |
+| Delete of an item, lost before its own row | An item without folder, favorite, attachment and file | DB-06 / FIL-03 · SQL rolls back after DB-04 |
 | New organization, lost before its collection | The rows of the organization and the membership, and no collection | No rows | DB-06 |
 | New collection for two members, lost between them | The rows of the collection and of one grant | No rows | DB-06 |
 | Removal of a member that fails | It is announced | It isn't | DB-06 |
-| Revocation whose revision fails | Revoked, old revision | Both or neither | DB-04 |
+| Revocation whose revision fails | Revoked, old revision | DB-04 · Target verified |
 | Import, lost halfway | **Nothing is stored** | The same: it is at its target | |
-| Import whose revision fails | Stored, old revision, 200 | Both or neither | DB-04 |
-| Import, answer to the commit lost | Stored, old revision, an error | Stored, newer revision, an error | DB-04 |
-| Sync between a revision and its data | The device misses the folder | It syncs again | DB-04 |
+| Import whose revision fails | Stored, old revision, 200 | DB-04 · Target verified |
+| Import, answer to the commit lost | Stored, old revision, an error | DB-04 · Target verified |
+| Sync between a revision and its data | The device misses the folder | DB-04 · Target verified |
 | Delete of a file Send, lost before its row | It is listed without its file | Both are there | FIL-03 |
 | The only access to a Send, answer lost | It is used up | The same: it is the side to fail on | |
 | Failed reads in a sync | 200, and the item is in no folder, or there are no organizations | A 5xx | IAM-04, owner to confirm |
@@ -530,6 +530,11 @@ It acts on the statement itself, so nothing depends on timing.
 | Refresh whose first or second write fails | 400, with and without `invalid_grant` | A 5xx | IAM-04 |
 | Policy that can't be read, for a member that it refuses | 200, and the member is restored | A 5xx, and the member stays revoked | IAM-04, owner to confirm |
 | Emergency contact that can't be read, invited by two accounts | 200 and no contacts. Both invitations are deleted, and the other account has a newer revision | A 5xx, and both invitations are there | IAM-04, owner to confirm |
+
+**DB-04 verification.** The four DB-04 fixtures in this table now assert their target. The compound edit fixture also
+asserts its target for SQL rows. The interrupted delete fixture now expects the cipher and its SQL relations to roll
+back while the attachment file remains deleted. See [DB-04](DB-04-revisions-with-data.md) for the new boundaries and
+measurements.
 
 **To flip one**, change its line in `NOW` at the top of the file from `CURRENT` to `TARGET`. Both states are written in
 the test, and a test fails when the server is at the other, or at neither. Statuses are compared exactly. Where a

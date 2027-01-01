@@ -2,7 +2,7 @@
 // lists them. A proxy between the server and PostgreSQL interrupts at a chosen statement, see pg-proxy.mjs.
 //
 // Each test states what the server leaves today and what it has to leave once the package named in `NOW` is done.
-// A package that gets there changes its line in `NOW` from CURRENT to TARGET, and nothing else here.
+// A package that gets there changes its line in `NOW` from CURRENT to TARGET.
 
 import assert from "node:assert/strict";
 import { before, describe, test } from "node:test";
@@ -21,15 +21,15 @@ const NOW = {
     "rotation, interrupted": CURRENT, // DB-05
     "rotation, item added meanwhile": CURRENT, // DB-05
     "password change, interrupted": CURRENT, // DB-05, which has to take it on: no package names it
-    "item edit, interrupted": CURRENT, // DB-06
+    "item edit, interrupted": TARGET, // DB-06
     "item delete, interrupted": CURRENT, // DB-06
     "organization creation, interrupted": CURRENT, // DB-06
     "collection access, interrupted": CURRENT, // DB-06
     "member removal, failed": CURRENT, // DB-06
-    "member revocation, revision lost": CURRENT, // DB-04
-    "import, revision lost": CURRENT, // DB-04
-    "import, answer to the commit lost": CURRENT, // DB-04
-    "sync between a revision and its data": CURRENT, // DB-04
+    "member revocation, revision lost": TARGET, // DB-04
+    "import, revision lost": TARGET, // DB-04
+    "import, answer to the commit lost": TARGET, // DB-04
+    "sync between a revision and its data": TARGET, // DB-04
     "file Send delete, interrupted": CURRENT, // FIL-03
     "sync, query failed": CURRENT, // IAM-04, which has to take it on: no package names it
     "session, query failed": CURRENT, // IAM-04
@@ -48,18 +48,18 @@ function leaves(name, state, states) {
 }
 
 // The statements to interrupt
-const into = (table) => new RegExp(`^INSERT INTO "${table}"`);
+const into = (table) => new RegExp(`^(?:WITH changed AS \\()?INSERT INTO "${table}"`);
 const from = (table) => new RegExp(`^SELECT .* FROM \\(*"${table}"`, "s");
 const deleteFrom = (table) => new RegExp(`^DELETE\\s+FROM "${table}"`);
-const REVISION = /^UPDATE "users" SET "updated_at"/;
+const REVISION = /\bUPDATE (?:"users"|users) SET "?updated_at"?/;
 const COMMIT = /^COMMIT/;
 
 const LOG_OUT = 11;
 const SYNC_ORG_KEYS = 6;
 const FOLDER_CREATED = 7;
 
-async function start(t) {
-    const service = await startThroughProxy();
+async function start(t, env) {
+    const service = await startThroughProxy(env);
     t.after(service.stop);
     return {
         ...service,
@@ -366,7 +366,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             file: (await download()) === fileContent,
         };
         leaves("item delete, interrupted", state, {
-            current: { inFolder: false, favorite: false, attachments: 0, file: false },
+            current: { inFolder: true, favorite: true, attachments: 1, file: false },
             target: { inFolder: true, favorite: true, attachments: 1, file: true },
         });
     });
@@ -486,9 +486,12 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         const alice = await signUp(recorder, "alice");
         const second = await secondDevice(alice);
         let lastSync;
-        const [folder, before] = await whileHeld(into("folders"), () => createFolder(alice, "folder"), () => {
+        const [folder, before] = await whileHeld(into("folders"), () => createFolder(alice, "folder"), async () => {
             lastSync = Date.now();
-            return sync(second);
+            const snapshot = await sync(second);
+            // Give the wall clock time to leave the millisecond when the other device began its sync.
+            while (Date.now() === lastSync) await new Promise(setImmediate);
+            return snapshot;
         });
         assert.equal(before.folders.length, 0);
         assert.equal((await sync(second)).folders[0].id, folder.id);
@@ -535,7 +538,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             const send = await alice.ok("POST", "/api/sends", sendData(recorder, { maxAccessCount: 1 }));
             const token = await accessToken(send.accessId);
             const access = () => recorder.call("anyone", "POST", "/api/sends/access", { token });
-            const { status } = await interrupted(["cut-after", /^UPDATE "sends"/, { completed: "UPDATE 1" }], access);
+            const { status } = await interrupted(["cut-after", /\bUPDATE "sends"/, { completed: "UPDATE 1" }], access);
             assert.equal(status, 400);
             // Nobody saw it and nobody will. That is the side to fail on, so there is no other target.
             assert.equal((await alice.ok("GET", `/api/sends/${send.id}`)).accessCount, 1);
@@ -658,5 +661,109 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             current: { answer: { status: 200, contacts: 0 }, invitations: [0, 0], revisionOfBobMoved: true },
             target: { answer: "outage", invitations: [1, 1], revisionOfBobMoved: false },
         });
+    });
+
+    test("cipher edits and delete commit their revisions at every statement boundary", async (t) => {
+        const { recorder, proxy, interrupted } = await start(t, { ORG_GROUPS_ENABLED: "true" });
+        const alice = await signUp(recorder, "db04-owner");
+        const bob = await signUp(recorder, "db04-direct-and-group");
+        const carol = await signUp(recorder, "db04-group-only");
+        const org = await createOrganization(alice);
+        const collections = await collectionsOf(alice, org.id);
+        const [direct] = await join(alice, org.id, collections, [bob]);
+        const [groupOnly] = await join(alice, org.id, [], [carol]);
+        await alice.ok("POST", `/api/organizations/${org.id}/groups`, {
+            name: "Overlapping recipient grants", externalId: null, users: [direct, groupOnly],
+            collections: collections.map((id) => ({ id, readOnly: false, hidePasswords: false, manage: false })),
+        });
+        const folder = await createFolder(alice, "db04-delete-folder");
+        const edit = (id, data) => alice.call("PUT", `/api/ciphers/${id}`, data);
+        const deleteItem = (id) => alice.call("DELETE", `/api/ciphers/${id}`);
+        const getItem = (id) => alice.call("GET", `/api/ciphers/${id}`);
+        const exact = (sql) => new RegExp(`^${sql.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+
+        for (const [name, create, write, readers] of [
+            ["own edit", () => createItem(alice, OLD), (id) => edit(id, login(NEW)), [alice]],
+            ["shared edit", () => alice.ok("POST", "/api/ciphers/create", {
+                cipher: login(OLD, { organizationId: org.id }), collectionIds: collections,
+            }), (id) => edit(id, login(NEW, { organizationId: org.id })), [alice, bob, carol]],
+            ["delete", () => createItem(alice, OLD, { folderId: folder.id, favorite: true }), deleteItem, [alice]],
+        ]) {
+            await t.test(name, async (t) => {
+                const { id } = await create();
+                const recorded = await proxy.record(async () => assert.equal((await write(id)).status, 200));
+                const trips = recorded.filter(({ kind }) => kind === "execute");
+                const commit = trips.findIndex(({ sql }) => COMMIT.test(sql));
+                assert.ok(commit > 0, "a transaction was committed");
+                const revision = trips.filter(({ sql }) => REVISION.test(sql));
+                assert.equal(revision.length, 1);
+                assert.equal(revision[0].result, `UPDATE ${readers.length}`);
+                const readRevisions = () => Promise.all(readers.map(revisionOf));
+
+                for (const [index, { sql, summary }] of trips.entries()) {
+                    const skip = trips.slice(0, index).filter((trip) => trip.sql === sql).length;
+                    await t.test(`cut before ${index}: ${summary}`, async () => {
+                        const { id } = await create();
+                        const before = await readRevisions();
+                        await interrupted(["cut", exact(sql), { skip }], () => write(id));
+                        const item = await getItem(id);
+                        const after = await readRevisions();
+                        if (index <= commit) {
+                            assert.equal(item.body.name, encrypted(OLD));
+                            if (name === "delete") {
+                                assert.equal(item.body.folderId, folder.id);
+                                assert.equal(item.body.favorite, true);
+                            }
+                            assert.deepEqual(after, before);
+                        } else {
+                            assert.equal(item.body.name, encrypted(NEW));
+                            assert.ok(after.every((date, i) => date > before[i]));
+                        }
+                    });
+                }
+
+                const { id: committedId } = await create();
+                const before = await readRevisions();
+                await interrupted(["cut-after", COMMIT, { completed: "COMMIT" }], () => write(committedId));
+                const item = await getItem(committedId);
+                if (name === "delete") assert.equal(item.status, 400);
+                else assert.equal(item.body.name, encrypted(NEW));
+                assert.ok((await readRevisions()).every((date, index) => date > before[index]));
+            });
+        }
+    });
+
+    test("concurrent shared edits each advance the common recipients", async (t) => {
+        const { recorder, proxy } = await start(t);
+        const alice = await signUp(recorder, "db04-concurrent-owner");
+        const bob = await signUp(recorder, "db04-concurrent-member");
+        const { id: org } = await createOrganization(alice);
+        const collections = await collectionsOf(alice, org);
+        await join(alice, org, collections, [bob]);
+        const create = () => alice.ok("POST", "/api/ciphers/create", {
+            cipher: login(OLD, { organizationId: org }), collectionIds: collections,
+        });
+        const items = [await create(), await create()];
+        await proxy.query(`UPDATE users SET updated_at = '2090-01-01' WHERE email IN ('${alice.account.email}', '${bob.account.email}')`);
+        const before = await revisionOf(alice);
+        assert.equal(await revisionOf(bob), before);
+        await Promise.all(items.map(({ id }) => alice.ok("PUT", `/api/ciphers/${id}`, login(NEW, { organizationId: org }))));
+        assert.equal(await revisionOf(alice), before + 2);
+        assert.equal(await revisionOf(bob), before + 2);
+    });
+
+    test("rapid edits advance the millisecond revision even when the stored clock is ahead", async (t) => {
+        const { recorder, proxy } = await start(t);
+        const alice = await signUp(recorder, "db04-clock");
+        const { id } = await createItem(alice, OLD);
+        // An earlier writer's clock was ahead. All 60 updates must use the stored-time branch of the rule.
+        await proxy.query(`UPDATE users SET updated_at = '2090-01-01 00:00:00.999999' WHERE email = '${alice.account.email}'`);
+        let last = await revisionOf(alice);
+        for (let n = 0; n < 60; n++) {
+            await alice.ok("PUT", `/api/ciphers/${id}`, login(`rapid edit ${n}`));
+            const revision = await revisionOf(alice);
+            assert.equal(revision, last + 1);
+            last = revision;
+        }
     });
 });

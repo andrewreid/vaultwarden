@@ -2295,6 +2295,9 @@ async fn post_org_import(
                 import_export,
             )
             .await?;
+            if collection_ids.is_empty() {
+                cipher.revise_users(&conn).await?;
+            }
             for collection_id in collection_ids {
                 CollectionCipher::save(&cipher.uuid, &collection_id, &conn).await?;
             }
@@ -2505,7 +2508,7 @@ async fn post_bulk_collections(data: Json<BulkCollectionsData>, headers: Headers
                 // Moved into My Items, an unassigned cipher is taken away from the members with organization-wide access,
                 // so they sync as well
                 if my_items.is_some() {
-                    cipher.update_users_revision(&conn).await;
+                    cipher.revise_users(&conn).await?;
                 }
                 for collection in &data.collection_ids {
                     CollectionCipher::save(&cipher.uuid, collection, &conn).await?;
@@ -3958,15 +3961,15 @@ async fn post_v2_upgrades(
             for (member, upgrade) in members.iter().zip(&upgrades) {
                 let key = upgrade.account_recovery_key.as_deref();
                 if member.apply_v2_upgrade(include_owners, &upgrade.user_key_id, key, &conn).await? {
-                    applied.push((member, upgrade));
+                    User::try_update_uuid_revision(&member.user_uuid, &conn).await?;
+                    applied.push(upgrade);
                 }
             }
             Ok(applied)
         })
         .await?;
 
-    for (member, upgrade) in applied {
-        User::update_uuid_revision(&member.user_uuid, &conn).await;
+    for upgrade in applied {
         // A re-wrapped key isn't logged: the member stays enrolled
         if upgrade.account_recovery_key.is_none() {
             log_event(
