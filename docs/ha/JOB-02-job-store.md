@@ -172,8 +172,8 @@ can't see is covered by the tests below.
 - **Nothing starts late with the jobs off.** JOB-01 could only watch for 5.25 s, so a scheduler that says that it is
   disabled and starts after 5.75 s passed. Now `schedule_jobs` itself, as `main` calls it and with the configuration of the
   server, gets a probe in place of the database pool. It finds the probe dropped when it returns. No job can run without the
-  pool, so nothing is left that could start one, however long one waits. A second test shows that the probe is kept and used
-  when the jobs are on.
+  pool, so nothing is left that could start one, however long one waits. No schedule is read either. A second test shows
+  that the probe is kept and used when the jobs are on, and that the thread `job-scheduler` reads the schedules.
 - **Limits to the millisecond.** Each of the ten handlers runs on a real SQLite database, with a row one millisecond before
   its limit, one at it and one after it. Duo contexts are dated in seconds, so there it is a second. The eight cleanup jobs
   leave a row that is exactly at its limit. A grant is given at its deadline, and a reminder is sent from exactly a day
@@ -193,6 +193,7 @@ Each was made on its own, and `cargo test jobs::` run. All 22 tests pass without
 |---|---|
 | `schedule_jobs`: log that the jobs are disabled, and start them after 15 s | `schedule_jobs_keeps_nothing_when_it_is_disabled` |
 | `schedule_jobs`: take a poll interval of 0 for 1 | the same |
+| `schedule_jobs`: read the schedules before `start` | the same, and `schedule_jobs_keeps_the_pool_and_runs_when_it_is_enabled` |
 | Build the scheduler although it is disabled | `a_poll_interval_of_zero_builds_and_keeps_nothing`, and 2 that need it to run |
 | Build it on the thread of the caller | `the_scheduler_ticks_first_then_sleeps_and_never_waits_for_a_run` |
 | Read the clock once for all jobs of a tick | `each_job_has_its_own_reading_and_its_own_last_tick` |

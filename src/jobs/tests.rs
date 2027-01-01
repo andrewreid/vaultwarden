@@ -32,6 +32,9 @@ tokio::task_local! {
     pub(super) static HANDLER_CLOCK: TestClock;
 }
 
+/// The thread of each call of `Job::scheduled`. All tests that get there have a process of their own, see `with_config`.
+pub(super) static REGISTERED_BY: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+
 /// Only for a test that fails: nothing here takes time
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -386,6 +389,8 @@ fn schedule_jobs_keeps_nothing_when_it_is_disabled() {
                 pool: None,
             });
             assert_eq!(kept.try_recv(), Err(TryRecvError::Disconnected));
+            // Nor was any schedule read
+            assert_eq!(*REGISTERED_BY.lock().unwrap(), []);
         },
     );
 }
@@ -406,6 +411,7 @@ fn schedule_jobs_keeps_the_pool_and_runs_when_it_is_enabled() {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let run = runtime.block_on(async { timeout(PATIENCE, kept.recv()).await });
             assert_eq!(run, Ok(Some(())));
+            assert_eq!(*REGISTERED_BY.lock().unwrap(), [Some("job-scheduler".to_owned())]);
         },
     );
 }

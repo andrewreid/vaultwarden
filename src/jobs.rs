@@ -68,6 +68,9 @@ impl Job {
 
     /// The jobs that are turned on, with their schedules
     fn scheduled() -> Vec<(Self, Schedule)> {
+        #[cfg(test)]
+        tests::REGISTERED_BY.lock().unwrap().push(thread::current().name().map(str::to_owned));
+
         Self::ALL.into_iter().filter_map(|job| Some((job, job.schedule()?))).collect()
     }
 
