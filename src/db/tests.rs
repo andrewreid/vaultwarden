@@ -119,7 +119,7 @@ fn assert_bootstraps_without_config(url: &str) {
     assert_eq!(count(&mut conn), Ok(applied));
 }
 
-/// tools/standalone-baseline/00-bootstrap.test.mjs runs it, with a database and a config that can't be loaded.
+/// tools/standalone-baseline/bootstrap.test.mjs runs it, with a database and a config that can't be loaded.
 #[test]
 #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
 fn bootstrap_of_a_database_server_without_config() {
@@ -252,6 +252,29 @@ mod sqlite {
 
             let next = DbPool::from_config().unwrap();
             assert_eq!(applied(&next).await, first);
+        });
+    }
+
+    /// The URL of the pool is the only source of its backend, whatever the config has.
+    #[test]
+    fn pool_of_another_url_than_the_configured() {
+        let configured = if cfg!(postgresql) {
+            "postgresql://127.0.0.1:1/fixture"
+        } else {
+            "sqlite://data/configured.sqlite3"
+        };
+        isolated(&[("DATABASE_URL", configured)], async || {
+            assert_eq!(CONFIG.database_url(), configured);
+            let pool = DbPool::open("sqlite://data/other.sqlite3").unwrap();
+            assert!(ACTIVE_DB_TYPE.get() == Some(&DbConnType::Sqlite));
+            let mut conn = pool.pool.as_ref().unwrap().get().unwrap();
+            assert!(matches!(*conn, DbConnInner::Sqlite(_)));
+            assert_eq!(pragma(&mut conn, "synchronous"), 1);
+            drop(conn);
+
+            let error = DbPool::open("oracle://host/db").err().unwrap();
+            assert!(error.message().starts_with("`DATABASE_URL` does not match any known database scheme"));
+            assert!(!std::path::Path::new("data/configured.sqlite3").exists());
         });
     }
 

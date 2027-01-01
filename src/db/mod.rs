@@ -199,11 +199,13 @@ impl DbPool {
         // This connection is closed at the end of the statement, before the pool opens its own
         bootstrap::migrate(&mut bootstrap::connect(&conn_type, &db_url)?, CONFIG.enable_db_wal());
 
-        Self::open(&db_url, conn_type)
+        Self::open(&db_url)
     }
 
-    /// Opens the configured number of connections to a database that is already migrated.
-    pub(crate) fn open(db_url: &str, conn_type: DbConnType) -> Result<Self, Error> {
+    /// Opens the configured number of connections to a database that is already migrated. The URL alone decides which
+    /// backend that is, and with it the initial statements and the active type.
+    pub(crate) fn open(db_url: &str) -> Result<Self, Error> {
+        let conn_type = DbConnType::from_url(db_url)?;
         let max_conns = CONFIG.database_max_conns();
         let manager = DbConnManager::new(db_url);
         let pool = Pool::builder()

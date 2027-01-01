@@ -3,7 +3,7 @@
 //!
 //! The query logger of the server shows each connection and statement in order. The golden files hold that from the first
 //! line after the banner until the server listens. PostgreSQL and MySQL have the same in
-//! tools/standalone-baseline/00-bootstrap.test.mjs, as they need a database server.
+//! tools/standalone-baseline/bootstrap.test.mjs, as they need a database server.
 
 use std::{
     env, fs,

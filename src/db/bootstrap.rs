@@ -21,7 +21,7 @@ pub(crate) fn connect(conn_type: &DbConnType, url: &str) -> Result<DbConnInner, 
     }
 }
 
-/// What precedes the ID of the deployment in the comment of a PostgreSQL database.
+/// What precedes the ID of the deployment in the comment of a PostgreSQL database. Provisional, DB-03 decides.
 #[cfg(postgresql)]
 #[allow(dead_code, reason = "pending provider integration")]
 const DEPLOYMENT_COMMENT: &str = "vaultwarden deployment ";
