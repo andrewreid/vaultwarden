@@ -20,6 +20,9 @@ a root generated for this run via `SSL_CERT_FILE`, scoped to the two children. H
 - `VW_FAULT_EVIDENCE_DIR=/path/to/output` keeps a uniquely named directory with the JSON Lines ledgers and timeline. By default
   the runner removes them when it exits. The CI job retains them as the `fault-evidence` artifact.
 - `CARGO_PROFILE_DEV_DEBUG=0` reduces the build footprint. The suites use Node.js built-ins and install no JavaScript packages.
+- Automatic builds use `target/fault-environment/local` or `target/fault-environment/s3`, with `CARGO_TARGET_DIR`
+  as an optional parent instead of `target`. These paths keep concurrent baseline and fault builds from
+  replacing each other's executable.
 
 CI uses a sibling workflow, so the standalone baseline keeps its existing build features and four-backend matrix.
 The fault job builds `postgresql,s3` once and runs both storage modes. It also runs ShellCheck.
