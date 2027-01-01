@@ -1,0 +1,161 @@
+[
+  {
+    "step": "without users: login",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "without users: login with the API key",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "without users: login with a passkey",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "without users: prelogin",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "without users: API",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "without users: refresh",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "without users: the refresh saved the device before it failed",
+    "value": true
+  },
+  {
+    "step": "without devices: login",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "without devices: API",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "without devices: refresh",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "without devices: is this device known",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "without twofactor: login",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "without auth_requests: login with an approval",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "without auth_requests: response to who asked",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "without webauthn_credentials: login with a passkey",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "with every table: API",
+    "status": 200,
+    "fields": "_status accountKeys avatarColor creationDate culture email emailVerified forcePasswordReset id key name object organizations organizationsNew premium premiumFromOrganization privateKey providerOrganizations providers securityStamp twoFactorEnabled usesKeyConnector"
+  },
+  {
+    "step": "with every table: refresh",
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
+  },
+  {
+    "step": "without writes: API",
+    "status": 200,
+    "fields": "_status accountKeys avatarColor creationDate culture email emailVerified forcePasswordReset id key name object organizations organizationsNew premium premiumFromOrganization privateKey providerOrganizations providers securityStamp twoFactorEnabled usesKeyConnector"
+  },
+  {
+    "step": "without writes: refresh",
+    "status": 503,
+    "body": {
+      "error": "temporarily_unavailable"
+    }
+  },
+  {
+    "step": "with writes: refresh",
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
+  },
+  {
+    "step": "an approval after 6 minutes: response",
+    "status": 200,
+    "fields": "creationDate id key masterPasswordHash object origin publicKey requestApproved requestDeviceIdentifier requestDeviceType requestDeviceTypeValue requestIpAddress responseDate",
+    "requestApproved": true,
+    "publicKey": "a2V5",
+    "key": "2.Z/WONHXmwakF1HsohvO5Sw==|ur2GUIjWcy1Zeksly//x6PaLyd6TFTdaduyRXPCnE7k=|+B+kLhaybpifydNO1OA3dkASg710QmdtPWlZj3Uhn/o="
+  },
+  {
+    "step": "an approval after 6 minutes: login",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Username or access code is incorrect. Try again",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Username or access code is incorrect. Try again",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Username or access code is incorrect. Try again"
+        ]
+      }
+    }
+  }
+]

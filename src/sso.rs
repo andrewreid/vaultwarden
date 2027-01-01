@@ -273,6 +273,9 @@ pub async fn exchange_code(
                 re.error.escape_debug(),
                 re.error_description.as_deref().unwrap_or_default().escape_debug()
             );
+            if matches!(re.error.as_str(), "server_error" | "temporarily_unavailable") {
+                err_code!(error_msg, 503);
+            }
             store.consume_sso(sso_auth).await?;
             err!(error_msg);
         }

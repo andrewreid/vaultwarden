@@ -166,23 +166,34 @@ impl TwoFactor {
     }
 
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_by_user(user_uuid, conn).await.expect("Error loading twofactor")
+    }
+
+    pub(crate) async fn try_find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             twofactor::table
                 .filter(twofactor::user_uuid.eq(user_uuid))
                 .filter(twofactor::atype.lt(1000)) // Filter implementation types
                 .load::<Self>(conn)
-                .expect("Error loading twofactor")
         })
         .await
     }
 
     pub async fn find_by_user_and_type(user_uuid: &UserId, atype: TwoFactorType, conn: &DbConn) -> Option<Self> {
+        Self::try_find_by_user_and_type(user_uuid, atype, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_user_and_type(
+        user_uuid: &UserId,
+        atype: TwoFactorType,
+        conn: &DbConn,
+    ) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
             twofactor::table
                 .filter(twofactor::user_uuid.eq(user_uuid))
                 .filter(twofactor::atype.eq(atype as i32))
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         })
         .await
     }

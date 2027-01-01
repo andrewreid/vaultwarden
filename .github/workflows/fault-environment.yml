@@ -14,6 +14,7 @@ on:
       - "tools/fault-environment/**"
       - "tools/standalone-baseline/**"
       - "docs/ha/FND-04-fault-environment.md"
+      - "docs/ha/FIL-02-shared-storage.md"
       - "playwright/docker-compose.yml"
       - "playwright/test.env"
       - "src/**"
@@ -48,8 +49,8 @@ jobs:
 
       - name: Check runner
         run: |
-          shellcheck tools/fault-environment/run.sh
-          node --test tools/fault-environment/ledger.test.mjs
+          shellcheck tools/fault-environment/run.sh tools/fault-environment/real-store.sh
+          node --test tools/fault-environment/ledger.test.mjs tools/fault-environment/qualify-object-store.test.mjs
 
       - name: Build PostgreSQL and S3 binary
         id: build
@@ -60,11 +61,25 @@ jobs:
       - name: Shared local files
         run: tools/fault-environment/run.sh
 
+      - name: Authentication dependency faults
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: node --test tools/fault-environment/iam04.test.mjs
+
       - name: Loopback S3
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           VW_FAULT_STORAGE: s3
         run: tools/fault-environment/run.sh
+
+      - name: Shared storage across replicas, local files
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: tools/fault-environment/run.sh shared-storage
+
+      - name: Shared storage across replicas, loopback S3
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          VW_FAULT_STORAGE: s3
+        run: tools/fault-environment/run.sh shared-storage
 
       - name: Authentication state across replicas
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -75,6 +90,15 @@ jobs:
         run: |
           mkdir -p "$VW_FAULT_EVIDENCE_DIR"
           node --test tools/fault-environment/interrupt.test.mjs
+
+      - name: PostgreSQL notification transport
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          test_bin="$(cargo test --locked --features postgresql,s3 --bin vaultwarden --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "vaultwarden" and .profile.test) | .executable')"
+          test -x "${test_bin}"
+          VW_BASELINE_TEST_BIN="${test_bin}" node --test tools/fault-environment/bus-03.test.mjs
 
       - name: Upload fault evidence
         if: ${{ !cancelled() }}

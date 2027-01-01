@@ -18,16 +18,16 @@ pub struct TwoFactorDuoContext {
 }
 
 impl TwoFactorDuoContext {
-    pub async fn find_by_state(state: &str, conn: &DbConn) -> Option<Self> {
+    pub(crate) async fn find_by_state(state: &str, conn: &DbConn) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
-            twofactor_duo_ctx::table.filter(twofactor_duo_ctx::state.eq(state)).first::<Self>(conn).ok()
+            twofactor_duo_ctx::table.filter(twofactor_duo_ctx::state.eq(state)).first::<Self>(conn).optional()
         })
         .await
     }
 
     pub async fn save(state: &str, user_email: &str, nonce: &str, ttl: i64, conn: &DbConn) -> EmptyResult {
         // A saved context should never be changed, only created or deleted.
-        let exists = Self::find_by_state(state, conn).await;
+        let exists = Self::find_by_state(state, conn).await?;
         if exists.is_some() {
             return Ok(());
         }

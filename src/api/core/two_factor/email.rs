@@ -62,8 +62,15 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
     let auth_request_id = data.auth_request_id.as_ref().filter(|a| !a.is_empty());
     let sso_token = data.sso_email_2fa_session_token.as_ref().filter(|t| !t.is_empty());
 
+    if data.device_identifier.as_ref().is_some_and(|id| !id.fits_storage())
+        || auth_request_id.is_some_and(|id| !id.fits_storage())
+        || email.is_some_and(|email| email.contains('\0'))
+    {
+        err!("Username or password is incorrect. Try again", "Invalid email 2FA identifiers");
+    }
+
     let user = if let Some(email) = email {
-        let Some(user) = User::find_by_mail(email, &conn).await else {
+        let Some(user) = User::try_find_by_mail(email, &conn).await.map_err(Error::auth_storage)? else {
             err!(
                 "Username or password is incorrect. Try again",
                 format!("IP: {}. Username: {}.", client_headers.ip.ip, email.escape_debug())
@@ -132,7 +139,9 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
             err!("No device identifier has been submitted.")
         };
         // SSO login only sends device id, so we get the user by the most recently used device
-        let Some(user) = User::find_by_device_for_email2fa(device_identifier, &conn).await else {
+        let Some(user) =
+            User::find_by_device_for_email2fa(device_identifier, &conn).await.map_err(Error::auth_storage)?
+        else {
             err!(
                 "Username or password is incorrect. Try again",
                 format!("IP: {}. Device: {}.", client_headers.ip.ip, device_identifier.to_string().escape_debug())
@@ -142,7 +151,7 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
         user
     };
 
-    send_token(&user.uuid, &conn).await
+    send_token(&user.uuid, &conn).await.map_err(Error::auth_storage)
 }
 
 /// Generate the token, save the data for later verification and send email to user
@@ -265,19 +274,22 @@ async fn email(data: Json<EmailData>, headers: Headers, conn: DbConn) -> JsonRes
 
 #[delete("/two-factor/email", data = "<data>")]
 async fn disable_email(data: Json<VerificationTokenData>, headers: Headers, conn: DbConn) -> EmptyResult {
-    let user = headers.user;
+    let user = &headers.user;
+    super::remove_2fa(&headers, &conn, async |removal| {
+        if let Some(twofactor) = TwoFactor::try_find_by_user_and_type(&user.uuid, TwoFactorType::Email, &conn).await? {
+            let twofactor_data = EmailTokenData::from_json(&twofactor.data)?;
+            two_factor::validate_email(&data.user_verification_token, &user.uuid, twofactor_data.email, true)?;
 
-    if let Some(twofactor) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Email, &conn).await {
-        let twofactor_data = EmailTokenData::from_json(&twofactor.data)?;
-        two_factor::validate_email(&data.user_verification_token, &user.uuid, twofactor_data.email, true)?;
+            removal.prepare(user, &[TwoFactorType::Email as i32], &conn).await?;
+            twofactor.delete(&conn).await?;
+            removal.disabled = true;
+        } else {
+            removal.prepare(user, &[], &conn).await?;
+        }
 
-        twofactor.delete(&conn).await?;
-        log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-    }
-
-    super::check_2fa_state(&user, headers.device.atype, &headers.ip.ip, &conn).await?;
-
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// Validate the email code when used as TwoFactor token mechanism

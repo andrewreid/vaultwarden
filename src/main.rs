@@ -51,6 +51,8 @@ use rocket::data::{Limits, ToByteUnit};
 mod error;
 mod api;
 mod auth;
+#[cfg(test)]
+mod availability;
 mod config;
 mod crypto;
 #[macro_use]
@@ -335,8 +337,13 @@ fn init_logging() -> Result<log::LevelFilter, Error> {
         );
     }
 
-    let mut logger = fern::Dispatch::new().level(level).chain(std::io::stdout());
+    let logger = fern::Dispatch::new().level(level).chain(std::io::stdout());
 
+    #[cfg(postgresql)]
+    let logger =
+        logger.filter(|metadata| metadata.target() != "tokio_postgres::query" || metadata.level() <= log::Level::Info);
+
+    let mut logger = logger;
     for (path, level) in default_levels {
         logger = logger.level_for(path.to_owned(), level);
     }
@@ -580,6 +587,7 @@ async fn launch_rocket(pool: db::DbPool, extra_debug: bool) -> Result<(), Error>
         .mount([basepath, "/icons"].concat(), api::icons_routes())
         .mount([basepath, "/notifications"].concat(), api::notifications_routes())
         .register([basepath, "/"].concat(), api::web_catchers())
+        .register([basepath, "/"].concat(), catchers![error::service_unavailable])
         .register([basepath, "/api"].concat(), api::core_catchers())
         .register([basepath, "/admin"].concat(), api::admin_catchers())
         .manage(pool)

@@ -105,14 +105,15 @@ fn false_if_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bo
 }
 
 // Fetch all valid Master Password Policies and merge them into one with all trues and largest numbers as one policy
-async fn master_password_policy(user: &User, conn: &DbConn) -> Value {
+async fn master_password_policy(user: &User, conn: &DbConn) -> ApiResult<Value> {
     let master_password_policies: Vec<MasterPasswordPolicy> =
-        OrgPolicy::find_accepted_and_confirmed_by_user_and_active_policy(
+        OrgPolicy::try_find_accepted_and_confirmed_by_user_and_active_policy(
             &user.uuid,
             OrgPolicyType::MasterPassword,
             conn,
         )
         .await
+        .map_err(crate::error::Error::auth_storage)?
         .into_iter()
         .filter_map(|p| serde_json::from_str(&p.data).ok())
         // A policy with no options set must not replace the SSO fallback below
@@ -139,12 +140,12 @@ async fn master_password_policy(user: &User, conn: &DbConn) -> Value {
 
     // NOTE: Upstream still uses PascalCase here for `Object`!
     mpp_json["Object"] = json!("masterPasswordPolicy");
-    mpp_json
+    Ok(mpp_json)
 }
 
 // Identity responses use PascalCase keys like upstream, some clients (Android) only read those
-async fn identity_master_password_policy(user: &User, conn: &DbConn) -> Value {
-    match master_password_policy(user, conn).await {
+async fn identity_master_password_policy(user: &User, conn: &DbConn) -> ApiResult<Value> {
+    Ok(match master_password_policy(user, conn).await? {
         Value::Object(policy) => Value::Object(
             policy
                 .into_iter()
@@ -157,5 +158,5 @@ async fn identity_master_password_policy(user: &User, conn: &DbConn) -> Value {
                 .collect(),
         ),
         policy => policy,
-    }
+    })
 }

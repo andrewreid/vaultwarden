@@ -16,6 +16,7 @@ use crate::{
             TwoFactorType, UserId, WebauthnCredential,
         },
     },
+    error::Error,
     provider::Capability,
     sso::{OIDCCode, OIDCState},
 };
@@ -139,7 +140,8 @@ pub(crate) trait AuthenticationStateStore: Send + Sync {
 
 /// The state in the database of the server, where every process that shares the database finds it.
 ///
-/// The models read a lookup that fails as one that finds nothing, so none of the `find` returns an error yet.
+/// Lookups and conditional writes return a failure of the database as `Error::auth_storage` classifies it, so that an outage
+/// is never taken for state that is absent or used up. A `save` or `mark` leaves that to its caller.
 pub(crate) struct SqlAuthenticationStateStore<'a> {
     conn: &'a DbConn,
 }
@@ -160,23 +162,23 @@ impl AuthenticationStateStore for SqlAuthenticationStateStore<'_> {
     }
 
     async fn find_sso_by_state(&self, state: &OIDCState) -> ApiResult<Option<SsoAuth>> {
-        Ok(SsoAuth::find(state, self.conn).await)
+        SsoAuth::find(state, self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn find_sso_by_code(&self, code: &OIDCCode) -> ApiResult<Option<SsoAuth>> {
-        Ok(SsoAuth::find_by_code(code, self.conn).await)
+        SsoAuth::find_by_code(code, self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn answer_sso(&self, sso_auth: &SsoAuth) -> ApiResult<bool> {
-        sso_auth.set_code_response(self.conn).await
+        sso_auth.set_code_response(self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn identify_sso(&self, sso_auth: &SsoAuth) -> ApiResult<bool> {
-        sso_auth.set_auth_response(self.conn).await
+        sso_auth.set_auth_response(self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn consume_sso(&self, sso_auth: SsoAuth) -> ApiResult<bool> {
-        sso_auth.delete(self.conn).await
+        sso_auth.delete(self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn save_challenge(&self, challenge: &TwoFactor) -> EmptyResult {
@@ -184,19 +186,19 @@ impl AuthenticationStateStore for SqlAuthenticationStateStore<'_> {
     }
 
     async fn find_challenge(&self, user_id: &UserId, kind: ChallengeKind) -> ApiResult<Option<TwoFactor>> {
-        Ok(TwoFactor::find_by_user_and_type(user_id, kind.into(), self.conn).await)
+        TwoFactor::try_find_by_user_and_type(user_id, kind.into(), self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn update_challenge(&self, challenge: &TwoFactor, seen: &str, data: &str) -> ApiResult<bool> {
-        challenge.replace_data(seen, data, self.conn).await
+        challenge.replace_data(seen, data, self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn consume_challenge(&self, challenge: TwoFactor) -> ApiResult<bool> {
-        challenge.take(self.conn).await
+        challenge.take(self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn accept_totp_step(&self, factor: &TwoFactor, time_step: i64) -> ApiResult<bool> {
-        factor.use_time_step(time_step, self.conn).await
+        factor.use_time_step(time_step, self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn consume_passkey_challenge(
@@ -205,7 +207,7 @@ impl AuthenticationStateStore for SqlAuthenticationStateStore<'_> {
         issued_at: i64,
         passkey: &Passkey,
     ) -> ApiResult<bool> {
-        credential.use_challenge(issued_at, passkey, self.conn).await
+        credential.use_challenge(issued_at, passkey, self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn save_duo_context(&self, state: &str, user_email: &str, nonce: &str, ttl: i64) -> EmptyResult {
@@ -213,11 +215,11 @@ impl AuthenticationStateStore for SqlAuthenticationStateStore<'_> {
     }
 
     async fn find_duo_context(&self, state: &str) -> ApiResult<Option<TwoFactorDuoContext>> {
-        Ok(TwoFactorDuoContext::find_by_state(state, self.conn).await)
+        TwoFactorDuoContext::find_by_state(state, self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn consume_duo_context(&self, context: &TwoFactorDuoContext) -> ApiResult<bool> {
-        context.delete(self.conn).await
+        context.delete(self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn save_auth_request(&self, auth_request: &AuthRequest) -> EmptyResult {
@@ -225,27 +227,27 @@ impl AuthenticationStateStore for SqlAuthenticationStateStore<'_> {
     }
 
     async fn find_auth_request(&self, id: &AuthRequestId) -> ApiResult<Option<AuthRequest>> {
-        Ok(AuthRequest::find_by_uuid(id, self.conn).await)
+        AuthRequest::find_by_uuid(id, self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn find_auth_request_of_user(&self, id: &AuthRequestId, user_id: &UserId) -> ApiResult<Option<AuthRequest>> {
-        Ok(AuthRequest::find_by_uuid_and_user(id, user_id, self.conn).await)
+        AuthRequest::find_by_uuid_and_user(id, user_id, self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn auth_requests_of_user(&self, user_id: &UserId) -> ApiResult<Vec<AuthRequest>> {
-        Ok(AuthRequest::find_by_user(user_id, self.conn).await)
+        AuthRequest::find_by_user(user_id, self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn approve_auth_request(&self, auth_request: &AuthRequest) -> ApiResult<bool> {
-        auth_request.approve(self.conn).await
+        auth_request.approve(self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn deny_auth_request(&self, auth_request: &AuthRequest) -> ApiResult<bool> {
-        auth_request.deny(self.conn).await
+        auth_request.deny(self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn consume_auth_request(&self, id: &AuthRequestId) -> ApiResult<bool> {
-        AuthRequest::set_authentication_date(id, self.conn).await
+        AuthRequest::set_authentication_date(id, self.conn).await.map_err(Error::auth_storage)
     }
 
     async fn mark_second_factor_pending(
@@ -260,7 +262,8 @@ impl AuthenticationStateStore for SqlAuthenticationStateStore<'_> {
     }
 
     async fn is_second_factor_pending(&self, user_id: &UserId, device_id: &DeviceId) -> ApiResult<bool> {
-        Ok(TwoFactorIncomplete::find_by_user_and_device(user_id, device_id, self.conn).await.is_some())
+        let pending = TwoFactorIncomplete::find_by_user_and_device(user_id, device_id, self.conn).await;
+        pending.map(|pending| pending.is_some()).map_err(Error::auth_storage)
     }
 
     async fn mark_second_factor_complete(&self, user_id: &UserId, device_id: &DeviceId) -> EmptyResult {

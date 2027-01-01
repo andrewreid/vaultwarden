@@ -229,6 +229,7 @@ impl Device {
             self.updated_at = Utc::now().naive_utc();
         }
 
+        let tries = conn.max_tries(10);
         db_run! { conn:
             mysql {
                 crate::util::retry(||
@@ -238,7 +239,7 @@ impl Device {
                         .do_update()
                         .set(&*self)
                         .execute(conn),
-                    10,
+                    tries,
                 ).map_res("Error saving device")
             }
             postgresql, sqlite {
@@ -249,7 +250,7 @@ impl Device {
                         .do_update()
                         .set(&*self)
                         .execute(conn),
-                    10,
+                    tries,
                 ).map_res("Error saving device")
             }
         }
@@ -265,12 +266,20 @@ impl Device {
     }
 
     pub async fn find_by_uuid_and_user(uuid: &DeviceId, user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
+        Self::try_find_by_uuid_and_user(uuid, user_uuid, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_uuid_and_user(
+        uuid: &DeviceId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
             devices::table
                 .filter(devices::uuid.eq(uuid))
                 .filter(devices::user_uuid.eq(user_uuid))
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         })
         .await
     }
@@ -286,10 +295,11 @@ impl Device {
     }
 
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
-        conn.run(move |conn| {
-            devices::table.filter(devices::user_uuid.eq(user_uuid)).load::<Self>(conn).expect("Error loading devices")
-        })
-        .await
+        Self::try_find_by_user(user_uuid, conn).await.expect("Error loading devices")
+    }
+
+    pub(crate) async fn try_find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
+        conn.run(move |conn| devices::table.filter(devices::user_uuid.eq(user_uuid)).load::<Self>(conn)).await
     }
 
     pub async fn find_by_uuid(uuid: &DeviceId, conn: &DbConn) -> Option<Self> {
@@ -306,9 +316,11 @@ impl Device {
         })
         .await
     }
-    pub async fn find_by_refresh_token(refresh_token: &str, conn: &DbConn) -> Option<Self> {
-        conn.run(move |conn| devices::table.filter(devices::refresh_token.eq(refresh_token)).first::<Self>(conn).ok())
-            .await
+    pub(crate) async fn find_by_refresh_token(refresh_token: &str, conn: &DbConn) -> QueryResult<Option<Self>> {
+        conn.run(move |conn| {
+            devices::table.filter(devices::refresh_token.eq(refresh_token)).first::<Self>(conn).optional()
+        })
+        .await
     }
 
     pub async fn find_latest_active_by_user(user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
@@ -480,6 +492,30 @@ impl DeviceType {
     Clone, Debug, DieselNewType, Display, From, FromForm, Hash, PartialEq, Eq, Serialize, Deserialize, IdFromParam,
 )]
 pub struct DeviceId(String);
+
+impl DeviceId {
+    pub(crate) fn fits_storage(&self) -> bool {
+        // Device identifiers are opaque and existing installations may have empty or non-UUID IDs.
+        let max = match crate::db::ACTIVE_DB_TYPE.get() {
+            #[cfg(mysql)]
+            Some(crate::db::DbConnType::Mysql) => 36,
+            #[cfg(postgresql)]
+            Some(crate::db::DbConnType::Postgresql) => 40,
+            _ => usize::MAX,
+        };
+        !self.0.contains('\0') && self.0.chars().count() <= max
+    }
+
+    pub(crate) fn fits_auth_request_storage(&self) -> bool {
+        // The approval record has a narrower column than devices on PostgreSQL.
+        self.fits_storage()
+            && match crate::db::ACTIVE_DB_TYPE.get() {
+                #[cfg(postgresql)]
+                Some(crate::db::DbConnType::Postgresql) => self.0.chars().count() <= 36,
+                _ => true,
+            }
+    }
+}
 
 #[derive(Clone, Debug, DieselNewType, Display, From, FromForm, Serialize, Deserialize, UuidFromParam)]
 pub struct PushId(pub String);

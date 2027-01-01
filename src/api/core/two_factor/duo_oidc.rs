@@ -166,9 +166,10 @@ impl DuoClient {
             .await
         {
             Ok(r) => r,
-            Err(e) => err!(format!("Error requesting Duo health check: {e:?}")),
+            Err(e) => err_code!(format!("Error requesting Duo health check: {e:?}"), 503),
         };
 
+        check_provider_availability(res.status())?;
         let response: HealthCheckResponse = match res.json::<HealthCheckResponse>().await {
             Ok(r) => r,
             Err(e) => err!(format!("Duo health check response decode error: {e:?}")),
@@ -267,10 +268,11 @@ impl DuoClient {
             .await
         {
             Ok(r) => r,
-            Err(e) => err!(format!("Error exchanging Duo code: {e:?}")),
+            Err(e) => err_code!(format!("Error exchanging Duo code: {e:?}"), 503),
         };
 
         let status_code = res.status();
+        check_provider_availability(status_code)?;
         if status_code != StatusCode::OK {
             err!(format!("Failure response from Duo: {status_code}"))
         }
@@ -310,6 +312,13 @@ struct DuoAuthContext {
     pub user_email: String,
     pub nonce: String,
     pub exp: i64,
+}
+
+fn check_provider_availability(status: StatusCode) -> Result<(), Error> {
+    if status.is_server_error() || matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT) {
+        err_code!(format!("Duo returned {status}"), 503);
+    }
+    Ok(())
 }
 
 // Given a state string, retrieve the associated Duo auth context and
@@ -405,7 +414,7 @@ pub async fn get_duo_auth_url(
 
     match state::store(conn).save_duo_context(state.as_str(), email, nonce.as_str(), CTX_VALIDITY_SECS).await {
         Ok(()) => client.make_authz_req_url(email, state, hash),
-        Err(e) => err!(format!("Error saving Duo authentication context: {e:?}")),
+        Err(e) => Err(e.with_msg("Error saving Duo authentication context")),
     }
 }
 
@@ -474,6 +483,7 @@ pub async fn validate_duo_login(
 
     match client.exchange_authz_code_for_result(code, email, hash.as_str()).await {
         Ok(()) => Ok(ctx.exp),
+        Err(err) if err.is_server_error() => Err(err),
         Err(_) => {
             err!(
                 "Error validating duo authentication",
@@ -487,6 +497,8 @@ pub async fn validate_duo_login(
 
 #[cfg(all(test, sqlite))]
 mod tests {
+    use diesel::{RunQueryDsl, sql_query};
+
     use super::*;
     use crate::db::test_db;
 
@@ -507,6 +519,43 @@ mod tests {
                 assert!(store.find_duo_context(state).await.unwrap().is_none(), "{state}");
                 assert!(extract_context(state, &conn).await.unwrap().is_none(), "{state}");
             }
+        });
+    }
+
+    #[test]
+    fn test_context_must_be_consumed_before_use() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let state = "test-duo-state";
+            let email = "duo@example.test";
+            TwoFactorDuoContext::save(state, email, "nonce", 120, &conn).await.unwrap();
+
+            conn.run(|conn| {
+                sql_query(
+                    "CREATE TRIGGER deny_duo_delete BEFORE DELETE ON twofactor_duo_ctx
+                    BEGIN SELECT RAISE(ABORT, 'statement unavailable'); END",
+                )
+                .execute(conn)
+            })
+            .await
+            .unwrap();
+            let Err(err) = extract_context(state, &conn).await else {
+                panic!("a context remained usable despite unconfirmed deletion");
+            };
+            assert_eq!(Error::auth_storage(err).get_code(), 503);
+            conn.run(|conn| sql_query("DROP TRIGGER deny_duo_delete").execute(conn)).await.unwrap();
+            assert!(extract_context(state, &conn).await.unwrap().is_some());
+            assert!(extract_context(state, &conn).await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn test_duo_user_query_failure_is_propagated() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            conn.run(|conn| sql_query("ALTER TABLE users RENAME TO unavailable_users").execute(conn)).await.unwrap();
+            let err = get_duo_keys_email("duo@example.test", &conn).await.unwrap_err();
+            assert_eq!(Error::auth_storage(err).get_code(), 503);
         });
     }
 }

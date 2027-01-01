@@ -170,7 +170,7 @@ test("authentication across two replicas", { timeout: 240_000 }, async (t) => {
     await t.test("an SSO login", async () => {
         const { first, firstOnB } = await account("sso");
         idp.setEmail(first.account.email);
-        const submit = await signIn(lab.server("A"), idp, first, lab.server("B"));
+        const submit = await signIn(lab.server("A"), idp, first, { callbackServer: lab.server("B") });
         accepted(await submit({}, first));
         refused(await submit({}, firstOnB), /^Invalid code cannot retrieve sso auth$/);
         refused(await submit({}, first), /^Invalid code cannot retrieve sso auth$/);
@@ -182,7 +182,7 @@ test("authentication across two replicas", { timeout: 240_000 }, async (t) => {
         idp.setEmail(first.account.email);
         // The provider has one identity, which the last login linked to another account
         await lab.db.sql("DELETE FROM sso_users");
-        const submit = await signIn(lab.server("A"), idp, first, lab.server("B"));
+        const submit = await signIn(lab.server("A"), idp, first, { callbackServer: lab.server("B") });
         asked(await submit({}, first), PROVIDER.authenticator);
         const exchanges = idp.calls.length;
         refused(await submit(second(PROVIDER.authenticator, "0000000"), firstOnB), /^Invalid TOTP code!/);
@@ -317,7 +317,7 @@ test("authentication across two replicas", { timeout: 240_000 }, async (t) => {
         await enableTotp(first);
         idp.setEmail(first.account.email);
         await lab.db.sql("DELETE FROM sso_users");
-        const submit = await signIn(lab.server("A"), idp, first, lab.server("B"));
+        const submit = await signIn(lab.server("A"), idp, first, { callbackServer: lab.server("B") });
         // It has its identity once the second factor is asked for, which both then use
         asked(await submit({}, first), PROVIDER.authenticator);
         await lab.db.sql(`DELETE FROM twofactor USING users

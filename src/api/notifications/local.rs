@@ -51,6 +51,29 @@ impl NotificationBus for LocalNotificationBus<'_> {
     }
 }
 
+#[cfg(postgresql)]
+impl LocalNotificationBus<'_> {
+    /// A gap has no reliable recipient list. Each authenticated account gets only
+    /// its own sync hint. Pending anonymous approvals keep their existing sockets.
+    #[allow(dead_code, reason = "pending provider integration")]
+    pub(super) fn refresh(&self) {
+        let date = chrono::Utc::now().naive_utc();
+        let users: Vec<_> = self.users.map.iter().map(|entry| UserId::from(entry.key().clone())).collect();
+        for user_id in users {
+            let frame = create_update(
+                encode_payload(UpdatePayload::User {
+                    user_id: &user_id,
+                    date,
+                    reason: None,
+                }),
+                UpdateType::SyncVault,
+                None,
+            );
+            self.users.send_update(&user_id, &frame);
+        }
+    }
+}
+
 fn encode_payload(payload: UpdatePayload<'_>) -> Vec<(Value, Value)> {
     match payload {
         UpdatePayload::User {

@@ -11,6 +11,7 @@ import { until } from "./lib.mjs";
 
 const SSL_REQUEST = 80877103;
 const GSS_REQUEST = 80877104;
+const CANCEL_REQUEST = 80877102;
 
 // "SELECT users", "INSERT ciphers", "COMMIT": enough to follow what a request does, whatever the columns are
 function summary(sql) {
@@ -33,7 +34,7 @@ const message = (type, body) => {
 };
 // Takes the place of a statement that has to fail. PostgreSQL raises the error itself, so that an open transaction is
 // aborted as it is by any other failed statement.
-const FAILING_QUERY = message("Q", "DO $$ BEGIN RAISE EXCEPTION 'interrupted by the test'; END $$\0");
+const FAILING_QUERY = message("Q", "DO $$ BEGIN RAISE EXCEPTION 'interrupted by the test' USING ERRCODE = '55P03'; END $$\0");
 
 // Calls `handle(type, bytes)` for each whole message of a stream, all but the first messages of a client have this form
 function messageReader(handle) {
@@ -71,7 +72,7 @@ export class PostgresProxy {
     #connections = new Set();
     #trips;
     #recordsConnections = false;
-    #accepted = 0;
+    #started = 0;
     #fault;
 
     // `url` is the database, `proxy.url` is where it can be reached through this.
@@ -109,7 +110,7 @@ export class PostgresProxy {
     // statement is only parsed, which happens the first time that a connection uses it, "execute" when it runs, and
     // "ping" when the pool checks the connection that it hands out. The result is what PostgreSQL says it did, such as
     // "UPDATE 1". With `connections` there is also an entry of the kind "connect" and "disconnect" for each connection,
-    // and all have the number of their `connection`, counted since the proxy started.
+    // and all have the number of their `connection`, counted in the order that they start.
     async record(action, { connections = false } = {}) {
         const trips = (this.#trips = []);
         this.#recordsConnections = connections;
@@ -169,7 +170,8 @@ export class PostgresProxy {
 
         const connection = { server, idle: false };
         this.#connections.add(connection);
-        const number = ++this.#accepted;
+        // Given when it starts, as connections that are opened at the same time can start in another order
+        let number;
         const recordConnection = (kind) => this.#recordsConnections && this.#trips?.push({ kind, connection: number });
         // The statement that is under way, and the fault whose answer must not reach the client
         let current;
@@ -247,11 +249,16 @@ export class PostgresProxy {
             while (!started && pending.length >= 8 && pending.length >= pending.readInt32BE(0)) {
                 const bytes = pending.subarray(0, pending.readInt32BE(0));
                 pending = pending.subarray(bytes.length);
-                if ([SSL_REQUEST, GSS_REQUEST].includes(bytes.readInt32BE(4))) {
+                const code = bytes.readInt32BE(4);
+                if ([SSL_REQUEST, GSS_REQUEST].includes(code)) {
                     client.write("N");
                 } else {
                     started = true;
-                    recordConnection("connect");
+                    // A cancel request has nothing after it, and isn't a session
+                    if (code !== CANCEL_REQUEST) {
+                        number = ++this.#started;
+                        recordConnection("connect");
+                    }
                     server.write(bytes);
                     readMessages(pending);
                 }

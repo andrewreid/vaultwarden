@@ -319,7 +319,11 @@ impl Send {
     }
 
     pub async fn find_by_uuid(uuid: &SendId, conn: &DbConn) -> Option<Self> {
-        conn.run(move |conn| sends::table.filter(sends::uuid.eq(uuid)).first::<Self>(conn).ok()).await
+        Self::try_find_by_uuid(uuid, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_uuid(uuid: &SendId, conn: &DbConn) -> QueryResult<Option<Self>> {
+        conn.run(move |conn| sends::table.filter(sends::uuid.eq(uuid)).first::<Self>(conn).optional()).await
     }
 
     pub async fn find_by_uuid_and_user(uuid: &SendId, user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
@@ -330,10 +334,11 @@ impl Send {
     }
 
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
-        conn.run(move |conn| {
-            sends::table.filter(sends::user_uuid.eq(user_uuid)).load::<Self>(conn).expect("Error loading sends")
-        })
-        .await
+        Self::try_find_by_user(user_uuid, conn).await.expect("Error loading sends")
+    }
+
+    pub(crate) async fn try_find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
+        conn.run(move |conn| sends::table.filter(sends::user_uuid.eq(user_uuid)).load::<Self>(conn)).await
     }
 
     pub async fn size_by_user(user_uuid: &UserId, conn: &DbConn) -> Option<i64> {
@@ -490,7 +495,11 @@ impl SendOTP {
         .await
     }
 
-    pub async fn find_with_send(uuid: &SendId, email: Option<&String>, conn: &DbConn) -> Option<(Send, Option<Self>)> {
+    pub(crate) async fn find_with_send(
+        uuid: &SendId,
+        email: Option<&String>,
+        conn: &DbConn,
+    ) -> QueryResult<Option<(Send, Option<Self>)>> {
         if let Some(mail) = email.map(|e| e.to_lowercase()) {
             conn.run(move |conn| {
                 sends::table
@@ -498,11 +507,11 @@ impl SendOTP {
                     .select(<(Send, Option<Self>)>::as_select())
                     .filter(sends::uuid.eq(uuid))
                     .first::<(Send, Option<Self>)>(conn)
-                    .ok()
+                    .optional()
             })
             .await
         } else {
-            Send::find_by_uuid(uuid, conn).await.map(|s| (s, None))
+            Ok(Send::try_find_by_uuid(uuid, conn).await?.map(|s| (s, None)))
         }
     }
 

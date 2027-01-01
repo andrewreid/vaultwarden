@@ -16,6 +16,7 @@ use crate::{
         DbConn,
         models::{EventType, TwoFactor, TwoFactorType, UserId},
     },
+    error::Error,
     util::NumberOrString,
 };
 
@@ -123,7 +124,9 @@ pub async fn validate_totp_code(
         err!("Invalid TOTP secret")
     };
 
-    let stored = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Authenticator, conn).await;
+    let stored = TwoFactor::try_find_by_user_and_type(user_id, TwoFactorType::Authenticator, conn)
+        .await
+        .map_err(Error::auth_storage)?;
     let last_used = stored.as_ref().map_or(0, |twofactor| twofactor.last_used);
 
     // The amount of steps back and forward in time
@@ -199,20 +202,24 @@ struct DisableAuthenticatorData {
 
 #[delete("/two-factor/authenticator", data = "<data>")]
 async fn disable_authenticator(data: Json<DisableAuthenticatorData>, headers: Headers, conn: DbConn) -> EmptyResult {
-    let user = headers.user;
+    let user = &headers.user;
+    super::remove_2fa(&headers, &conn, async |removal| {
+        two_factor::validate_authenticator(&data.user_verification_token, &user.uuid, &data.key, true)?;
 
-    two_factor::validate_authenticator(&data.user_verification_token, &user.uuid, &data.key, true)?;
-
-    if let Some(twofactor) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Authenticator, &conn).await {
-        if twofactor.data == data.key {
-            twofactor.delete(&conn).await?;
-            log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+        if let Some(factor) =
+            TwoFactor::try_find_by_user_and_type(&user.uuid, TwoFactorType::Authenticator, &conn).await?
+        {
+            if factor.data != data.key {
+                err!(format!("TOTP key for user {} does not match recorded value, cannot deactivate", &user.email));
+            }
+            removal.prepare(user, &[TwoFactorType::Authenticator as i32], &conn).await?;
+            factor.delete(&conn).await?;
+            removal.disabled = true;
         } else {
-            err!(format!("TOTP key for user {} does not match recorded value, cannot deactivate", &user.email));
+            removal.prepare(user, &[], &conn).await?;
         }
-    }
 
-    super::check_2fa_state(&user, headers.device.atype, &headers.ip.ip, &conn).await?;
-
-    Ok(())
+        Ok(())
+    })
+    .await
 }

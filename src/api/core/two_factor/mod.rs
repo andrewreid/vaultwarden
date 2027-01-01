@@ -7,7 +7,10 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, JsonResult, PasswordOrOtpData, core::log_event},
+    api::{
+        ApiResult, EmptyResult, JsonResult, PasswordOrOtpData,
+        core::{events::log_user_event_with_memberships, log_event},
+    },
     auth::Headers,
     crypto,
     db::{
@@ -17,6 +20,7 @@ use crate::{
             OrganizationId, TwoFactor, TwoFactorIncomplete, TwoFactorType, User, UserId,
         },
     },
+    error::Error,
     mail,
 };
 
@@ -122,15 +126,60 @@ async fn generate_recover_code(user: &mut User, conn: &DbConn) {
     }
 }
 
-/// Call after a 2FA provider, or one of its keys, was removed. No remembered device may keep skipping
-/// the providers that are left, and once every provider is gone the 2FA policy applies.
-pub async fn check_2fa_state(user: &User, device_type: i32, ip: &std::net::IpAddr, conn: &DbConn) -> EmptyResult {
-    Device::clear_twofactor_remember_by_user(&user.uuid, conn).await?;
-    if TwoFactor::find_by_user(&user.uuid, conn).await.is_empty() {
-        enforce_2fa_policy(user, &user.uuid, device_type, ip, true, conn).await?;
-    }
+#[derive(Default)]
+pub(super) struct FactorRemoval {
+    revoked: Vec<(Membership, Option<Organization>)>,
+    pub(super) disabled: bool,
+    audit_memberships: Vec<Membership>,
+}
 
-    Ok(())
+impl FactorRemoval {
+    /// Check the current factor list and any required policies before deleting a provider.
+    pub(super) async fn prepare(&mut self, user: &User, removed_types: &[i32], conn: &DbConn) -> EmptyResult {
+        if CONFIG.org_events_enabled() {
+            self.audit_memberships = Membership::try_find_confirmed_by_user(&user.uuid, conn).await?;
+        }
+        if TwoFactor::try_find_by_user(&user.uuid, conn)
+            .await?
+            .iter()
+            .all(|factor| removed_types.contains(&factor.atype))
+        {
+            self.revoked = revoke_2fa_memberships(user, true, conn).await?;
+        }
+        Device::clear_twofactor_remember_by_user(&user.uuid, conn).await
+    }
+}
+
+/// Serialize removals for an account so concurrent requests cannot both see another factor.
+pub(super) async fn remove_2fa<T>(
+    headers: &Headers,
+    conn: &DbConn,
+    remove: impl AsyncFnOnce(&mut FactorRemoval) -> ApiResult<T>,
+) -> ApiResult<T> {
+    let (response, effects) = conn
+        .transaction(async || {
+            User::lock_factor_removal(&headers.user.uuid, conn).await?;
+            let mut effects = FactorRemoval::default();
+            let response = remove(&mut effects).await?;
+            Ok((response, effects))
+        })
+        .await
+        .map_err(Error::auth_storage)?;
+    let user = &headers.user;
+    if effects.disabled && CONFIG.org_events_enabled() {
+        log_user_event_with_memberships(
+            EventType::UserDisabled2fa as i32,
+            &user.uuid,
+            headers.device.atype,
+            None,
+            &headers.ip.ip,
+            effects.audit_memberships,
+            conn,
+        )
+        .await;
+    }
+    report_2fa_revocations(user, &user.uuid, headers.device.atype, &headers.ip.ip, effects.revoked, conn).await;
+    Ok(response)
 }
 
 /// Revokes the user's memberships that the 2FA policy no longer allows. With `accepted_too`, which is for removing the
@@ -144,34 +193,60 @@ pub async fn enforce_2fa_policy(
     accepted_too: bool,
     conn: &DbConn,
 ) -> EmptyResult {
-    for member in Membership::find_by_user_and_policy(&user.uuid, OrgPolicyType::TwoFactorAuthentication, conn).await {
-        // Policy only applies to non-Owner/non-Admin members who have accepted joining the org
+    let revoked = revoke_2fa_memberships(user, accepted_too, conn).await.map_err(Error::auth_storage)?;
+    report_2fa_revocations(user, act_user_id, device_type, ip, revoked, conn).await;
+    Ok(())
+}
+
+async fn revoke_2fa_memberships(
+    user: &User,
+    accepted_too: bool,
+    conn: &DbConn,
+) -> ApiResult<Vec<(Membership, Option<Organization>)>> {
+    let mut revoked = Vec::new();
+    for mut member in
+        Membership::find_by_user_and_policy(&user.uuid, OrgPolicyType::TwoFactorAuthentication, conn).await?
+    {
+        // Policy only applies to non-Owner/non-Admin members who have accepted joining the org.
         if member.atype < MembershipType::Admin && (accepted_too || member.has_status(MembershipStatus::Confirmed)) {
-            let mut member = member;
+            let org = if CONFIG.mail_enabled() {
+                Organization::try_find_by_uuid(&member.org_uuid, conn).await?
+            } else {
+                None
+            };
             member.revoke();
             member.save(conn).await?;
-
-            log_event(
-                EventType::OrganizationUserRevokedTwoFactorNonCompliance,
-                &member.uuid,
-                &member.org_uuid,
-                act_user_id,
-                device_type,
-                ip,
-                conn,
-            )
-            .await;
-
-            if CONFIG.mail_enabled() {
-                let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
-                if let Err(e) = mail::send_2fa_removed_from_org(&user.email, &org.name).await {
-                    error!("Error sending the 2FA policy removal email: {e:#?}");
-                }
-            }
+            revoked.push((member, org));
         }
     }
+    Ok(revoked)
+}
 
-    Ok(())
+async fn report_2fa_revocations(
+    user: &User,
+    act_user_id: &UserId,
+    device_type: i32,
+    ip: &std::net::IpAddr,
+    revoked: Vec<(Membership, Option<Organization>)>,
+    conn: &DbConn,
+) {
+    for (member, org) in revoked {
+        log_event(
+            EventType::OrganizationUserRevokedTwoFactorNonCompliance,
+            &member.uuid,
+            &member.org_uuid,
+            act_user_id,
+            device_type,
+            ip,
+            conn,
+        )
+        .await;
+        if let Some(org) = org
+            && let Err(e) = mail::send_2fa_removed_from_org(&user.email, &org.name).await
+        {
+            error!("Error sending the 2FA policy removal email: {e:#?}");
+        }
+    }
 }
 
 pub async fn enforce_2fa_policy_for_org(
