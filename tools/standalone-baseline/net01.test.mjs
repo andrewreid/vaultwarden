@@ -32,8 +32,8 @@ test("NET-01 forwarded addresses and device approval", options, async (t) => {
         assert.equal(same.status, 200);
         const form = { grant_type: "password", username: alice.account.email, password: "synthetic code", scope: "api offline_access", client_id: "web", deviceType: "9", deviceIdentifier: requester.id, deviceName: requester.name, authRequest: created.body.id };
         const wrongGrant = await recorder.call("wrong grant IP", "POST", "/identity/connect/token", { form, headers: { "X-Forwarded-For": "203.0.113.9" } });
+        assert.equal(wrongGrant.status, 400, "a different address cannot redeem the approved request");
         const rightGrant = await recorder.call("matching grant IP", "POST", "/identity/connect/token", { form, headers });
-        assert.notEqual(wrongGrant.status, 200);
         assert.equal(rightGrant.status, 200);
         matchesExpected(t, "net01.address-and-approval", normalize(recorder.calls, recorder));
     } finally { await server.stop(); }
@@ -55,11 +55,11 @@ test("NET-01 header trust and path prefix", options, async (t) => {
             ["untrusted peer", { IP_HEADER: "X-Real-IP", IP_HEADER_TRUSTED_PROXIES: "192.0.2.1" }, { "X-Real-IP": "203.0.113.8" }],
         ]) {
             await server.restart(env);
-            // The anonymous hub logs the selected client address before validating the token.
+            // The anonymous hub logs the selected client address when handling the upgrade.
             const before = server.log.length;
-            await upgradeStatus(`${server.url}/notifications/anonymous-hub?token=x`, headers);
-            const match = await until("the address is logged", () => server.log.slice(before).match(/Accepting Anonymous Rocket WS connection from ([^\s]+)/));
-            results[name] = match?.[1] ?? "not observed";
+            assert.equal(await upgradeStatus(`${server.url}/notifications/anonymous-hub?token=x`, headers), 101);
+            const match = await until("the address is logged", () => server.log.slice(before).match(/Accepting Anonymous Rocket WS connection from (\S+)\r?\n/));
+            results[name] = match[1];
         }
         await server.restart({ DOMAIN: `${server.url}/vault`, WEB_VAULT_ENABLED: "true", WEB_VAULT_FOLDER: vault });
         for (const path of ["/vault/index.html", "/index.html", "/vault/api/config"]) {
@@ -89,20 +89,23 @@ test("NET-01 oversize attachment reservation", options, async (t) => {
 });
 
 test("NET-01 hub upgrade and anonymous limit", options, async (t) => {
-    const server = await Server.start();
+    const server = await Server.start({ IP_HEADER_TRUSTED_PROXIES: "127.0.0.1" });
     const sockets = [];
     try {
         const recorder = new Recorder(server);
         const alice = await signUp(recorder, "alice");
         const base = `${server.url}/notifications`;
+        // The status-only probes may still be closing while the loopback address fills its slots.
+        const probeHeaders = { "X-Real-IP": "203.0.113.8" };
         const results = {
             authenticated: await upgradeStatus(`${base}/hub?access_token=${alice.token}`),
             missing: await upgradeStatus(`${base}/hub`),
             invalid: await upgradeStatus(`${base}/hub?access_token=invalid`),
-            anonymous: await upgradeStatus(`${base}/anonymous-hub?token=test`),
-            anonymousCapitalized: await upgradeStatus(`${base}/anonymous-hub?Token=test`),
+            anonymous: await upgradeStatus(`${base}/anonymous-hub?token=test`, probeHeaders),
+            anonymousCapitalized: await upgradeStatus(`${base}/anonymous-hub?Token=test`, probeHeaders),
             anonymousMissing: await upgradeStatus(`${base}/anonymous-hub`),
         };
+        assert.equal(results.anonymousCapitalized, 101, "the Bitwarden client's Token parameter upgrades");
         for (let i = 0; i < 25; i++) {
             const socket = new WebSocket(`${base.replace(/^http/, "ws")}/anonymous-hub?token=${i}`);
             sockets.push(socket);
