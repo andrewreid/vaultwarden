@@ -21,16 +21,39 @@ tools/standalone-baseline/run.sh postgresql
 ```
 
 It builds the binary with `--features sqlite,mysql,postgresql`, starts the database empty, runs the fixtures in one to
-two minutes and removes the database again. It needs Node.js 24 or later and, except for SQLite, docker with the
-compose plugin. Nothing is installed: the harness only uses what Node.js ships with. The header of
+two minutes and removes the database again. It needs Node.js 24 or later. The harness uses Node.js built-ins
+and installs no JavaScript packages. The header of
 [`run.sh`](../../tools/standalone-baseline/run.sh) lists the options.
 
 Building needs the MariaDB and PostgreSQL client libraries. Where pkg-config doesn't find them, `MYSQLCLIENT_LIB_DIR`,
-`MYSQLCLIENT_VERSION` and `PQ_LIB_DIR` tell where they are, as in `.github/workflows/build.yml`.
+`MYSQLCLIENT_VERSION` and `PQ_LIB_DIR` tell where they are, as in `.github/workflows/build.yml`. On macOS with
+Homebrew, set `PKG_CONFIG_PATH="$(brew --prefix mariadb-connector-c)/lib/pkgconfig:$(brew --prefix libpq)/lib/pkgconfig"`
+and use `CARGO_PROFILE_DEV_DEBUG=0` to reduce build size.
 
-The databases are the services of the Playwright tests, but each run has its own containers, on a free port of the
-loopback address. Runs can go on at the same time, also for the same database and next to Playwright. A run that is
-killed can leave its containers behind: they are in a compose project named `vw-baseline-*`.
+The database service comes from the Playwright Compose manifests and fixture environment. Each run uses a fresh
+container and an OS-assigned loopback port, so runs can overlap. For MariaDB, MySQL and PostgreSQL both harnesses
+support `VW_CONTAINER_RUNTIME=docker|apple` and report the selected runtime once. macOS defaults to Apple
+container and reports why startup cannot proceed if the CLI or running system is unavailable. Set
+`VW_CONTAINER_RUNTIME=docker` explicitly to use Docker Compose on macOS. Linux CI defaults to Docker Compose.
+SQLite and external-server runs need neither engine.
+
+- Apple needs a compatible Apple-silicon Mac with a running Apple container system. Start it with
+  `container system start` if needed. The harness was exercised on macOS 27.3 with `container` 1.8.0.
+- Apple allocates 2 CPUs and 2 GiB per database by default. Set `VW_CONTAINER_CPUS` or `VW_CONTAINER_MEMORY`
+  to override those allocations. It reuses the default Apple network and keeps data in the per-run writable layer.
+- The Apple runner reads the fixture image, database environment, health command and port override from the
+  manifests. It passes the shared fixture environment and rejects unsupported variable expansion. It polls the
+  health command and waits for a database response through the published loopback port. The
+  [supported Compose subset](../../tools/standalone-baseline/database-service.mjs) rejects changes to service
+  properties it cannot apply. Docker continues to run the service through Compose.
+- Docker uses the loopback-published port and pins the Docker context for the run when `DOCKER_HOST` is
+  unset. Use `DOCKER_CONTEXT=colima VW_CONTAINER_RUNTIME=docker` to select an existing local Colima daemon.
+
+Cleanup waits for a database startup request in flight before removing the named `vw-baseline-*` container or
+Compose project. HUP, INT and TERM return 129, 130 and 143, including during teardown after passing tests.
+SIGKILL of the supervisor can leave its test process group running and its database in place. Stop the
+test process group before cleaning up the project whose name contains the supervisor PID. Use
+`container rm --force` or `docker compose down --volumes` with the same files and project arguments as the runner.
 
 - `VW_BASELINE_BIN=<path>` tests a binary that is already built, such as a release build.
 - `VW_BASELINE_URL=<url>` runs the client fixtures against a server that is already running, such as one chosen replica.
@@ -38,10 +61,11 @@ killed can leave its containers behind: they are in a compose project named `vw-
   doesn't trust there is `NODE_EXTRA_CA_CERTS`. A server that stops answering fails a fixture after 15 seconds.
 - `--test-update-snapshots` records what the server does now. The change to `expected/` is then part of the review: a
   compatibility refactor should have none.
-- `VW_BASELINE_DEADLINE_SECONDS=<seconds>` is how long the test run may take, 900 by default (1 to 86400). A run that hangs is then
-  killed and fails.
+- `VW_BASELINE_DEADLINE_SECONDS=<seconds>` bounds database startup and the tests after the build, 900 seconds
+  by default (1 to 86400). The runner returns 124 on expiry after cleanup.
 
-The `Standalone baseline` workflow runs all four on every pull request that changes the server.
+The `Standalone baseline` workflow runs all four on Linux and uses Docker for the database containers.
+Run `node --test tools/standalone-baseline/checks/*.test.mjs` for CLI-free fixture and startup interrupt checks.
 
 ## What is recorded
 

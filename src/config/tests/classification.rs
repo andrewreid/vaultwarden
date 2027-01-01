@@ -85,7 +85,7 @@ fn schema_pins_security_invariants_independently_of_the_golden() {
 
 #[test]
 fn schema_matches_classification_golden() {
-    let mut table = "name\tscope\tsensitivity\trefresh\tconsistency\tlegacy_display\teditable\n".to_owned();
+    let mut table = "name\tscope\tsensitivity\trefresh\tconsistency\tlegacy_display\teditable\tgenerated\n".to_owned();
     for Field {
         name,
         scope,
@@ -94,11 +94,12 @@ fn schema_matches_classification_golden() {
         consistency,
         legacy_display,
         editable,
+        generated,
     } in FIELD_METADATA
     {
         writeln!(
             table,
-            "{name}\t{scope:?}\t{sensitivity:?}\t{refresh:?}\t{consistency:?}\t{legacy_display:?}\t{editable}"
+            "{name}\t{scope:?}\t{sensitivity:?}\t{refresh:?}\t{consistency:?}\t{legacy_display:?}\t{editable}\t{generated}"
         )
         .unwrap();
     }

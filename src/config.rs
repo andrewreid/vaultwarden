@@ -19,6 +19,8 @@ use crate::{
 };
 
 mod manager;
+#[allow(dead_code, reason = "pending managed startup integration")]
+mod release;
 #[allow(dead_code, reason = "metadata for managed configuration, pending provider integration")]
 pub(crate) mod schema;
 mod store;
@@ -28,6 +30,8 @@ mod tests;
 use manager::ConfigManager;
 pub use store::ConfigFileStatus;
 use store::JsonFileConfigStore;
+#[allow(unused_imports, reason = "pending provider integration")]
+pub(crate) use store::ManagedJsonRelease;
 
 pub static SKIP_CONFIG_VALIDATION: AtomicBool = AtomicBool::new(false);
 
@@ -124,6 +128,24 @@ macro_rules! make_config {
     ( @test_only test_def ) => { true };
     ( @test_only $none_action:ident ) => { false };
 
+    // build derives domain_set from the presence of domain, even though its declaration uses def.
+    ( @generated domain_set, $none_action:ident ) => { true };
+    ( @generated $name:ident, generated ) => { true };
+    ( @generated $name:ident, $none_action:ident ) => { false };
+
+    ( @policy_value Secret, $value:expr, option ) => {
+        serde_json::Value::Bool($value.as_ref().is_some_and(|value| !value.is_empty()))
+    };
+    ( @policy_value Secret, $value:expr, $none_action:ident ) => { serde_json::Value::Bool(!$value.is_empty()) };
+    ( @policy_value $sensitivity:ident, $value:expr, $none_action:ident ) => {
+        serde_json::to_value(&$value).expect("configuration fields serialize to JSON")
+    };
+
+    ( @insert_policy Shared, $map:ident, $name:ident, $value:expr, $sensitivity:ident, $none_action:ident ) => {
+        $map.insert(stringify!($name), make_config! { @policy_value $sensitivity, $value, $none_action });
+    };
+    ( @insert_policy $scope:ident, $map:ident, $name:ident, $value:expr, $sensitivity:ident, $none_action:ident ) => {};
+
     // Generate the values depending on none_action
     ( @build $value:expr, $config:expr, option, ) => { $value };
     ( @build $value:expr, $config:expr, def, $default:expr ) => { $value.unwrap_or($default) };
@@ -167,6 +189,7 @@ macro_rules! make_config {
                 refresh: schema::Refresh::$refresh $((schema::Component::$component))?,
                 consistency: schema::Consistency::$consistency,
                 editable: $editable,
+                generated: make_config! { @generated $name, $none_action },
             },)+)+
         ];
 
@@ -360,7 +383,17 @@ macro_rules! make_config {
         }
 
         #[derive(Clone, Default)]
+        #[cfg_attr(test, derive(Serialize))]
         struct ConfigItems { $($( $name: make_config! {@type $ty, $none_action}, )+)+ }
+
+        impl ConfigItems {
+            #[allow(dead_code, reason = "pending managed startup integration")]
+            fn fingerprint_values(&self) -> std::collections::BTreeMap<&'static str, serde_json::Value> {
+                let mut values = std::collections::BTreeMap::new();
+                $($(make_config! { @insert_policy $scope, values, $name, self.$name, $sensitivity, $none_action })+)+
+                values
+            }
+        }
 
         #[derive(Serialize)]
         struct ElementDoc {
