@@ -52,7 +52,7 @@ macro_rules! selector {
                 }
             }
 
-            const fn name(self) -> &'static str {
+            pub(crate) const fn name(self) -> &'static str {
                 match self {
                     $(Self::$variant => $value),+
                 }
@@ -418,6 +418,11 @@ fn check_id(key: &str, value: Option<&str>) -> Result<(), Refusal> {
 }
 
 impl Revision {
+    #[allow(dead_code, reason = "pending managed release integration")]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     fn parse(value: String) -> Result<Self, Refusal> {
         if value.strip_prefix("sha256:").is_some_and(|hex| {
             hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -572,7 +577,7 @@ mod tests {
                 let boot = selected.unwrap().independent.unwrap();
                 assert_eq!(boot.deployment_id, "prod-1");
                 assert_eq!(boot.site_id, "site-1");
-                assert!(boot.policy_revision == Some(Revision(PIN.to_owned())));
+                assert_eq!(boot.policy_revision.as_ref().map(Revision::as_str), Some(PIN));
                 assert_eq!(boot.database, "locator-validated-at-admission");
                 assert_eq!(boot.db_attempts.get(), 15);
                 assert_eq!(boot.db_timeout, Duration::from_secs(30));
