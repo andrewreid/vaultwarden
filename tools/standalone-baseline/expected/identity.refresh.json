@@ -2,13 +2,7 @@
   {
     "step": "refresh",
     "status": 200,
-    "body": [
-      "access_token",
-      "expires_in",
-      "refresh_token",
-      "scope",
-      "token_type"
-    ]
+    "fields": "access_token expires_in refresh_token scope token_type"
   },
   {
     "step": "the refresh replaced what the token refers to",
@@ -16,7 +10,8 @@
   },
   {
     "step": "the original token again",
-    "status": 200
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
   },
   {
     "step": "without a token",
@@ -67,6 +62,7 @@
   },
   {
     "step": "the original token after another login",
-    "status": 200
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
   }
 ]

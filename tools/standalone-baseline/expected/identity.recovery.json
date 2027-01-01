@@ -24,24 +24,19 @@
   {
     "step": "the right code",
     "status": 200,
-    "body": {
-      "remembers the device": false
-    }
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
   },
   {
     "step": "a login without a second factor",
     "status": 200,
-    "body": {
-      "remembers the device": false
-    }
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
   },
   {
     "step": "the sessions from before",
     "status": 200,
-    "body": {
-      "continuationToken": null,
-      "data": [],
-      "object": "list"
-    }
+    "fields": "continuationToken data object",
+    "data": []
   }
 ]

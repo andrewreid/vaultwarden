@@ -130,32 +130,36 @@ test('The session is renewed with the provider', async ({ context, page }) => {
     const other = await context.newPage();
     const exchange = await loginUntilExchange(context, other);
 
-    await test.step('The provider is stopped', async () => {
-        await utils.stopComposeService('Keycloak');
+    try {
+        await test.step('The provider is stopped', async () => {
+            await utils.stopComposeService('Keycloak');
 
-        const refused = await refresh(page, current);
-        expect(refused.status()).toBe(503);
-        expect(await message(refused)).toBe('Unable to refresh login credentials, try again later');
+            const refused = await refresh(page, current);
+            expect(refused.status()).toBe(503);
+            expect(await message(refused)).toBe('Unable to refresh login credentials, try again later');
 
-        const unfinished = await repeat(page, exchange);
-        expect(unfinished.status()).toBe(503);
+            const unfinished = await repeat(page, exchange);
+            expect(unfinished.status()).toBe(503);
 
-        const params = new URLSearchParams({
-            client_id: 'web',
-            redirect_uri: `${process.env.DOMAIN}/sso-connector.html`,
-            response_type: 'code',
-            scope: 'api offline_access',
-            state: 'synthetic',
-            code_challenge: 'synthetic',
-            code_challenge_method: 'S256',
+            const params = new URLSearchParams({
+                client_id: 'web',
+                redirect_uri: `${process.env.DOMAIN}/sso-connector.html`,
+                response_type: 'code',
+                scope: 'api offline_access',
+                state: 'synthetic',
+                code_challenge: 'synthetic',
+                code_challenge_method: 'S256',
+            });
+            const started = await page.request.get(`/identity/connect/authorize?${params}`, { maxRedirects: 0 });
+            expect(started.status()).toBe(503);
         });
-        const started = await page.request.get(`/identity/connect/authorize?${params}`, { maxRedirects: 0 });
-        expect(started.status()).toBe(503);
-    });
-
-    await test.step('The provider is back', async () => {
+    } finally {
+        // The tests that follow need it
         utils.startComposeService('Keycloak');
         await utils.waitFor(process.env.SSO_AUTHORITY, context.browser());
+    }
+
+    await test.step('The provider is back', async () => {
         const answer = await refresh(page, current);
         expect(answer.status()).toBe(200);
         latest = (await answer.json()).refresh_token;

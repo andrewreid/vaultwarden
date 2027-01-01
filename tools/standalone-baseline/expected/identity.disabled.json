@@ -72,6 +72,7 @@
   },
   {
     "step": "right password again",
-    "status": 200
+    "status": 200,
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type"
   }
 ]

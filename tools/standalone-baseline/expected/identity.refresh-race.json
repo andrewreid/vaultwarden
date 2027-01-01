@@ -1,14 +1,25 @@
 [
   {
+    "step": "the sessions were ended",
+    "value": true
+  },
+  {
     "step": "refresh",
-    "status": 200
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
+  },
+  {
+    "step": "the new token has the new security stamp",
+    "value": true
   },
   {
     "step": "API with the new token",
-    "status": 200
+    "status": 200,
+    "fields": "_status accountKeys avatarColor creationDate culture email emailVerified forcePasswordReset id key name object organizations organizationsNew premium premiumFromOrganization privateKey providerOrganizations providers securityStamp twoFactorEnabled usesKeyConnector"
   },
   {
     "step": "refresh again",
-    "status": 200
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
   }
 ]

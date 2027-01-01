@@ -33,19 +33,43 @@ const loginPage = (page: Page) => page.getByRole('heading', { name: 'Log in', ex
 const lockPage = (page: Page) => page.getByRole('heading', { name: 'Your vault is locked' });
 const item = (page: Page) => page.getByRole('button', { name: ITEM, exact: true });
 
-// Every request to the server that needs or renews a session, with the status of its answer
+type Seen = { what: string, bearer?: string, outcome: string };
+
+const REFRESH = 'POST /identity/connect/token';
+const SYNC = 'GET /api/sync';
+
+// What the browser asks the server for, in the order in which it asks: each page that it loads, and the requests that can
+// need or renew a session, with the access token that they carry. The outcome belongs to that one request.
 function record(context: BrowserContext) {
-    const requests: string[] = [];
-    const add = (request, outcome) => {
+    const seen: Seen[] = [];
+    const entries = new Map<Request, Seen>();
+    context.on('request', (request) => {
         const { pathname } = new URL(request.url());
-        if( /^\/(api|identity)\//.test(pathname) ) requests.push(`${request.method()} ${pathname} ${outcome}`);
+        const isPage = request.isNavigationRequest();
+        if( !isPage && !/^\/(api|identity)\//.test(pathname) ) return;
+        const entry = {
+            what: isPage ? 'page' : `${request.method()} ${pathname}`,
+            bearer: request.headers().authorization?.replace('Bearer ', ''),
+            outcome: 'none yet',
+        };
+        entries.set(request, entry);
+        seen.push(entry);
+    });
+    const end = (request: Request, outcome: string) => {
+        const entry = entries.get(request);
+        if( entry ) entry.outcome = outcome;
     };
-    context.on('requestfinished', async (request) => add(request, (await request.response())?.status()));
-    context.on('requestfailed', (request) => add(request, 'failed'));
-    return requests;
+    context.on('response', (response) => end(response.request(), String(response.status())));
+    context.on('requestfailed', (request) => end(request, 'failed'));
+    return seen;
 }
 
-const count = (requests: string[], request: string) => requests.filter((r) => r === request).length;
+const outcomes = (seen: Seen[], what: string) => seen.filter((entry) => entry.what === what).map(({ outcome }) => outcome);
+const answered = (seen: Seen[]) => seen.filter(({ outcome }) => outcome === '200').map(({ what }) => what);
+// The requests of a session: those that carry an access token, and those that ask for one
+const ofSession = (seen: Seen[]) => seen.filter(({ what, bearer }) => bearer || what === REFRESH);
+// What is asked for since a page was loaded for the last time
+const sinceLoad = (seen: Seen[]) => seen.slice(seen.findLastIndex(({ what }) => what === 'page') + 1);
 
 // Locking loads the page again, which drops the items from memory
 async function lockNow(page: Page) {
@@ -90,26 +114,30 @@ for( const { name, answer, outcome } of [
         await expect(item(page)).toBeVisible();
         await lock(page);
 
-        const requests = record(context);
+        const seen = record(context);
         await context.route(TOKEN, answer);
         await context.route(API, answer);
         await unlock(page);
-        await expect.poll(() => count(requests, `POST /identity/connect/token ${outcome}`)).toBeGreaterThan(0);
+        await expect.poll(() => outcomes(seen, REFRESH)).toContain(outcome);
 
         // The vault opens with what the client had
         await expect(item(page)).toBeVisible();
         await item(page).click();
         await expect(page.getByRole('dialog').getByText(ITEM).first()).toBeVisible();
         await expect(loginPage(page)).toHaveCount(0);
+        // It asked for a new access token before anything else, got nothing, and didn't load the page again
+        expect(ofSession(seen)[0].what).toBe(REFRESH);
+        expect(answered(seen)).toEqual([]);
+        expect(outcomes(seen, 'page')).toEqual([]);
 
         await test.step('The session continues once the server is back', async () => {
             await context.unroute(TOKEN);
             await context.unroute(API);
             await page.keyboard.press('Escape');
             await lock(page);
-            requests.length = 0;
+            seen.length = 0;
             await unlock(page);
-            await expect.poll(() => count(requests, 'GET /api/sync 200')).toBe(1);
+            await expect.poll(() => outcomes(seen, SYNC)).toContain('200');
             await expect(item(page)).toBeVisible();
         });
     });
@@ -119,20 +147,21 @@ test('Opens without the items when it could not sync since it was loaded', async
     await logUser(test, page, users.user1);
     await expect(item(page)).toBeVisible();
 
-    const requests = record(context);
-    const refused = () => count(requests, 'POST /identity/connect/token 503');
+    const seen = record(context);
     await context.route(TOKEN, unavailable);
     await context.route(API, unavailable);
     await lockNow(page);
+    await expect.poll(() => outcomes(seen, 'page')).toEqual(['200']);
+    await expect.poll(() => outcomes(sinceLoad(seen), REFRESH)).toContain('503');
     await expect(lockPage(page)).toBeVisible();
-    await expect.poll(refused).toBeGreaterThan(0);
 
-    requests.length = 0;
+    const beforeUnlock = seen.length;
     await unlock(page);
-    await expect.poll(refused).toBeGreaterThan(0);
+    await expect.poll(() => outcomes(seen.slice(beforeUnlock), REFRESH)).toContain('503');
     await expect(page.getByRole('heading', { name: 'All vaults' })).toBeVisible();
     await expect(page.getByRole('main').getByText('Loading', { exact: true })).toBeVisible();
     await expect(item(page)).toHaveCount(0);
+    expect(answered(sinceLoad(seen))).toEqual([]);
 
     await test.step('The session continues once the server is back', async () => {
         await context.unroute(TOKEN);
@@ -148,11 +177,12 @@ test('Logs out when a refresh gets invalid_grant', async ({ context, page }) => 
     await expect(item(page)).toBeVisible();
     await lock(page);
 
-    const requests = record(context);
+    const seen = record(context);
     await context.route(TOKEN, invalidGrant);
     await unlock(page);
     await expect(loginPage(page)).toBeVisible();
-    expect(count(requests, 'POST /identity/connect/token 400')).toBe(1);
+    expect(ofSession(seen)[0].what).toBe(REFRESH);
+    expect(outcomes(seen, REFRESH)).toEqual(['400']);
 
     // For good: the server would still take the token
     await context.unroute(TOKEN);
@@ -166,13 +196,15 @@ test('Logs out when the API answers 401 twice', async ({ context, page }) => {
     await expect(item(page)).toBeVisible();
     await lock(page);
 
-    const requests = record(context);
+    const seen = record(context);
     await context.route('**/api/sync?*', unauthorized);
     await unlock(page);
     await expect(loginPage(page)).toBeVisible();
     // It repeats the request once, but doesn't get a new token for that
-    expect(count(requests, 'GET /api/sync 401')).toBe(2);
-    expect(count(requests, 'POST /identity/connect/token 200')).toBe(1);
+    const calls = ofSession(seen).filter(({ what }) => [REFRESH, SYNC].includes(what));
+    expect(calls.map(({ what, outcome }) => `${what} ${outcome}`)).toEqual([`${REFRESH} 200`, `${SYNC} 401`, `${SYNC} 401`]);
+    expect(calls[1].bearer).toBeTruthy();
+    expect(calls[2].bearer).toBe(calls[1].bearer);
 });
 
 test('Stays logged in when the API answers 401 once', async ({ context, page }) => {
@@ -180,28 +212,33 @@ test('Stays logged in when the API answers 401 once', async ({ context, page }) 
     await expect(item(page)).toBeVisible();
     await lock(page);
 
-    const requests = record(context);
+    const seen = record(context);
     await context.route('**/api/sync?*', unauthorized, { times: 1 });
     await unlock(page);
-    await expect.poll(() => count(requests, 'GET /api/sync 200')).toBe(1);
-    expect(count(requests, 'GET /api/sync 401')).toBe(1);
+    await expect.poll(() => outcomes(seen, SYNC)).toEqual(['401', '200']);
     await expect(item(page)).toBeVisible();
 });
 
 test('Renews an access token that expired while it was locked', async ({ context, page }) => {
     await page.clock.install();
+    const loggedIn = page.waitForResponse((response) => response.url().endsWith('/identity/connect/token') && response.ok());
     await logUser(test, page, users.user1);
+    const { access_token: expired } = await (await loggedIn).json();
     await expect(item(page)).toBeVisible();
 
-    // Longer than the access token lasts. The vault locks itself on the way.
-    const requests = record(context);
+    // Longer than the access token lasts. The vault locks itself on the way. This is the clock of the browser: the server
+    // would still take the token, and a new one looks expired to the browser as well.
+    const seen = record(context);
     await page.clock.fastForward('03:00:00');
     await expect(lockPage(page)).toBeVisible();
     await unlock(page);
-    await expect.poll(() => count(requests, 'GET /api/sync 200')).toBeGreaterThan(0);
+    await expect.poll(() => outcomes(seen, SYNC)).toContain('200');
     await expect(item(page)).toBeVisible();
-    expect(count(requests, 'POST /identity/connect/token 200')).toBeGreaterThan(0);
-    expect(requests.filter((request) => request.endsWith(' 401'))).toEqual([]);
+
+    const calls = ofSession(seen);
+    expect(calls[0].what).toBe(REFRESH);
+    expect(calls.filter(({ bearer }) => bearer).length).toBeGreaterThan(0);
+    expect(calls.filter(({ bearer }) => bearer === expired)).toEqual([]);
 });
 
 test('Is logged out by an admin who ends the sessions', async ({ page }) => {
@@ -224,17 +261,18 @@ test('Outlives a server that is stopped and started again', async ({ context, pa
     await expect(item(page)).toBeVisible();
     await lock(page);
 
-    const requests = record(context);
+    const seen = record(context);
     await utils.stopVault(true);
     await unlock(page);
-    await expect.poll(() => count(requests, 'POST /identity/connect/token failed')).toBeGreaterThan(0);
+    await expect.poll(() => outcomes(seen, REFRESH)).toContain('failed');
     await expect(item(page)).toBeVisible();
+    expect(answered(seen)).toEqual([]);
 
     await utils.startVault(context.browser(), testInfo, {}, false);
     await lock(page);
-    requests.length = 0;
+    seen.length = 0;
     await unlock(page);
-    await expect.poll(() => count(requests, 'GET /api/sync 200')).toBe(1);
+    await expect.poll(() => outcomes(seen, SYNC)).toContain('200');
     await expect(item(page)).toBeVisible();
 
     await test.step('It asks for the master password after a reload, not for a login', async () => {
@@ -243,7 +281,34 @@ test('Outlives a server that is stopped and started again', async ({ context, pa
     });
 });
 
-test('Can\'t be opened while the server is stopped', async ({ context, page }, testInfo: TestInfo) => {
+test('Can\'t log in while the server can\'t be reached', async ({ context, page }) => {
+    await utils.cleanLanding(page);
+    const seen = record(context);
+    await context.route('**/identity/**', unreachable);
+    await context.route(API, unreachable);
+
+    await page.getByLabel(/Email address/).fill(users.user1.email);
+    await page.getByRole('button', { name: 'Continue' }).click();
+    const password = page.getByRole('textbox', { name: 'Master password * (required)', exact: true });
+    await password.fill(users.user1.password);
+    const logIn = page.getByRole('button', { name: 'Log in', exact: true });
+    await logIn.click();
+    // It fails before the password is sent, as the client needs the KDF settings first
+    await expect.poll(() => seen.filter(({ what }) => what.includes('/prelogin')).map(({ outcome }) => outcome)).toContain('failed');
+    await expect(password).toBeVisible();
+    await expect(logIn).toBeEnabled();
+    expect(answered(seen)).toEqual([]);
+    expect(outcomes(seen, REFRESH)).toEqual([]);
+
+    await test.step('It works once the server is back', async () => {
+        await context.unroute('**/identity/**');
+        await context.unroute(API);
+        await logIn.click();
+        await expect(item(page)).toBeVisible();
+    });
+});
+
+test('Can\'t be opened while the server is stopped', async ({ browser, context, page }, testInfo: TestInfo) => {
     await logUser(test, page, users.user1);
     await expect(item(page)).toBeVisible();
     await utils.stopVault(true);
@@ -253,6 +318,11 @@ test('Can\'t be opened while the server is stopped', async ({ context, page }, t
     await lockNow(page);
     await failed;
     await expect(page.reload()).rejects.toThrow();
+    await test.step('Nor by who is signed out', async () => {
+        const signedOut = await browser.newContext();
+        await expect((await signedOut.newPage()).goto('/')).rejects.toThrow();
+        await signedOut.close();
+    });
 
     await utils.startVault(context.browser(), testInfo, {}, false);
     await page.goto('/');

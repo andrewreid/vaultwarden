@@ -5,27 +5,33 @@
   },
   {
     "step": "API on the acting device",
-    "status": 200
+    "status": 200,
+    "fields": "_status accountKeys avatarColor creationDate culture email emailVerified forcePasswordReset id key name object organizations organizationsNew premium premiumFromOrganization privateKey providerOrganizations providers securityStamp twoFactorEnabled usesKeyConnector"
   },
   {
     "step": "passkeys on the acting device",
-    "status": 200
+    "status": 200,
+    "fields": "continuationToken data object"
   },
   {
     "step": "refresh on the acting device",
-    "status": 200
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
   },
   {
     "step": "API on the other device",
-    "status": 200
+    "status": 200,
+    "fields": "_status accountKeys avatarColor creationDate culture email emailVerified forcePasswordReset id key name object organizations organizationsNew premium premiumFromOrganization privateKey providerOrganizations providers securityStamp twoFactorEnabled usesKeyConnector"
   },
   {
     "step": "passkeys on the other device",
-    "status": 200
+    "status": 200,
+    "fields": "continuationToken data object"
   },
   {
     "step": "refresh on the other device",
-    "status": 200
+    "status": 200,
+    "fields": "access_token expires_in refresh_token scope token_type"
   },
   {
     "step": "messages on the connection of the other device",
@@ -34,6 +40,18 @@
       10,
       7
     ]
+  },
+  {
+    "step": "what is stored of the other device",
+    "value": {
+      "isTrusted": true,
+      "encryptedUserKey": "2.cYzGl6w74o/geWad8fMq9Q==|MLVACLfOdbdRnsR6niAG8vb1sIFQDw9P+DXNzYFlmpk=|EkAWL0oY8W4tlZmUiyUdzRZL3mzp8e3eK28R48mVl64="
+    }
+  },
+  {
+    "step": "login on the other device with its remember token",
+    "status": 200,
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type"
   },
   {
     "step": "a new connection with the old token of the other device",

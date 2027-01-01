@@ -2,9 +2,13 @@
   {
     "step": "the key, with a second factor on the account",
     "status": 200,
-    "body": {
-      "has a refresh token": false
-    }
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key PrivateKey UserDecryptionOptions access_token expires_in scope token_type"
+  },
+  {
+    "step": "API with its token",
+    "status": 200,
+    "fields": "_status accountKeys avatarColor creationDate culture email emailVerified forcePasswordReset id key name object organizations organizationsNew premium premiumFromOrganization privateKey providerOrganizations providers securityStamp twoFactorEnabled usesKeyConnector",
+    "the same account": true
   },
   {
     "step": "a wrong key",
@@ -51,10 +55,19 @@
     }
   },
   {
+    "step": "API with its token after all sessions were ended",
+    "status": 401,
+    "body": "<default page for 401>"
+  },
+  {
     "step": "the key after all sessions were ended",
     "status": 200,
-    "body": {
-      "has a refresh token": false
-    }
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key PrivateKey UserDecryptionOptions access_token expires_in scope token_type"
+  },
+  {
+    "step": "API with the new token",
+    "status": 200,
+    "fields": "_status accountKeys avatarColor creationDate culture email emailVerified forcePasswordReset id key name object organizations organizationsNew premium premiumFromOrganization privateKey providerOrganizations providers securityStamp twoFactorEnabled usesKeyConnector",
+    "the same account": true
   }
 ]

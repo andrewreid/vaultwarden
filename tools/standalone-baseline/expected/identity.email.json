@@ -70,9 +70,8 @@
   {
     "step": "the code",
     "status": 200,
-    "body": {
-      "remembers the device": true
-    }
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey TwoFactorToken UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": true
   },
   {
     "step": "the code again",
@@ -97,11 +96,32 @@
     }
   },
   {
+    "step": "the first code of two",
+    "status": 400,
+    "body": {
+      "error": "",
+      "errorModel": {
+        "message": "Token is invalid! IP: <address>",
+        "object": "error"
+      },
+      "error_description": "",
+      "exceptionMessage": null,
+      "exceptionStackTrace": null,
+      "innerExceptionMessage": null,
+      "message": "Token is invalid! IP: <address>",
+      "object": "error",
+      "validationErrors": {
+        "": [
+          "Token is invalid! IP: <address>"
+        ]
+      }
+    }
+  },
+  {
     "step": "the last code of two",
     "status": 200,
-    "body": {
-      "remembers the device": false
-    }
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
   },
   {
     "step": "wrong code 1",
@@ -194,8 +214,7 @@
   {
     "step": "a code from before a restart",
     "status": 200,
-    "body": {
-      "remembers the device": false
-    }
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
   }
 ]

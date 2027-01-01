@@ -33,9 +33,8 @@
   {
     "step": "the signed challenge",
     "status": 200,
-    "body": {
-      "remembers the device": false
-    }
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
   },
   {
     "step": "the signed challenge again",
@@ -106,8 +105,7 @@
   {
     "step": "a challenge from before a restart",
     "status": 200,
-    "body": {
-      "remembers the device": false
-    }
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
   }
 ]

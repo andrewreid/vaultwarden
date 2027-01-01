@@ -68,9 +68,10 @@
   {
     "step": "response before the approval",
     "status": 200,
-    "body": {
-      "requestApproved": false
-    }
+    "fields": "creationDate id key masterPasswordHash object origin publicKey requestApproved requestDeviceIdentifier requestDeviceType requestDeviceTypeValue requestIpAddress responseDate",
+    "requestApproved": false,
+    "publicKey": "a2V5",
+    "key": null
   },
   {
     "step": "approval by another account",
@@ -97,9 +98,10 @@
   {
     "step": "approval",
     "status": 200,
-    "body": {
-      "requestApproved": true
-    }
+    "fields": "creationDate id key masterPasswordHash object origin publicKey requestApproved requestDeviceIdentifier requestDeviceType requestDeviceTypeValue requestIpAddress responseDate",
+    "requestApproved": true,
+    "publicKey": "a2V5",
+    "key": "2.Z/WONHXmwakF1HsohvO5Sw==|ur2GUIjWcy1Zeksly//x6PaLyd6TFTdaduyRXPCnE7k=|+B+kLhaybpifydNO1OA3dkASg710QmdtPWlZj3Uhn/o="
   },
   {
     "step": "a second approval",
@@ -148,16 +150,18 @@
   {
     "step": "response",
     "status": 200,
-    "body": {
-      "requestApproved": true
-    }
+    "fields": "creationDate id key masterPasswordHash object origin publicKey requestApproved requestDeviceIdentifier requestDeviceType requestDeviceTypeValue requestIpAddress responseDate",
+    "requestApproved": true,
+    "publicKey": "a2V5",
+    "key": "2.Z/WONHXmwakF1HsohvO5Sw==|ur2GUIjWcy1Zeksly//x6PaLyd6TFTdaduyRXPCnE7k=|+B+kLhaybpifydNO1OA3dkASg710QmdtPWlZj3Uhn/o="
   },
   {
     "step": "response again",
     "status": 200,
-    "body": {
-      "requestApproved": true
-    }
+    "fields": "creationDate id key masterPasswordHash object origin publicKey requestApproved requestDeviceIdentifier requestDeviceType requestDeviceTypeValue requestIpAddress responseDate",
+    "requestApproved": true,
+    "publicKey": "a2V5",
+    "key": "2.Z/WONHXmwakF1HsohvO5Sw==|ur2GUIjWcy1Zeksly//x6PaLyd6TFTdaduyRXPCnE7k=|+B+kLhaybpifydNO1OA3dkASg710QmdtPWlZj3Uhn/o="
   },
   {
     "step": "login with a wrong access code",
@@ -205,7 +209,8 @@
   },
   {
     "step": "login",
-    "status": 200
+    "status": 200,
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type"
   },
   {
     "step": "login again",
@@ -232,16 +237,18 @@
   {
     "step": "response after the login",
     "status": 200,
-    "body": {
-      "requestApproved": true
-    }
+    "fields": "creationDate id key masterPasswordHash object origin publicKey requestApproved requestDeviceIdentifier requestDeviceType requestDeviceTypeValue requestIpAddress responseDate",
+    "requestApproved": true,
+    "publicKey": "a2V5",
+    "key": "2.Z/WONHXmwakF1HsohvO5Sw==|ur2GUIjWcy1Zeksly//x6PaLyd6TFTdaduyRXPCnE7k=|+B+kLhaybpifydNO1OA3dkASg710QmdtPWlZj3Uhn/o="
   },
   {
     "step": "denial",
     "status": 200,
-    "body": {
-      "requestApproved": false
-    }
+    "fields": "creationDate id key masterPasswordHash object origin publicKey requestApproved requestDeviceIdentifier requestDeviceType requestDeviceTypeValue requestIpAddress responseDate",
+    "requestApproved": false,
+    "publicKey": "a2V5",
+    "key": null
   },
   {
     "step": "login after the denial",
@@ -267,7 +274,8 @@
   },
   {
     "step": "login on another device than the one that asked",
-    "status": 200
+    "status": 200,
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type"
   },
   {
     "step": "login without the second factor",
@@ -289,8 +297,7 @@
   {
     "step": "login with the second factor",
     "status": 200,
-    "body": {
-      "remembers the device": false
-    }
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
   }
 ]

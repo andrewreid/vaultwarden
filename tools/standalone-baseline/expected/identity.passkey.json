@@ -6,9 +6,8 @@
   {
     "step": "login, with a second factor on the account",
     "status": 200,
-    "body": {
-      "remembers the device": false
-    }
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
   },
   {
     "step": "the same answer again",
@@ -79,9 +78,8 @@
   {
     "step": "the newer of two challenges",
     "status": 200,
-    "body": {
-      "remembers the device": false
-    }
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
   },
   {
     "step": "the older one after it",
@@ -108,8 +106,7 @@
   {
     "step": "a challenge from before a restart",
     "status": 200,
-    "body": {
-      "remembers the device": false
-    }
+    "fields": "AccountKeys ForcePasswordReset Kdf KdfIterations KdfMemory KdfParallelism Key MasterPasswordPolicy PrivateKey UserDecryptionOptions access_token expires_in refresh_token scope token_type",
+    "remembers the device": false
   }
 ]

@@ -37,7 +37,8 @@
   },
   {
     "step": "API with an access token that the key reissued",
-    "status": 200
+    "status": 200,
+    "fields": "_status accountKeys avatarColor creationDate culture email emailVerified forcePasswordReset id key name object organizations organizationsNew premium premiumFromOrganization privateKey providerOrganizations providers securityStamp twoFactorEnabled usesKeyConnector"
   },
   {
     "step": "API with an expired access token",
