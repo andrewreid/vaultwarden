@@ -16,9 +16,9 @@ pub(crate) trait ConfigStore: Send + Sync {
 | Moved code | Before (`1b54d2de`) | After |
 | --- | --- | --- |
 | Parent and file name resolution | [src/config.rs:33](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L33) | [src/config/store.rs:32](../../src/config/store.rs#L32) |
-| Read, parse, missing-file handling and success notice | [src/config.rs:287](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L287) | [src/config/store.rs:48](../../src/config/store.rs#L48) |
+| Read, parse, missing-file handling and success notice | [src/config.rs:287](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L287) | [src/config/store.rs:44](../../src/config/store.rs#L44) |
 | Status type | [src/config.rs:1628](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L1628) | [src/config/store.rs:6](../../src/config/store.rs#L6) |
-| OpenDAL write and delete | [src/config.rs:1722](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L1722), [src/config.rs:1794](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L1794) | [src/config/store.rs:68](../../src/config/store.rs#L68), [src/config/store.rs:74](../../src/config/store.rs#L74) |
+| OpenDAL write and delete | [src/config.rs:1722](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L1722), [src/config.rs:1794](https://github.com/andrewreid/vaultwarden/blob/1b54d2de/src/config.rs#L1794) | [src/config/store.rs:64](../../src/config/store.rs#L64), [src/config/store.rs:70](../../src/config/store.rs#L70) |
 
 | Preserved behavior | Evidence |
 | --- | --- |
@@ -27,12 +27,14 @@ pub(crate) trait ConfigStore: Send + Sync {
 | Missing directories stay absent on load. Invalid JSON and storage errors keep their original error mapping and startup fallback. | `json_file_load_handles_missing_valid_and_malformed_files`, `json_file_storage_errors_keep_the_opendal_source`, `config_file_parse_errors_fall_back_to_env_and_defaults`, [S3 configuration tests](../../src/config/tests/s3.rs) |
 | Pretty JSON bytes, editable fields, validation before activation, reset to the original environment snapshot, and latched diagnostics | `admin_save_and_reset_keep_the_existing_json_format`, `admin_save_drops_non_editable_values_from_hand_written_config`, `admin_save_replaces_malformed_file_and_recovers_status` |
 | Local writes truncate in place with the existing permissions and no backup file. | `local_save_overwrites_in_place_with_existing_permissions` |
-| Save activates memory before the write. Reset deletes first. A failed write leaves the new live settings in effect and a failed delete leaves live settings as they were. | `failed_save_changes_live_config_without_persisting`, [S3 configuration tests](../../src/config/tests/s3.rs) |
+| Save activates memory before the write. Reset deletes first. A failed write leaves the new live settings in effect and a failed delete leaves live settings as they were. | Fixture `failed_save_changes_live_config_without_persisting` at [29627905](https://github.com/andrewreid/vaultwarden/blob/29627905/src/config/tests/admin.rs#L252). [CFG-03 changed the failed save](CFG-03-config-manager.md#failed-and-concurrent-changes). [S3 configuration tests](../../src/config/tests/s3.rs) |
 | Successful save and reset refresh rendered web CSS. | `successful_save_refreshes_cached_web_css`, `successful_reset_refreshes_cached_web_css` |
 | Successful saved-config startup notice includes the full configured path. | [`startup_prints_the_configured_saved_config_path`](../../src/config/tests.rs), confirmed against pre-extraction behavior |
 | Guard order, legacy exit behavior and the malformed-file startup transcript | [Provider startup fixtures](../../tests/provider_startup.rs), [standalone baseline](../../tools/standalone-baseline/) |
 
 ## Compatibility follow-ups
+
+[CFG-03](CFG-03-config-manager.md) has since settled its three items below.
 
 - CFG-03 owns concurrent saves and failed-write behavior. Overlapping admin saves to the same local file can return HTTP 400 with `writer got too little data` and leave invalid JSON on disk. The compatibility review reproduced invalid files with 40 saves at a concurrency of eight on both sides of the extraction. The next startup ignores the invalid file and falls back to environment and defaults.
 - CFG-03 owns save-side CSS timing. Save invalidates CSS after a successful write. The existing save fixture verifies the refreshed result after save and leaves the ordering relative to the write unpinned.
