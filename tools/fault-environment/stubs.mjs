@@ -30,16 +30,35 @@ async function listen(server) {
 // Keep the application's endpoint fixed while letting Docker choose a free port each time.
 export async function databaseEndpoint() {
     let port;
+    let paused = false;
+    const peers = new Map();
+    const forward = (client, upstream) => client.pipe(upstream).pipe(client);
     const server = tcpServer((client) => {
         if (port === undefined) return client.destroy();
         const upstream = connect({ port, host: LOOPBACK });
         upstream.on("error", () => client.destroy());
         client.once("close", () => upstream.destroy());
         upstream.once("close", () => client.destroy());
-        client.pipe(upstream).pipe(client);
+        peers.set(client, upstream);
+        client.once("close", () => peers.delete(client));
+        if (!paused) forward(client, upstream);
     });
     const listener = await listen(server);
-    return { ...listener, forwardTo: (next) => { port = next; } };
+    return {
+        ...listener,
+        forwardTo: (next) => { port = next; },
+        setPaused(next) {
+            paused = next;
+            for (const [client, upstream] of peers) {
+                if (paused) {
+                    client.unpipe(upstream);
+                    upstream.unpipe(client);
+                } else if (!client.destroyed && !upstream.destroyed) {
+                    forward(client, upstream);
+                }
+            }
+        },
+    };
 }
 
 function controls() {

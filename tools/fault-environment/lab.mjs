@@ -1,20 +1,19 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { parseEnv, promisify } from "node:util";
+import { promisify } from "node:util";
+import { createDatabase, selectRuntime } from "../standalone-baseline/container-runtime.mjs";
+import { databases, readSettings } from "../standalone-baseline/database-service.mjs";
 import { Recorder, Server, until } from "../standalone-baseline/lib.mjs";
 import { Ledger } from "./ledger.mjs";
 import { databaseEndpoint, pushStub, s3Stub, smtpStub } from "./stubs.mjs";
 
 const exec = promisify(execFile);
-const root = resolve(import.meta.dirname, "../..");
-const playwright = join(root, "playwright");
-const fixtureEnv = join(playwright, "test.env");
-const { POSTGRES_USER, POSTGRES_DB, POSTGRES_PASSWORD } = parseEnv(readFileSync(fixtureEnv, "utf8"));
+const { POSTGRES_USER, POSTGRES_DB, POSTGRES_PASSWORD } = readSettings();
 
 async function processStopped(pid) {
     if (process.platform === "linux") {
@@ -26,48 +25,23 @@ async function processStopped(pid) {
     return stdout.includes("T");
 }
 
-// A terminal interrupt goes to the foreground group; let Docker finish its current request before cleanup.
-function dockerCommand(args, timeout, operation = args[0]) {
-    return new Promise((resolve, reject) => {
-        const child = spawn("docker", args, { detached: true, stdio: ["ignore", "pipe", "pipe"] });
-        const out = [];
-        child.stdout.on("data", (chunk) => out.push(chunk));
-        child.stderr.resume();
-        const timer = setTimeout(() => {
-            try {
-                if (child.pid) process.kill(-child.pid, "SIGKILL");
-            } catch (e) {
-                if (e.code !== "ESRCH") reject(e);
-            }
-        }, timeout);
-        child.once("error", reject);
-        child.once("close", (code, signal) => {
-            clearTimeout(timer);
-            if (code === 0) resolve(Buffer.concat(out).toString().trim());
-            else reject(Object.assign(new Error(`Docker ${operation} failed with ${signal ?? code}`), { killed: signal === "SIGKILL" }));
-        });
-    });
-}
-
-// Use the baseline's Postgres service and dynamic-port override, with a separate project and volume per run.
+// Use the baseline's PostgreSQL service and loopback publication, with a separate database per run.
 class Postgres {
     project = `vw-fault-${process.pid}-${randomBytes(4).toString("hex")}`;
     #paused = false;
     #endpoint;
     #controls = new Set();
+    #startup = new AbortController();
 
     constructor(event) {
+        this.backend = selectRuntime();
+        console.error(`Container runtime: ${this.backend}`);
+        this.runtime = createDatabase(this.backend, this.project, databases.postgresql, { fault: true, diagnostic: event });
         this.event = event;
     }
 
-    compose(args, timeout = 15_000) {
-        return dockerCommand(["compose", "--project-name", this.project,
-            "--project-directory", playwright, "--file", join(playwright, "docker-compose.yml"),
-            "--file", join(root, "tools/standalone-baseline/compose.yml"), "--env-file", fixtureEnv,
-            "--profile", "playwright", ...args], timeout, `compose ${args[0]}`);
-    }
-
     async #control(fault, apply) {
+        this.#startup.signal.throwIfAborted();
         const pending = apply();
         this.#controls.add(pending);
         try {
@@ -81,13 +55,18 @@ class Postgres {
 
     async start() {
         this.#endpoint = await databaseEndpoint();
-        this.event("postgres-compose-up");
-        await this.#control("start", () => this.compose(["up", "--detach", "Postgres"], 120_000).then(() => ({})));
+        this.#startup.signal.throwIfAborted();
+        this.event(this.backend === "docker" ? "postgres-compose-up" : "postgres-startup");
+        await this.#control("start", () => this.runtime.start(this.#startup.signal).then(() => ({})));
         await this.#connectEndpoint();
     }
 
+    beginClose() {
+        this.#startup.abort();
+    }
+
     async #connectEndpoint() {
-        const address = await this.compose(["port", "Postgres", "5432"]);
+        const address = await this.runtime.address();
         assert.match(address, /^127\.0\.0\.1:\d+$/);
         this.#endpoint.forwardTo(Number(address.split(":")[1]));
         await this.ready();
@@ -114,9 +93,9 @@ class Postgres {
     }
 
     sql(statement, { application = "observer", timeout = 8_000 } = {}) {
-        return this.compose(["exec", "-T", "-e", `PGPASSWORD=${POSTGRES_PASSWORD}`, "-e", "PGCONNECT_TIMEOUT=2",
-            "-e", `PGAPPNAME=${application}`, "-e", "PGOPTIONS=-c default_transaction_read_only=off",
-            "Postgres", "psql", "-qXh", "127.0.0.1", "-U", POSTGRES_USER, "-d", POSTGRES_DB,
+        return this.runtime.exec(["-e", `PGPASSWORD=${POSTGRES_PASSWORD}`, "-e", "PGCONNECT_TIMEOUT=2",
+            "-e", `PGAPPNAME=${application}`, "-e", "PGOPTIONS=-c default_transaction_read_only=off"],
+            ["psql", "-qXh", "127.0.0.1", "-U", POSTGRES_USER, "-d", POSTGRES_DB,
             "-At", "-v", "ON_ERROR_STOP=1", "-c", statement], timeout);
     }
 
@@ -124,23 +103,16 @@ class Postgres {
         // Existing sessions remain connected until PostgreSQL stops. Refuse new sessions until it is back.
         this.#endpoint.forwardTo(undefined);
         return this.#control("stop", async () => {
-            await this.compose(["stop", "--timeout", "5", "Postgres"]);
-            return { exitCode: await this.#exitCode() };
+            await this.runtime.stop();
+            return { exitCode: await this.runtime.exitCode() };
         });
-    }
-
-    async #exitCode() {
-        const container = await this.compose(["ps", "--all", "--quiet", "Postgres"]);
-        const state = await dockerCommand(["inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", container], 8_000);
-        assert.match(state, /^exited \d+$/);
-        return Number(state.split(" ")[1]);
     }
 
     crash() {
         this.#endpoint.forwardTo(undefined);
         return this.#control("crash", async () => {
-            await this.compose(["kill", "--signal", "SIGKILL", "Postgres"]);
-            const exitCode = await this.#exitCode();
+            await this.runtime.kill();
+            const exitCode = await this.runtime.exitCode();
             assert.equal(exitCode, 137, "PostgreSQL exited after SIGKILL");
             return { exitCode, signal: "SIGKILL" };
         });
@@ -149,24 +121,27 @@ class Postgres {
     async restart() {
         // 'start' retains the container and volume after 'stop'.
         await this.#control("restart", async () => {
-            await this.compose(["start", "Postgres"]);
+            await this.runtime.restart();
             await this.#connectEndpoint();
             return { postmasterStarted: await this.sql("SELECT pg_postmaster_start_time()") };
         });
     }
 
-    async pause() {
-        await this.#control("pause", async () => {
-            await this.compose(["pause", "Postgres"]);
-            this.#paused = true;
-        });
+    async #setPaused(paused) {
+        if (this.runtime.pause) {
+            await (paused ? this.runtime.pause() : this.runtime.resume());
+        } else {
+            this.#endpoint.setPaused(paused);
+        }
+        this.#paused = paused;
     }
 
-    async resume() {
-        await this.#control("resume", async () => {
-            await this.compose(["unpause", "Postgres"]);
-            this.#paused = false;
-        });
+    pause() {
+        return this.#control("pause", () => this.#setPaused(true));
+    }
+
+    resume() {
+        return this.#control("resume", () => this.#setPaused(false));
     }
 
     async terminateSessions() {
@@ -185,20 +160,13 @@ class Postgres {
     async close() {
         await Promise.allSettled(this.#controls);
         try {
-            if (this.#paused) await this.resume();
+            if (this.#paused) {
+                await this.#setPaused(false);
+                this.event("postgres-fault", { fault: "resume" });
+            }
         } finally {
             try {
-                const project = `label=com.docker.compose.project=${this.project}`;
-                await until(`Compose project ${this.project} has no resources`, async () => {
-                    try {
-                        await this.compose(["down", "--timeout", "5", "--volumes", "--remove-orphans"], 8_000);
-                    } catch (error) {
-                        this.event("postgres-cleanup-retry", { error: error.message });
-                    }
-                    const lists = await Promise.all([["ps", "-aq"], ["network", "ls", "-q"], ["volume", "ls", "-q"]].map((cmd) =>
-                        dockerCommand([...cmd, "--filter", project], 5_000)));
-                    return lists.every((result) => result === "");
-                }, 15_000);
+                await this.runtime.close();
             } finally {
                 await this.#endpoint?.close();
             }
@@ -224,7 +192,9 @@ async function tlsOptions(dir) {
 
 export class Lab {
     db = new Postgres((event, details) => this.event(event, details));
+    pushEnabled = process.platform === "linux";
     #replicas = new Map();
+    #replicaControls = new Set();
     #env = new Map();
     #services = [];
     #closing;
@@ -267,24 +237,31 @@ export class Lab {
         const storage = process.env.VW_FAULT_STORAGE ?? "local";
         assert.ok(["local", "s3"].includes(storage), "VW_FAULT_STORAGE must be local or s3");
         this.event("start", { project: this.db.project, storage, node: process.version });
-        const tls = await tlsOptions(this.dir);
+        if (this.pushEnabled) {
+            const tls = await tlsOptions(this.dir);
+            this.push = await pushStub(tls);
+            this.#services.push(this.push);
+            this.pushCA = tls.ca;
+        }
         this.smtp = await smtpStub();
         this.#services.push(this.smtp);
-        this.push = await pushStub(tls);
-        this.#services.push(this.push);
         if (storage === "s3") {
             this.s3 = await s3Stub();
             this.#services.push(this.s3);
         }
+        if (this.#closing) return;
         await this.db.start();
         this.event("postgres-ready", { version: await this.db.sql("SHOW server_version") });
         const env = {
             DATA_FOLDER: this.data,
             SMTP_HOST: "127.0.0.1", SMTP_PORT: String(this.smtp.port), SMTP_SECURITY: "off",
             SMTP_FROM: "fault-sender@baseline.example", SMTP_TIMEOUT: "4", SIGNUPS_VERIFY: "false",
-            PUSH_ENABLED: "true", PUSH_INSTALLATION_ID: "fixture-installation-id",
-            PUSH_INSTALLATION_KEY: "fixture-installation-key", PUSH_RELAY_URI: this.push.origin + "/relay",
-            PUSH_IDENTITY_URI: this.push.origin + "/identity", SSL_CERT_FILE: tls.ca,
+            PUSH_ENABLED: String(this.pushEnabled),
+            ...(this.push && {
+                PUSH_INSTALLATION_ID: "fixture-installation-id",
+                PUSH_INSTALLATION_KEY: "fixture-installation-key", PUSH_RELAY_URI: this.push.origin + "/relay",
+                PUSH_IDENTITY_URI: this.push.origin + "/identity", SSL_CERT_FILE: this.pushCA,
+            }),
             HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS: "false", DISABLE_ICON_DOWNLOAD: "true",
             HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9", NO_PROXY: "127.0.0.1",
             DATABASE_TIMEOUT: "2", DATABASE_MAX_CONNS: "4", ROCKET_WORKERS: "2",
@@ -329,6 +306,17 @@ export class Lab {
     }
 
     async replicaFault(replica, fault, restartOverrides = {}) {
+        assert.ok(!this.#closing, "Lab is closing");
+        const pending = this.#replicaFault(replica, fault, restartOverrides);
+        this.#replicaControls.add(pending);
+        try {
+            return await pending;
+        } finally {
+            this.#replicaControls.delete(pending);
+        }
+    }
+
+    async #replicaFault(replica, fault, restartOverrides) {
         const server = this.server(replica);
         const pid = server.pid;
         const previousPid = pid ?? this.#lastPid.get(replica);
@@ -412,7 +400,9 @@ export class Lab {
     }
 
     async #close() {
+        this.db.beginClose();
         await this.#starting?.catch(() => {});
+        await Promise.allSettled(this.#replicaControls);
         const results = await Promise.allSettled([...this.#replicas].map(async ([replica, server]) => {
             const pid = server.pid ?? this.#lastPid.get(replica);
             try {

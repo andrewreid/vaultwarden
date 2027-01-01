@@ -5,15 +5,21 @@ runs isolated drills against two real Vaultwarden processes. The results describ
 
 ## Run it
 
-Run this command on Linux with Node.js 24, OpenSSL 3, Docker Compose and the Vaultwarden Rust/PostgreSQL build prerequisites.
+Run this command on Linux or macOS with Node.js 24 and the Vaultwarden Rust/PostgreSQL build prerequisites.
+Linux also needs OpenSSL 3 or later for the HTTPS push fixture.
 
 ```sh
 tools/fault-environment/run.sh
 ```
 
-The Docker daemon must be reachable on the same Linux host or VM so the dynamically published PostgreSQL
-port is reachable on loopback. On macOS, build and run inside a Linux VM such as Colima. The Linux build trusts
-a root generated for this run via `SSL_CERT_FILE`, scoped to the two children. Host trust stores are untouched.
+[FND-03](FND-03-standalone-baseline.md#running-the-baseline) describes runtime selection and resource settings.
+Use a running Apple container system on macOS, or a Docker daemon with a locally reachable published port.
+The two Vaultwarden processes run on the host that invokes the harness.
+
+On Linux, the two children trust a per-run HTTPS root via `SSL_CERT_FILE`. The native macOS HTTP client uses
+the system trust store, so the lab skips push enrollment, the push-token corruption witness, the relay rejection
+check and the drill that kills A while a committed mutation waits for push. The mail and file checks in the
+mixed service drill still run. Run the lab on Linux for the full push coverage.
 
 - `VW_BASELINE_BIN=/absolute/path/to/vaultwarden` reuses a previously built PostgreSQL binary.
 - `VW_FAULT_STORAGE=s3` uses the S3 stub. A supplied binary must include `s3`. The runner adds that feature to its own build in this mode.
@@ -28,7 +34,7 @@ a root generated for this run via `SSL_CERT_FILE`, scoped to the two children. H
 
 CI uses a sibling workflow, so the standalone baseline keeps its existing build features and four-backend matrix.
 The fault job builds `postgresql,s3` once and runs both storage modes, the ledger regression tests, ShellCheck
-and the Compose interrupt regression. To repeat the 12 interrupted starts with a prebuilt binary, run
+and the Docker startup interrupt regression. To repeat the 12 interrupted starts with a prebuilt binary, run
 `VW_BASELINE_BIN=/absolute/path/to/vaultwarden node --test tools/fault-environment/interrupt.test.mjs`.
 
 ## Topology and routing
@@ -42,8 +48,8 @@ SMTP records each synthetic envelope and message. The HTTPS push stub implements
 relay registration, deletion and send endpoints. It records submissions and responds locally. The fixture uses
 synthetic accounts, installation credentials and file contents. The application environment is built from the
 baseline's allowlist plus explicit fixture settings. All listeners and the published database port use loopback.
-The PostgreSQL project uses the FND-03 Compose manifests and a unique `vw-fault-*` name. A loopback TCP
-forwarder keeps the replicas' endpoint stable when Docker reallocates the published port on restart.
+PostgreSQL uses the FND-03 Compose manifests and a unique `vw-fault-*` name. A loopback TCP forwarder keeps
+the replicas' endpoint stable when the published port changes on restart.
 
 The replicas use `DATABASE_TIMEOUT=2` seconds for pool acquisition (the default is 30),
 `DATABASE_MAX_CONNS=4`, a libpq `connect_timeout=2` seconds and `ROCKET_WORKERS=2`. The short deadlines keep
@@ -58,18 +64,19 @@ origin when they differ. The latter normalizes advertised links in snapshots. Th
 read-only `server information` fixture on both listeners. It uses FND-03's recorder, devices, encrypted fixture
 values and SignalR client throughout.
 
-The lab shuts down both processes, closes stub sockets, removes its Compose containers, networks and volumes, and removes
-the runtime data on ordinary exit, failure, SIGINT or SIGTERM. Compose commands run in a separate process group.
-Cleanup waits for startup to settle, then repeats bounded teardown and checks the Docker project label. An uncatchable kill can require
-`docker compose --project-name <run-project> down --volumes` using the files and env shown in
-[`lab.mjs`](../../tools/fault-environment/lab.mjs). The timeline records the exact project name.
+The lab shuts down both processes, closes stub sockets, removes database resources, and removes runtime
+data on ordinary exit, failure, SIGHUP, SIGINT or SIGTERM. Runtime commands run in separate process groups.
+Cleanup waits for startup to settle and checks for resources by Compose project label or Apple container name.
+After an uncatchable kill, use `container rm --force <run-project>` for Apple or
+`docker compose --project-name <run-project> down --volumes` with the FND-03 Compose files for Docker.
+The timeline records the run's exact name.
 
 ## Fault primitives
 
 | Boundary | Primitive | Evidence and bounds |
 | --- | --- | --- |
 | App process | `replicaFault(replica, "stop" / "kill" / "pause" / "resume" / "restart")` | SIGTERM with SIGKILL fallback, SIGKILL, SIGSTOP, SIGCONT and relaunch at the same address. Pause and resume wait for the corresponding process state before logging. Startup waits for a real `/alive` response. |
-| PostgreSQL | `db.stop()`, `db.crash()`, `db.restart()`, `db.pause()`, `db.resume()` | Stop is graceful. Crash sends SIGKILL and checks for exit 137. Start preserves the volume and the forwarder picks up the published port. Readiness uses bounded TCP SQL probes. Pause freezes the existing connections. These controls record completion in the timeline. |
+| PostgreSQL | `db.stop()`, `db.crash()`, `db.restart()`, `db.pause()`, `db.resume()` | Stop is graceful. Crash sends SIGKILL and checks for exit 137. Start preserves database files and the forwarder picks up the published port. Readiness uses bounded TCP SQL probes. Docker pause freezes the container. Apple has no container pause, so the forwarder stalls traffic in both directions while keeping existing database connections open. The drill verifies that both replicas time out and later recover. These controls record completion in the timeline. |
 | PostgreSQL sessions | `db.terminateSessions()`, `db.readOnly(true / false)` | Terminate active sessions labeled for A/B. Toggle the database default and retire existing sessions so new sessions inherit it. The observer connection is explicitly read/write. |
 | Mail and push | `serviceFault("smtp" / "push", mode)` | `ok`, `fail` or `hang` at submission. SMTP responds with a DATA rejection or withholds its reply. Push returns HTTP 503 or withholds its response. In-flight requests have deadlines and cleanup closes their sockets. |
 | Files | `blockLocalAttachment(cipher)` / `unblockLocalAttachment()` or `serviceFault("s3", mode)` | A regular file in the expected per-cipher directory path forces a real filesystem write error. S3 supports `ok`, `fail` with HTTP 403, and `hang`. It checks that the requests use the fixture's signing scope and credentials, including presigned downloads. |
