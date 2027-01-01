@@ -236,7 +236,7 @@ impl Send {
         }
 
         conn.transaction(async || {
-            let () = db_run! { conn:
+            let saved: EmptyResult = db_run! { conn:
                 mysql {
                     diesel::insert_into(sends::table)
                         .values(send)
@@ -256,7 +256,8 @@ impl Send {
                         .map_res("Error saving send")
                 }
                 postgresql { let _ = conn; unreachable!() }
-            }?;
+            };
+            saved?;
             User::try_update_uuid_revision(&send.user_uuid, conn).await
         })
         .await
