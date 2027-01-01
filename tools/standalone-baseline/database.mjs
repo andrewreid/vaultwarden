@@ -1,6 +1,7 @@
 // Reads and changes the database of a server directly, for what no client can do: to give a row an earlier date.
 
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -19,12 +20,34 @@ export async function sql(server, statement) {
             database.close();
         }
     }
-    if (!CLIENT) throw new Error("VW_BASELINE_SQL_CLIENT isn't set, see run.sh");
+    return query(CLIENT, statement);
+}
+
+async function query(client, statement) {
+    if (!client) throw new Error("No SQL client is configured for the fixture database");
     const output = await new Promise((resolve, reject) => {
-        const child = execFile(CLIENT[0], CLIENT.slice(1), { timeout: 15_000 }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
+        const child = execFile(client[0], client.slice(1), { timeout: 15_000 }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
         child.stdin.end(`${statement};\n`);
     });
     return output.split("\n").filter(Boolean);
+}
+
+// The baseline owns the server and all schemas. Give these fixtures a separate schema so its
+// character set stays local to their migrations and requests.
+export async function withLatin1Mysql(body) {
+    const url = new URL(process.env.VW_BASELINE_DATABASE_URL);
+    if (url.protocol !== "mysql:" || !/^[a-zA-Z0-9_]+$/.test(url.username)) throw new Error("Expected MySQL fixture URL");
+    const name = `iam04_latin1_${randomBytes(6).toString("hex")}`;
+    const admin = JSON.parse(process.env.VW_BASELINE_SQL_ADMIN_ARGS);
+    await query(admin, `CREATE DATABASE ${name} CHARACTER SET latin1 COLLATE latin1_swedish_ci`);
+    try {
+        await query(admin, `GRANT ALL ON ${name}.* TO '${url.username}'@'%'`);
+        url.pathname = `/${name}`;
+        return await body(url.href, (statement) => query(CLIENT, `USE ${name}; ${statement}`));
+    } finally {
+        await query(admin, `DROP DATABASE ${name}`);
+        await query(admin, `REVOKE ALL ON ${name}.* FROM '${url.username}'@'%'`);
+    }
 }
 
 // Inserts a row. Strings are quoted, so they can't contain quotes themselves.

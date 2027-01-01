@@ -688,6 +688,20 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         const path = `/api/organizations/${org.id}/policies`;
         const set = (type, enabled, data = null) => owner.call("PUT", `${path}/${type}`, { policy: { enabled, data } });
         const findPolicy = /^SELECT .* FROM "org_policies" WHERE/s;
+        const fillAssist = { rulesUrl: "https://example.test/rules" };
+        const accountRecovery = { autoEnrollEnabled: false };
+        await t.test("current policy read", async () => {
+            expectUnavailable(await interrupted(["fail", findPolicy], () => set(3, true)), "current policy lookup");
+        });
+        assert.equal((await owner.ok("GET", `${path}/3`)).enabled, false);
+        await t.test("dependency read before enabling Fill Assist", async () => {
+            expectUnavailable(await interrupted(["fail", findPolicy, { skip: 1 }], () => set(22, true, fillAssist)), "Single Organization lookup for enabling Fill Assist");
+        });
+        await t.test("dependency read before enabling account recovery", async () => {
+            expectUnavailable(await interrupted(["fail", findPolicy, { skip: 1 }], () => set(8, true, accountRecovery)), "Single Organization lookup for enabling account recovery");
+        });
+        assert.equal((await set(22, true, fillAssist)).status, 400);
+        assert.equal((await set(8, true, accountRecovery)).status, 400);
         assert.equal((await set(3, true)).status, 200);
         assert.equal((await set(22, true, { rulesUrl: "https://example.test/rules" })).status, 200);
         assert.equal((await set(3, false)).status, 400);

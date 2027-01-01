@@ -180,7 +180,7 @@ impl Error {
                 let mysql = crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Mysql);
                 #[cfg(not(mysql))]
                 let mysql = false;
-                storage_error_status(*kind, info.sqlstate(), mysql)
+                storage_error_status(*kind, info.sqlstate(), mysql, info.message())
             }
             ErrorKind::Db(
                 DieselErr::BrokenTransactionManager
@@ -224,22 +224,50 @@ impl Error {
     }
 }
 
+// Diesel does not expose the MySQL-family native error number. Match English
+// diagnostic prefixes so quoted values in unrelated errors cannot trigger a retry.
+const MYSQL_RETRYABLE_PREFIXES: &[&str] = &[
+    "Lost connection to MySQL server during query",
+    "Lost connection to MySQL server at ",
+    "Lost connection to server during query",
+    "MySQL server has gone away",
+    "Server has gone away",
+    "Connection reset by peer",
+    "Lock wait timeout exceeded",
+    "Deadlock found when trying to get lock",
+    "Server shutdown in progress",
+    "Query execution was interrupted",
+    "The MySQL server is running with the --read-only option",
+    "The MySQL server is running with the --super-read-only option",
+    "The MariaDB server is running with the --read-only option",
+    "Disk full",
+    "Record has changed since last read",
+    "Prepared statement needs to be re-prepared",
+];
+
 fn storage_error_status(
     kind: diesel::result::DatabaseErrorKind,
     sqlstate: Option<diesel::result::SqlState>,
     mysql: bool,
+    message: &str,
 ) -> Status {
     use diesel::result::DatabaseErrorKind as Kind;
     let retryable = match kind {
         Kind::ClosedConnection | Kind::SerializationFailure | Kind::ReadOnlyTransaction => true,
         Kind::Unknown => match sqlstate {
-            Some(code) => {
-                matches!(code.class().as_str(), "08" | "40" | "53" | "57" | "58")
-                    || matches!(code.as_str(), "55P03" | "70100" | "HYT00" | "HYT01")
-                    || (mysql && code.as_str() == "HY000")
+            Some(code)
+                if matches!(code.class().as_str(), "08" | "40" | "53" | "57" | "58")
+                    || matches!(code.as_str(), "55P03" | "70100" | "HYT00" | "HYT01") =>
+            {
+                true
             }
             // SQLite does not expose an extended result code through Diesel.
-            None => true,
+            None if !mysql => true,
+            // Generic MySQL states do not establish a temporary failure.
+            code if mysql && code.is_none_or(|code| matches!(code.as_str(), "HY000" | "S1000")) => {
+                MYSQL_RETRYABLE_PREFIXES.iter().any(|prefix| message.starts_with(prefix))
+            }
+            _ => false,
         },
         _ => false,
     };
@@ -259,26 +287,79 @@ mod storage_error_tests {
     fn classifies_driver_errors() {
         for code in ["08006", "40P01", "53000", "57014", "58030", "70100", "55P03"] {
             assert_eq!(
-                storage_error_status(Kind::Unknown, Some(code.parse().unwrap()), false),
+                storage_error_status(Kind::Unknown, Some(code.parse().unwrap()), false, ""),
                 Status::ServiceUnavailable,
                 "{code}"
             );
         }
         for code in ["42P01", "42S02", "23505", "22001", "22021", "HY000"] {
             assert_eq!(
-                storage_error_status(Kind::Unknown, Some(code.parse().unwrap()), false),
+                storage_error_status(Kind::Unknown, Some(code.parse().unwrap()), false, ""),
                 Status::InternalServerError,
                 "{code}"
             );
         }
-        assert_eq!(
-            storage_error_status(Kind::Unknown, Some("HY000".parse().unwrap()), true),
-            Status::ServiceUnavailable
-        );
-        assert_eq!(
-            storage_error_status(Kind::UniqueViolation, Some("HY000".parse().unwrap()), true),
-            Status::InternalServerError
-        );
+    }
+
+    #[test]
+    fn recognizes_each_mysql_retryable_prefix() {
+        let generic = Some("HY000".parse().unwrap());
+        let cases = [
+            "Lost connection to MySQL server during query",
+            "Lost connection to MySQL server at 'reading authorization packet', system error: 54",
+            "Lost connection to server during query",
+            "MySQL server has gone away",
+            "Server has gone away",
+            "Connection reset by peer",
+            "Lock wait timeout exceeded; try restarting transaction",
+            "Deadlock found when trying to get lock; try restarting transaction",
+            "Server shutdown in progress",
+            "Query execution was interrupted",
+            "The MySQL server is running with the --read-only option so it cannot execute this statement",
+            "The MySQL server is running with the --super-read-only option so it cannot execute this statement",
+            "The MariaDB server is running with the --read-only option so it cannot execute this statement",
+            "Disk full (/tmp/fixture); waiting for someone to free some space",
+            "Record has changed since last read in table 'devices'",
+            "Prepared statement needs to be re-prepared",
+        ];
+        for message in cases {
+            assert_eq!(
+                storage_error_status(Kind::Unknown, generic, true, message),
+                Status::ServiceUnavailable,
+                "{message}"
+            );
+            assert_eq!(
+                storage_error_status(Kind::Unknown, None, true, message),
+                Status::ServiceUnavailable,
+                "{message}"
+            );
+            assert_eq!(
+                storage_error_status(Kind::UniqueViolation, generic, true, message),
+                Status::InternalServerError,
+                "{message}"
+            );
+        }
+        for prefix in MYSQL_RETRYABLE_PREFIXES {
+            assert!(cases.iter().any(|message| message.starts_with(prefix)), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn rejects_permanent_mysql_errors_with_generic_state() {
+        for message in [
+            "Conversion from collation utf8mb4_0900_ai_ci into latin1_swedish_ci impossible for parameter",
+            "Illegal mix of collations (latin1_swedish_ci,IMPLICIT) and (utf8mb4_general_ci,COERCIBLE)",
+            "Incorrect string value: 'Disk full' for column 'name' at row 1",
+            "Unknown error",
+        ] {
+            for state in [Some("HY000".parse().unwrap()), None] {
+                assert_eq!(
+                    storage_error_status(Kind::Unknown, state, true, message),
+                    Status::InternalServerError,
+                    "{message}"
+                );
+            }
+        }
     }
 }
 

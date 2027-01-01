@@ -12,7 +12,7 @@ The small `Error` change retains diagnostic information privately, adds an auth-
 | --- | --- |
 | Connection pool unavailable | 503 on every backend |
 | PostgreSQL connection loss, rollback, resource/lock failure, operator intervention or system I/O error | 503 for the relevant typed Diesel errors or SQLSTATE classes 08, 40, 53, 57, 58 and `55P03` |
-| MySQL or MariaDB connection loss, lock timeout, read-only error or full disk | 503 for the relevant typed Diesel errors, transaction interruption `70100` or unclassified `HY000` |
+| MySQL or MariaDB connection loss, lock timeout, read-only error or full disk | 503 for the relevant typed Diesel errors, transaction interruption `70100`, or a recognized transient diagnostic when the SQLSTATE is generic |
 | SQLite lock or storage failure without a distinct Diesel error kind | 503 |
 | Optional SQL lookup completes with `NotFound` | Existing behavior for an absent record, including genuine credential rejection |
 | Malformed identifier | Existing 400 response family. The unauthenticated approval creation and email 2FA routes reject uniformly before account lookup. |
@@ -23,9 +23,18 @@ The small `Error` change retains diagnostic information privately, adds an auth-
 | Provider `invalid_client` | 503 for an operator configuration problem |
 | Required new-device notification or email 2FA transport failure | 503 |
 
-A missing relation is an internal error on PostgreSQL and the MySQL family when the driver supplies the specific SQLSTATE. Diesel exposes MySQL/MariaDB SQLSTATE and selected error kinds. Its public error interface omits the native driver number. The `HY000` fallback therefore also covers unclassified server or driver failures reported with that generic state. Specific constraint and data errors keep their classification. SQLite exposes selected constraint kinds and omits extended result codes, so validated queries with an unclassified SQLite error are retryable, including some permanent schema errors.
+A missing relation is an internal error on PostgreSQL and the MySQL family when the driver supplies the specific SQLSTATE. Diesel exposes MySQL/MariaDB SQLSTATE and selected error kinds. Its public error interface omits the native driver number. For generic MySQL-family errors such as `HY000`, only recognized transient English diagnostic prefixes return 503. These cover connection loss or reset, lock timeout and deadlock, shutdown and interruption, read-only operation, a full disk, concurrent record changes, and statements that need to be prepared again. A server configured with translated messages uses the non-retryable response for server-side errors identified only by those prefixes. Specific constraint and data errors keep their classification. Collation conversion failures and incorrect string values use the non-retryable response. SQLite exposes selected constraint kinds and omits extended result codes, so validated queries with an unclassified SQLite error are retryable, including some permanent schema errors.
+
+The MySQL diagnostic text is documented in the [client error reference](https://dev.mysql.com/doc/mysql-errors/8.4/en/client-error-reference.html) and [server error reference](https://dev.mysql.com/doc/mysql-errors/8.4/en/server-error-reference.html).
 
 Device identifiers are opaque. Login permits empty identifiers and follows the column limits of 36 characters on MySQL and MariaDB, 40 on PostgreSQL, and no length limit on SQLite. The approval table has a 36-character column on PostgreSQL. Both unauthenticated routes reject NUL before account lookup.
+
+The compatibility differences from standalone `main` include the following.
+
+- A NUL in a login device identifier gets 400 on SQLite, MariaDB, and MySQL. Previously those logins could succeed. PostgreSQL already rejected this input.
+- Values refused by the database, such as a NUL in a PostgreSQL device name, a MySQL-family approval key longer than its column allows, or a value unrepresentable in a `latin1` column, get 500 where the previous response was 400.
+- An oversized MariaDB field above `max_allowed_packet` yields 503 when it causes the connection to be lost.
+- A failed final save after required mail was delivered returns 503 without tokens. Retrying the same sign-in sends another notice.
 
 ## Before and after
 
@@ -146,7 +155,18 @@ Each disposable mutant built successfully and the corresponding fixture failed.
 | Pending email login | A failed PostgreSQL read prevents sending the code. The same client sends it after recovery. |
 | YubiKey verification | A local transport refusal is retryable. An unregistered key still fails. |
 
-The follow-up regression fixtures cover best-effort mail ordering, a paused required-mail delivery, database-family device ID limits, the MySQL-family connection cut, policy dependencies, the password-reset membership count, and auditing and clearing remembered devices during factor removal. The classifier test checks temporary resource and intervention states, missing relations, and ordinary data and constraint failures.
-
+The follow-up regression fixtures cover best-effort mail ordering, required-mail delivery, database-family device ID limits, policy dependencies, the password-reset membership count, and auditing and clearing remembered devices during factor removal. On isolated `latin1` MySQL and MariaDB schemas, first SSO sign-in, device sign-in, and approval requests reject unrepresentable values without a retry hint. Separate connection-loss cases return the full 503 response during the request guard, sync, password login, approval device lookup, token refresh, and known-device lookup.
 
 The follow-up mutation runs caught premature best-effort mail delivery (L4), omitted disablement audit events (F6), and the three SQLSTATE classification variants (C2, C3, C5). The restore and password-reset fixtures also rejected response-classification variants (P7 and P8) when a failed query returned a credential rejection. The remaining statement-level assertions are regression tests.
+
+The PostgreSQL follow-up caught these additional variants.
+
+| Variant | Rejecting fixture |
+| --- | --- |
+| Treat NUL in an approval email as an ordinary lookup (M6) | The public approval route must return 400 without writing an event. |
+| Treat NUL in an email-factor address as an ordinary lookup (M7) | The public email-factor route must return 400 without writing an event. |
+| Return 500 for the final device save after required mail | The response must be 503 without tokens. The retry succeeds and delivers a second notice. |
+| Return 400 for a failed current-policy read | The response must be 503 and the existing policy must be unchanged. |
+| Treat a failed audit membership lookup as empty | Factor removal must return 503 and leave membership, factors and remembered state intact. |
+| Return 400 for the Single Organization read when enabling Fill Assist | A failed lookup must return 503. A healthy lookup of a disabled prerequisite still returns 400. |
+| Return 400 for the Single Organization read when enabling account recovery | A failed lookup must return 503. A healthy lookup of a disabled prerequisite still returns 400. |

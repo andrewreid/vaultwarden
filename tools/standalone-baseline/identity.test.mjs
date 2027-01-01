@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 
 import { Authenticator, Mailbox, SigningKey, claims, totpCodes } from "./authenticators.mjs";
-import { insert, sql } from "./database.mjs";
+import { insert, sql, withLatin1Mysql } from "./database.mjs";
 import {
     EXTERNAL_URL,
     Hub,
@@ -832,7 +832,7 @@ test("codes by email", ownServer, async (t) => {
     }
 });
 
-test("invalid login identifiers are rejected uniformly and mail outages are retryable", ownServer, async () => {
+test("invalid login identifiers are rejected uniformly and mail outages are retryable", ownServer, async (t) => {
     const mailbox = await Mailbox.open();
     try {
         await withServer({ ...mailbox.env, ORG_EVENTS_ENABLED: "true" }, async (own, recorder) => {
@@ -867,6 +867,28 @@ test("invalid login identifiers are rejected uniformly and mail outages are retr
                 }
                 assert.deepEqual(await events(), originalEvents);
             }
+
+            const malformed = [known + "\0", unknown + "\0"];
+            await t.test("approval rejects NUL in the email", async () => {
+                const before = await events();
+                for (const email of malformed) {
+                    const approval = await alice.call("POST", "/api/auth-requests", {
+                        email, deviceIdentifier: alice.id, accessCode: ACCESS_CODE, publicKey: "a2V5",
+                    }, { token: undefined });
+                    assertRefused(approval, "AuthRequest doesn't exist");
+                }
+                assert.deepEqual(await events(), before);
+            });
+            await t.test("email factor rejects NUL in the email", async () => {
+                const before = await events();
+                for (const email of malformed) {
+                    const code = await alice.call("POST", "/api/two-factor/send-email-login", {
+                        email, deviceIdentifier: alice.id, ...secret,
+                    }, { token: undefined });
+                    assertRefused(code, "Username or password is incorrect. Try again");
+                }
+                assert.deepEqual(await events(), before);
+            });
 
             const failures = () => sql(own, `SELECT COUNT(*) FROM event WHERE user_uuid = '${id}' AND event_type = 1005`);
             const [before] = await failures();
@@ -1644,6 +1666,27 @@ test("best-effort new-device mail waits for the device save", needsPostgres, asy
     await until("the new-device notification is delivered", () => sentToDevice() === 1);
 });
 
+test("required device mail delivery does not mask final save failure", needsPostgres, async (t) => {
+    await migrate();
+    const mailbox = await Mailbox.open();
+    t.after(() => mailbox.close());
+    const { proxy, recorder, stop } = await startThroughProxy({ ...mailbox.env, REQUIRE_DEVICE_EMAIL: "true" });
+    t.after(stop);
+    const alice = await signUp(recorder, "required-notice");
+    const device = recorder.device(alice.account, "iam-required-notice-fixture");
+    const delivered = () => mailbox.deliveryCountFor(device.name);
+    const fault = proxy.interrupt("fail", /^INSERT INTO "devices"/, { skip: 1, always: true });
+    try {
+        expectUnavailable(await login(device), "device save after required notification");
+        assert.equal(delivered(), 1);
+    } finally {
+        proxy.clear();
+    }
+    assert.ok(fault.fired);
+    assert.equal((await login(device)).status, 200);
+    assert.equal(delivered(), 2);
+});
+
 test("required device mail does not block a different SQLite writer", sqliteOnly, async () => {
     const mailbox = await Mailbox.open();
     try {
@@ -1686,35 +1729,73 @@ test("password login keeps previously supported device identifiers", ownServer, 
     });
 });
 
-test("MySQL-family request guard reports a lost database connection", { skip: !mysqlBackend || Boolean(EXTERNAL_URL) }, async () => {
-    await withServer({}, async (own, recorder) => {
-        const alice = await signUp(recorder, "connection-loss");
-        const marker = "iam04-owned-fixture";
-        const holding = sql(own, `LOCK TABLES devices WRITE; SELECT SLEEP(10), '${marker}'; UNLOCK TABLES`).catch(() => {});
+test("MySQL-family latin1 storage distinguishes permanent refusals from a lost connection", {
+    skip: !mysqlBackend || Boolean(EXTERNAL_URL),
+}, async () => withLatin1Mysql(async (url, query) => {
+    await withServer({ DATABASE_URL: url, JOB_POLL_INTERVAL_MS: "0" }, async (_own, recorder) => {
+        const alice = await signUp(recorder, "latin1");
+        assert.deepEqual(await query("SELECT @@character_set_database"), ["latin1"]);
+        const device = recorder.device(alice.account, "new device");
+        const approval = (extra) => alice.call("POST", "/api/auth-requests", {
+            email: alice.account.email, deviceIdentifier: alice.id, accessCode: ACCESS_CODE, publicKey: "a2V5",
+            ...extra,
+        }, { token: undefined });
+        const errors = [
+            ["device name", () => login(device, { deviceName: "Ключ" })],
+            ["device identifier", () => login(device, { deviceIdentifier: "device🔑" })],
+            ["approval code", () => approval({ accessCode: "Ключ" })],
+            ["approval key", () => approval({ publicKey: "key🔑" })],
+        ];
+        for (const [label, run] of errors) {
+            const answer = await run();
+            assert.equal(answer.status, 500, label);
+            assert.equal(answer.headers["retry-after"], undefined, label);
+        }
+        assert.equal((await profile(alice)).status, 200);
+
+        const knownDevice = () => recorder.call("anyone", "GET", "/api/devices/knowndevice", {
+            headers: {
+                "X-Request-Email": Buffer.from(alice.account.email).toString("base64url"),
+                "X-Device-Identifier": alice.id,
+            },
+        });
+        const probes = [
+            ["guard", () => profile(alice)],
+            ["sync", () => alice.call("GET", "/api/sync")],
+            ["login", () => login(device)],
+            ["device approval lookup", () => approval({})],
+            ["refresh", () => alice.refresh()],
+            ["known device", knownDevice],
+        ];
         const connectionId = async (predicate) => {
-            const [id] = await sql(own, `SELECT ID FROM information_schema.PROCESSLIST WHERE DB = DATABASE()
+            const [id] = await query(`SELECT ID FROM information_schema.PROCESSLIST WHERE DB = DATABASE()
                 AND ID <> CONNECTION_ID() AND COMMAND <> 'Sleep' AND (${predicate}) LIMIT 1`);
             return /^\d+$/.test(id) ? id : undefined;
         };
-        let wrapper;
-        let request;
-        try {
-            wrapper = await until("the fixture holds the device table", () => connectionId(`INFO LIKE 'SELECT SLEEP(10), %' AND INFO LIKE '%${marker}%'`));
-            request = profile(alice);
-            const probe = await Promise.race([
-                until("the guard is reading a device", () => connectionId("STATE LIKE '%metadata lock%' AND INFO LIKE '%devices%'")),
-                request.then(({ status }) => assert.fail(`device guard answered before its query was interrupted (${status})`)),
-            ]);
-            await sql(own, `KILL CONNECTION ${probe}`);
-            expectUnavailable(await request, "lost guard connection");
-        } finally {
-            if (wrapper) await sql(own, `KILL CONNECTION ${wrapper}`).catch(() => {});
-            await holding;
-            if (request) await Promise.allSettled([request]);
+        for (const [label, run] of probes) {
+            const marker = "iam04-owned-fixture";
+            const holding = query(`LOCK TABLES devices WRITE; SELECT SLEEP(10), '${marker}'; UNLOCK TABLES`).catch(() => {});
+            let wrapper;
+            let request;
+            try {
+                wrapper = await until("the fixture holds the device table", () => connectionId(`INFO LIKE 'SELECT SLEEP(10), %' AND INFO LIKE '%${marker}%'`));
+                request = run();
+                const probe = await Promise.race([
+                    until("the request is reading a device", () => connectionId("STATE LIKE '%metadata lock%' AND INFO LIKE '%devices%'")),
+                    request.then(({ status }) => assert.fail(`${label} answered before its query was interrupted (${status})`)),
+                ]);
+                await query(`KILL CONNECTION ${probe}`);
+                expectUnavailable(await request, `lost connection during ${label}`);
+            } finally {
+                if (wrapper) await query(`KILL CONNECTION ${wrapper}`).catch(() => {});
+                await holding;
+                if (request) await Promise.allSettled([request]);
+            }
         }
         assert.equal((await profile(alice)).status, 200);
+        assert.equal((await knownDevice()).status, 200);
     });
-});
+}));
 
 test("concurrent factor removals enforce policy when the last provider goes away", needsPostgres, async (t) => {
     await migrate();
@@ -1748,6 +1829,17 @@ test("concurrent factor removals enforce policy when the last provider goes away
     await sql(db, `UPDATE twofactor SET data = jsonb_set(data::jsonb, '{0,migrated}', 'true')::text
         WHERE user_uuid = '${before.id}' AND atype = 7`);
     const removeWebauthn = () => member.call("DELETE", "/api/two-factor/webauthn", { id: 1, userVerificationToken: webauthn.userVerificationToken });
+    const auditLookup = proxy.interrupt("fail", /^SELECT .* FROM "users_organizations" WHERE .*"user_uuid".*"status"/s);
+    try {
+        expectUnavailable(await removeWebauthn(), "audit membership lookup");
+    } finally {
+        proxy.clear();
+    }
+    assert.ok(auditLookup.fired);
+    assert.equal((await profile()).twoFactorEnabled, true);
+    assert.equal((await profile()).organizations.length, 1);
+    assert.deepEqual(await sql(db, `SELECT twofactor_remember FROM devices WHERE uuid = '${member.id}'`), ["fixture-state"]);
+    assert.deepEqual(await sql(db, `SELECT COUNT(*) FROM event WHERE user_uuid = '${before.id}' AND event_type = 1003`), ["0"]);
     const legacyLookup = proxy.interrupt("fail", /^SELECT .* FROM "twofactor" WHERE .*"atype" =/s, { skip: 1 });
     try {
         expectUnavailable(await removeWebauthn(), "legacy factor lookup");

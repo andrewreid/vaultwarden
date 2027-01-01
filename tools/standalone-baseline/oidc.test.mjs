@@ -10,7 +10,7 @@ import { test } from "node:test";
 
 import { Authenticator, claims } from "./authenticators.mjs";
 import { applyClientResponse, expectUnavailable } from "./iam04-client.mjs";
-import { sql } from "./database.mjs";
+import { sql, withLatin1Mysql } from "./database.mjs";
 import { boundedFetch, EXTERNAL_URL, PASSWORD_HASH, Recorder, Server, signUp, encrypted } from "./lib.mjs";
 
 import { migrate, needsPostgres, startThroughProxy } from "./through-proxy.mjs";
@@ -21,7 +21,7 @@ const clientId = "baseline";
 const subject = "baseline-user";
 const base64json = (object) => Buffer.from(JSON.stringify(object)).toString("base64url");
 
-async function provider(t, { email, hasRefreshToken = false, accessLifetime = 3600, omitRefreshExpiry = false } = {}) {
+async function provider(t, { email, name, hasRefreshToken = false, accessLifetime = 3600, omitRefreshExpiry = false } = {}) {
     const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
     let issuer;
     let nonce;
@@ -87,7 +87,7 @@ async function provider(t, { email, hasRefreshToken = false, accessLifetime = 36
             case "/userinfo":
                 calls.push("userinfo");
                 if (inject("userinfo", response)) return;
-                result = { sub: subject, email, email_verified: true };
+                result = { sub: subject, email, email_verified: true, preferred_username: name };
                 break;
             default:
                 response.writeHead(404).end();
@@ -102,6 +102,7 @@ async function provider(t, { email, hasRefreshToken = false, accessLifetime = 36
     return {
         issuer, calls,
         setEmail: (value) => { email = value; },
+        setName: (value) => { name = value; },
         setNonce: (value) => { nonce = value; },
         fault: (endpoint, mode) => faults.set(endpoint, mode),
     };
@@ -433,3 +434,23 @@ test("SSO requires independent identity, email and approving-device lookups", ne
     assert.ok(fault.fired);
     assert.equal((await sync()).status, 200);
 });
+
+test("first SSO login reports an unrepresentable latin1 name as permanent", {
+    skip: Boolean(EXTERNAL_URL) || !process.env.VW_BASELINE_DATABASE_URL?.startsWith("mysql:"),
+}, async (t) => withLatin1Mysql(async (url) => {
+    const email = `${randomBytes(8).toString("hex")}@example.test`;
+    const { server, idp, recorder } = await start(t, { email, name: "Ключ" }, { DATABASE_URL: url });
+    try {
+        const device = recorder.device({ email }, "latin1");
+        for (const name of ["Ключ", "key🔑"]) {
+            idp.setName(name);
+            const answer = await (await exchange(server, idp, device))();
+            assert.equal(answer.status, 500);
+            assert.equal(answer.headers["retry-after"], undefined);
+        }
+        idp.setName("latin1");
+        assert.equal((await (await exchange(server, idp, device))()).status, 200);
+    } finally {
+        await server.stop();
+    }
+}));
