@@ -806,11 +806,11 @@ const passkeyLogin = async (device, token, deviceResponse) =>
         deviceName: device.name,
     }));
 
-async function createPasskey(device, origin) {
+async function createPasskey(device, origin, prf) {
     const authenticator = new Authenticator(origin);
     const { options, token } = await device.ok("POST", "/api/webauthn/attestation-options", secret);
     const deviceResponse = authenticator.register(options);
-    await device.ok("POST", "/api/webauthn", { deviceResponse, name: "synthetic", token, supportsPrf: false });
+    await device.ok("POST", "/api/webauthn", { deviceResponse, name: "synthetic", token, supportsPrf: Boolean(prf), ...prf });
     return authenticator;
 }
 
@@ -847,6 +847,30 @@ test("login with a passkey", ownServer, async (t) => {
         await own.restart(env);
         steps.add("a challenge from before a restart", await use(kept), remembered);
         steps.matches(t, "passkey");
+    });
+});
+
+test("passkey login returns the credential's PRF unlock data", ownServer, async () => {
+    const env = { DOMAIN: "http://localhost" };
+    await withServer(env, async (_own, recorder) => {
+        const alice = await signUp(recorder, "alice");
+        const prf = {
+            encryptedUserKey: `4.${Buffer.from("PRF user key").toString("base64")}`,
+            encryptedPublicKey: encrypted("PRF public key"),
+            encryptedPrivateKey: encrypted("PRF private key"),
+        };
+        const authenticator = await createPasskey(alice, env.DOMAIN, prf);
+        const { body: challenge } = await passkeyOptions(recorder);
+        const assertion = authenticator.sign(challenge.options);
+        const laptop = recorder.device(alice.account, "laptop");
+        const { status, body } = await passkeyLogin(laptop, challenge.token, assertion);
+        assert.equal(status, 200);
+        assert.deepEqual(body.UserDecryptionOptions.WebAuthnPrfOption, {
+            CredentialId: assertion.id,
+            EncryptedPrivateKey: prf.encryptedPrivateKey,
+            EncryptedUserKey: prf.encryptedUserKey,
+            Transports: [],
+        });
     });
 });
 

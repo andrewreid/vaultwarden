@@ -79,7 +79,8 @@ enforcement.
 ## Compatibility evidence
 
 The [identity fixtures](../../tools/standalone-baseline/identity.test.mjs) cover native login and refresh with SSO disabled
-and no provider, organization API-key issuance and token use, and the legacy refresh labels for approval and passkey.
+and no provider, organization API-key issuance and token use, passkey PRF unlock data, and the legacy refresh labels for
+approval and passkey.
 The [loopback OIDC fixtures](../../tools/standalone-baseline/oidc.test.mjs) cover locally renewed sessions, access-only
 provider sessions and provider refresh token rotation. They exercise the existing callback binding cookie and verify
 which requests reach the provider. The rest of the IAM-01 and DB-01 fixtures continue to pin the existing outcomes.
