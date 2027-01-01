@@ -24,6 +24,8 @@ export const CLIENT_VERSION = "2026.11.5";
 
 // Set to run the client fixtures against a server that is already running, such as one replica of several.
 export const EXTERNAL_URL = process.env.VW_BASELINE_URL?.replace(/\/$/, "");
+// A backend URL can differ from the shared origin that its responses advertise.
+const EXTERNAL_DOMAIN = EXTERNAL_URL && process.env.VW_BASELINE_DOMAIN?.replace(/\/$/, "");
 // Absolute, as the server runs in another folder than the caller
 const BINARY = process.env.VW_BASELINE_BIN && resolvePath(process.env.VW_BASELINE_BIN);
 
@@ -145,22 +147,37 @@ export class Server {
 
     // Starts it again on the same data, address and database.
     async restart(env = {}) {
-        await this.#kill();
+        await this.terminate();
         await this.#launch(env);
     }
 
-    async #kill() {
+    signal(signal) {
+        if (!this.#child?.kill(signal)) throw new Error(`Could not send ${signal} to the server`);
+    }
+
+    get pid() {
+        return this.#child?.pid && this.#child.exitCode === null && this.#child.signalCode === null ? this.#child.pid : undefined;
+    }
+
+    // Stop the process but keep its folder and address for a later restart.
+    async terminate(signal = "SIGTERM") {
         const child = this.#child;
         if (child?.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
         const exited = new Promise((resolve) => child.once("exit", resolve));
-        child.kill("SIGTERM");
+        child.kill(signal);
+        if (signal === "SIGTERM") child.kill("SIGCONT");
         const force = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
-        await exited;
-        clearTimeout(force);
+        try {
+            await until("the server exits", () => child.exitCode !== null || child.signalCode !== null, TIMEOUT_MS + 5_000);
+            await exited;
+            return { exitCode: child.exitCode, signal: child.signalCode };
+        } finally {
+            clearTimeout(force);
+        }
     }
 
     async stop() {
-        await this.#kill();
+        await this.terminate();
         if (this.#dataFolder) rmSync(this.#dataFolder, { recursive: true, force: true });
     }
 }
@@ -276,14 +293,14 @@ export class Device {
         return this.call("POST", "/identity/connect/token", undefined, { token: undefined, form });
     }
 
-    async login(password = PASSWORD_HASH) {
+    async login(password = PASSWORD_HASH, deviceType = "9") {
         const answer = await this.tokenRequest({
             grant_type: "password",
             username: this.account.email,
             password,
             scope: "api offline_access",
             client_id: "web",
-            deviceType: "9",
+            deviceType,
             deviceIdentifier: this.id,
             deviceName: this.name,
         });
@@ -335,20 +352,34 @@ export class Hub {
         hub.#socket = socket;
         t.after(() => socket.close());
         socket.binaryType = "arraybuffer";
-        socket.onmessage = ({ data }) => hub.#messages.push(Buffer.from(data));
+        socket.onmessage = ({ data }) => hub.#messages.push(data);
         const name = url.split("?")[0];
         await within(`connecting to ${name}`, new Promise((resolve, reject) => {
             socket.onopen = resolve;
             socket.onerror = () => reject(new Error(`Couldn't connect to ${name}`));
         }));
         socket.send('{"protocol":"messagepack","version":1}\x1e');
-        hub.handshake = (await until("the hub answers the handshake", () => hub.#messages.shift())).toString();
+        hub.handshake = (await hub.nextFrame("the hub answers the handshake")).toString();
         return hub;
     }
 
+    sendFrame(frame) {
+        this.#socket.send(frame);
+    }
+
+    get hasPendingFrame() {
+        return this.#messages.length !== 0;
+    }
+
+    async nextFrame(description = "the hub sends a message", timeout) {
+        const frame = await until(description, () => this.#messages.shift(), timeout);
+        if (!(frame instanceof ArrayBuffer)) throw new Error("Expected a binary WebSocket frame");
+        return Buffer.from(frame);
+    }
+
     // The next message, decoded.
-    async next() {
-        return decodeMessage(await until("the hub sends a message", () => this.#messages.shift()));
+    async next(timeout) {
+        return decodeMessage(await this.nextFrame(undefined, timeout));
     }
 
     // Every message up to and including the first that satisfies `last`. Messages to one connection keep their order,
@@ -396,7 +427,7 @@ export function upgradeStatus(url, headers = {}) {
 }
 
 // Decodes a message of the SignalR MessagePack protocol: its length, then its MessagePack value.
-export function decodeMessage(buffer) {
+export function decodeMessage(buffer, visitScalar = () => {}) {
     let offset = 0;
     let length = 0;
     for (let shift = 0; ; shift += 7) {
@@ -410,20 +441,29 @@ export function decodeMessage(buffer) {
     const uint = (bytes) => Number(BigInt(`0x${take(bytes).toString("hex")}`));
     const array = (count) => Array.from({ length: count }, value);
     const map = (count) => sortKeys(Object.fromEntries(Array.from({ length: count }, () => [value(), value()])));
+    const string = (count) => {
+        const bytes = take(count);
+        const decoded = bytes.toString();
+        visitScalar(decoded, bytes);
+        return decoded;
+    };
     const timestamp = () => {
         // The 64-bit format: 30 bits of nanoseconds, then 34 bits of seconds
         const type = take(1).readInt8();
         if (type !== -1) throw new Error(`Unexpected extension type ${type}`);
-        const bits = take(8).readBigUInt64BE();
+        const bytes = take(8);
+        const bits = bytes.readBigUInt64BE();
         const seconds = new Date(Number(bits & 0x3ffffffffn) * 1000).toISOString().slice(0, 19);
-        return `${seconds}.${String((bits >> 34n) / 1000n).padStart(6, "0")}Z`;
+        const decoded = `${seconds}.${String((bits >> 34n) / 1000n).padStart(6, "0")}Z`;
+        visitScalar(decoded, bytes);
+        return decoded;
     };
     function value() {
         const type = take(1)[0];
         if (type <= 0x7f) return type;
         if (type <= 0x8f) return map(type & 0x0f);
         if (type <= 0x9f) return array(type & 0x0f);
-        if (type <= 0xbf) return take(type & 0x1f).toString();
+        if (type <= 0xbf) return string(type & 0x1f);
         switch (type) {
             case 0xc0: return null;
             case 0xc2: return false;
@@ -432,8 +472,8 @@ export function decodeMessage(buffer) {
             case 0xcd: return uint(2);
             case 0xce: return uint(4);
             case 0xd7: return timestamp();
-            case 0xd9: return take(uint(1)).toString();
-            case 0xda: return take(uint(2)).toString();
+            case 0xd9: return string(uint(1));
+            case 0xda: return string(uint(2));
             case 0xdc: return array(uint(2));
             case 0xde: return map(uint(2));
             default: throw new Error(`Unexpected MessagePack type 0x${type.toString(16)}`);
@@ -460,9 +500,9 @@ export function normalize(value, recorder) {
         const time = Date.parse(match);
         return from <= time && time <= to ? "<date>" : match;
     };
+    const origins = [...new Set([recorder.server.url, EXTERNAL_DOMAIN].filter(Boolean))].sort((a, b) => b.length - a.length);
     const text = (string) =>
-        string
-            .replaceAll(recorder.server.url, "<url>")
+        origins.reduce((value, origin) => value.replaceAll(origin, "<url>"), string)
             .replaceAll(`-${recorder.suffix}@`, "@")
             .replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, "<jwt>")
             .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, numbered("uuid"))

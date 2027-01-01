@@ -1,0 +1,26 @@
+/--------------------------------------------------------------------\
+|                        Starting Vaultwarden                        |
+<version>
+|--------------------------------------------------------------------|
+| This is an *unofficial* Bitwarden implementation, DO NOT use the   |
+| official channels to report bugs/features, regardless of client.   |
+| Send usage/configuration questions or feature requests to:         |
+|   https://github.com/dani-garcia/vaultwarden/discussions or        |
+|   https://vaultwarden.discourse.group/                             |
+| Report suspected bugs/issues in the software itself at:            |
+|   https://github.com/dani-garcia/vaultwarden/issues/new            |
+\--------------------------------------------------------------------/
+
+[ERROR] Failed to load configuration from `data/config.json`
+#####################################################################################
+# The file seems to exist but might contain invalid JSON or invalid values.         #
+# Check the syntax and make sure every value is valid and within its allowed range. #
+# This file is not used until those errors are resolved.                            #
+#####################################################################################
+Serde.
+[CAUSE] Error("EOF while parsing a value", line: 1, column: 19)
+
+[<time>][vaultwarden::auth][INFO] Private key 'data/rsa_key.pem' created correctly
+[<time>][start][INFO] Rocket has launched from http://127.0.0.1:<port>
+[<time>][vaultwarden][INFO] Received SIGTERM, initiating graceful shutdown
+[<time>][vaultwarden][INFO] Vaultwarden process exited!
