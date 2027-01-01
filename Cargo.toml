@@ -30,7 +30,14 @@ default = [
 enable_syslog = []
 # Please enable at least one of these DB backends.
 mysql = ["diesel/mysql", "diesel_migrations/mysql"]
-postgresql = ["diesel/postgres", "diesel_migrations/postgres"]
+postgresql = [
+    "diesel/postgres",
+    "diesel_migrations/postgres",
+    "dep:rustls-platform-verifier",
+    "dep:tokio-postgres",
+    "dep:tokio-postgres-rustls",
+    "uuid/serde",
+]
 sqlite_system = ["diesel/sqlite", "diesel_migrations/sqlite"] # Dynamically link SQLite
 sqlite = ["sqlite_system", "libsqlite3-sys/bundled"] # Statically link SQLite into the binary instead of dynamically.
 # Enable MiMalloc memory allocator to replace the default malloc
@@ -101,6 +108,8 @@ tokio = { version = "1.55.0", features = [
     "time",
 ] }
 tokio-util = { version = "0.7.20", features = ["compat"] }
+tokio-postgres = { version = "0.7.19", optional = true }
+tokio-postgres-rustls = { version = "0.14.0", optional = true }
 
 # A generic serialization/deserialization framework
 serde = { version = "1.0.230", features = ["derive"] }
@@ -129,6 +138,7 @@ libsqlite3-sys = { version = "0.40.0", optional = true }
 aws-lc-rs = "1.20.0"
 rand = "0.10.5"
 rustls = { version = "0.23.49", features = ["aws-lc-rs", "std"], default-features = false }
+rustls-platform-verifier = { version = "0.7.1", optional = true }
 rsa = { version = "0.10.0", features = ["encoding"], default-features = false }
 spki = { version = "0.8.1", default-features = false }
 subtle = "2.6.1"

@@ -501,3 +501,53 @@ fn full_local_queues_are_evicted_without_blocking_publisher() {
         assert_eq!(active.try_recv(), Err(TryRecvError::Empty));
     }
 }
+
+#[cfg(postgresql)]
+#[tokio::test]
+#[ignore = "requires the fault lab PostgreSQL writer URL"]
+async fn postgres_bus_satisfies_publish_contract() {
+    use crate::provider::Capability;
+    use postgres::PostgresNotificationBus;
+
+    crate::crypto::install_rustls_crypto_provider();
+    let url = std::env::var("VW_BUS03_TEST_DATABASE_URL").unwrap();
+    let origin_sockets = LocalSockets::new();
+    let peer_sockets = LocalSockets::new();
+    let fixture = ContractFixture::new();
+    let subscribe_all = |sockets: &LocalSockets| {
+        [
+            subscribe_with_capacity(&sockets.users.map, &fixture.user, 4),
+            subscribe(&sockets.users.map, "22222222-2222-4222-8222-222222222222"),
+            subscribe(&sockets.anonymous.map, &fixture.request),
+            subscribe(&sockets.anonymous.map, "ffffffff-ffff-4fff-8fff-ffffffffffff"),
+        ]
+    };
+    let origin = PostgresNotificationBus::start(&url, origin_sockets.users.clone(), origin_sockets.anonymous.clone())
+        .await
+        .unwrap();
+    let peer = PostgresNotificationBus::start_with_origin(
+        &url,
+        peer_sockets.users.clone(),
+        peer_sockets.anonymous.clone(),
+        uuid::Uuid::new_v4(),
+    )
+    .await
+    .unwrap();
+    let [mut remote_user, mut remote_other_user, mut remote_approval, mut remote_other_approval] =
+        subscribe_all(&peer_sockets);
+    let [account, other_account, approval, other_approval] =
+        fixture.check_publish_contract(&origin, &[Capability::Broadcast], subscribe_all(&origin_sockets)).unwrap();
+    assert_eq!(account, fixture.frames[..2]);
+    assert_eq!(approval, fixture.frames[2..]);
+    assert!(other_account.is_empty() && other_approval.is_empty());
+    let received = tokio::time::timeout(Duration::from_secs(5), async {
+        [remote_user.recv().await.unwrap(), remote_user.recv().await.unwrap(), remote_approval.recv().await.unwrap()]
+    })
+    .await
+    .unwrap();
+    assert_eq!(received, fixture.frames);
+    assert_eq!(remote_other_user.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(remote_other_approval.try_recv(), Err(TryRecvError::Empty));
+    peer.shutdown().await;
+    origin.shutdown().await;
+}
