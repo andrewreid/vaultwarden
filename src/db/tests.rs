@@ -107,6 +107,9 @@ mod admission {
             let (ca, _) = certificate();
             let (client, key) = certificate();
             let (_, other_key) = certificate();
+            let trusted = pem("TRUSTED CERTIFICATE", "", &ca);
+            let key_pem = pem("PRIVATE KEY", "", &key);
+            let encrypted_key = pem("ENCRYPTED PRIVATE KEY", "", &key);
             let [ca, client] = [ca, client].map(|der| pem("CERTIFICATE", "", &der));
             let garbage = [0x30, 3, 2, 1, 0];
             let encrypted = "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,000102030405060708090A0B0C0D0E0F\n\n";
@@ -114,10 +117,19 @@ mod admission {
                 ("ca.pem", ca.clone()),
                 ("cas.pem", format!("# Two\n{ca}{client}")),
                 ("client.pem", format!("{client}{ca}")),
-                ("key.pem", pem("PRIVATE KEY", "", &key)),
+                ("key.pem", key_pem.clone()),
+                // As `openssl ecparam -genkey` writes it
+                ("parameters-and-key.pem", format!("{}{key_pem}", pem("EC PARAMETERS", "", &[6, 1, 42]))),
                 ("other-key.pem", pem("PRIVATE KEY", "", &other_key)),
                 // The content would be fine, so only what is around it says that it is encrypted
-                ("encrypted.pem", pem("ENCRYPTED PRIVATE KEY", "", &key)),
+                ("encrypted.pem", encrypted_key.clone()),
+                ("encrypted-and-key.pem", format!("{encrypted_key}{key_pem}")),
+                ("key-and-encrypted.pem", format!("{key_pem}{encrypted_key}")),
+                ("two-keys.pem", format!("{key_pem}{key_pem}")),
+                ("hidden-key.pem", format!("# {encrypted_key}{key_pem}")),
+                ("trusted.pem", trusted.clone()),
+                ("ca-and-trusted.pem", format!("{ca}{trusted}")),
+                ("client-and-key.pem", format!("{client}{key_pem}")),
                 ("legacy.pem", pem("PRIVATE KEY", encrypted, &key)),
                 ("garbage.pem", pem("CERTIFICATE", "", &garbage)),
                 ("garbage-key.pem", pem("PRIVATE KEY", "", &garbage)),
@@ -170,6 +182,10 @@ mod admission {
             ("a CA", "postgresql://user:marker@db/vault?sslmode=verify-full&sslrootcert={}/ca.pem"),
             ("two CAs", "postgresql://user:marker@db/vault?sslmode=verify-full&sslrootcert={}/cas.pem"),
             ("client certificate and password", "postgresql://user:marker@db/vault?{tls}&{client}"),
+            (
+                "key after its parameters",
+                "postgresql://user@db/vault?{tls}&sslcert={}/client.pem&sslkey={}/parameters-and-key.pem",
+            ),
             ("client certificate", "postgresql://user@db/vault?{tls}&{client}"),
             ("client certificate and an empty password", "postgresql://user:@db/vault?{tls}&{client}"),
             ("localhost", "postgresql://user:marker@localhost/vault?sslmode=disable"),
@@ -255,8 +271,8 @@ mod admission {
         const FULL: &str = "must be verify-full";
         const ENCODED: &str = "is empty or not percent-encoded correctly";
         const ABSOLUTE: &str = "must be an absolute path";
-        const CERTIFICATE: &str = "must be a readable PEM file with valid certificates";
-        const KEY: &str = "must be a readable PEM file with a valid unencrypted private key";
+        const CERTIFICATE: &str = "must be a readable PEM file with valid certificates only";
+        const KEY: &str = "must be a readable PEM file with one valid unencrypted private key";
 
         let files = Files::new();
         for (host, query, name, error) in [
@@ -288,6 +304,13 @@ mod admission {
             ("db", "sslmode=verify-full&sslrootcert={}/garbage.pem", "sslrootcert", CERTIFICATE),
             ("db", "sslmode=verify-full&sslrootcert={}/partly-garbage.pem", "sslrootcert", CERTIFICATE),
             ("db", "sslmode=verify-full&sslrootcert={}/key-as-certificate.pem", "sslrootcert", CERTIFICATE),
+            ("db", "sslmode=verify-full&sslrootcert={}/trusted.pem", "sslrootcert", CERTIFICATE),
+            ("db", "sslmode=verify-full&sslrootcert={}/ca-and-trusted.pem", "sslrootcert", CERTIFICATE),
+            ("db", "{tls}&sslcert={}/client-and-key.pem&sslkey={}/key.pem", "sslcert", CERTIFICATE),
+            ("db", "{tls}&sslcert={}/client.pem&sslkey={}/encrypted-and-key.pem", "sslkey", KEY),
+            ("db", "{tls}&sslcert={}/client.pem&sslkey={}/key-and-encrypted.pem", "sslkey", KEY),
+            ("db", "{tls}&sslcert={}/client.pem&sslkey={}/two-keys.pem", "sslkey", KEY),
+            ("db", "{tls}&sslcert={}/client.pem&sslkey={}/hidden-key.pem", "sslkey", KEY),
             ("db", "{tls}&sslcert={}/client.pem", "sslkey", "is required with sslcert"),
             ("db", "{tls}&sslkey={}/key.pem", "sslcert", "is required with sslkey"),
             ("db", "{tls}&sslcert=client.pem&sslkey={}/key.pem", "sslcert", ABSOLUTE),
@@ -421,11 +444,13 @@ mod admission {
             (Duration::MAX, i32::MAX),
         ] {
             let effective = files.parse(&url).unwrap().for_libpq(limit);
+            let effective = effective.text();
             let added = effective.strip_prefix(&url).unwrap();
             assert_eq!(added, format!("&gssencmode=disable&connect_timeout={seconds}"), "{limit:?}");
         }
         let url = format!("{url}&connect%5Ftimeout=7");
         let effective = files.parse(&url).unwrap().for_libpq(Duration::from_secs(30));
+        let effective = effective.text();
         assert_eq!(effective.strip_prefix(&url).unwrap(), "&gssencmode=disable");
 
         for parameter in ["gssencmode=prefer", "gssencmode=disable", "gss%65ncmode=require"] {
@@ -552,14 +577,48 @@ mod pool_of_a_deployment {
     use std::{
         io::{Read, Write},
         net::TcpListener,
+        sync::Mutex,
         thread,
     };
 
-    use diesel::{dsl::sql, r2d2::ManageConnection, sql_types::Integer};
+    use diesel::{
+        connection::{Instrumentation, InstrumentationEvent, set_default_instrumentation},
+        dsl::sql,
+        r2d2::ManageConnection,
+        sql_types::Integer,
+    };
 
     use super::{sqlite::isolated, *};
 
     const ID: &str = "synthetic-1";
+
+    static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// Keeps all that this process logs, with its level and target.
+    struct Recorder;
+
+    impl log::Log for Recorder {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            LOG.lock().unwrap().push(format!("{} {} {}", record.level(), record.target(), record.args()));
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// Turns the query logger on, as a server does for its log level, and records everything from then on.
+    fn record_log() {
+        log::set_boxed_logger(Box::new(Recorder)).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+        set_default_instrumentation(query_logger::simple_logger).unwrap();
+    }
+
+    fn recorded() -> Vec<String> {
+        std::mem::take(&mut *LOG.lock().unwrap())
+    }
 
     /// A server that answers each login as PostgreSQL does if the password is wrong. Returns its URL.
     fn server_that_refuses_logins() -> String {
@@ -581,16 +640,23 @@ mod pool_of_a_deployment {
         format!("postgresql://marker-user:marker-password@{address}/marker-database?sslmode=disable")
     }
 
+    fn manager(writer: &WriterUrl) -> DbConnManager {
+        DbConnManager {
+            database: Database::Deployment(writer.for_libpq(Duration::from_secs(5))),
+        }
+    }
+
     #[test]
     fn errors_of_the_driver_stay_inside() {
         isolated(&[("DATABASE_TIMEOUT", "2")], async || {
             const MARKERS: [&str; 4] = ["marker-user", "marker-password", "marker-database", "127.0.0.1"];
+            const LOGGER: &str = "vaultwarden::db::query_logger";
 
             let url = server_that_refuses_logins();
             let writer = WriterUrl::parse(&url).unwrap();
+            record_log();
 
-            // The pool logs the `Display` of these
-            let error = DbConnManager::for_deployment(&writer, Duration::from_secs(5)).connect().err().unwrap();
+            let error = manager(&writer).connect().err().unwrap();
             let pool_error = DbPool::open_deployment(&writer, ID).err().unwrap();
             for text in [error.to_string(), format!("{error:?}"), format!("{pool_error:?}")] {
                 assert!(text.contains("the database can't be reached or refused the connection"), "{text}");
@@ -598,13 +664,76 @@ mod pool_of_a_deployment {
             }
             let text = pool_error.to_string();
             assert!(!MARKERS.iter().any(|marker| text.contains(marker)), "{text}");
+            let error = bootstrap::connect_within(&writer, Duration::from_secs(5)).err();
+            assert_eq!(error, Some(bootstrap::ConnectError::Failed));
 
-            // A standalone server still has all of it
+            let log = recorded();
+            for line in [
+                format!("DEBUG {LOGGER} Establishing connection"),
+                format!("ERROR {LOGGER} Error during establishing a connection"),
+                "ERROR r2d2 the database can't be reached or refused the connection".to_owned(),
+            ] {
+                assert!(log.contains(&line), "{line}: {log:#?}");
+            }
+            let hidden = ["marker", "127.0.0.1", "postgresql:", "sslmode", "gssencmode", "connect_timeout", "FATAL"];
+            assert!(!log.iter().any(|line| hidden.iter().any(|text| line.contains(text))), "{log:#?}");
+
+            // A standalone server still has all of it, also on a thread that connected for a deployment before
             let error = DbConnManager::new(&url).connect().err().unwrap();
+            let log = recorded();
             let pool_error = DbPool::open(&url).err().unwrap();
             for text in [error.to_string(), format!("{error:?}"), format!("{pool_error:?}")] {
                 assert!(MARKERS.iter().all(|marker| text.contains(marker)), "{text}");
             }
+            let diesel::r2d2::Error::ConnectionError(error) = error else {
+                panic!("{error:?}");
+            };
+            let lines = [
+                format!("DEBUG {LOGGER} Establishing connection: {url}"),
+                format!("ERROR {LOGGER} Error during establishing a connection with {url}: {error:?}"),
+            ];
+            assert_eq!(log, lines);
+            let log = recorded();
+            for line in lines.into_iter().chain([format!("ERROR r2d2 {error}")]) {
+                assert!(log.contains(&line), "{line}: {log:#?}");
+            }
+        });
+    }
+
+    /// Diesel tells its instrumentation what it gives to libpq.
+    #[test]
+    fn the_pool_connects_with_the_url_for_libpq() {
+        static URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        fn record_urls() -> Option<Box<dyn Instrumentation>> {
+            Some(Box::new(|event: InstrumentationEvent<'_>| {
+                if let InstrumentationEvent::StartEstablishConnection {
+                    url,
+                    ..
+                } = event
+                {
+                    URLS.lock().unwrap().push(url.to_owned());
+                }
+            }))
+        }
+
+        isolated(&[("DATABASE_TIMEOUT", "2")], async || {
+            let url = server_that_refuses_logins();
+            let writer = WriterUrl::parse(&url).unwrap();
+            set_default_instrumentation(record_urls).unwrap();
+            let recorded = |expected: &str| {
+                let mut urls = std::mem::take(&mut *URLS.lock().unwrap());
+                // The pool tries more than once
+                urls.dedup();
+                assert_eq!(urls, [format!("{url}{expected}")]);
+            };
+
+            DbPool::open_deployment(&writer, ID).err().unwrap();
+            recorded("&gssencmode=disable&connect_timeout=2");
+            bootstrap::connect_within(&writer, Duration::from_secs(7)).err().unwrap();
+            recorded("&gssencmode=disable&connect_timeout=7");
+            DbPool::open(&url).err().unwrap();
+            recorded("");
         });
     }
 
@@ -632,6 +761,7 @@ mod pool_of_a_deployment {
             let process = |conn: &mut DbConnInner| sql::<Integer>("SELECT pg_backend_pid()").get_result::<i32>(conn);
 
             comment(None);
+            record_log();
             let error = format!("{:?}", open().err().unwrap());
             assert!(error.contains("the database has no deployment identity"), "{error}");
             comment(Some("synthetic-2"));
@@ -653,7 +783,7 @@ mod pool_of_a_deployment {
             assert_eq!(pool.pool.as_ref().unwrap().state().connections, 0);
 
             // The driver would say why it lost one
-            let manager = DbConnManager::for_deployment(&writer, Duration::from_secs(5));
+            let manager = manager(&writer);
             let mut lost = manager.connect().unwrap();
             lost.batch_execute("SELECT pg_terminate_backend(pg_backend_pid())").unwrap_err();
             assert_eq!(manager.is_valid(&mut lost).unwrap_err().to_string(), "the connection to the database was lost");
@@ -661,6 +791,14 @@ mod pool_of_a_deployment {
             // Until the database is the right one again
             comment(Some(ID));
             assert_ne!(process(&mut get(&pool).unwrap()), Ok(first));
+
+            // The logger of these connections has the statements, but not how they were opened
+            bootstrap::connect_within(&writer, Duration::from_secs(5)).unwrap();
+            drop(pool);
+            let log = recorded();
+            assert!(log.iter().any(|line| line.ends_with(" Connection established")), "{log:#?}");
+            assert!(!log.iter().any(|line| line.contains("gssencmode")), "{log:#?}");
+            assert!(log.iter().any(|line| line.contains("QUERY") && line.contains("pg_backend_pid")), "{log:#?}");
             comment(None);
         });
     }

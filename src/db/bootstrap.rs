@@ -108,7 +108,7 @@ pub(crate) fn migrate(conn: &mut DbConnInner, #[cfg_attr(not(sqlite), allow(unus
 }
 
 #[allow(unused_imports, reason = "pending provider integration")]
-pub(crate) use admission::{ConnectError, InputError, WriterUrl, check_libpq_environment, connect_within};
+pub(crate) use admission::{ConnectError, InputError, LibpqUrl, WriterUrl, check_libpq_environment, connect_within};
 
 /// What an independent bootstrap accepts as its database, before and while it connects. A standalone server uses none of it.
 #[allow(dead_code, reason = "pending provider integration")]
@@ -116,7 +116,7 @@ pub(crate) mod admission {
     use std::{
         collections::BTreeMap,
         ffi::OsStr,
-        fmt,
+        fmt, fs,
         net::{IpAddr, Ipv6Addr},
         path::Path,
         sync::mpsc,
@@ -127,12 +127,13 @@ pub(crate) mod admission {
     use percent_encoding::percent_decode_str;
     use rustls::{
         RootCertStore,
-        crypto::aws_lc_rs,
+        crypto::{CryptoProvider, aws_lc_rs},
         pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
         sign::CertifiedKey,
     };
 
     use super::{DbConnInner, DbConnType, connect};
+    use crate::{db::query_logger::hide_establishing, error::Error};
 
     /// The parameters that `DATABASE_URL` may have. libpq knows all of them. Of the driver of the notification listener,
     /// `tokio-postgres`, they are those that it knows too, and the three files, which the listener has to read itself.
@@ -347,14 +348,14 @@ pub(crate) mod admission {
         ///
         /// If it can, libpq prefers the encryption of Kerberos to TLS, and then checks no certificate. So that is turned off.
         /// Neither parameter can be there twice, as `parse` refuses the first, and the second is only added if it is missing.
-        pub(crate) fn for_libpq(&self, limit: Duration) -> String {
+        pub(crate) fn for_libpq(&self, limit: Duration) -> LibpqUrl {
             let url = format!("{}&gssencmode=disable", self.url);
             if self.parts.parameters.contains_key("connect_timeout") {
-                return url;
+                return LibpqUrl(url);
             }
             // In whole seconds, where zero is no limit
             let seconds = limit.as_millis().div_ceil(1000).clamp(1, 2_147_483_647);
-            format!("{url}&connect_timeout={seconds}")
+            LibpqUrl(format!("{url}&connect_timeout={seconds}"))
         }
 
         /// This reads the files that the URL names. It splits the URL as the drivers do, and refuses it where they differ.
@@ -404,6 +405,27 @@ pub(crate) mod admission {
                     parameters,
                 },
             })
+        }
+    }
+
+    /// What libpq gets instead of the URL that was configured. Only `WriterUrl::for_libpq` makes one, and it can only be
+    /// used to connect, so neither its text nor what the driver says about it gets any further.
+    pub(crate) struct LibpqUrl(String);
+
+    impl LibpqUrl {
+        /// Fails if this build doesn't have PostgreSQL.
+        pub(crate) fn conn_type(&self) -> Result<DbConnType, Error> {
+            DbConnType::from_url(&self.0)
+        }
+
+        pub(crate) fn connect(&self) -> Result<DbConnInner, ConnectError> {
+            let conn_type = self.conn_type().map_err(|_| ConnectError::Failed)?;
+            hide_establishing(|| connect(&conn_type, &self.0)).map_err(|_| ConnectError::Failed)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn text(&self) -> &str {
+            &self.0
         }
     }
 
@@ -546,26 +568,54 @@ pub(crate) mod admission {
         }
     }
 
-    /// Reads a file in which every certificate has to be one.
+    /// The labels of the blocks in a PEM file, or none if the drivers could find other blocks in it.
+    fn pem_labels(content: &[u8]) -> Option<Vec<&str>> {
+        const BEGIN: &str = "-----BEGIN";
+
+        let content = str::from_utf8(content).ok()?;
+        let labels: Vec<_> = content
+            .split(['\n', '\r'])
+            .filter_map(|line| line.strip_prefix(BEGIN)?.strip_prefix(' ')?.trim_end().strip_suffix("-----"))
+            .collect();
+        (labels.len() == content.matches(BEGIN).count()).then_some(labels)
+    }
+
+    /// Reads a file of certificates. OpenSSL takes those with other labels too, which would only be trusted by libpq.
     fn certificates(name: &'static str, path: &str) -> Result<Vec<CertificateDer<'static>>, InputError> {
         check_absolute(name, path)?;
-        // Only to parse them, which the PEM parser doesn't
-        let mut store = RootCertStore::empty();
-        CertificateDer::pem_file_iter(path)
-            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-            .ok()
-            .filter(|found| !found.is_empty() && found.iter().all(|certificate| store.add(certificate.clone()).is_ok()))
-            .ok_or(Parameter(name, "must be a readable PEM file with valid certificates"))
+        let read = || {
+            let content = fs::read(path).ok()?;
+            let labels = pem_labels(&content)?;
+            if labels.is_empty() || labels.iter().any(|label| *label != "CERTIFICATE") {
+                return None;
+            }
+            let found: Vec<_> = CertificateDer::pem_slice_iter(&content).collect::<Result<_, _>>().ok()?;
+            // Only to parse them, which the PEM parser doesn't
+            let mut store = RootCertStore::empty();
+            found.iter().all(|certificate| store.add(certificate.clone()).is_ok()).then_some(found)
+        };
+        read().ok_or(Parameter(name, "must be a readable PEM file with valid certificates only"))
+    }
+
+    /// Reads a file with one key. Of several, the drivers don't use the same: OpenSSL takes the first, also if it is encrypted.
+    fn private_key(path: &str, provider: &CryptoProvider) -> Result<PrivateKeyDer<'static>, InputError> {
+        check_absolute("sslkey", path)?;
+        let read = || {
+            let content = fs::read(path).ok()?;
+            let mut keys = pem_labels(&content)?.into_iter().filter(|label| label.ends_with("PRIVATE KEY"));
+            let (Some("PRIVATE KEY" | "EC PRIVATE KEY" | "RSA PRIVATE KEY"), None) = (keys.next(), keys.next()) else {
+                return None;
+            };
+            let key = PrivateKeyDer::from_pem_slice(&content).ok()?;
+            provider.key_provider.load_private_key(key.clone_key()).is_ok().then_some(key)
+        };
+        read().ok_or(Parameter("sslkey", "must be a readable PEM file with one valid unencrypted private key"))
     }
 
     fn check_client_certificate(certificate: &str, key: &str) -> Result<(), InputError> {
         let provider = aws_lc_rs::default_provider();
         let chain = certificates("sslcert", certificate)?;
-        check_absolute("sslkey", key)?;
-        let key = PrivateKeyDer::from_pem_file(key)
-            .ok()
-            .filter(|key| provider.key_provider.load_private_key(key.clone_key()).is_ok())
-            .ok_or(Parameter("sslkey", "must be a readable PEM file with a valid unencrypted private key"))?;
+        let key = private_key(key, &provider)?;
         match CertifiedKey::from_der(chain, key, &provider) {
             Ok(_) => Ok(()),
             Err(_) => Err(Parameter("sslkey", "must be the key of the first certificate of sslcert")),
@@ -606,15 +656,13 @@ pub(crate) mod admission {
     /// `connect_timeout` in the URL that is at about the same time.
     pub(crate) fn connect_within(writer: &WriterUrl, limit: Duration) -> Result<DbConnInner, ConnectError> {
         let url = writer.for_libpq(limit);
-        // This build may not have PostgreSQL
-        let conn_type = DbConnType::from_url(&url).map_err(|_| ConnectError::Failed)?;
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("database-connect".to_owned())
-            .spawn(move || drop(sender.send(connect(&conn_type, &url))))
+            .spawn(move || drop(sender.send(url.connect())))
             .map_err(|_| ConnectError::Failed)?;
         match receiver.recv_timeout(limit) {
-            Ok(result) => result.map_err(|_| ConnectError::Failed),
+            Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(ConnectError::TimedOut),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(ConnectError::Failed),
         }
