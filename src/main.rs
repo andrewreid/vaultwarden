@@ -51,11 +51,14 @@ use rocket::data::{Limits, ToByteUnit};
 mod error;
 mod api;
 mod auth;
+#[cfg(test)]
+mod availability;
 mod config;
 mod crypto;
 #[macro_use]
 mod db;
 mod http_client;
+mod jobs;
 mod mail;
 mod provider;
 mod ratelimit;
@@ -64,9 +67,7 @@ mod sso_client;
 mod storage;
 mod util;
 
-use crate::api::{
-    WS_ANONYMOUS_SUBSCRIPTIONS, WS_USERS, core::two_factor::duo_oidc::purge_duo_contexts, purge_auth_requests,
-};
+use crate::api::{WS_ANONYMOUS_SUBSCRIPTIONS, WS_USERS};
 pub use config::{CONFIG, PathType};
 pub use error::{Error, MapResult};
 pub use util::is_running_in_container;
@@ -89,7 +90,7 @@ async fn main() -> Result<(), Error> {
     create_dir(&CONFIG.tmp_folder(), "tmp folder");
 
     let pool = create_db_pool().await;
-    schedule_jobs(pool.clone());
+    jobs::schedule_jobs(pool.clone());
     db::models::TwoFactor::migrate_u2f_to_webauthn(&pool.get().await.unwrap()).await.unwrap();
     db::models::TwoFactor::migrate_credential_to_passkey(&pool.get().await.unwrap()).await.unwrap();
 
@@ -649,115 +650,4 @@ fn spawn_shutdown_signal_handler() {
         info!("Received Ctrl-C, initiating graceful shutdown");
         CONFIG.shutdown();
     });
-}
-
-fn schedule_jobs(pool: db::DbPool) {
-    if CONFIG.job_poll_interval_ms() == 0 {
-        info!("Job scheduler disabled.");
-        return;
-    }
-
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-
-    thread::Builder::new()
-        .name("job-scheduler".to_owned())
-        .spawn(move || {
-            use job_scheduler_ng::{Job, JobScheduler};
-            let _runtime_guard = runtime.enter();
-
-            let mut sched = JobScheduler::new();
-
-            // Purge sends that are past their deletion date.
-            if !CONFIG.send_purge_schedule().is_empty() {
-                sched.add(Job::new(CONFIG.send_purge_schedule().parse().unwrap(), || {
-                    runtime.spawn(api::purge_sends(pool.clone()));
-                }));
-            }
-
-            // Purge trashed items that are old enough to be auto-deleted.
-            if !CONFIG.trash_purge_schedule().is_empty() {
-                sched.add(Job::new(CONFIG.trash_purge_schedule().parse().unwrap(), || {
-                    runtime.spawn(api::purge_trashed_ciphers(pool.clone()));
-                }));
-            }
-
-            // Send email notifications about incomplete 2FA logins, which potentially
-            // indicates that a user's master password has been compromised.
-            if !CONFIG.incomplete_2fa_schedule().is_empty() {
-                sched.add(Job::new(CONFIG.incomplete_2fa_schedule().parse().unwrap(), || {
-                    runtime.spawn(api::send_incomplete_2fa_notifications(pool.clone()));
-                }));
-            }
-
-            // Grant emergency access requests that have met the required wait time.
-            // This job should run before the emergency access reminders job to avoid
-            // sending reminders for requests that are about to be granted anyway.
-            if !CONFIG.emergency_request_timeout_schedule().is_empty() {
-                sched.add(Job::new(CONFIG.emergency_request_timeout_schedule().parse().unwrap(), || {
-                    runtime.spawn(api::emergency_request_timeout_job(pool.clone()));
-                }));
-            }
-
-            // Send reminders to emergency access grantors that there are pending
-            // emergency access requests.
-            if !CONFIG.emergency_notification_reminder_schedule().is_empty() {
-                sched.add(Job::new(CONFIG.emergency_notification_reminder_schedule().parse().unwrap(), || {
-                    runtime.spawn(api::emergency_notification_reminder_job(pool.clone()));
-                }));
-            }
-
-            if !CONFIG.auth_request_purge_schedule().is_empty() {
-                sched.add(Job::new(CONFIG.auth_request_purge_schedule().parse().unwrap(), || {
-                    runtime.spawn(purge_auth_requests(pool.clone()));
-                }));
-            }
-
-            // Clean unused, expired Duo authentication contexts.
-            if !CONFIG.duo_context_purge_schedule().is_empty() && CONFIG._enable_duo() {
-                sched.add(Job::new(CONFIG.duo_context_purge_schedule().parse().unwrap(), || {
-                    runtime.spawn(purge_duo_contexts(pool.clone()));
-                }));
-            }
-
-            // Cleanup the event table of records x days old.
-            if CONFIG.org_events_enabled()
-                && !CONFIG.event_cleanup_schedule().is_empty()
-                && CONFIG.events_days_retain().is_some_and(|d| d != 0)
-            {
-                sched.add(Job::new(CONFIG.event_cleanup_schedule().parse().unwrap(), || {
-                    runtime.spawn(api::event_cleanup_job(pool.clone()));
-                }));
-            }
-
-            // Purge sso auth from incomplete flow (default to daily at 00h20).
-            if !CONFIG.purge_incomplete_sso_auth().is_empty() {
-                sched.add(Job::new(CONFIG.purge_incomplete_sso_auth().parse().unwrap(), || {
-                    runtime.spawn(db::models::SsoAuth::delete_expired(pool.clone()));
-                }));
-            }
-
-            // Purge expired sends OTP (default to daily at 00h22).
-            if !CONFIG.purge_sends_otp().is_empty() {
-                sched.add(Job::new(CONFIG.purge_sends_otp().parse().unwrap(), || {
-                    runtime.spawn(db::models::SendOTP::delete_expired(pool.clone()));
-                }));
-            }
-
-            // Periodically check for jobs to run. We probably won't need any
-            // jobs that run more often than once a minute, so a default poll
-            // interval of 30 seconds should be sufficient. Users who want to
-            // schedule jobs to run more frequently for some reason can reduce
-            // the poll interval accordingly.
-            //
-            // Note that the scheduler checks jobs in the order in which they
-            // were added, so if two jobs are both eligible to run at a given
-            // tick, the one that was added earlier will run first.
-            loop {
-                sched.tick();
-                runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(u64::from(
-                    CONFIG.job_poll_interval_ms(),
-                ))));
-            }
-        })
-        .expect("Error spawning job scheduler thread");
 }

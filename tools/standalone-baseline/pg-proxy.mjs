@@ -11,6 +11,7 @@ import { until } from "./lib.mjs";
 
 const SSL_REQUEST = 80877103;
 const GSS_REQUEST = 80877104;
+const CANCEL_REQUEST = 80877102;
 
 // "SELECT users", "INSERT ciphers", "COMMIT": enough to follow what a request does, whatever the columns are
 function summary(sql) {
@@ -70,6 +71,8 @@ export class PostgresProxy {
     #sockets = new Set();
     #connections = new Set();
     #trips;
+    #recordsConnections = false;
+    #started = 0;
     #fault;
 
     // `url` is the database, `proxy.url` is where it can be reached through this.
@@ -106,9 +109,11 @@ export class PostgresProxy {
     // Every round trip while `action` runs, as `{ kind, sql, summary, result }`. The kind is "prepare" when the
     // statement is only parsed, which happens the first time that a connection uses it, "execute" when it runs, and
     // "ping" when the pool checks the connection that it hands out. The result is what PostgreSQL says it did, such as
-    // "UPDATE 1".
-    async record(action) {
+    // "UPDATE 1". With `connections` there is also an entry of the kind "connect" and "disconnect" for each connection,
+    // and all have the number of their `connection`, counted in the order that they start.
+    async record(action, { connections = false } = {}) {
         const trips = (this.#trips = []);
+        this.#recordsConnections = connections;
         try {
             await action();
         } finally {
@@ -165,6 +170,9 @@ export class PostgresProxy {
 
         const connection = { server, idle: false };
         this.#connections.add(connection);
+        // Given when it starts, as connections that are opened at the same time can start in another order
+        let number;
+        const recordConnection = (kind) => this.#recordsConnections && this.#trips?.push({ kind, connection: number });
         // The statement that is under way, and the fault whose answer must not reach the client
         let current;
         let swallow;
@@ -197,7 +205,7 @@ export class PostgresProxy {
         const endTrip = async (kind) => {
             const buffer = Buffer.concat(trip);
             if (kind === "execute" && /^\s*SELECT 1\s*;?\s*$/.test(sql)) kind = "ping";
-            current = { kind, sql, summary: summary(sql) };
+            current = { kind, sql, summary: summary(sql), connection: number };
             connection.idle = false;
             trip = [];
             this.#trips?.push(current);
@@ -230,6 +238,7 @@ export class PostgresProxy {
             } else if (type === "S") {
                 endTrip(parsed ? "prepare" : "execute");
             } else if (type === "X") {
+                recordConnection("disconnect");
                 server.end(Buffer.concat(trip));
             }
         });
@@ -240,10 +249,16 @@ export class PostgresProxy {
             while (!started && pending.length >= 8 && pending.length >= pending.readInt32BE(0)) {
                 const bytes = pending.subarray(0, pending.readInt32BE(0));
                 pending = pending.subarray(bytes.length);
-                if ([SSL_REQUEST, GSS_REQUEST].includes(bytes.readInt32BE(4))) {
+                const code = bytes.readInt32BE(4);
+                if ([SSL_REQUEST, GSS_REQUEST].includes(code)) {
                     client.write("N");
                 } else {
                     started = true;
+                    // A cancel request has nothing after it, and isn't a session
+                    if (code !== CANCEL_REQUEST) {
+                        number = ++this.#started;
+                        recordConnection("connect");
+                    }
                     server.write(bytes);
                     readMessages(pending);
                 }

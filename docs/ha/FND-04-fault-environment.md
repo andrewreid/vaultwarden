@@ -14,13 +14,17 @@ tools/fault-environment/run.sh
 
 [FND-03](FND-03-standalone-baseline.md#running-the-baseline) describes runtime selection and resource settings.
 Use a running Apple container system on macOS, or a Docker daemon with a locally reachable published port.
-The two Vaultwarden processes run on the host that invokes the harness.
+The two Vaultwarden processes run on the host that invokes the harness. A Docker run pins its context and
+records it in the timeline.
 
 On Linux, the two children trust a per-run HTTPS root via `SSL_CERT_FILE`. The native macOS HTTP client uses
 the system trust store, so the lab skips push enrollment, the push-token corruption witness, the relay rejection
 check and the drill that kills A while a committed mutation waits for push. The mail and file checks in the
 mixed service drill still run. Run the lab on Linux for the full push coverage.
 
+- `run.sh shared-storage` runs the [FIL-02](FIL-02-shared-storage.md) suite instead of these drills. `VW_FAULT_FILES_A` and
+  `VW_FAULT_FILES_B` name two mounts of one file system for it, for example of an NFS export. `real-store.sh` runs it
+  on a real S3 server.
 - `VW_BASELINE_BIN=/absolute/path/to/vaultwarden` reuses a previously built PostgreSQL binary.
 - `VW_FAULT_STORAGE=s3` uses the S3 stub. A supplied binary must include `s3`. The runner adds that feature to its own build in this mode.
 - `VW_FAULT_EVIDENCE_DIR=/path/to/output` keeps a uniquely named directory with the JSON Lines ledgers, timeline
@@ -33,8 +37,8 @@ mixed service drill still run. Run the lab on Linux for the full push coverage.
   replacing each other's executable.
 
 CI uses a sibling workflow, so the standalone baseline keeps its existing build features and four-backend matrix.
-The fault job builds `postgresql,s3` once and runs both storage modes, the ledger regression tests, ShellCheck
-and the Docker startup interrupt regression. To repeat the 12 interrupted starts with a prebuilt binary, run
+The fault job builds `postgresql,s3` once and runs both suites in both storage modes, the ledger regression tests, ShellCheck
+and the Compose interrupt regression. To repeat the 12 interrupted starts with a prebuilt binary, run
 `VW_BASELINE_BIN=/absolute/path/to/vaultwarden node --test tools/fault-environment/interrupt.test.mjs`.
 
 ## Topology and routing
@@ -147,9 +151,9 @@ interrupted during Compose startup exited with status 130 and left no project co
 This is one host and one database authority. It exercises stop/start, session breakage, stalling and operation-level
 dependency failures. It has no independent network failure domains, asymmetric partitions, latency/loss shaping,
 database promotion, concurrent startup migration case or durable S3 replication. The in-memory S3 double survives
-application or database restart within a run. It checks the signing envelope, and does not validate signatures,
-imitate all S3 APIs or qualify a provider. S3 LIST behavior belongs to **FIL-02/JOB-04**. Local folder mode injects a
-write error. Use S3 mode for a hung file RPC. Mail and push submissions stay in the stub records for now.
+application or database restart within a run. Since [FIL-02](FIL-02-shared-storage.md)
+it validates signatures and supports LIST, multipart uploads and conditional writes. It does not imitate all
+S3 APIs or qualify a provider. Local folder mode injects a write error. Use S3 mode for a hung file RPC. Mail and push submissions stay in the stub records for now.
 Their operation-ledger evidence belongs to **JOB-04/BUS-03**. Shared helper consolidation can follow the separate
 baseline extensions.
 
@@ -158,7 +162,7 @@ baseline extensions.
 | DB-07 and LAB-01 | Persist the received acknowledgement before collecting its SQL witness. If PostgreSQL dies in between today, the missing response record makes the outcome unverified. |
 | DB-06 | Key cipher history by cipher ID. The current name marker cannot follow a rename, and the ledger has no trash or restore operation model. |
 | DB-05 | Check the full intended state when a registration or login response is ambiguous. Those probes currently establish row presence. |
-| FIL-02 and JOB-04 | Extend cipher deletion reconciliation to related attachment rows and bytes. The deletion probe currently checks the cipher SQL row. |
+| JOB-04 | The deletion probe of these drills checks the cipher SQL row. The [FIL-02](FIL-02-shared-storage.md) suite also checks attachment rows and bytes. |
 
 LAB-01 can move the replicas, clients and dependencies into separate network namespaces or hosts, add a proxy
 or traffic control per link, and have the same client-side ledger observe the replicated database and shared file

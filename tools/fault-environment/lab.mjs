@@ -219,6 +219,8 @@ export class Lab {
         this.dir = mkdtempSync(join(tmpdir(), "vw-fault-data-"));
         this.data = join(this.dir, "data");
         this.attachments = join(this.data, "attachments");
+        // Where each replica sees the attachments and Sends folders
+        this.files = { A: this.data, B: this.data };
         mkdirSync(this.data);
     }
 
@@ -244,7 +246,9 @@ export class Lab {
     async #start() {
         const storage = process.env.VW_FAULT_STORAGE ?? "local";
         assert.ok(["local", "s3"].includes(storage), "VW_FAULT_STORAGE must be local or s3");
-        this.event("start", { project: this.db.project, storage, node: process.version });
+        const upstream = storage === "s3" ? process.env.VW_FAULT_S3_UPSTREAM : undefined;
+        this.event("start", { project: this.db.project, storage, realStore: Boolean(upstream),
+            dockerContext: this.db.runtime.dockerContext, node: process.version });
         if (this.pushEnabled) {
             const tls = await tlsOptions(this.dir);
             this.push = await pushStub(tls);
@@ -254,8 +258,12 @@ export class Lab {
         this.smtp = await smtpStub();
         this.#services.push(this.smtp);
         if (storage === "s3") {
-            this.s3 = await s3Stub();
+            // A real server in place of the stub, such as the one that real-store.sh starts. Each run has its own folder there.
+            const folder = upstream && new URL(upstream);
+            if (folder) folder.pathname = `${folder.pathname.replace(/\/$/, "")}/${this.db.project}`;
+            this.s3 = await s3Stub(folder?.href);
             this.#services.push(this.s3);
+            if (upstream) await this.s3.store.assertUnversioned();
         }
         if (this.#closing) return;
         await this.db.start();
@@ -281,6 +289,15 @@ export class Lab {
             const tmp = join(this.dir, `tmp-${replica}`);
             mkdirSync(tmp);
             const settings = { ...env, TMP_FOLDER: tmp, DATABASE_URL: this.db.url(replica) };
+            // The same storage as each replica mounts it, such as two NFS mounts of one export. See FIL-02.
+            const mount = process.env[`VW_FAULT_FILES_${replica}`];
+            if (mount && !this.s3) {
+                const own = (folder) => join(resolve(mount), this.db.project, folder);
+                Object.assign(settings, { ATTACHMENTS_FOLDER: own("attachments"), SENDS_FOLDER: own("sends") });
+                this.files[replica] = own("");
+                mkdirSync(this.files[replica], { recursive: true });
+                this.mounted = true;
+            }
             if (replica === "B") settings.DOMAIN = this.server("A").url;
             this.#env.set(replica, settings);
             let server;
@@ -299,6 +316,11 @@ export class Lab {
         const server = this.#replicas.get(replica);
         assert.ok(server, `Unknown replica ${replica}`);
         return server;
+    }
+
+    // What a replica was started with
+    settings(replica) {
+        return this.#env.get(replica);
     }
 
     async call(replica, method, path, options, operation) {
@@ -420,7 +442,9 @@ export class Lab {
             }
         }));
         results.push(...await Promise.allSettled([this.db.close(), ...this.#services.map((service) => service.close())]));
-        rmSync(this.dir, { recursive: true, force: true });
+        // Each on its own: a mount that fails doesn't keep the others from being removed.
+        results.push(...await Promise.allSettled([...new Set([this.dir, this.files.A, this.files.B])].map(async (folder) =>
+            rmSync(folder, { recursive: true, force: true, maxRetries: 3 }))));
         const errors = results.filter(({ status }) => status === "rejected").map(({ reason }) => reason);
         if (errors.length) throw new AggregateError(errors, "Fault lab cleanup failed");
     }

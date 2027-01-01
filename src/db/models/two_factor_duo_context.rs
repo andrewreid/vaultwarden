@@ -49,7 +49,7 @@ impl TwoFactorDuoContext {
     }
 
     pub async fn find_expired(conn: &DbConn) -> Vec<Self> {
-        let now = Utc::now().timestamp();
+        let now = crate::jobs::now().timestamp();
         conn.run(move |conn| {
             twofactor_duo_ctx::table
                 .filter(twofactor_duo_ctx::exp.lt(now))

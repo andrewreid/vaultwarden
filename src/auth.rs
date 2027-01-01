@@ -1553,12 +1553,35 @@ impl AuthTokens {
     }
 }
 
-pub async fn refresh_tokens(
-    ip: &ClientIp,
-    refresh_token: &str,
-    client_id: Option<String>,
-    conn: &DbConn,
-) -> ApiResult<(Device, AuthTokens)> {
+pub(crate) struct VerifiedRefresh {
+    pub user: User,
+    pub device: Device,
+    pub expires_at: i64,
+    pub session: RefreshSession,
+}
+
+pub(crate) enum RefreshSession {
+    Native(NativeRefreshMethod),
+    Provider(sso::ProviderRefresh),
+}
+
+pub(crate) enum NativeRefreshMethod {
+    Password,
+    Webauthn,
+    SsoAuthOnly,
+}
+
+impl From<NativeRefreshMethod> for AuthMethod {
+    fn from(method: NativeRefreshMethod) -> Self {
+        match method {
+            NativeRefreshMethod::Password => Self::Password,
+            NativeRefreshMethod::Webauthn => Self::Webauthn,
+            NativeRefreshMethod::SsoAuthOnly => Self::Sso,
+        }
+    }
+}
+
+pub(crate) async fn verify_refresh(ip: &ClientIp, refresh_token: &str, conn: &DbConn) -> ApiResult<VerifiedRefresh> {
     let refresh_claims = match decode_refresh(refresh_token) {
         Err(err) => {
             error!("Failed to decode refresh_token from {}: {err:?}", ip.ip);
@@ -1579,22 +1602,28 @@ pub async fn refresh_tokens(
         err!("Impossible to find user")
     };
 
-    let auth_tokens = match refresh_claims.sub {
+    let session = match refresh_claims.sub {
         AuthMethod::Sso if CONFIG.sso_enabled() && CONFIG.sso_auth_only_not_session() => {
-            AuthTokens::new(&device, &user, refresh_claims.sub, client_id)
+            RefreshSession::Native(NativeRefreshMethod::SsoAuthOnly)
         }
         AuthMethod::Sso if CONFIG.sso_enabled() => {
-            sso::exchange_refresh_token(&device, &user, client_id, refresh_claims).await?
+            RefreshSession::Provider(sso::verify_refresh(refresh_claims.exp, refresh_claims.token).await?)
         }
         AuthMethod::Sso => err!("SSO is now disabled, Login again using email and master password"),
         AuthMethod::Password | AuthMethod::Webauthn if CONFIG.sso_enabled() && CONFIG.sso_only() => {
             err!("SSO is now required, Login again")
         }
-        AuthMethod::Password | AuthMethod::Webauthn => AuthTokens::new(&device, &user, refresh_claims.sub, client_id),
+        AuthMethod::Password => RefreshSession::Native(NativeRefreshMethod::Password),
+        AuthMethod::Webauthn => RefreshSession::Native(NativeRefreshMethod::Webauthn),
         _ => err!("Invalid auth method, cannot refresh token"),
     };
 
-    Ok((device, auth_tokens))
+    Ok(VerifiedRefresh {
+        user,
+        device,
+        expires_at: refresh_claims.exp,
+        session,
+    })
 }
 
 #[cfg(test)]

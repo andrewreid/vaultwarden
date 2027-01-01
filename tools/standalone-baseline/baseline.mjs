@@ -94,12 +94,19 @@ async function baseline() {
         if (!user || !password || !name) throw new Error(`Missing fixture credentials for ${database.service}`);
         process.env.VW_BASELINE_DATABASE_URL = `${database.scheme}://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${address}/${encodeURIComponent(name)}`;
 
+        const clientPrefix = await db.sqlClient();
+        const mysqlArgs = (user, password) => [backend, `--user=${user}`, `--password=${password}`, "--batch", "--skip-column-names", name];
         const sqlArgs = backend === "postgresql"
             ? ["psql", `--username=${user}`, `--dbname=${name}`, "--quiet", "--no-align", "--tuples-only", "--set=ON_ERROR_STOP=1"]
-            : [backend, `--user=${user}`, `--password=${password}`, "--batch", "--skip-column-names", name];
-        const client = [...await db.sqlClient(), ...sqlArgs];
+            : mysqlArgs(user, password);
+        const client = [...clientPrefix, ...sqlArgs];
         process.env.VW_BASELINE_SQL_CLIENT = client.join(" ");
         process.env.VW_BASELINE_SQL_CLIENT_ARGS = JSON.stringify(client);
+
+        // The bootstrap fixtures create databases. The PostgreSQL fixture user already has this privilege.
+        const admin = backend === "postgresql" ? client : [...clientPrefix, ...mysqlArgs("root", settings[`${database.prefix}_ROOT_PASSWORD`])];
+        process.env.VW_BASELINE_SQL_ADMIN = admin.join(" ");
+        process.env.VW_BASELINE_SQL_ADMIN_ARGS = JSON.stringify(admin);
     }
 
     const fixtures = s3 ? ["file-operations.test.mjs"] : readdirSync(here).filter((file) => file.endsWith(".test.mjs")).sort();

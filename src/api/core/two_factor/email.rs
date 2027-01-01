@@ -4,7 +4,7 @@ use rocket::{Route, serde::json::Json};
 use crate::{
     CONFIG,
     api::{
-        EmptyResult, JsonResult, PasswordOrOtpData,
+        ApiResult, EmptyResult, JsonResult, PasswordOrOtpData,
         core::{
             log_user_event,
             two_factor::{VerificationTokenData, generate_recover_code},
@@ -285,7 +285,7 @@ pub async fn validate_email_code_str(
     data: &str,
     ip: &std::net::IpAddr,
     conn: &DbConn,
-) -> EmptyResult {
+) -> ApiResult<i64> {
     let mut email_data = EmailTokenData::from_json(data)?;
     let mut twofactor =
         TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Email, conn).await.map_res("Two factor not found")?;
@@ -320,7 +320,8 @@ pub async fn validate_email_code_str(
 
     let dt = DateTime::from_timestamp(email_data.token_sent, 0).expect("Email token timestamp invalid.").naive_utc();
     let max_time = i64::from(CONFIG.email_expiration_time());
-    if dt + TimeDelta::try_seconds(max_time).unwrap() < Utc::now().naive_utc() {
+    let expires_at = dt + TimeDelta::try_seconds(max_time).unwrap();
+    if expires_at < Utc::now().naive_utc() {
         err!(
             "Token has expired",
             ErrorEvent {
@@ -329,7 +330,7 @@ pub async fn validate_email_code_str(
         )
     }
 
-    Ok(())
+    Ok(expires_at.and_utc().timestamp())
 }
 
 /// Data stored in the TwoFactor table in the db

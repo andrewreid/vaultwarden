@@ -1,32 +1,112 @@
 use std::{
     net::IpAddr,
+    slice::from_ref,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use chrono::{NaiveDateTime, Utc};
-use rmpv::Value;
 use rocket::{
     Route,
     futures::{SinkExt, StreamExt},
 };
 use rocket_ws::{Channel, Message, WebSocket, stream::DuplexStream};
-use tokio::sync::mpsc::{Receiver, Sender, error::TrySendError};
+use tokio::sync::mpsc::{Receiver, Sender};
 
 use crate::{
     CONFIG, Error,
     auth::{ClientIp, WsAccessTokenHeader},
     db::{
         DbConn,
-        models::{AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, PushId, Send as DbSend, User, UserId},
+        models::{
+            AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, OrganizationId, PushId, Send as DbSend,
+            User, UserId,
+        },
     },
+    provider::INSTANCE_ID,
 };
 
 use super::{
     push::push_auth_request, push::push_auth_response, push_cipher_update, push_folder_update, push_logout,
     push_send_update, push_user_update,
 };
+
+mod local;
+#[cfg(test)]
+mod tests;
+
+use local::LocalNotificationBus;
+
+const ENVELOPE_VERSION: u16 = 1;
+
+/// Publishes a best-effort hint without waiting for subscribers.
+pub(crate) trait NotificationBus {
+    #[allow(dead_code, reason = "pending provider integration")]
+    fn capabilities(&self) -> &'static [crate::provider::Capability];
+
+    fn publish(&self, envelope: NotificationEnvelope<'_>);
+}
+
+/// Internal metadata for a single publication. The client frames carry only the event.
+pub(crate) struct NotificationEnvelope<'a> {
+    #[allow(dead_code, reason = "pending provider integration")]
+    version: u16,
+    #[allow(dead_code, reason = "pending provider integration")]
+    event_id: uuid::Uuid,
+    #[allow(dead_code, reason = "pending provider integration")]
+    origin: uuid::Uuid,
+    event: NotificationEvent<'a>,
+}
+
+impl<'a> NotificationEnvelope<'a> {
+    fn new(event: NotificationEvent<'a>) -> Self {
+        Self {
+            version: ENVELOPE_VERSION,
+            event_id: uuid::Uuid::new_v4(),
+            origin: *INSTANCE_ID,
+            event,
+        }
+    }
+}
+
+enum NotificationEvent<'a> {
+    Users {
+        recipients: &'a [UserId],
+        update_type: UpdateType,
+        context_id: Option<&'a DeviceId>,
+        payload: &'a UpdatePayload<'a>,
+    },
+    AnonymousApproval {
+        user_id: &'a UserId,
+        request_id: &'a AuthRequestId,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum UpdatePayload<'a> {
+    User {
+        user_id: &'a UserId,
+        date: NaiveDateTime,
+        reason: Option<LogOutReason>,
+    },
+    Item {
+        id: &'a str,
+        user_id: &'a UserId,
+        revision_date: NaiveDateTime,
+    },
+    Cipher {
+        id: &'a str,
+        user_id: Option<&'a UserId>,
+        organization_id: Option<&'a OrganizationId>,
+        collection_ids: Option<&'a [CollectionId]>,
+        revision_date: NaiveDateTime,
+    },
+    AuthRequest {
+        user_id: &'a UserId,
+        request_id: &'a str,
+    },
+}
 
 pub static WS_USERS: LazyLock<Arc<WebSocketUsers>> = LazyLock::new(|| {
     Arc::new(WebSocketUsers {
@@ -264,60 +344,6 @@ async fn serve_ws_connection<G: Send>(
     Ok(())
 }
 
-//
-// Websockets server
-//
-
-fn serialize(val: &Value) -> Bytes {
-    use rmpv::encode::write_value;
-
-    let mut buf = Vec::new();
-    write_value(&mut buf, val).expect("Error encoding MsgPack");
-
-    // Add size bytes at the start
-    // Extracted from BinaryMessageFormat.js
-    let mut size: usize = buf.len();
-    let mut len_buf: Vec<u8> = Vec::new();
-
-    loop {
-        #[expect(clippy::cast_possible_truncation, reason = "masked to 7 bits, fits u8")]
-        let mut size_part = (size & 0x7f) as u8;
-        size >>= 7;
-
-        if size > 0 {
-            size_part |= 0x80;
-        }
-
-        len_buf.push(size_part);
-
-        if size == 0 {
-            break;
-        }
-    }
-
-    len_buf.append(&mut buf);
-    len_buf.into()
-}
-
-fn serialize_date(date: NaiveDateTime) -> Value {
-    let seconds: i64 = date.and_utc().timestamp();
-    let nanos: i64 = date.and_utc().timestamp_subsec_nanos().into();
-    let timestamp = (nanos << 34) | seconds;
-
-    let bs = timestamp.to_be_bytes();
-
-    // -1 is Timestamp
-    // https://github.com/msgpack/msgpack/blob/master/spec.md#timestamp-extension-type
-    Value::Ext(-1, bs.to_vec())
-}
-
-fn convert_option<T: Into<Value>>(option: Option<T>) -> Value {
-    match option {
-        Some(a) => a.into(),
-        None => Value::Nil,
-    }
-}
-
 const RECORD_SEPARATOR: u8 = 0x1e;
 const INITIAL_RESPONSE: Bytes = Bytes::from_static(&[0x7b, 0x7d, RECORD_SEPARATOR]); // {, }, <RS>
 const PING: Bytes = Bytes::from_static(&[0x02, 0x91, 0x06]);
@@ -336,38 +362,29 @@ static INITIAL_MESSAGE: InitialMessage<'static> = InitialMessage {
 // We attach the UUID to the sender so we can differentiate them when we need to remove them from the Vec
 type UserSenders = (uuid::Uuid, Sender<Message>);
 
-/// Returns the connections to drop. A full channel means the connection stopped reading: its task is stuck writing to
-/// the socket, and waiting for room would block the caller, which usually holds a database connection. Once all its
-/// senders are dropped, the connection ends as soon as its task can run again.
-fn queue_update(senders: &[UserSenders], data: &Bytes) -> Vec<uuid::Uuid> {
-    let mut stalled = Vec::new();
-    for (entry_uuid, sender) in senders {
-        match sender.try_send(Message::binary(data.clone())) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => stalled.push(*entry_uuid),
-            Err(e) => error!("Error sending WS update {e}"),
-        }
-    }
-    stalled
-}
-
 #[derive(Clone)]
 pub struct WebSocketUsers {
     map: Arc<dashmap::DashMap<String, Vec<UserSenders>>>,
 }
 
 impl WebSocketUsers {
-    fn send_update(&self, user_id: &UserId, data: &Bytes) {
-        let Some(senders) = self.map.get(user_id.as_ref()).map(|v| v.clone()) else {
-            return;
-        };
-        let stalled = queue_update(&senders, data);
-        if !stalled.is_empty() {
-            warn!("Dropping {} WS connection(s) of user {user_id} that stopped reading updates", stalled.len());
-            if let Some(mut entry) = self.map.get_mut(user_id.as_ref()) {
-                entry.retain(|(uuid, _)| !stalled.contains(uuid));
-            }
+    fn publish(
+        &self,
+        recipients: &[UserId],
+        update_type: UpdateType,
+        context_id: Option<&DeviceId>,
+        payload: UpdatePayload<'_>,
+    ) {
+        LocalNotificationBus {
+            users: self,
+            anonymous: &WS_ANONYMOUS_SUBSCRIPTIONS,
         }
+        .publish(NotificationEnvelope::new(NotificationEvent::Users {
+            recipients,
+            update_type,
+            context_id,
+            payload: &payload,
+        }));
     }
 
     // NOTE: The last modified date needs to be updated before calling these methods
@@ -376,14 +393,17 @@ impl WebSocketUsers {
         if *NOTIFICATIONS_DISABLED {
             return;
         }
-        let data = create_update(
-            vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.updated_at))],
-            ut,
-            None,
-        );
-
         if CONFIG.enable_websocket() {
-            self.send_update(&user.uuid, &data);
+            self.publish(
+                from_ref(&user.uuid),
+                ut,
+                None,
+                UpdatePayload::User {
+                    user_id: &user.uuid,
+                    date: user.updated_at,
+                    reason: None,
+                },
+            );
         }
 
         if CONFIG.push_enabled() {
@@ -407,15 +427,17 @@ impl WebSocketUsers {
         if *NOTIFICATIONS_DISABLED {
             return;
         }
-        let mut payload =
-            vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.updated_at))];
-        if let Some(reason) = reason {
-            payload.push(("Reason".into(), (reason as i32).into()));
-        }
-        let data = create_update(payload, UpdateType::LogOut, acting_device.map(|d| &d.uuid));
-
         if CONFIG.enable_websocket() {
-            self.send_update(&user.uuid, &data);
+            self.publish(
+                from_ref(&user.uuid),
+                UpdateType::LogOut,
+                acting_device.map(|d| &d.uuid),
+                UpdatePayload::User {
+                    user_id: &user.uuid,
+                    date: user.updated_at,
+                    reason,
+                },
+            );
         }
 
         if CONFIG.push_enabled() {
@@ -428,18 +450,17 @@ impl WebSocketUsers {
         if *NOTIFICATIONS_DISABLED {
             return;
         }
-        let data = create_update(
-            vec![
-                ("Id".into(), folder.uuid.to_string().into()),
-                ("UserId".into(), folder.user_uuid.to_string().into()),
-                ("RevisionDate".into(), serialize_date(folder.updated_at)),
-            ],
-            ut,
-            Some(&device.uuid),
-        );
-
         if CONFIG.enable_websocket() {
-            self.send_update(&folder.user_uuid, &data);
+            self.publish(
+                from_ref(&folder.user_uuid),
+                ut,
+                Some(&device.uuid),
+                UpdatePayload::Item {
+                    id: &folder.uuid,
+                    user_id: &folder.user_uuid,
+                    revision_date: folder.updated_at,
+                },
+            );
         }
 
         if CONFIG.push_enabled() {
@@ -460,35 +481,26 @@ impl WebSocketUsers {
         if *NOTIFICATIONS_DISABLED {
             return;
         }
-        let org_id = convert_option(cipher.organization_uuid.as_deref());
-        // Depending if there are collections provided or not, we need to have different values for the following variables.
-        // The user_uuid should be `null`, and the revision date should be set to now, else the clients won't sync the collection change.
-        let (user_id, collection_uuids, revision_date) = if let Some(collection_uuids) = collection_uuids {
-            (
-                Value::Nil,
-                Value::Array(collection_uuids.into_iter().map(|v| v.to_string().into()).collect::<Vec<Value>>()),
-                serialize_date(Utc::now().naive_utc()),
-            )
+        // Collection hints omit the user UUID and use the current time so the client syncs the collection change.
+        let (user_id, revision_date) = if collection_uuids.is_some() {
+            (None, Utc::now().naive_utc())
         } else {
-            (convert_option(cipher.user_uuid.as_deref()), Value::Nil, serialize_date(cipher.updated_at))
+            (cipher.user_uuid.as_ref(), cipher.updated_at)
         };
 
-        let data = create_update(
-            vec![
-                ("Id".into(), cipher.uuid.to_string().into()),
-                ("UserId".into(), user_id),
-                ("OrganizationId".into(), org_id),
-                ("CollectionIds".into(), collection_uuids),
-                ("RevisionDate".into(), revision_date),
-            ],
-            ut,
-            Some(&device.uuid), // Acting device id (unique device/app uuid)
-        );
-
         if CONFIG.enable_websocket() {
-            for uuid in user_ids {
-                self.send_update(uuid, &data);
-            }
+            self.publish(
+                user_ids,
+                ut,
+                Some(&device.uuid),
+                UpdatePayload::Cipher {
+                    id: &cipher.uuid,
+                    user_id,
+                    organization_id: cipher.organization_uuid.as_ref(),
+                    collection_ids: collection_uuids.as_deref(),
+                    revision_date,
+                },
+            );
         }
 
         if CONFIG.push_enabled() && user_ids.len() == 1 {
@@ -509,20 +521,17 @@ impl WebSocketUsers {
             return;
         }
 
-        let data = create_update(
-            vec![
-                ("Id".into(), send.uuid.to_string().into()),
-                ("UserId".into(), send.user_uuid.to_string().into()),
-                ("RevisionDate".into(), serialize_date(send.revision_date)),
-            ],
-            ut,
-            None,
-        );
-
         if CONFIG.enable_websocket() {
-            for uuid in user_ids {
-                self.send_update(uuid, &data);
-            }
+            self.publish(
+                user_ids,
+                ut,
+                None,
+                UpdatePayload::Item {
+                    id: &send.uuid,
+                    user_id: &send.user_uuid,
+                    revision_date: send.revision_date,
+                },
+            );
         }
         if CONFIG.push_enabled() && user_ids.len() == 1 {
             push_send_update(ut, send, device, conn).await;
@@ -534,13 +543,16 @@ impl WebSocketUsers {
         if *NOTIFICATIONS_DISABLED {
             return;
         }
-        let data = create_update(
-            vec![("Id".into(), auth_request_uuid.to_owned().into()), ("UserId".into(), user_id.to_string().into())],
-            UpdateType::AuthRequest,
-            Some(&device.uuid),
-        );
         if CONFIG.enable_websocket() {
-            self.send_update(user_id, &data);
+            self.publish(
+                from_ref(user_id),
+                UpdateType::AuthRequest,
+                Some(&device.uuid),
+                UpdatePayload::AuthRequest {
+                    user_id,
+                    request_id: auth_request_uuid,
+                },
+            );
         }
 
         if CONFIG.push_enabled() {
@@ -559,13 +571,16 @@ impl WebSocketUsers {
         if *NOTIFICATIONS_DISABLED {
             return;
         }
-        let data = create_update(
-            vec![("Id".into(), auth_request_id.to_string().into()), ("UserId".into(), user_id.to_string().into())],
-            UpdateType::AuthRequestResponse,
-            Some(&device.uuid),
-        );
         if CONFIG.enable_websocket() {
-            self.send_update(user_id, &data);
+            self.publish(
+                from_ref(user_id),
+                UpdateType::AuthRequestResponse,
+                Some(&device.uuid),
+                UpdatePayload::AuthRequest {
+                    user_id,
+                    request_id: auth_request_id,
+                },
+            );
         }
 
         if CONFIG.push_enabled() {
@@ -604,83 +619,19 @@ impl AnonymousWebSocketSubscriptions {
         }
     }
 
-    fn send_update(&self, token: &str, data: &Bytes) {
-        // Clone the senders so the map isn't kept locked while sending.
-        let senders = self.map.get(token).map_or_default(|v| v.clone());
-        let stalled = queue_update(&senders, data);
-        if !stalled.is_empty() {
-            warn!("Dropping {} anonymous WS connection(s) that stopped reading updates", stalled.len());
-            if let Some(mut entry) = self.map.get_mut(token) {
-                entry.retain(|(uuid, _)| !stalled.contains(uuid));
-            }
-        }
-    }
-
     pub fn send_auth_response(&self, user_id: &UserId, auth_request_id: &AuthRequestId) {
         if !CONFIG.enable_websocket() {
             return;
         }
-        let data = create_anonymous_update(
-            vec![("Id".into(), auth_request_id.to_string().into()), ("UserId".into(), user_id.to_string().into())],
-            UpdateType::AuthRequestResponse,
-            user_id,
-        );
-        self.send_update(auth_request_id, &data);
-    }
-}
-
-/* Message Structure
-[
-    1, // MessageType.Invocation
-    {}, // Headers (map)
-    null, // InvocationId
-    "ReceiveMessage", // Target
-    [ // Arguments
-        {
-            "ContextId": acting_device_id || Nil,
-            "Type": ut as i32,
-            "Payload": {}
+        LocalNotificationBus {
+            users: &WS_USERS,
+            anonymous: self,
         }
-    ]
-]
-*/
-fn create_update(payload: Vec<(Value, Value)>, ut: UpdateType, acting_device_id: Option<&DeviceId>) -> Bytes {
-    use rmpv::Value as V;
-
-    let value = V::Array(vec![
-        1.into(),
-        V::Map(vec![]),
-        V::Nil,
-        "ReceiveMessage".into(),
-        V::Array(vec![V::Map(vec![
-            ("ContextId".into(), acting_device_id.map_or(V::Nil, |v| v.to_string().into())),
-            ("Type".into(), (ut as i32).into()),
-            ("Payload".into(), payload.into()),
-        ])]),
-    ]);
-
-    serialize(&value)
-}
-
-fn create_anonymous_update(payload: Vec<(Value, Value)>, ut: UpdateType, user_id: &UserId) -> Bytes {
-    use rmpv::Value as V;
-
-    let value = V::Array(vec![
-        1.into(),
-        V::Map(vec![]),
-        V::Nil,
-        // This word is misspelled, but upstream has this too
-        // https://github.com/bitwarden/server/blob/dff9f1cf538198819911cf2c20f8cda3307701c5/src/Notifications/HubHelpers.cs#L86
-        // https://github.com/bitwarden/clients/blob/9612a4ac45063e372a6fbe87eb253c7cb3c588fb/libs/common/src/auth/services/anonymous-hub.service.ts#L45
-        "AuthRequestResponseRecieved".into(),
-        V::Array(vec![V::Map(vec![
-            ("Type".into(), (ut as i32).into()),
-            ("Payload".into(), payload.into()),
-            ("UserId".into(), user_id.to_string().into()),
-        ])]),
-    ]);
-
-    serialize(&value)
+        .publish(NotificationEnvelope::new(NotificationEvent::AnonymousApproval {
+            user_id,
+            request_id: auth_request_id,
+        }));
+    }
 }
 
 /// Why a logout was pushed, absent for a plain one.
@@ -730,29 +681,3 @@ pub enum UpdateType {
 
 pub type Notify<'a> = &'a rocket::State<Arc<WebSocketUsers>>;
 pub type AnonymousNotify<'a> = &'a rocket::State<Arc<AnonymousWebSocketSubscriptions>>;
-
-#[cfg(test)]
-mod tests {
-    use tokio::sync::mpsc::channel;
-
-    use super::*;
-
-    #[test]
-    fn stalled_connection_is_dropped_and_the_others_get_the_update() {
-        let users = WebSocketUsers {
-            map: Arc::new(dashmap::DashMap::new()),
-        };
-        let user_id = UserId::from(String::from("4ff0f0a4-0aa4-4c1d-9d43-1f2bd4d5e8b1"));
-        let (stalled_tx, _stalled_rx) = channel(1);
-        stalled_tx.try_send(Message::binary(vec![0])).unwrap();
-        let (active_tx, mut active_rx) = channel(1);
-        let active_uuid = uuid::Uuid::new_v4();
-        users.map.insert(user_id.to_string(), vec![(uuid::Uuid::new_v4(), stalled_tx), (active_uuid, active_tx)]);
-
-        users.send_update(&user_id, &Bytes::from_static(b"update"));
-
-        assert!(active_rx.try_recv().is_ok());
-        let remaining: Vec<_> = users.map.get(user_id.as_ref()).unwrap().iter().map(|(uuid, _)| *uuid).collect();
-        assert_eq!(remaining, [active_uuid]);
-    }
-}

@@ -7,7 +7,9 @@ use std::{
 use super::{Config, ConfigFileStatus};
 
 mod admin;
+mod manager;
 mod s3;
+mod store;
 
 const CHILD: &str = "VAULTWARDEN_CONFIG_FIXTURE_CHILD";
 
@@ -48,7 +50,9 @@ fn with_fixture(check_child: impl FnOnce(&Path, &mut Command), test: impl AsyncF
         let current = env::current_dir().unwrap().canonicalize().unwrap();
         assert_eq!(current, Path::new(&directory));
         assert!(current.file_name().unwrap().to_string_lossy().starts_with("vaultwarden-config-"));
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(test());
+        // With a single thread for file operations, a test that occupies it pauses them all.
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_all().max_blocking_threads(1).build().unwrap().block_on(test());
         return;
     }
 
@@ -71,6 +75,29 @@ fn assert_child_output(output: &Output, code: i32, message: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(code), "{stdout}\n{stderr}");
     assert!(stdout.contains(message) || stderr.contains(message), "{stdout}\n{stderr}");
+}
+
+#[test]
+fn startup_prints_the_configured_saved_config_path() {
+    const PATH: &str = "data/nested/preferences.json";
+    const NOTICE: &str = "[INFO] Using saved config from `data/nested/preferences.json` for configuration.";
+
+    with_fixture(
+        |root, command| {
+            fs::create_dir(root.join("data/nested")).unwrap();
+            fs::write(root.join(PATH), r#"{"signups_allowed":false}"#).unwrap();
+            command.env("CONFIG_FILE", PATH);
+
+            let output = command.output().unwrap();
+            assert_child_output(&output, 0, "1 passed; 0 failed");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.lines().any(|line| line == NOTICE), "{stdout}");
+        },
+        async || {
+            assert!(matches!(super::CONFIG.get_config_file_status(), ConfigFileStatus::Loaded));
+            assert!(!super::CONFIG.signups_allowed());
+        },
+    );
 }
 
 #[test]
@@ -139,7 +166,7 @@ fn load_does_not_create_missing_config_directory() {
 }
 
 #[test]
-fn bare_relative_config_file_loads_as_missing_and_save_changes_only_live_config() {
+fn bare_relative_config_file_loads_as_missing_and_rejects_save() {
     run_isolated(
         |root, command| {
             fs::write(root.join("preferences.json"), r#"{"signups_allowed":false}"#).unwrap();
@@ -154,8 +181,8 @@ fn bare_relative_config_file_loads_as_missing_and_save_changes_only_live_config(
             let update = serde_json::from_str(r#"{"signups_allowed":false}"#).unwrap();
             let error = config.update_config(update, true).await.unwrap_err();
             assert!(format!("{error:?}").contains("root is not specified"), "{error:?}");
-            assert!(!config.signups_allowed());
-            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::Loaded));
+            assert!(config.signups_allowed());
+            assert!(matches!(config.get_config_file_status(), ConfigFileStatus::NotFound));
             assert!(!Path::new("preferences.json").exists());
             assert!(!Path::new("data/config.json").exists());
         },

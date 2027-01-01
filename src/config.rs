@@ -3,10 +3,7 @@ use std::{
     fmt,
     io::Write,
     process::exit,
-    sync::{
-        LazyLock, RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{LazyLock, Mutex, atomic::AtomicBool},
 };
 
 use job_scheduler_ng::Schedule;
@@ -22,19 +19,14 @@ use crate::{
     },
 };
 
+mod manager;
+mod store;
 #[cfg(test)]
 mod tests;
 
-static CONFIG_FILE: LazyLock<String> = LazyLock::new(|| {
-    let data_folder = get_env("DATA_FOLDER").unwrap_or_else(|| String::from("data"));
-    get_env("CONFIG_FILE").unwrap_or_else(|| storage::join_path(&data_folder, "config.json"))
-});
-
-static CONFIG_FILE_PARENT_DIR: LazyLock<String> =
-    LazyLock::new(|| storage::parent(&CONFIG_FILE).unwrap_or_else(|| "data".to_owned()));
-
-static CONFIG_FILENAME: LazyLock<String> =
-    LazyLock::new(|| storage::file_name(&CONFIG_FILE).unwrap_or_else(|| "config.json".to_owned()));
+use manager::ConfigManager;
+pub use store::ConfigFileStatus;
+use store::JsonFileConfigStore;
 
 pub static SKIP_CONFIG_VALIDATION: AtomicBool = AtomicBool::new(false);
 
@@ -56,6 +48,12 @@ pub static CONFIG: LazyLock<Config> = LazyLock::new(|| {
         exit(12)
     })
 });
+
+pub struct Config {
+    manager: ConfigManager<JsonFileConfigStore>,
+    templates: Handlebars<'static>,
+    rocket_shutdown_handle: Mutex<Option<rocket::Shutdown>>,
+}
 
 pub type Pass = String;
 
@@ -149,21 +147,6 @@ macro_rules! make_config {
             $name:ident : $ty:ident, $editable:literal, $none_action:ident $(, $default:expr)?;
         )+},
     )+) => {
-        pub struct Config { inner: RwLock<Inner> }
-
-        struct Inner {
-            rocket_shutdown_handle: Option<rocket::Shutdown>,
-
-            templates: Handlebars<'static>,
-            config: ConfigItems,
-
-            _env: ConfigBuilder,
-            _usr: ConfigBuilder,
-
-            _overrides: Vec<&'static str>,
-            _config_file_status: ConfigFileStatus,
-        }
-
         // Custom Deserialize for ConfigBuilder, mainly based upon https://serde.rs/deserialize-struct.html
         // This deserialize doesn't care if there are keys missing, or if there are duplicate keys
         // In case of duplicate keys (which should never be possible unless manually edited), the last value is used!
@@ -284,24 +267,6 @@ macro_rules! make_config {
                 builder
             }
 
-            async fn from_file() -> Result<Option<Self>, Error> {
-                // The Fs operator would create the folder if it doesn't exist, which we never want
-                if !CONFIG_FILE_PARENT_DIR.starts_with("s3://") && !std::path::Path::new(&*CONFIG_FILE_PARENT_DIR).is_dir() {
-                    return Ok(None);
-                }
-                let operator = storage::operator_for_path(&CONFIG_FILE_PARENT_DIR)?;
-                let config_bytes = match operator.read(&CONFIG_FILENAME).await {
-                    Ok(bytes) => bytes,
-                    // No config file is fine, should not return any error
-                    Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(None),
-                    // Any other error might be an issue and should be passed back to the caller
-                    Err(e) => return Err(e.into()),
-                };
-                let builder = serde_json::from_slice(&config_bytes.to_vec())?;
-                println!("[INFO] Using saved config from `{}` for configuration.\n", *CONFIG_FILE);
-                Ok(Some(builder))
-            }
-
             fn clear_non_editable(&mut self) {
                 $($(
                     if !$editable {
@@ -408,7 +373,7 @@ macro_rules! make_config {
             $($(
                 $(#[doc = $doc])+
                 pub fn $name(&self) -> make_config! {@type $ty, $none_action} {
-                    self.inner.read().unwrap().config.$name.clone()
+                    self.manager.active().config.$name.clone()
                 }
             )+)+
 
@@ -430,11 +395,9 @@ macro_rules! make_config {
                     }
                 }
 
-                let (def, cfg, overridden) = {
-                    // Lock the inner as short as possible and clone what is needed to prevent deadlocks
-                    let inner = &self.inner.read().unwrap();
-                    (inner._env.build(), inner.config.clone(), inner._overrides.clone())
-                };
+                let def = self.manager.environment();
+                let active = self.manager.active();
+                let cfg = &active.config;
 
                 let data: Vec<GroupData> = vec![
                 $( // This repetition is for each group
@@ -452,7 +415,7 @@ macro_rules! make_config {
                                 default: serde_json::to_value(&def.$name).unwrap_or_default(),
                                 r#type: get_form_type(stringify!($ty)),
                                 doc: get_doc(concat!($($doc),+)),
-                                overridden: overridden.contains(&pastey::paste!(stringify!([<$name:upper>]))),
+                                overridden: active.overrides.contains(&pastey::paste!(stringify!([<$name:upper>]))),
                                 test_only: make_config! { @test_only $none_action },
                             },
                         )+], // End of elements repetition
@@ -520,11 +483,8 @@ macro_rules! make_config {
                     "yubico_server",
                 ];
 
-                let cfg = {
-                    // Lock the inner as short as possible and clone what is needed to prevent deadlocks
-                    let inner = &self.inner.read().unwrap();
-                    inner.config.clone()
-                };
+                let active = self.manager.active();
+                let cfg = &active.config;
 
                 serde_json::Value::Object({
                     let mut json = serde_json::Map::new();
@@ -542,15 +502,11 @@ macro_rules! make_config {
             }
 
             pub fn get_overrides(&self) -> Vec<&'static str> {
-                let overrides = {
-                    let inner = &self.inner.read().unwrap();
-                    inner._overrides.clone()
-                };
-                overrides
+                self.manager.active().overrides.clone()
             }
 
             pub fn get_config_file_status(&self) -> ConfigFileStatus {
-                self.inner.read().unwrap()._config_file_status
+                self.manager.active().status
             }
         }
     };
@@ -1625,72 +1581,23 @@ pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
     "pm-35928-premium-user-health-reports",  // Browser(2026.10.0-)
 ];
 
-#[derive(Clone, Copy, Serialize)]
-pub enum ConfigFileStatus {
-    NotFound,
-    Loaded,
-    Error,
-}
-
 impl Config {
     pub async fn load() -> Result<Self, Error> {
         // Loading from env and file
         let env = ConfigBuilder::from_env();
-        let (usr, config_file_status) = match ConfigBuilder::from_file().await {
-            Ok(Some(usr)) => (usr, ConfigFileStatus::Loaded),
-            Ok(None) => (ConfigBuilder::default(), ConfigFileStatus::NotFound),
-            Err(e) => {
-                println!(
-                    "[ERROR] Failed to load configuration from `{}`\n\
-                    #####################################################################################\n\
-                    # The file seems to exist but might contain invalid JSON or invalid values.         #\n\
-                    # Check the syntax and make sure every value is valid and within its allowed range. #\n\
-                    # This file is not used until those errors are resolved.                            #\n\
-                    #####################################################################################\n\
-                {e:?}\n",
-                    *CONFIG_FILE
-                );
-                (ConfigBuilder::default(), ConfigFileStatus::Error)
-            }
-        };
-
-        // Create merged config, config file overwrites env
-        let mut overrides = Vec::new();
-        let builder = env.merge(&usr, true, &mut overrides);
-
-        if builder.icon_blacklist_regex.is_some() || builder.icon_blacklist_non_global_ips.is_some() {
-            // We can't use warn! here because logging isn't setup yet.
-            println!(
-                "[DEPRECATED]: `ICON_BLACKLIST_REGEX` or `ICON_BLACKLIST_NON_GLOBAL_IPS` is set. Please use \
-                 `HTTP_REQUEST_BLOCK_REGEX` and `HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS` instead."
-            );
-        }
-
-        // Fill any missing with defaults
-        let config = builder.build();
-        if !SKIP_CONFIG_VALIDATION.load(Ordering::Relaxed) {
-            builder.warn_test_only_options();
-            validate_config(&config, false)?;
-        }
+        let data_folder = get_env("DATA_FOLDER").unwrap_or_else(|| String::from("data"));
+        let path = get_env("CONFIG_FILE").unwrap_or_else(|| storage::join_path(&data_folder, "config.json"));
+        let manager = ConfigManager::load(env, JsonFileConfigStore::new(path.clone()), &path).await?;
 
         Ok(Self {
-            inner: RwLock::new(Inner {
-                rocket_shutdown_handle: None,
-                templates: load_templates(&config.templates_folder),
-                config,
-                _env: env,
-                _usr: usr,
-                _overrides: overrides,
-                _config_file_status: config_file_status,
-            }),
+            templates: load_templates(&manager.active().config.templates_folder),
+            manager,
+            rocket_shutdown_handle: Mutex::new(None),
         })
     }
 
     pub async fn update_config(&self, other: ConfigBuilder, ignore_non_editable: bool) -> Result<(), Error> {
-        // Remove default values
-        //let builder = other.remove(&self.inner.read().unwrap()._env);
-
-        // TODO: Remove values that are defaults, above only checks those set by env and not the defaults
+        // TODO: Remove values that are defaults
         let mut builder = other;
 
         // Remove values that are not editable
@@ -1698,34 +1605,8 @@ impl Config {
             builder.clear_non_editable();
         }
 
-        // Serialize now before we consume the builder
-        let config_str = serde_json::to_string_pretty(&builder)?;
-
-        // Prepare the combined config
-        let mut overrides = Vec::new();
-        let config = {
-            let env = &self.inner.read().unwrap()._env;
-            env.merge(&builder, false, &mut overrides).build()
-        };
-        validate_config(&config, true)?;
-
-        // Save both the user and the combined config
-        {
-            let mut writer = self.inner.write().unwrap();
-            writer.config = config;
-            writer._usr = builder;
-            writer._overrides = overrides;
-            writer._config_file_status = ConfigFileStatus::Loaded;
-        }
-
-        //Save to file
-        let operator = storage::operator_for_path(&CONFIG_FILE_PARENT_DIR)?;
-        operator.write(&CONFIG_FILENAME, config_str).await?;
-
         // Invalidate CSS Cache because several config items might have impact on the rendered CSS
-        crate::api::invalidate_css_cache();
-
-        Ok(())
+        self.manager.save(builder, crate::api::invalidate_css_cache).await
     }
 
     /// Tests whether an email's domain is allowed. A domain is allowed if it
@@ -1791,39 +1672,17 @@ impl Config {
     }
 
     pub async fn delete_user_config(&self) -> Result<(), Error> {
-        let operator = storage::operator_for_path(&CONFIG_FILE_PARENT_DIR)?;
-        operator.delete(&CONFIG_FILENAME).await?;
-
-        // Empty user config
-        let usr = ConfigBuilder::default();
-
-        // Config now is env + defaults
-        let config = {
-            let env = &self.inner.read().unwrap()._env;
-            env.build()
-        };
-
-        // Save configs
-        {
-            let mut writer = self.inner.write().unwrap();
-            writer.config = config;
-            writer._usr = usr;
-            writer._overrides = Vec::new();
-            writer._config_file_status = ConfigFileStatus::NotFound;
-        }
-
         // Invalidate CSS Cache because several config items might have impact on the rendered CSS
-        crate::api::invalidate_css_cache();
-
-        Ok(())
+        self.manager.reset(crate::api::invalidate_css_cache).await
     }
 
     pub fn private_rsa_key(&self) -> String {
         storage::with_extension(&self.rsa_key_filename(), "pem")
     }
     pub fn mail_enabled(&self) -> bool {
-        let inner = &self.inner.read().unwrap().config;
-        inner._enable_smtp && (inner.smtp_host.is_some() || inner.use_sendmail)
+        let active = self.manager.active();
+        let config = &active.config;
+        config._enable_smtp && (config.smtp_host.is_some() || config.use_sendmail)
     }
 
     pub fn is_webauthn_2fa_supported(&self) -> bool {
@@ -1855,23 +1714,21 @@ impl Config {
             let hb = load_templates(CONFIG.templates_folder());
             hb.render(name, data).map_err(Into::into)
         } else {
-            let hb = &self.inner.read().unwrap().templates;
-            hb.render(name, data).map_err(Into::into)
+            self.templates.render(name, data).map_err(Into::into)
         }
     }
 
     pub fn render_fallback_template<T: serde::ser::Serialize>(&self, name: &str, data: &T) -> Result<String, Error> {
-        let hb = &self.inner.read().unwrap().templates;
-        hb.render(&format!("fallback_{name}"), data).map_err(Into::into)
+        self.templates.render(&format!("fallback_{name}"), data).map_err(Into::into)
     }
 
     pub fn set_rocket_shutdown_handle(&self, handle: rocket::Shutdown) {
-        self.inner.write().unwrap().rocket_shutdown_handle = Some(handle);
+        *self.rocket_shutdown_handle.lock().unwrap() = Some(handle);
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut c) = self.inner.write()
-            && let Some(handle) = c.rocket_shutdown_handle.take()
+        if let Ok(mut c) = self.rocket_shutdown_handle.lock()
+            && let Some(handle) = c.take()
         {
             handle.notify();
         }

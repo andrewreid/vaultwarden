@@ -168,6 +168,7 @@ export function createDatabase(runtime, project, database, { fault = false, diag
             command([...args, "--filter", `label=com.docker.compose.project=${project}`], { timeout: 5_000 })));
         const logs = () => compose(["logs", "--no-color", "--tail", "100", service], { timeout: 5_000 });
         return {
+            dockerContext: env.DOCKER_CONTEXT,
             start(cancel) {
                 const up = () => compose(["up", "--detach", ...(fault ? [] : ["--wait"]), service],
                     { timeout: fault ? startupTimeout : 0, cancel, stderr: !fault, stdout: !fault });
