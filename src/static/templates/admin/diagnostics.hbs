@@ -5,9 +5,9 @@
         {{#if page_data.ha}}
         <h3>Managed configuration</h3>
         <dl class="row">
-            <dt class="col-sm-5">Intended release</dt>
+            <dt class="col-sm-5">Release pinned for this process</dt>
             <dd class="col-sm-7"><code class="text-break">{{page_data.ha.intended_revision}}</code></dd>
-            <dt class="col-sm-5">Applied release</dt>
+            <dt class="col-sm-5">Release loaded by this process</dt>
             <dd class="col-sm-7"><code class="text-break">{{page_data.ha.applied_revision}}</code></dd>
             <dt class="col-sm-5">Policy fingerprint</dt>
             <dd class="col-sm-7"><code class="text-break">{{page_data.ha.policy_fingerprint}}</code></dd>

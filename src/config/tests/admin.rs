@@ -527,9 +527,12 @@ fn managed_admin_blocks_edits_and_projects_release_metadata_without_secrets() {
             assert_eq!(CONFIG.update_config(update(), true).await.unwrap_err().message(), refusal);
             assert_eq!(CONFIG.delete_user_config().await.unwrap_err().message(), refusal);
             let refresh = || panic!("a refused store mutation triggered activation");
-            assert!(CONFIG.manager.save(update(), refresh).await.is_err());
+            let store_refusal = format!(
+                "Configuration is managed. Release {revision} is read-only. Deploy a new release to change it."
+            );
+            assert_eq!(CONFIG.manager.save(update(), refresh).await.unwrap_err().message(), store_refusal);
             unchanged();
-            assert!(CONFIG.manager.reset(refresh).await.is_err());
+            assert_eq!(CONFIG.manager.reset(refresh).await.unwrap_err().message(), store_refusal);
             unchanged();
 
             let settings = client.get("/admin").dispatch().await;

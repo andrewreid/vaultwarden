@@ -2,10 +2,12 @@
 // These fixtures start their own servers, so they don't run against one that is already running.
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 
+import { adminDiagnostics, normalizeAdminDiagnostics, standaloneDiagnosticsKeys } from "./admin-diagnostics.mjs";
 import { JOBS, WITH_EVENTS, eager, eagerJobs, jobsThatRan, runs } from "./jobs.mjs";
-import { EXTERNAL_URL, Recorder, Server, encrypted, matchesExpected, normalize, signUp, until } from "./lib.mjs";
+import { EXTERNAL_URL, Recorder, Server, boundedFetch, encrypted, matchesExpected, normalize, signUp, until } from "./lib.mjs";
 
 const options = { skip: EXTERNAL_URL && "needs to start the server itself" };
 
@@ -58,6 +60,33 @@ test("effective configuration", options, async (t) => {
     } finally {
         await server.stop();
     }
+});
+
+test("standalone admin pages match their goldens", {
+    skip: options.skip || (process.env.VW_BASELINE_DATABASE_URL && "the HTML fixture uses SQLite"),
+}, async (t) => {
+    const server = await Server.start({
+        DATA_FOLDER: ".",
+        DOMAIN: "http://localhost",
+        DATABASE_URL: "sqlite://./db.sqlite3",
+        HTTP_REQUEST_BLOCK_REGEX: "github\\.com",
+    });
+    t.after(() => server.stop());
+    const read = async (path) => {
+        const response = await boundedFetch(`${server.url}${path}`);
+        assert.equal(response.status, 200, path);
+        return response.text();
+    };
+    const settings = await read("/admin");
+    const diagnostics = await read("/admin/diagnostics");
+    assert.deepEqual(Object.keys(adminDiagnostics(diagnostics)).sort(), standaloneDiagnosticsKeys);
+
+    // Digest each complete page so the fixtures don't duplicate the templates and form.
+    const digest = (html) => createHash("sha256").update(html).digest("hex");
+    matchesExpected(t, "admin-html", {
+        settings: digest(settings),
+        diagnostics: digest(normalizeAdminDiagnostics(diagnostics)),
+    });
 });
 
 test("jobs that run", options, async (t) => {

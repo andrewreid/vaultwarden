@@ -282,15 +282,22 @@ impl AdminTemplateData {
     }
 }
 
-fn render_admin_page() -> ApiResult<Html<String>> {
-    let settings_json = if let Some(ha) = CONFIG.ha_diagnostics() {
-        json!({ "ha": ha })
+fn settings_page_data(managed: bool, ha: Option<Value>) -> ApiResult<Value> {
+    if managed {
+        let ha = ha.ok_or_else(|| {
+            Error::new_msg("Managed configuration metadata is unavailable.").with_code(Status::InternalServerError.code)
+        })?;
+        Ok(json!({ "ha": ha }))
     } else {
-        json!({
+        Ok(json!({
             "config": CONFIG.prepare_json(),
             "can_backup": *CAN_BACKUP,
-        })
-    };
+        }))
+    }
+}
+
+fn render_admin_page() -> ApiResult<Html<String>> {
+    let settings_json = settings_page_data(CONFIG.managed_revision().is_some(), CONFIG.ha_diagnostics())?;
     let text = AdminTemplateData::new("admin/settings", settings_json).render()?;
     Ok(Html(text))
 }
@@ -981,6 +988,13 @@ impl<'r> FromRequest<'r> for AdminToken {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_settings_require_release_metadata() {
+        let error = settings_page_data(true, None).unwrap_err();
+        assert_eq!(error.get_code(), Status::InternalServerError.code);
+        assert_eq!(error.message(), "Managed configuration metadata is unavailable.");
+    }
 
     #[test]
     fn validate_web_vault_compare() {

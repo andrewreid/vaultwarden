@@ -12,7 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
-import { Recorder, Server, encrypted, signUp, until } from "../standalone-baseline/lib.mjs";
+import { adminDiagnostics, standaloneDiagnosticsKeys } from "../standalone-baseline/admin-diagnostics.mjs";
+import { Recorder, Server, boundedFetch, encrypted, signUp, until } from "../standalone-baseline/lib.mjs";
 import { PostgresProxy } from "../standalone-baseline/pg-proxy.mjs";
 import { Lab } from "./lab.mjs";
 import { WriterPair } from "./writer-pair.mjs";
@@ -235,6 +236,109 @@ describe("CFG-05 managed startup", { timeout: 420_000 }, () => {
         await Promise.all([startedA, startedB]);
         assert.deepEqual(await appliedVersions(database), versions);
         assert.ok(!a.server.log.includes(WAITING));
+    });
+
+    test("managed admin requires a session and renders release diagnostics without secrets", async (t) => {
+        const database = await createDatabase();
+        const paths = Object.fromEntries([
+            "data_folder", "tmp_folder", "icon_cache_folder", "attachments_folder", "sends_folder",
+            "templates_folder", "rsa_key_filename",
+        ].map((name) => [name, secret(name) + "+canary"]));
+        const credentials = {
+            admin_token: secret("admin") + "+canary",
+            hibp_api_key: secret("hibp") + "+canary",
+            push_installation_id: secret("push-id") + "+canary",
+            push_installation_key: PUSH_KEY,
+            sso_client_secret: secret("sso") + "+canary",
+            yubico_secret_key: secret("yubico") + "+canary",
+            duo_skey: secret("duo") + "+canary",
+            smtp_password: SMTP_PASSWORD,
+        };
+        const { data_folder, tmp_folder, ...sharedPaths } = paths;
+        const shared = Object.fromEntries(Object.entries(sharedPaths).map(([name, path]) => [name, join(root, path)]));
+        mkdirSync(join(root, data_folder));
+        writeFileSync(`${shared.rsa_key_filename}.pem`, key, { mode: 0o600 });
+        const release = deploy({
+            ...shared,
+            ...credentials,
+            disable_admin_token: false,
+            _enable_duo: false,
+            _enable_smtp: false,
+            _enable_yubico: false,
+            http_request_block_regex: "github\\.com",
+        });
+        const a = await replica(t, database, "admin-site", {
+            ...release, DATA_FOLDER: join(root, data_folder), TMP_FOLDER: join(root, tmp_folder),
+        });
+        const server = await a.start();
+        const { policy: fingerprint } = announced(server);
+        const revision = release.VW_HA_POLICY_REVISION;
+        const post = (path, cookie) => boundedFetch(`${server.url}${path}`, {
+            method: "POST",
+            headers: { "content-type": "application/json", ...(cookie && { cookie }) },
+            body: "{}",
+        });
+        for (const path of ["/admin/config", "/admin/config/delete"]) {
+            const response = await post(path);
+            assert.equal(response.status, 401, path);
+            assert.ok(!(await response.text()).includes(revision), path);
+        }
+        const login = await boundedFetch(`${server.url}/admin`, {
+            method: "POST",
+            body: new URLSearchParams({ token: credentials.admin_token }),
+            redirect: "manual",
+        });
+        assert.equal(login.status, 200);
+        const cookie = login.headers.getSetCookie()[0]?.split(";")[0];
+        assert.ok(cookie, "admin login issues a session");
+        for (const path of ["/admin/config", "/admin/config/delete"]) {
+            assert.equal((await post(path, cookie)).status, 409, path);
+        }
+        const get = async (path) => {
+            const response = await boundedFetch(`${server.url}${path}`, { headers: { cookie } });
+            assert.equal(response.status, 200, path);
+            return response.text();
+        };
+        const settings = await get("/admin");
+        assert.match(settings, /id="managed-config"/);
+        assert.doesNotMatch(settings, /admin_settings\.js|id="config-form"/);
+
+        const page = await get("/admin/diagnostics");
+        const canaries = { ...paths, ...credentials, database_url: DATABASE_PASSWORD };
+        for (const [field, value] of Object.entries(canaries)) {
+            const values = [value];
+            if (field in paths) values.push(join(root, value));
+            if (field === "database_url") values.push(a.proxy.url);
+            for (const original of values) {
+                const bytes = Buffer.from(original);
+                for (const encoded of [original, encodeURIComponent(original), bytes.toString("base64"), bytes.toString("base64url")]) {
+                    assert.ok(!page.includes(encoded), `${field} appears in the diagnostics page`);
+                    assert.ok(!settings.includes(encoded), `${field} appears in the settings page`);
+                }
+            }
+        }
+
+        const diagnostics = adminDiagnostics(page);
+        assert.deepEqual(Object.keys(diagnostics).sort(), [...standaloneDiagnosticsKeys, "ha"].sort());
+        assert.deepEqual({ ...diagnostics.ha, local_settings: diagnostics.ha.local_settings.toSorted() }, {
+            mode: "managed",
+            profile: "standalone",
+            deployment_id: DEPLOYMENT,
+            site_id: "admin-site",
+            intended_revision: revision,
+            applied_revision: revision,
+            policy_fingerprint: fingerprint,
+            local_settings: ["database_max_conns", "database_min_conns", "tmp_folder"],
+            providers: { config: "json", bus: "local", jobs: "local", availability: "standalone" },
+        });
+        assert.match(page, /<h3>Managed configuration<\/h3>/);
+        for (const [label, value] of [
+            ["Release pinned for this process", revision],
+            ["Release loaded by this process", revision],
+            ["Policy fingerprint", fingerprint],
+        ]) {
+            assert.match(page, new RegExp(`<dt class="col-sm-5">${label}</dt>\\s*<dd class="col-sm-7"><code class="text-break">${value}</code></dd>`));
+        }
     });
 
     test("the fingerprint is that of the shared policy", async (t) => {
