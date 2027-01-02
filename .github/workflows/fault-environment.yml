@@ -15,6 +15,7 @@ on:
       - "tools/standalone-baseline/**"
       - "docs/ha/FND-04-fault-environment.md"
       - "docs/ha/FIL-02-shared-storage.md"
+      - "docs/ha/DB-07-writer-changes.md"
       - "playwright/docker-compose.yml"
       - "playwright/test.env"
       - "src/**"
@@ -105,5 +106,39 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fault-evidence
+          path: ${{ env.VW_FAULT_EVIDENCE_DIR }}
+          if-no-files-found: ignore
+
+  writer-changes:
+    name: PostgreSQL writer pool failure scenarios
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_JOBS: "4"
+      VW_CONTAINER_CPUS: "2"
+      VW_CONTAINER_MEMORY: "1536M"
+      VW_FAULT_EVIDENCE_DIR: ${{ github.workspace }}/writer-evidence
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential libpq-dev libssl-dev openssl pkg-config
+      - name: Exercise writer changes five times per fault
+        run: |
+          set -o pipefail
+          test_bin="$(cargo test --locked --features postgresql --bin vaultwarden --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "vaultwarden" and .profile.test) | .executable')"
+          test -x "${test_bin}"
+          VW_BASELINE_TEST_BIN="${test_bin}" node --test tools/fault-environment/writer-changes.test.mjs
+      - name: Upload writer evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: writer-evidence
           path: ${{ env.VW_FAULT_EVIDENCE_DIR }}
           if-no-files-found: ignore

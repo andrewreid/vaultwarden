@@ -35,10 +35,11 @@ class Postgres {
     #controls = new Set();
     #startup = new AbortController();
 
-    constructor(event) {
+    constructor(event, pair = false) {
         this.backend = selectRuntime();
         console.error(`Container runtime: ${this.backend}`);
-        this.runtime = createDatabase(this.backend, this.project, databases.postgresql, { fault: true, diagnostic: event });
+        this.runtime = createDatabase(this.backend, this.project, databases.postgresql,
+            { fault: true, diagnostic: event, extraPorts: pair ? [5433] : [] });
         this.event = event;
     }
 
@@ -98,11 +99,21 @@ class Postgres {
         }, 45_000);
     }
 
-    sql(statement, { application = "observer", timeout = 8_000, database = POSTGRES_DB } = {}) {
+    sql(statement, { application = "observer", timeout = 8_000, database = POSTGRES_DB, port = this.writerPort ?? 5432 } = {}) {
         return this.runtime.exec(["-e", `PGPASSWORD=${POSTGRES_PASSWORD}`, "-e", "PGCONNECT_TIMEOUT=2",
             "-e", `PGAPPNAME=${application}`, "-e", "PGOPTIONS=-c default_transaction_read_only=off"],
-            ["psql", "-qXh", "127.0.0.1", "-U", POSTGRES_USER, "-d", database,
+            ["psql", "-qXh", "127.0.0.1", "-p", String(port), "-U", POSTGRES_USER, "-d", database,
             "-At", "-v", "ON_ERROR_STOP=1", "-c", statement], timeout);
+    }
+
+    // DB-07: the endpoint changes only new sessions. Existing sessions deliberately stay on their server until fenced.
+    async routeWriter(port) {
+        assert.ok([5432, 5433].includes(port));
+        const address = await this.runtime.addressFor(port);
+        assert.match(address, /^127\.0\.0\.1:\d+$/);
+        this.#endpoint.forwardTo(Number(address.split(":")[1]));
+        this.writerPort = port;
+        this.event("writer-endpoint", { port });
     }
 
     // The caller must stop the replicas so PostgreSQL can copy the fixture database.
@@ -277,7 +288,7 @@ async function tlsOptions(dir) {
 }
 
 export class Lab {
-    db = new Postgres((event, details) => this.event(event, details));
+    db;
     pushEnabled = process.platform === "linux";
     #replicas = new Map();
     #replicaSettings;
@@ -290,7 +301,9 @@ export class Lab {
     #offered = new Map();
     #lastPid = new Map();
 
-    constructor(replicaSettings = {}) {
+    constructor(replicaSettings = {}, { postgresPair = false } = {}) {
+        this.db = new Postgres((event, details) => this.event(event, details), postgresPair);
+        this.postgresPair = postgresPair;
         this.#replicaSettings = replicaSettings;
         const evidenceParent = process.env.VW_FAULT_EVIDENCE_DIR;
         if (evidenceParent) mkdirSync(evidenceParent, { recursive: true });
@@ -317,6 +330,13 @@ export class Lab {
 
     seal(ledger) {
         ledger.seal(this.#offered.get(ledger));
+    }
+
+    // An explicit, ledgered operator mutation in a drill (for example a synthetic revocation).
+    control(ledger, replica, effect, send) {
+        assert.ok(this.#offered.has(ledger), "Control requires a lab ledger");
+        this.#offered.set(ledger, this.#offered.get(ledger) + 1);
+        return ledger.attempt(replica, effect, send);
     }
 
     start() {
@@ -347,6 +367,15 @@ export class Lab {
         }
         if (this.#closing) return;
         await this.db.start();
+        if (this.postgresPair) {
+            const { PostgresProxy } = await import("../standalone-baseline/pg-proxy.mjs");
+            this.proxies = {};
+            for (const replica of ["A", "B"]) {
+                const proxy = await PostgresProxy.start(this.db.url(replica));
+                this.proxies[replica] = proxy;
+                this.#services.push({ close: () => proxy.stop() });
+            }
+        }
         this.event("postgres-ready", { version: await this.db.sql("SHOW server_version") });
         const env = {
             DATA_FOLDER: this.data,
@@ -368,7 +397,8 @@ export class Lab {
             if (this.#closing) return;
             const tmp = join(this.dir, `tmp-${replica}`);
             mkdirSync(tmp);
-            const settings = { ...env, TMP_FOLDER: tmp, DATABASE_URL: this.db.url(replica), ...this.#replicaSettings };
+            const settings = { ...env, TMP_FOLDER: tmp,
+                DATABASE_URL: this.proxies?.[replica]?.url ?? this.db.url(replica), ...this.#replicaSettings };
             // The same storage as each replica mounts it, such as two NFS mounts of one export. See FIL-02.
             const mount = process.env[`VW_FAULT_FILES_${replica}`];
             if (mount && !this.s3) {
@@ -385,7 +415,8 @@ export class Lab {
                 server = await Server.start(settings);
             } catch (error) {
                 this.#captureLog(replica, error.message, "startup");
-                throw new Error(`Replica ${replica} could not start; see retained server diagnostics`);
+                const locations = error.message.match(/src\/[\w/.-]+\.rs:\d+/g) ?? [];
+                throw new Error(`Replica ${replica} could not start; see retained server diagnostics${locations.length ? ` (${[...new Set(locations)].join(", ")})` : ""}`);
             }
             this.#replicas.set(replica, server);
             this.event("replica-ready", { replica, url: server.url, pid: server.pid });

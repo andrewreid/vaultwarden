@@ -787,7 +787,7 @@ mod pool_of_a_deployment {
             let manager = manager(&writer);
             let mut lost = manager.connect().unwrap();
             lost.batch_execute("SELECT pg_terminate_backend(pg_backend_pid())").unwrap_err();
-            assert_eq!(manager.is_valid(&mut lost).unwrap_err().to_string(), "the connection to the database was lost");
+            assert_eq!(manager.is_valid(&mut lost).unwrap_err().to_string(), "the database writer is unavailable");
 
             // Until the database is the right one again
             comment(Some(ID));
