@@ -91,14 +91,15 @@ jobs:
           mkdir -p "$VW_FAULT_EVIDENCE_DIR"
           node --test tools/fault-environment/interrupt.test.mjs
 
-      - name: PostgreSQL notification transport
+      - name: PostgreSQL provider contracts
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -o pipefail
           test_bin="$(cargo test --locked --features postgresql,s3 --bin vaultwarden --no-run --message-format=json |
             jq -r 'select(.reason == "compiler-artifact" and .target.name == "vaultwarden" and .profile.test) | .executable')"
           test -x "${test_bin}"
-          VW_BASELINE_TEST_BIN="${test_bin}" node --test tools/fault-environment/bus-03.test.mjs
+          VW_BASELINE_TEST_BIN="${test_bin}" node --test --test-concurrency=1 \
+            tools/fault-environment/bus-03.test.mjs tools/fault-environment/job-03.test.mjs
 
       - name: Upload fault evidence
         if: ${{ !cancelled() }}

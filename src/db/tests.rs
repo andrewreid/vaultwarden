@@ -1476,13 +1476,14 @@ mod postgresql {
         let run = migrate(&mut conn, false, &mut patient(Refuse));
         run.unwrap();
 
-        // One of these is older than the last that this build has. One that it has is missing.
-        let last = versions().pop().unwrap();
+        // One of the unknown migrations is older than this build's latest. Make the
+        // organization key migration pending by undoing its schema change and record.
+        let organization_key = "20261208120000";
         database
             .raw()
             .batch_execute(&format!(
                 "{record} ('29990101000000'), ('20190101000000'); \
-                DELETE FROM __diesel_schema_migrations WHERE version = '{last}'; \
+                DELETE FROM __diesel_schema_migrations WHERE version = '{organization_key}'; \
                 ALTER TABLE organizations DROP COLUMN key_id"
             ))
             .unwrap();
@@ -1495,7 +1496,7 @@ mod postgresql {
         assert_eq!(database.applied(), before);
 
         database.bootstrap(Warn).unwrap();
-        assert_eq!(database.applied(), [before, vec![last]].concat());
+        assert_eq!(database.applied(), [before, vec![organization_key.to_owned()]].concat());
     }
 
     /// As a database without advisory locks says it, either because it has no such function or because it has one that only

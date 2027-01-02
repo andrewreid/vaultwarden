@@ -11,7 +11,8 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 
 import { admin, emptyDatabase } from "./database.mjs";
-import { EXTERNAL_URL, Server, matchesExpected } from "./lib.mjs";
+import { eager, runs } from "./jobs.mjs";
+import { EXTERNAL_URL, Server, matchesExpected, until } from "./lib.mjs";
 import { PostgresProxy } from "./pg-proxy.mjs";
 
 const DATABASE_URL = process.env.VW_BASELINE_DATABASE_URL;
@@ -162,6 +163,22 @@ test("bootstrap of an empty and of a migrated database", options, async (t) => {
 });
 
 const postgresql = { skip: options.skip || (backend !== "postgresql" && "needs PostgreSQL") };
+
+test("standalone PostgreSQL runs local jobs with the JOB-03 tables empty", postgresql, async (t) => {
+    const url = await emptyDatabase(t);
+    const job = "SEND_PURGE_SCHEDULE";
+    const server = await start(t, url, eager([job]));
+    await until("the standalone Send purge runs twice", () => runs(server, job) >= 2);
+    await server.stop();
+    const query = (statement) => admin(selectDatabase(url) + statement);
+    matchesExpected(t, "bootstrap.postgresql-job-schema", {
+        relations: await query("SELECT tablename FROM pg_tables WHERE schemaname = 'public' " +
+            "AND tablename LIKE 'job\\_%' ORDER BY tablename;"),
+        migration: await query("SELECT version FROM __diesel_schema_migrations WHERE version = '20270102120000';"),
+        runs: await query("SELECT count(*) FROM job_runs;"),
+        cursors: await query("SELECT count(*) FROM job_schedule_cursors;"),
+    });
+});
 
 test("log of the bootstrap of a migrated database", postgresql, async (t) => {
     const url = await migratedDatabase(t);
