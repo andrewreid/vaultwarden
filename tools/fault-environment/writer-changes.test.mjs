@@ -165,6 +165,19 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
             assert.equal((await sync("A", victim.token)).status, 401);
             assert.equal(await probe({ kind: "stamp", email: victim.account.email }, {}, 5433), "present");
 
+            // A connection can also die in the mutation body, before COMMIT is sent at all.
+            const bodyFault = lab.proxies.A.interrupt("cut", /^INSERT INTO "ciphers"/);
+            const bodyMarker = randomUUID();
+            let bodyResult;
+            const bodyTrips = await lab.proxies.A.record(async () => { bodyResult = await write("A", bodyMarker); });
+            assert.ok(bodyFault.fired);
+            expectUnavailable(bodyResult, "connection lost inside transaction body");
+            lab.proxies.A.clear();
+            assert.equal(bodyTrips.filter(({ kind, sql }) => kind === "execute" && /^INSERT INTO "ciphers"/.test(sql)).length, 1);
+            assert.equal(bodyTrips.filter(({ kind, sql }) => kind === "execute" && sql === "COMMIT").length, 0);
+            for (const port of [5432, 5433]) assert.equal(await probe({ kind: "cipher", marker: bodyMarker }, {}, port), "absent");
+            lab.event("interrupted-transaction-body", { status: bodyResult.status, mutationAttempts: 1, commits: 0 });
+
             // Missing COMMIT reply: cut before and after COMMIT, then check state. Never retry the mutation.
             for (const mode of ["cut", "cut-after"]) {
                 const fault = lab.proxies.A.interrupt(mode, /^COMMIT$/);
