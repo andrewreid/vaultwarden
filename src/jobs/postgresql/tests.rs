@@ -92,6 +92,8 @@ fn job_keys_are_stable_and_distinct() {
 struct Fixture {
     admin: PgConnection,
     schema: String,
+    /// Whether there is a role with the name of the schema
+    has_role: bool,
     url: String,
     store: PostgresJobStore,
 }
@@ -127,6 +129,7 @@ impl Fixture {
         let mut fixture = Self {
             admin,
             schema,
+            has_role: false,
             url: url.to_string().replace('+', "%20"),
             store: PostgresJobStore::new(pool),
         };
@@ -134,6 +137,32 @@ impl Fixture {
             fixture.admin.batch_execute(migration.sql).unwrap();
         }
         fixture
+    }
+
+    /// With the pool of a deployment. Its URL can't have options, so a role of its own has the settings of the fixture.
+    fn deployment() -> Self {
+        const ID: &str = "job04-contract";
+        let mut db = Self::without_limits();
+        let role = &db.schema;
+        db.admin
+            .batch_execute(&format!(
+                "CREATE ROLE {role} SUPERUSER LOGIN PASSWORD 'synthetic';
+                 ALTER ROLE {role} SET search_path = {role}, pg_catalog;
+                 DO $$ BEGIN
+                     PERFORM pg_advisory_xact_lock(4);
+                     EXECUTE format('COMMENT ON DATABASE %I IS %L', current_database(), 'vaultwarden deployment {ID}');
+                 END $$"
+            ))
+            .unwrap();
+        db.has_role = true;
+        let mut url = url::Url::parse(&db.url).unwrap();
+        url.set_username(role).unwrap();
+        url.set_password(Some("synthetic")).unwrap();
+        url.set_query(Some("sslmode=disable"));
+        db.url = url.into();
+        let writer = bootstrap::WriterUrl::parse(&db.url).unwrap();
+        db.store.pool = DbPool::open_deployment(&writer, ID).unwrap();
+        db
     }
 
     /// Stops the clock of the database at this time
@@ -198,6 +227,9 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.admin.batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema)).unwrap();
+        if self.has_role {
+            self.admin.batch_execute(&format!("DROP ROLE {}", self.schema)).unwrap();
+        }
     }
 }
 

@@ -359,6 +359,7 @@ mod admission {
             ("keepalives", "1"),
             ("keepalives_idle", "30"),
             ("keepalives_interval", "10"),
+            ("keepalives_count", "3"),
             ("sslcert", "{}/client.pem"),
             ("sslkey", "{}/key.pem"),
             ("sslmode", "verify-full"),
@@ -388,6 +389,7 @@ mod admission {
                 "connect_timeout" | "keepalives" | "keepalives_idle" | "keepalives_interval" | "tcp_user_timeout" => {
                     ("1", true)
                 }
+                "keepalives_count" => ("3", false),
                 "sslmode" => ("verify-full", false),
                 "sslcert" | "sslkey" | "sslrootcert" => ("%2Fsynthetic.pem", false),
                 _ => panic!("{name}"),
@@ -432,6 +434,26 @@ mod admission {
         assert!(url.parts().parameters.is_empty());
     }
 
+    #[test]
+    fn deployment_transport_overrides_are_preserved() {
+        let url = "postgresql://user:marker@127.0.0.1/vault?sslmode=disable&tcp_user_timeout=9000&keepalives=0&keepalives_idle=9&keepalives_interval=4&keepalives_count=7";
+        let writer = WriterUrl::parse(url).unwrap();
+        assert_eq!(
+            writer.for_libpq(Duration::from_secs(5)).text(),
+            format!("{url}&gssencmode=disable&connect_timeout=5")
+        );
+        for value in ["-1", "2147483648", "abc"] {
+            assert!(
+                WriterUrl::parse(
+                    &format!("{url}&application_name=x")
+                        .replace("keepalives_count=7", &format!("keepalives_count={value}"))
+                )
+                .is_err()
+            );
+        }
+        assert!(WriterUrl::parse(&url.replace("keepalives_count", "keepalives_retries")).is_err());
+    }
+
     /// With the encryption of Kerberos, libpq checks no certificate.
     #[test]
     fn url_for_libpq() {
@@ -447,12 +469,21 @@ mod admission {
             let effective = files.parse(&url).unwrap().for_libpq(limit);
             let effective = effective.text();
             let added = effective.strip_prefix(&url).unwrap();
-            assert_eq!(added, format!("&gssencmode=disable&connect_timeout={seconds}"), "{limit:?}");
+            assert_eq!(
+                added,
+                format!(
+                    "&gssencmode=disable&connect_timeout={seconds}&tcp_user_timeout=5000&keepalives=1&keepalives_idle=2&keepalives_interval=1&keepalives_count=3"
+                ),
+                "{limit:?}"
+            );
         }
         let url = format!("{url}&connect%5Ftimeout=7");
         let effective = files.parse(&url).unwrap().for_libpq(Duration::from_secs(30));
         let effective = effective.text();
-        assert_eq!(effective.strip_prefix(&url).unwrap(), "&gssencmode=disable");
+        assert_eq!(
+            effective.strip_prefix(&url).unwrap(),
+            "&gssencmode=disable&tcp_user_timeout=5000&keepalives=1&keepalives_idle=2&keepalives_interval=1&keepalives_count=3"
+        );
 
         for parameter in ["gssencmode=prefer", "gssencmode=disable", "gss%65ncmode=require"] {
             let error = files.error(&format!("postgresql://user:marker@db/vault?{parameter}&{TLS}"));
@@ -730,9 +761,13 @@ mod pool_of_a_deployment {
             };
 
             DbPool::open_deployment(&writer, ID).err().unwrap();
-            recorded("&gssencmode=disable&connect_timeout=2");
+            recorded(
+                "&gssencmode=disable&connect_timeout=2&tcp_user_timeout=5000&keepalives=1&keepalives_idle=2&keepalives_interval=1&keepalives_count=3",
+            );
             bootstrap::connect_within(&writer, Duration::from_secs(7)).err().unwrap();
-            recorded("&gssencmode=disable&connect_timeout=7");
+            recorded(
+                "&gssencmode=disable&connect_timeout=7&tcp_user_timeout=5000&keepalives=1&keepalives_idle=2&keepalives_interval=1&keepalives_count=3",
+            );
             DbPool::open(&url).err().unwrap();
             recorded("");
         });
@@ -787,7 +822,7 @@ mod pool_of_a_deployment {
             let manager = manager(&writer);
             let mut lost = manager.connect().unwrap();
             lost.batch_execute("SELECT pg_terminate_backend(pg_backend_pid())").unwrap_err();
-            assert_eq!(manager.is_valid(&mut lost).unwrap_err().to_string(), "the connection to the database was lost");
+            assert_eq!(manager.is_valid(&mut lost).unwrap_err().to_string(), "the database writer is unavailable");
 
             // Until the database is the right one again
             comment(Some(ID));
@@ -880,7 +915,7 @@ fn assert_bootstraps_without_config(url: &str) {
         // With PostgreSQL it is up to the caller how the start ends
         Ok(result) => {
             assert!(conn_type.serializes_migrations());
-            assert!(matches!(&result, Err(MigrationError::Failed(e)) if e.contains("read-only")), "{result:?}");
+            assert!(matches!(&result, Err(MigrationError::NotWriter)), "{result:?}");
         }
         Err(panic) => {
             assert!(!conn_type.serializes_migrations());

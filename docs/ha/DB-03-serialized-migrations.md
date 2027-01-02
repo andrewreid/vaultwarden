@@ -524,8 +524,7 @@ Each of these changes of the source was made alone, and makes the named tests fa
   in the same table, `run_next` has to count the versions of **every** set of the build as known.
 - **AVL-03** A server that waits or stops must not be ready. An older server that runs on after a migration has to lose its
   readiness, for which the check for unknown versions could run again at re-entry.
-- **DB-07** Check that the server is the writer before it asks for the lock, and again after it waited. The lock says
-  nothing about that, and neither protects a standby nor survives a failover.
+- **DB-07** Now implements managed (`Incompatible::Refuse`) writer checks in the step transaction before asking for the lock and again after acquiring it. Non-writer returns `MigrationError::NotWriter`, a bounded waiting/unready outcome for CFG-05 PR 4, never `Failed`. Standalone `Warn` adds no SQL. The lock itself proves neither writer authority nor failover safety.
 - **IAM-05** The [known limit](#security-keys) of security keys. And when several logins of one account with a
   security key start at the same time, some get an error 400. The account has one challenge at a time. It was so before, and
   with a single server.

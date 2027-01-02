@@ -103,6 +103,8 @@ pub(crate) const MIGRATION_WAIT: Duration = Duration::from_secs(30);
 pub(crate) enum MigrationError {
     /// Another server is in a step all this time, on the connection with this process ID, if PostgreSQL told it.
     Held(Option<i32>),
+    /// Managed startup reached a non-writer. Wait unready, then reconnect within the startup budget.
+    NotWriter,
     /// The database didn't answer before the step began.
     Unavailable(diesel::result::Error),
     /// The database has these migrations, which this build doesn't know, and `Incompatible::Refuse` was asked for.
@@ -269,6 +271,8 @@ pub(super) mod postgresql_lock {
             let mut is_done = false;
             let result = conn.transaction(|conn| {
                 conn.batch_execute(SEE_WHAT_OTHERS_STORED)?;
+                // Refuse is the managed bootstrap contract; Warn preserves standalone SQL exactly.
+                check_writer(conn, turns)?;
                 if !try_lock(postgresql(conn)).map_err(no_locks_or_error)? {
                     let is_over = started.elapsed() >= wait;
                     return Err(Rollback::Held(if is_over {
@@ -277,6 +281,7 @@ pub(super) mod postgresql_lock {
                         None
                     }));
                 }
+                check_writer(conn, turns)?;
                 let result = step(conn).map_err(Rollback::Step)?;
                 is_done = true;
                 Ok(result)
@@ -307,6 +312,18 @@ pub(super) mod postgresql_lock {
             }
             sleep(POLL_INTERVAL.min(wait));
         }
+    }
+
+    fn check_writer(conn: &mut DbConnInner, turns: &Turns) -> Result<(), Rollback> {
+        if turns.incompatible == Incompatible::Refuse {
+            super::super::writer::verify(conn).map_err(|e| match e {
+                Error::DatabaseError(diesel::result::DatabaseErrorKind::ReadOnlyTransaction, _) => {
+                    Rollback::Step(MigrationError::NotWriter)
+                }
+                e => Rollback::Database(e),
+            })?;
+        }
+        Ok(())
     }
 
     /// Only if the database itself says that it doesn't have what was asked for. After any other error it may well have
@@ -387,14 +404,15 @@ pub(crate) mod admission {
     use crate::{db::query_logger::hide_establishing, error::Error};
 
     /// The parameters that `DATABASE_URL` may have. libpq knows all of them. Of the driver of the notification listener,
-    /// `tokio-postgres`, they are those that it knows too, and the three files, which the listener has to read itself.
-    pub(crate) const PARAMETERS: [&str; 12] = [
+    /// `tokio-postgres`, these are shared except the three TLS files and keepalives_count, which its boundary translates.
+    pub(crate) const PARAMETERS: [&str; 13] = [
         "application_name",
         "channel_binding",
         "connect_timeout",
         "keepalives",
         "keepalives_idle",
         "keepalives_interval",
+        "keepalives_count",
         "sslcert",
         "sslkey",
         "sslmode",
@@ -405,7 +423,7 @@ pub(crate) mod admission {
 
     /// Other parameters of the two drivers. This only lets the error name them: what is in neither list is refused as well,
     /// but can be a part of a password that isn't percent-encoded.
-    pub(crate) const REFUSED_PARAMETERS: [&str; 41] = [
+    pub(crate) const REFUSED_PARAMETERS: [&str; 40] = [
         "client_encoding",
         "dbname",
         "fallback_application_name",
@@ -414,7 +432,6 @@ pub(crate) mod admission {
         "gsslib",
         "host",
         "hostaddr",
-        "keepalives_count",
         "keepalives_retries",
         "krbsrvname",
         "load_balance_hosts",
@@ -600,13 +617,25 @@ pub(crate) mod admission {
         /// If it can, libpq prefers the encryption of Kerberos to TLS, and then checks no certificate. So that is turned off.
         /// Neither parameter can be there twice, as `parse` refuses the first, and the second is only added if it is missing.
         pub(crate) fn for_libpq(&self, limit: Duration) -> LibpqUrl {
-            let url = format!("{}&gssencmode=disable", self.url);
-            if self.parts.parameters.contains_key("connect_timeout") {
-                return LibpqUrl(url);
+            let mut url = format!("{}&gssencmode=disable", self.url);
+            // Deployment-only transport defaults. Explicit operator choices remain authoritative.
+            let seconds = limit.as_millis().div_ceil(1000).clamp(1, 2_147_483_647).to_string();
+            for (name, value) in [
+                ("connect_timeout", seconds.as_str()),
+                ("tcp_user_timeout", "5000"),
+                ("keepalives", "1"),
+                ("keepalives_idle", "2"),
+                ("keepalives_interval", "1"),
+                ("keepalives_count", "3"),
+            ] {
+                if !self.parts.parameters.contains_key(name) {
+                    url.push('&');
+                    url.push_str(name);
+                    url.push('=');
+                    url.push_str(value);
+                }
             }
-            // In whole seconds, where zero is no limit
-            let seconds = limit.as_millis().div_ceil(1000).clamp(1, 2_147_483_647);
-            LibpqUrl(format!("{url}&connect_timeout={seconds}"))
+            LibpqUrl(url)
         }
 
         /// This reads the files that the URL names. It splits the URL as the drivers do, and refuses it where they differ.
@@ -760,7 +789,12 @@ pub(crate) mod admission {
             }
             // libpq would wait without an end
             "connect_timeout" if value.bytes().all(|b| b == b'0') => "must not be zero",
-            "connect_timeout" | "keepalives" | "keepalives_idle" | "keepalives_interval" | "tcp_user_timeout"
+            "connect_timeout"
+            | "keepalives"
+            | "keepalives_idle"
+            | "keepalives_interval"
+            | "keepalives_count"
+            | "tcp_user_timeout"
                 if !is_number(value) || value.parse::<i32>().is_err() =>
             {
                 "must be a number"

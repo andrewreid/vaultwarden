@@ -444,18 +444,21 @@ async fn job04_an_active_statement_ends_with_the_lease() {
         stop: Duration::from_secs(2),
     };
     let waits = "UPDATE effects SET step = 'changed' WHERE step = 'locked'";
-    stuck_handlers(times, &[(Job::PurgeSends, waits), (Job::EventCleanup, "SELECT pg_sleep(30)")]).await;
+    for db in [Fixture::without_limits(), Fixture::deployment()] {
+        stuck_handlers(db, times, &[(Job::PurgeSends, waits), (Job::EventCleanup, "SELECT pg_sleep(30)")]).await;
+    }
 }
 
-/// The same with the times of production, which takes a minute
+/// The same with the times of production, which takes a minute. By then the pool of a deployment has looked twice for
+/// connections to retire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "launched explicitly by the JOB-04 fault harness"]
 async fn lab_an_active_statement_ends_with_the_lease_of_production() {
-    stuck_handlers(TIMES, &[(Job::EventCleanup, "SELECT pg_sleep(600)")]).await;
+    let stuck = |db| stuck_handlers(db, TIMES, &[(Job::EventCleanup, "SELECT pg_sleep(600)")]);
+    tokio::join!(stuck(Fixture::without_limits()), stuck(Fixture::deployment()));
 }
 
-async fn stuck_handlers(times: LeaseTimes, cases: &[(Job, &'static str)]) {
-    let mut db = Fixture::without_limits();
+async fn stuck_handlers(mut db: Fixture, times: LeaseTimes, cases: &[(Job, &'static str)]) {
     db.admin
         .batch_execute("CREATE TABLE effects (step TEXT PRIMARY KEY); INSERT INTO effects VALUES ('locked')")
         .unwrap();
@@ -471,6 +474,7 @@ async fn stuck_handlers(times: LeaseTimes, cases: &[(Job, &'static str)]) {
     for &(job, statement) in cases {
         let (tell, backend) = tokio::sync::oneshot::channel();
         let store = db.store.clone();
+        let started = Instant::now();
         let running = tokio::spawn(async move {
             execute(store.clone(), job, store.claim(run(job)), async |_, lease| {
                 let conn = store.pool.clone().with_lease(lease).get().await.unwrap();
@@ -480,6 +484,7 @@ async fn stuck_handlers(times: LeaseTimes, cases: &[(Job, &'static str)]) {
                     conn.run(move |conn| conn.batch_execute(statement)).await.map_err(Into::into)
                 });
                 assert!(worked.await.is_err(), "{job:?}");
+                assert!(started.elapsed() >= times.stop, "{job:?} isn't ended before");
                 // As most handlers do
                 Ok(())
             })
@@ -670,6 +675,31 @@ async fn job04_only_an_open_transaction_is_ended() {
     assert_eq!(db.effects(), ["next"]);
 }
 
+/// The pool of a deployment only works with the writer. So does what ends a session: another server would say that there is
+/// nothing to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job04_a_session_is_only_ended_through_the_writer_of_a_deployment() {
+    let mut db = Fixture::deployment().and_effects();
+    let role = db.schema.clone();
+    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+    let lease = lease_of(&db.store, &claim);
+    let conn = db.store.pool.clone().with_lease(Some(lease.clone())).get().await.unwrap();
+    let result = conn.transaction(RevisionScope::Users(Vec::new()), async || {
+        effect(&conn, "open").await?;
+        lease.lose("synthetic");
+        db.admin.batch_execute(&format!("ALTER ROLE {role} SET default_transaction_read_only = on")).unwrap();
+        assert_eq!(db.store.release(&lease).await, Err(JobStoreError::Unavailable));
+        conn.run(|conn| conn.batch_execute("SELECT 1")).await.expect("it is still open");
+        db.admin.batch_execute(&format!("ALTER ROLE {role} RESET default_transaction_read_only")).unwrap();
+        db.store.release(&lease).await.unwrap();
+        assert!(conn.run(|conn| conn.batch_execute("SELECT 1")).await.is_err());
+        Ok(())
+    });
+    assert!(result.await.is_err());
+    assert_eq!(db.effects(), [""; 0]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL test database"]
 async fn job04_a_long_handler_keeps_its_claim_and_a_lost_one_records_nothing() {
@@ -742,6 +772,11 @@ fn job04_the_second_migration_is_all_or_nothing_and_older_builds_refuse_it() {
     ];
     assert!(matches!(migrate_to(&mut conn, &with_broken), Err(MigrationError::Failed(_))));
     assert_eq!(db.count("pg_tables WHERE schemaname = current_schema() AND tablename LIKE 'job_%'"), 0);
+
+    // Another server can be the writer later, so this isn't a failure of the migration
+    conn.batch_execute("SET default_transaction_read_only = on").unwrap();
+    assert!(matches!(migrate(&mut conn), Err(MigrationError::NotWriter)));
+    conn.batch_execute("RESET default_transaction_read_only").unwrap();
 
     // From a build that only knew the first one, with a claim that is under way and one that has ended
     migrate_to(&mut conn, first).unwrap();
