@@ -68,6 +68,7 @@ struct WriteWithRevision<Q> {
     write: Q,
     owner: UserId,
     now: NaiveDateTime,
+    capture: bool,
 }
 
 #[cfg(postgresql)]
@@ -76,19 +77,36 @@ impl<Q: diesel::query_builder::QueryFragment<diesel::pg::Pg>> diesel::query_buil
 {
     fn walk_ast<'b>(&'b self, mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>) -> QueryResult<()> {
         use diesel::sql_types::{Text, Timestamp};
-        out.push_sql("WITH changed AS (");
+        if self.capture {
+            out.unsafe_to_cache_prepared();
+            out.push_sql("WITH previous AS MATERIALIZED (SELECT uuid, updated_at FROM users WHERE uuid = ");
+            out.push_bind_param::<Text, _>(&self.owner)?;
+            out.push_sql(" FOR NO KEY UPDATE), changed AS (");
+        } else {
+            out.push_sql("WITH changed AS (");
+        }
         self.write.walk_ast(out.reborrow())?;
         out.push_sql(" RETURNING 1) UPDATE users SET updated_at = GREATEST(");
         out.push_bind_param::<Timestamp, _>(&self.now)?;
-        out.push_sql(", date_trunc('milliseconds', users.updated_at) + INTERVAL '1 millisecond') WHERE uuid = ");
-        out.push_bind_param::<Text, _>(&self.owner)?;
-        out.push_sql(" AND EXISTS (SELECT 1 FROM changed)");
+        out.push_sql(", date_trunc('milliseconds', users.updated_at) + INTERVAL '1 millisecond')");
+        if self.capture {
+            out.push_sql(" FROM previous WHERE users.uuid = previous.uuid AND EXISTS (SELECT 1 FROM changed) RETURNING users.uuid, previous.updated_at, users.updated_at");
+        } else {
+            out.push_sql(" WHERE uuid = ");
+            out.push_bind_param::<Text, _>(&self.owner)?;
+            out.push_sql(" AND EXISTS (SELECT 1 FROM changed)");
+        }
         Ok(())
     }
 }
 
 #[cfg(postgresql)]
 impl<Q> RunQueryDsl<PgConnection> for WriteWithRevision<Q> {}
+
+#[cfg(postgresql)]
+impl<Q> diesel::query_builder::Query for WriteWithRevision<Q> {
+    type SqlType = (diesel::sql_types::Text, diesel::sql_types::Timestamp, diesel::sql_types::Timestamp);
+}
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset, Selectable)]
 #[diesel(table_name = users)]
@@ -535,10 +553,32 @@ impl User {
     }
 
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
+        #[cfg(postgresql)]
+        if crate::db::notification_edges::enabled() && conn.is_postgresql().await && !conn.in_transaction() {
+            return conn.transaction(RevisionScope::user(&self.uuid), async || self.save_row(conn).await).await;
+        }
+        self.save_row(conn).await
+    }
+
+    async fn save_row(&mut self, conn: &DbConn) -> EmptyResult {
         if !crate::util::is_valid_email(&self.email) {
             err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
         }
 
+        #[cfg(postgresql)]
+        let edge_owner = self.uuid.clone();
+        #[cfg(postgresql)]
+        let previous = if crate::db::notification_edges::enabled() && conn.is_postgresql().await {
+            Some(db_run! { conn:
+                postgresql {
+                    users::table.find(&edge_owner).select(users::updated_at).for_no_key_update()
+                        .first::<NaiveDateTime>(conn).optional().map_res("Error locking saved user revision")
+                }
+                mysql, sqlite { let _ = conn; unreachable!() }
+            }?)
+        } else {
+            None
+        };
         let now = Utc::now().naive_utc();
         self.updated_at = now;
         let user = &*self;
@@ -576,6 +616,17 @@ impl User {
             }
         }?;
         if let Some(stored) = stored {
+            #[cfg(postgresql)]
+            if let Some(Some(previous)) = previous {
+                conn.notification_edges.record(
+                    vec![crate::db::notification_edges::Edge {
+                        user: self.uuid.clone(),
+                        previous,
+                        committed: stored,
+                    }],
+                    conn.transaction_open.load(std::sync::atomic::Ordering::Acquire),
+                );
+            }
             self.updated_at = stored;
             Ok(())
         } else {
@@ -677,16 +728,40 @@ impl User {
     }
 
     #[cfg(postgresql)]
-    pub(crate) fn write_with_revision<Q>(write: Q, owner: &UserId, conn: &mut PgConnection) -> QueryResult<usize>
+    pub(crate) fn write_with_revision<Q>(
+        write: Q,
+        owner: &UserId,
+        conn: &mut PgConnection,
+        capture: &crate::db::notification_edges::Capture,
+        transaction: bool,
+    ) -> QueryResult<usize>
     where
         Q: diesel::query_builder::QueryFragment<diesel::pg::Pg> + diesel::query_builder::QueryId,
     {
-        WriteWithRevision {
+        let enabled = crate::db::notification_edges::enabled();
+        let query = WriteWithRevision {
             write,
             owner: owner.clone(),
             now: Utc::now().naive_utc(),
+            capture: enabled,
+        };
+        if enabled {
+            let rows: Vec<(UserId, NaiveDateTime, NaiveDateTime)> = query.load(conn)?;
+            let count = rows.len();
+            capture.record(
+                rows.into_iter()
+                    .map(|(user, previous, committed)| crate::db::notification_edges::Edge {
+                        user,
+                        previous,
+                        committed,
+                    })
+                    .collect(),
+                transaction,
+            );
+            Ok(count)
+        } else {
+            query.execute(conn)
         }
-        .execute(conn)
     }
 
     pub(crate) async fn write_revisions(uuids: Vec<UserId>, conn: &DbConn) -> EmptyResult {
@@ -699,8 +774,27 @@ impl User {
             return Ok(());
         }
         let tries = conn.max_tries(10);
+        #[cfg(postgresql)]
+        let edge_capture = conn.notification_edges.clone();
+        #[cfg(postgresql)]
+        let edge_transaction = conn.transaction_open.load(std::sync::atomic::Ordering::Acquire);
         db_run! { conn:
             postgresql {
+                if crate::db::notification_edges::enabled() && edge_transaction {
+                    let previous: Vec<(UserId, NaiveDateTime)> = users::table
+                        .filter(users::uuid.eq_any(&uuids)).order(users::uuid)
+                        .select((users::uuid,users::updated_at)).for_no_key_update()
+                        .load(conn).map_res("Error locking notification revision recipients")?;
+                    let committed: Vec<(UserId, NaiveDateTime)> = diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
+                        .set(users::updated_at.eq(postgresql_revision_at!(now)))
+                        .returning((users::uuid,users::updated_at)).load(conn)
+                        .map_res("Error updating notification revision recipients")?;
+                    let previous: std::collections::HashMap<_,_> = previous.into_iter().collect();
+                    edge_capture.record(committed.into_iter().filter_map(|(user,committed)| {
+                        previous.get(&user).copied().map(|previous| crate::db::notification_edges::Edge {user,previous,committed})
+                    }).collect(),true);
+                    return Ok(());
+                }
                 if uuids.len() > 1 && tries == 1 {
                     // Lock with a separate statement so the UPDATE takes its snapshot after any wait for a writer.
                     users::table

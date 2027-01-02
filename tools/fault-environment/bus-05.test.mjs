@@ -1,5 +1,7 @@
 // BUS-05: real HTTP/WebSocket clients, off-system ledger, no replay assumption.
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createPrivateKey, randomUUID, sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -41,7 +43,7 @@ async function setup(t, name) {
         const end = performance.now() + timeout;
         while (performance.now() < end) {
             const frame = await socket.next(end - performance.now());
-            if (event(frame)?.Type === 5) return event(frame);
+            if (event(frame)?.Type === 17) return event(frame);
         }
         assert.fail('refresh deadline');
     };
@@ -49,10 +51,7 @@ async function setup(t, name) {
         const hint = await nextRefresh(socket);
         assert.equal(hint.ContextId, null);
         assert.equal(hint.Payload.UserId, editor.account.id ?? expectStatus(await lab.call(replica, 'GET', '/api/accounts/profile', auth), 200).id);
-        // The pinned official client uses fullSync(false): an unchanged revision does not fetch /sync.
-        const accountRevision = expectStatus(await lab.call(replica, 'GET', '/api/accounts/revision-date', auth), 200);
-        assert.equal(typeof accountRevision, 'number');
-        assert.ok(accountRevision > caches.get(socket).lastSync, 'the moved account revision triggers the official client sync path');
+        assert.equal(hint.Type,17,'the pinned socket clients force fullSync(true), independent of lastSync');
         const sync = expectStatus(await lab.call(replica, 'GET', '/api/sync', auth), 200);
         const item = sync.ciphers.find((item) => item.id === id);
         assert.ok(item, 'client holds the missed item after its recovery hint');
@@ -77,6 +76,18 @@ async function setup(t, name) {
     };
     return { ...env, editor, auth, ledger, sockets, write, nextRefresh, converge, finish, Hub, until, encrypted, Enrollment };
 }
+
+test('BUS-05 production revision edges form one chain under contention', {timeout: 120_000}, async (t) => {
+    const {lab,bin} = await startBusLab(t,'bus05-chain',settings,options);
+    const url = new URL(lab.db.url('chain'));
+    url.searchParams.set('sslmode','disable');
+    const {stdout} = await promisify(execFile)(bin,['--exact','api::notifications::postgres::tests::postgres_bus_revision_edges_form_one_chain','--ignored','--nocapture'], {
+        timeout:60_000, env:{...process.env,ENV_FILE:'/dev/null',DATABASE_URL:url.href,
+            VW_BUS03_TEST_DATABASE_URL:url.href,DATABASE_MIN_CONNS:'1',DATABASE_MAX_CONNS:'4'}
+    });
+    assert.match(stdout,/1 passed; 0 failed/);
+    lab.event('bus05-production-chain',{paths:['single-user flush','multi-user flush','Send autocommit CTE'],transactions:120,futureRevision:true,stdout});
+});
 
 const repetitions = Number(process.env.VW_BUS05_REPETITIONS ?? 5);
 assert.ok(Number.isInteger(repetitions) && repetitions >= 1 && repetitions <= 5);
@@ -128,6 +139,7 @@ test(`BUS-05 reset gap preserves sockets, recovers missed revision and anonymous
     await until('fresh subscribed session on A', async () => (await e.pid('A', 'listen')) !== before && lab.server('A').log.includes(restored), 30_000);
     const subscribedMs = performance.now() - usable;
     const convergedMs = await e.converge(a, 'A', item.id, item.revisionDate, usable);
+    assert.ok(convergedMs < 10_000,'restoration comparison must beat the periodic backstop');
     let approval;
     await until('anonymous approval recovery frame', async () => {
         if (!anonymous.hasPendingFrame) return false;
@@ -180,15 +192,23 @@ test(`BUS-05 periodic revision comparison repairs an origin killed after commit 
     const { lab, until } = e;
     const socket = await e.sockets('B', t);
     const marker = randomUUID();
-    const held = lab.proxies.A.interrupt('hold-after', /^COMMIT$/);
+    const preCommit = lab.proxies.A.interrupt('hold-both', /^COMMIT$/);
     const writing = e.write('A', marker);
     const recording = lab.proxies.A.record(() => writing);
-    await reached(held);
+    await reached(preCommit);
+    const oldState = expectStatus(await lab.call('B','GET','/api/sync',e.auth),200);
+    const lastSync = Date.now() + 60_000; // Also exercise a client clock ahead of the server.
+    const held = preCommit;
+    preCommit.release();
+    await reached({held: preCommit.afterHeld});
     assert.equal(held.completed, 'COMMIT', 'the database committed before the client can resume and publish');
     const id = await lab.db.sql(`SELECT uuid FROM ciphers WHERE name=${sqlLiteral(e.encrypted(marker))}`);
     assert.match(id, /^[\da-f-]{36}$/);
     const revision = expectStatus(await lab.call('B', 'GET', `/api/ciphers/${id}`, e.auth), 200).revisionDate;
     const start = performance.now();
+    const accountRevision = expectStatus(await lab.call('B','GET','/api/accounts/revision-date',e.auth),200);
+    assert.ok(accountRevision < lastSync,'a non-forcing hint would be ignored');
+    assert.ok(!oldState.ciphers.some((item) => item.id === id),'the completed pre-commit sync has stale data');
     await lab.replicaFault('A', 'kill');
     lab.proxies.A.clear();
     const outcome = await writing;

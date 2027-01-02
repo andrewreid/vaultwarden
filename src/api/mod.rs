@@ -161,3 +161,6 @@ async fn identity_master_password_policy(user: &User, conn: &DbConn) -> ApiResul
         policy => policy,
     })
 }
+
+#[cfg(postgresql)]
+pub(crate) use notifications::CoverageFairing;

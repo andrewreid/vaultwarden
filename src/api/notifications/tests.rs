@@ -231,7 +231,7 @@ fn publication_ids_are_distinct_within_one_origin() {
     };
     let first = new_envelope();
     let second = new_envelope();
-    assert_eq!(first.version, 1);
+    assert_eq!(first.version, ENVELOPE_VERSION);
     assert_eq!(second.version, first.version);
     assert_eq!(first.origin, *INSTANCE_ID);
     assert_eq!(second.origin, first.origin);

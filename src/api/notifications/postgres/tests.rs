@@ -435,3 +435,103 @@ fn postgres_bus_silent_driver() {
         input.await.unwrap();
     });
 }
+
+/// T4: exercise the real revision flush and Send's autocommit CTE, not a SQL facsimile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an isolated migrated PostgreSQL lab database"]
+async fn postgres_bus_revision_edges_form_one_chain() {
+    use crate::db::{
+        RevisionScope,
+        models::{Send as VaultSend, SendAuthType, SendType, User},
+    };
+    crate::db::notification_edges::enable();
+    let pool = crate::db::DbPool::open(&std::env::var("VW_BUS03_TEST_DATABASE_URL").unwrap()).unwrap();
+    let conn = pool.get().await.unwrap();
+    let mut user = User::new(&format!("chain-{}@baseline.example", Uuid::new_v4()), None);
+    user.save(&conn).await.unwrap();
+    let mut peer = User::new(&format!("chain-{}@baseline.example", Uuid::new_v4()), None);
+    peer.save(&conn).await.unwrap();
+    conn.run(|db| {
+        use diesel::RunQueryDsl;
+        diesel::sql_query("UPDATE users SET updated_at = '2037-01-01' WHERE uuid IN ($1,$2)")
+            .bind::<diesel::sql_types::Text, _>(&user.uuid)
+            .bind::<diesel::sql_types::Text, _>(&peer.uuid)
+            .execute(db)
+            .unwrap();
+    })
+    .await;
+    let initial = User::revision_date(&user.uuid, &conn).await.unwrap();
+    let mut tasks = Vec::new();
+    for kind in 0..6 {
+        let pool = pool.clone();
+        let owner = user.uuid.clone();
+        let other = peer.uuid.clone();
+        tasks.push(tokio::spawn(async move {
+            let conn = pool.get().await.unwrap();
+            let mut captured = Vec::new();
+            for _ in 0..20 {
+                match kind % 3 {
+                    0 => conn
+                        .transaction(RevisionScope::user(&owner), async || {
+                            User::try_update_uuid_revision(&owner, &conn).await
+                        })
+                        .await
+                        .unwrap(),
+                    1 => conn
+                        .transaction(RevisionScope::Users(vec![owner.clone(), other.clone()]), async || {
+                            User::try_update_uuid_revisions(&[owner.clone(), other.clone()], &conn).await
+                        })
+                        .await
+                        .unwrap(),
+                    _ => {
+                        let mut send = VaultSend::new(
+                            SendType::Text,
+                            SendAuthType::Password,
+                            owner.clone(),
+                            "chain".to_owned(),
+                            None,
+                            "{}".to_owned(),
+                            "key".to_owned(),
+                            None,
+                            None,
+                            None,
+                            chrono::Utc::now().naive_utc() + chrono::TimeDelta::days(1),
+                            false,
+                            false,
+                        );
+                        send.save(&conn).await.unwrap();
+                    }
+                }
+                captured.extend(conn.notification_edges.drain_committed());
+            }
+            captured
+        }));
+    }
+    let mut edges = Vec::new();
+    for task in tasks {
+        edges.extend(task.await.unwrap().into_iter().filter(|edge| edge.user == user.uuid));
+    }
+    edges.sort_unstable_by_key(|edge| edge.committed);
+    assert_eq!(edges.len(), 120);
+    let mut mark = initial;
+    for edge in edges {
+        assert_eq!(edge.previous, mark, "no fork, missing edge, duplicate, or stale lock snapshot");
+        assert!(edge.committed > edge.previous);
+        mark = edge.committed;
+    }
+    assert_eq!(mark, User::revision_date(&user.uuid, &conn).await.unwrap());
+}
+
+pub(super) fn lab_publisher() -> Option<&'static PostgresPublisher> {
+    LAB_BUS.get()
+}
+
+#[tokio::test]
+async fn malformed_envelope_requests_comparison_but_own_echo_does_not() {
+    let (publisher, _) = publisher();
+    let refresh = Notify::new();
+    deliver_received("{malformed", &publisher, &refresh);
+    assert!(timeout(Duration::from_millis(20), refresh.notified()).await.is_ok());
+    deliver_received(&WireEnvelope::gap(publisher.origin), &publisher, &refresh);
+    assert!(timeout(Duration::from_millis(20), refresh.notified()).await.is_err());
+}

@@ -73,6 +73,8 @@ impl DbPool {
             permit: Some(permit),
             transaction_open: std::sync::atomic::AtomicBool::new(false),
             revision_transaction: std::sync::Mutex::default(),
+            #[cfg(postgresql)]
+            notification_edges: super::notification_edges::Capture::default(),
             #[cfg(mysql)]
             mysql: None,
         })

@@ -40,7 +40,7 @@ mod tests;
 
 pub(crate) use local::LocalNotificationBus;
 
-const ENVELOPE_VERSION: u16 = 1;
+const ENVELOPE_VERSION: u16 = 2;
 
 /// Publishes a best-effort hint after the originating write commits, without waiting for subscribers.
 pub(crate) trait NotificationBus {
@@ -59,6 +59,8 @@ pub(crate) struct NotificationEnvelope<'a> {
     #[cfg_attr(not(postgresql), allow(dead_code, reason = "local delivery does not use transport metadata"))]
     origin: uuid::Uuid,
     event: NotificationEvent<'a>,
+    #[cfg(postgresql)]
+    edges: Vec<crate::db::notification_edges::Edge>,
 }
 
 impl<'a> NotificationEnvelope<'a> {
@@ -68,6 +70,8 @@ impl<'a> NotificationEnvelope<'a> {
             event_id: uuid::Uuid::new_v4(),
             origin: *INSTANCE_ID,
             event,
+            #[cfg(postgresql)]
+            edges: Vec::new(),
         }
     }
 
@@ -78,6 +82,8 @@ impl<'a> NotificationEnvelope<'a> {
             event_id,
             origin,
             event,
+            #[cfg(postgresql)]
+            edges: Vec::new(),
         }
     }
 }
@@ -397,18 +403,31 @@ impl WebSocketUsers {
         update_type: UpdateType,
         context_id: Option<&DeviceId>,
         payload: UpdatePayload<'_>,
+        conn: &DbConn,
     ) {
+        let envelope = NotificationEnvelope::new(NotificationEvent::Users {
+            recipients,
+            update_type,
+            context_id,
+            payload: &payload,
+        });
+        #[cfg(postgresql)]
+        let envelope = {
+            let mut envelope = envelope;
+            if crate::db::notification_edges::enabled() {
+                envelope.edges =
+                    recipients.iter().filter_map(|user| conn.notification_edges.store.take(user)).collect();
+            }
+            envelope
+        };
+        #[cfg(not(postgresql))]
+        let _ = conn;
         publish_websocket(
             &LocalNotificationBus {
                 users: self,
                 anonymous: &WS_ANONYMOUS_SUBSCRIPTIONS,
             },
-            NotificationEnvelope::new(NotificationEvent::Users {
-                recipients,
-                update_type,
-                context_id,
-                payload: &payload,
-            }),
+            envelope,
         );
     }
 
@@ -428,6 +447,7 @@ impl WebSocketUsers {
                     date: user.updated_at,
                     reason: None,
                 },
+                conn,
             );
         }
 
@@ -462,6 +482,7 @@ impl WebSocketUsers {
                     date: user.updated_at,
                     reason,
                 },
+                conn,
             );
         }
 
@@ -485,6 +506,7 @@ impl WebSocketUsers {
                     user_id: &folder.user_uuid,
                     revision_date: folder.updated_at,
                 },
+                conn,
             );
         }
 
@@ -525,6 +547,7 @@ impl WebSocketUsers {
                     collection_ids: collection_uuids.as_deref(),
                     revision_date,
                 },
+                conn,
             );
         }
 
@@ -556,6 +579,7 @@ impl WebSocketUsers {
                     user_id: &send.user_uuid,
                     revision_date: send.revision_date,
                 },
+                conn,
             );
         }
         if CONFIG.push_enabled() && user_ids.len() == 1 {
@@ -577,6 +601,7 @@ impl WebSocketUsers {
                     user_id,
                     request_id: auth_request_uuid,
                 },
+                conn,
             );
         }
 
@@ -605,6 +630,7 @@ impl WebSocketUsers {
                     user_id,
                     request_id: auth_request_id,
                 },
+                conn,
             );
         }
 
@@ -706,7 +732,7 @@ pub enum UpdateType {
     AuthRequest = 15,
     AuthRequestResponse = 16,
 
-    // SyncOrganizations = 17, // Not supported
+    SyncOrganizations = 17,
     // SyncOrganizationStatusChanged = 18, // Not supported
     // SyncOrganizationCollectionSettingChanged = 19, // Not supported
 
@@ -719,3 +745,22 @@ pub enum UpdateType {
 
 pub type Notify<'a> = &'a rocket::State<Arc<WebSocketUsers>>;
 pub type AnonymousNotify<'a> = &'a rocket::State<Arc<AnonymousWebSocketSubscriptions>>;
+
+#[cfg(postgresql)]
+pub(crate) struct CoverageFairing;
+#[cfg(postgresql)]
+#[rocket::async_trait]
+impl rocket::fairing::Fairing for CoverageFairing {
+    fn info(&self) -> rocket::fairing::Info {
+        rocket::fairing::Info {
+            name: "Notification revision coverage",
+            kind: rocket::fairing::Kind::Response,
+        }
+    }
+    async fn on_response<'r>(&self, request: &'r rocket::Request<'_>, response: &mut rocket::Response<'r>) {
+        if crate::db::notification_edges::enabled() && response.status().class() == rocket::http::StatusClass::Success {
+            let store = request.local_cache(|| Arc::new(crate::db::notification_edges::Store::default()));
+            postgres::cover_request(store);
+        }
+    }
+}

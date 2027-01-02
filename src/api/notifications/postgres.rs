@@ -71,6 +71,7 @@ pub(super) struct PostgresNotificationBus {
     pool: crate::db::DbPool,
     readiness: watch::Receiver<bool>,
     worker: JoinHandle<()>,
+    recovery: JoinHandle<()>,
     draining: Arc<Notify>,
 }
 
@@ -104,7 +105,8 @@ impl PostgresNotificationBus {
         anonymous: AnonymousWebSocketSubscriptions,
         origin: Uuid,
     ) -> Result<Self, StartError> {
-        let writer = Writer::new(writer_url)?;
+        let writer = Arc::new(Writer::new(writer_url)?);
+        crate::db::notification_edges::enable();
         let (outbound, incoming) = mpsc::channel(PUBLISH_CAPACITY);
         let (ready, mut readiness) = watch::channel(false);
         let overflow = Arc::new(Notify::new());
@@ -120,12 +122,16 @@ impl PostgresNotificationBus {
         let delivery = publisher.clone();
         let draining = Arc::new(Notify::new());
         let worker_draining = Arc::clone(&draining);
-        let recovery_pool = pool.clone();
+        let refresh = Arc::new(Notify::new());
+        let recovery_writer = Arc::clone(&writer);
+        let recovery_delivery = delivery.clone();
+        let recovery_refresh = Arc::clone(&refresh);
+        let recovery = tokio::spawn(async move {
+            recovery::run(&recovery_writer, &recovery_delivery, &recovery_refresh).await;
+        });
         let worker = tokio::spawn(async move {
-            let refresh = Notify::new();
             tokio::select! {
                 () = listen(&writer, &delivery, &ready, &refresh) => (),
-                () = recovery::run(&recovery_pool, &delivery, &refresh) => (),
                 () = publish(&writer, &delivery, incoming, &worker_draining) => (),
             }
         });
@@ -134,6 +140,7 @@ impl PostgresNotificationBus {
             pool,
             readiness: readiness.clone(),
             worker,
+            recovery,
             draining,
         };
         if !matches!(timeout(IO_TIMEOUT * 3, readiness.wait_for(|ready| *ready)).await, Ok(Ok(_))) {
@@ -144,6 +151,7 @@ impl PostgresNotificationBus {
     }
 
     pub(super) async fn shutdown(mut self) {
+        self.recovery.abort();
         self.draining.notify_one();
         if timeout(SHUTDOWN_DRAIN, &mut self.worker).await.is_err() {
             self.worker.abort();
@@ -191,6 +199,7 @@ async fn connection_revision(
 impl Drop for PostgresNotificationBus {
     fn drop(&mut self) {
         self.worker.abort();
+        self.recovery.abort();
     }
 }
 
@@ -205,6 +214,49 @@ impl NotificationBus for PostgresNotificationBus {
 }
 
 impl PostgresPublisher {
+    fn enqueue(&self, payload: String) {
+        match self.outbound.try_reserve() {
+            Ok(slot) => slot.send(payload),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.lost.fetch_add(1, Ordering::Relaxed);
+                self.overflow.notify_one();
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                let lost = self.lost.fetch_add(1, Ordering::Relaxed) + 1;
+                warn!("PostgreSQL notification publisher is stopped; {lost} hint(s) not confirmed since startup");
+            }
+        }
+    }
+    #[allow(dead_code, reason = "selected by the lab until CFG-05")]
+    fn cover_store(&self, store: &crate::db::notification_edges::Store) {
+        let edges: Vec<_> = store.users().iter().filter_map(|user| store.take(user)).collect();
+        for payload in WireEnvelope::covered(self.origin, &edges) {
+            self.enqueue(payload);
+        }
+        let mut state = self.refreshes.lock().unwrap();
+        for edge in edges {
+            let ids = self
+                .users
+                .map
+                .get(edge.user.as_ref())
+                .map_or_else(Vec::new, |senders| senders.iter().map(|(id, _)| *id).collect());
+            state.cover(&edge.user, &ids, edge.previous, edge.committed);
+        }
+    }
+
+    fn deliver(&self, mut envelope: NotificationEnvelope<'_>) {
+        let edges = std::mem::take(&mut envelope.edges);
+        let accepted = self.local().deliver(envelope);
+        let mut refreshes = self.refreshes.lock().unwrap();
+        for edge in edges {
+            for (user, ids) in &accepted {
+                if *user == edge.user {
+                    refreshes.cover(user, ids, edge.previous, edge.committed);
+                }
+            }
+        }
+    }
+
     fn local(&self) -> LocalNotificationBus<'_> {
         LocalNotificationBus {
             users: &self.users,
@@ -220,19 +272,11 @@ impl NotificationBus for PostgresPublisher {
 
     fn publish(&self, mut envelope: NotificationEnvelope<'_>) {
         envelope.origin = self.origin;
-        match self.outbound.try_reserve() {
-            Ok(slot) => slot.send(WireEnvelope::encode(&envelope)),
-            Err(mpsc::error::TrySendError::Full(())) => {
-                self.lost.fetch_add(1, Ordering::Relaxed);
-                self.overflow.notify_one();
-            }
-            Err(mpsc::error::TrySendError::Closed(())) => {
-                let lost = self.lost.fetch_add(1, Ordering::Relaxed) + 1;
-                warn!("PostgreSQL notification publisher is stopped; {lost} hint(s) not confirmed since startup");
-            }
+        for payload in WireEnvelope::encode_all(&envelope) {
+            self.enqueue(payload);
         }
         // Keep origin delivery independent of database latency and exclude its listener echo.
-        self.local().publish(envelope);
+        self.deliver(envelope);
     }
 }
 
@@ -384,7 +428,7 @@ fn next_backoff(backoff: Duration) -> Duration {
 
 fn deliver_received(payload: &str, delivery: &PostgresPublisher, refresh: &Notify) {
     match WireEnvelope::decode(payload) {
-        Some(event) if event.2 != delivery.origin => event.deliver(&delivery.local(), refresh),
+        Some(event) if event.2 != delivery.origin => event.deliver(delivery, refresh),
         Some(_) => (),
         None => refresh.notify_one(),
     }
@@ -533,3 +577,13 @@ async fn next_publication(
 
 #[cfg(test)]
 pub(super) use tests::{lab_bus, lab_register, lab_revision};
+
+#[allow(dead_code, reason = "CFG-05 will attach the selected bus to the response fairing")]
+pub(super) fn cover_request(store: &crate::db::notification_edges::Store) {
+    #[cfg(test)]
+    if let Some(publisher) = tests::lab_publisher() {
+        publisher.cover_store(store);
+    }
+    #[cfg(not(test))]
+    let _ = store;
+}

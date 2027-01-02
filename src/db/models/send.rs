@@ -222,6 +222,8 @@ impl Send {
         let send = &*self;
         #[cfg(postgresql)]
         if conn.is_postgresql().await {
+            let edge_capture = conn.notification_edges.clone();
+            let edge_transaction = conn.transaction_open.load(std::sync::atomic::Ordering::Acquire);
             return db_run! { conn:
                 postgresql {
                     let write = diesel::insert_into(sends::table)
@@ -229,7 +231,7 @@ impl Send {
                         .on_conflict(sends::uuid)
                         .do_update()
                         .set(send);
-                    User::write_with_revision(write, &send.user_uuid, conn).map_res("Error saving send")
+                    User::write_with_revision(write, &send.user_uuid, conn, &edge_capture, edge_transaction).map_res("Error saving send")
                 }
                 mysql, sqlite { let _ = conn; unreachable!() }
             };
@@ -280,8 +282,10 @@ impl Send {
         };
         #[cfg(postgresql)]
         let pg_write = if conn.is_postgresql().await {
+            let edge_capture = conn.notification_edges.clone();
+            let edge_transaction = conn.transaction_open.load(std::sync::atomic::Ordering::Acquire);
             let rows: usize = db_run! { conn:
-                postgresql { User::write_with_revision(write(), owner, conn) }
+                postgresql { User::write_with_revision(write(), owner, conn, &edge_capture, edge_transaction) }
                 mysql, sqlite { let _ = conn; unreachable!() }
             }
             .map_res("Error registering Send access")?;

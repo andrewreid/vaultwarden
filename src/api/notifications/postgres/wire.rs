@@ -7,8 +7,7 @@ use uuid::Uuid;
 use crate::db::models::{AuthRequestId, CollectionId, DeviceId, OrganizationId, UserId};
 
 use super::super::{
-    ENVELOPE_VERSION, LocalNotificationBus, LogOutReason, NotificationBus, NotificationEnvelope, NotificationEvent,
-    UpdatePayload, UpdateType,
+    ENVELOPE_VERSION, LogOutReason, NotificationBus, NotificationEnvelope, NotificationEvent, UpdatePayload, UpdateType,
 };
 
 const PAYLOAD_LIMIT: usize = 8_000;
@@ -22,7 +21,9 @@ pub(super) struct WireEnvelope(u16, Uuid, pub(super) Uuid, Event);
 #[serde(tag = "k", content = "d", deny_unknown_fields)]
 enum Event {
     #[serde(rename = "u")]
-    Users(Vec<Uuid>, UpdateType, Option<ActorId>, Payload),
+    Users(Vec<Uuid>, UpdateType, Option<ActorId>, Payload, Vec<Option<(i64, i64)>>),
+    #[serde(rename = "v")]
+    Covered(Vec<(Uuid, i64, i64)>),
     #[serde(rename = "a")]
     Approval(Uuid, Uuid),
     #[serde(rename = "r")]
@@ -69,8 +70,81 @@ impl From<ActorId> for String {
 }
 
 impl WireEnvelope {
+    pub(super) fn encode_all(envelope: &NotificationEnvelope<'_>) -> Vec<String> {
+        if let NotificationEvent::Users {
+            recipients,
+            update_type,
+            context_id,
+            payload,
+        } = &envelope.event
+        {
+            let mut encoded = Vec::new();
+            let mut offset = 0;
+            while offset < recipients.len() {
+                let mut count = 100.min(recipients.len() - offset);
+                loop {
+                    let audience = &recipients[offset..offset + count];
+                    let mut part = NotificationEnvelope::received(
+                        envelope.version,
+                        envelope.event_id,
+                        envelope.origin,
+                        NotificationEvent::Users {
+                            recipients: audience,
+                            update_type: *update_type,
+                            context_id: *context_id,
+                            payload,
+                        },
+                    );
+                    part.edges = envelope.edges.iter().filter(|edge| audience.contains(&edge.user)).cloned().collect();
+                    let body = Self::encode(&part);
+                    if count > 1 && matches!(Self::decode(&body), Some(Self(_, _, _, Event::RefreshVault | Event::Gap)))
+                    {
+                        count /= 2;
+                    } else {
+                        encoded.push(body);
+                        offset += count;
+                        break;
+                    }
+                }
+            }
+            return encoded;
+        }
+        vec![Self::encode(envelope)]
+    }
+
+    pub(super) fn covered(origin: Uuid, edges: &[crate::db::notification_edges::Edge]) -> Vec<String> {
+        edges
+            .chunks(100)
+            .map(|batch| {
+                let edges = batch
+                    .iter()
+                    .filter_map(|edge| {
+                        Some((
+                            id(&edge.user)?,
+                            edge.previous.and_utc().timestamp_micros(),
+                            edge.committed.and_utc().timestamp_micros(),
+                        ))
+                    })
+                    .collect();
+                Self(ENVELOPE_VERSION, Uuid::new_v4(), origin, Event::Covered(edges)).serialize()
+            })
+            .collect()
+    }
+
     pub(super) fn encode(envelope: &NotificationEnvelope<'_>) -> String {
-        let event = Event::from_event(&envelope.event);
+        let event = Event::from_event(&envelope.event).map(|mut event| {
+            if let Event::Users(recipients, _, _, _, edges) = &mut event {
+                *edges = recipients
+                    .iter()
+                    .map(|user| {
+                        envelope.edges.iter().find(|edge| id(&edge.user).as_ref() == Some(user)).map(|edge| {
+                            (edge.previous.and_utc().timestamp_micros(), edge.committed.and_utc().timestamp_micros())
+                        })
+                    })
+                    .collect();
+            }
+            event
+        });
         let wrap = |event| Self(envelope.version, envelope.event_id, envelope.origin, event);
         let fallback = match envelope.event {
             NotificationEvent::Users {
@@ -103,14 +177,15 @@ impl WireEnvelope {
         (envelope.0 == ENVELOPE_VERSION).then_some(envelope)
     }
 
-    pub(super) fn deliver(self, local: &LocalNotificationBus<'_>, refresh: &tokio::sync::Notify) {
+    pub(super) fn deliver(self, delivery: &super::PostgresPublisher, refresh: &tokio::sync::Notify) {
+        let local = delivery.local();
         let Self(version, event_id, origin, event) = self;
         match event {
-            Event::Users(recipients, update_type, context, payload) => {
+            Event::Users(recipients, update_type, context, payload, edges) => {
                 let recipients: Vec<_> = recipients.into_iter().map(model_id::<UserId>).collect();
                 let context = context.map(|id| DeviceId::from(id.0));
                 payload.with_local(|payload| {
-                    local.publish(NotificationEnvelope::received(
+                    let mut envelope = NotificationEnvelope::received(
                         version,
                         event_id,
                         origin,
@@ -120,7 +195,15 @@ impl WireEnvelope {
                             context_id: context.as_ref(),
                             payload: &payload,
                         },
-                    ));
+                    );
+                    envelope.edges = decode_edges(
+                        recipients
+                            .iter()
+                            .zip(edges)
+                            .filter_map(|(user, edge)| edge.map(|(p, n)| (id(user).expect("decoded recipient"), p, n)))
+                            .collect(),
+                    );
+                    delivery.deliver(envelope);
                 });
             }
             Event::Approval(user, request) => local.publish(NotificationEnvelope::received(
@@ -132,9 +215,35 @@ impl WireEnvelope {
                     request_id: &model_id::<AuthRequestId>(request),
                 },
             )),
+            Event::Covered(edges) => {
+                let mut state = delivery.refreshes.lock().unwrap();
+                for edge in decode_edges(edges) {
+                    let ids = local
+                        .users
+                        .map
+                        .get(edge.user.as_ref())
+                        .map_or_else(Vec::new, |senders| senders.iter().map(|(id, _)| *id).collect());
+                    state.cover(&edge.user, &ids, edge.previous, edge.committed);
+                }
+            }
             Event::RefreshVault | Event::Gap => refresh.notify_one(),
         }
     }
+}
+
+fn decode_edges(edges: Vec<(Uuid, i64, i64)>) -> Vec<crate::db::notification_edges::Edge> {
+    edges
+        .into_iter()
+        .filter_map(|(user, p, n)| {
+            let previous = chrono::DateTime::from_timestamp_micros(p)?.naive_utc();
+            let committed = chrono::DateTime::from_timestamp_micros(n)?.naive_utc();
+            (committed > previous).then(|| crate::db::notification_edges::Edge {
+                user: model_id(user),
+                previous,
+                committed,
+            })
+        })
+        .collect()
 }
 
 fn fit(encoded: Option<String>, fallback: impl FnOnce() -> String) -> String {
@@ -173,7 +282,7 @@ impl Event {
                 } else {
                     None
                 };
-                Self::Users(ids(recipients)?, *update_type, actor, Payload::from_local(payload)?)
+                Self::Users(ids(recipients)?, *update_type, actor, Payload::from_local(payload)?, Vec::new())
             }
             NotificationEvent::AnonymousApproval {
                 user_id,
@@ -423,10 +532,10 @@ mod tests {
                 let encoded = WireEnvelope::encode(&event);
                 assert_eq!(
                     serde_json::from_str::<Value>(&encoded).unwrap(),
-                    json!([1, event.event_id, event.origin, {"k":"u","d":[[USER],update_type as u8,ACTOR,expected]}])
+                    json!([ENVELOPE_VERSION, event.event_id, event.origin, {"k":"u","d":[[USER],update_type as u8,ACTOR,expected,[null]]}])
                 );
                 let decoded = WireEnvelope::decode(&encoded).unwrap();
-                assert_eq!((decoded.0, decoded.1, decoded.2), (1, event.event_id, event.origin));
+                assert_eq!((decoded.0, decoded.1, decoded.2), (ENVELOPE_VERSION, event.event_id, event.origin));
             }
         }
         let request_id = AuthRequestId::from(REQUEST.to_owned());
@@ -436,7 +545,7 @@ mod tests {
         });
         assert_eq!(
             serde_json::from_str::<Value>(&WireEnvelope::encode(&event)).unwrap(),
-            json!([1, event.event_id, event.origin, {"k":"a","d":[USER,REQUEST]}])
+            json!([ENVELOPE_VERSION, event.event_id, event.origin, {"k":"a","d":[USER,REQUEST]}])
         );
     }
 
@@ -488,8 +597,52 @@ mod tests {
     #[test]
     fn malformed_and_unsupported_versions_are_gaps() {
         let gap = WireEnvelope::gap(Uuid::nil());
-        assert!(WireEnvelope::decode(&gap.replacen("[1,", "[2,", 1)).is_none());
+        assert!(WireEnvelope::decode(&gap.replacen("[2,", "[3,", 1)).is_none());
         assert!(WireEnvelope::decode(&gap.replace(r#""k":"g""#, r#""k":"unknown""#)).is_none());
         assert!(WireEnvelope::decode("untrusted input").is_none());
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    #[test]
+    fn large_audience_edges_stay_inside_their_ordinary_frames() {
+        let recipients: Vec<_> = (0..500).map(|_| UserId::from(Uuid::new_v4().to_string())).collect();
+        let previous = chrono::Utc::now().naive_utc();
+        let committed = previous + chrono::TimeDelta::milliseconds(1);
+        let payload = UpdatePayload::User {
+            user_id: &recipients[0],
+            date: committed,
+            reason: None,
+        };
+        let mut envelope = NotificationEnvelope::new(NotificationEvent::Users {
+            recipients: &recipients,
+            update_type: UpdateType::SyncVault,
+            context_id: None,
+            payload: &payload,
+        });
+        envelope.edges = recipients
+            .iter()
+            .map(|user| crate::db::notification_edges::Edge {
+                user: user.clone(),
+                previous,
+                committed,
+            })
+            .collect();
+        let encoded = WireEnvelope::encode_all(&envelope);
+        assert_eq!(encoded.len(), 5);
+        let mut delivered = Vec::new();
+        for body in encoded {
+            assert!(body.len() < PAYLOAD_LIMIT);
+            let WireEnvelope(_, _, _, Event::Users(users, _, _, _, edges)) = WireEnvelope::decode(&body).unwrap()
+            else {
+                panic!("must not degrade into refresh")
+            };
+            assert_eq!(users.len(), edges.len());
+            assert!(edges.iter().all(Option::is_some));
+            delivered.extend(users);
+        }
+        assert_eq!(delivered, recipients.iter().map(|u| id(u).unwrap()).collect::<Vec<_>>());
     }
 }
