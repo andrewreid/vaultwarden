@@ -97,7 +97,9 @@ access rollback, millisecond rollover and request cancellation.
 
 ## Remaining boundaries
 
-DB-05 owns account-key rotation and password changes as complete operations. DB-06 owns conflict handling and the
+[DB-05](DB-05-atomic-key-rotation.md) makes account-key rotation and password changes complete operations. It also
+replaces the single PostgreSQL statement of Send and personal attachment saves with a transaction, so that they can be
+refused after a rotation: 15 and 9 round trips instead of 12 and 6 in the table above. DB-06 owns conflict handling and the
 transaction boundaries of compound organization creation and multi-item actions that still commit in stages.
 Emergency access status transitions now try the conditional update once per transaction. Retrying just that
 statement after an InnoDB deadlock could run outside the transaction that was rolled back. A transient database

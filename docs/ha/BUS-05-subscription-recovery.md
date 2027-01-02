@@ -387,6 +387,47 @@ The final evidence-upload step uses `always()` so failures/cancellation do not s
 execute cleanup steps. A hard runner termination can still prevent upload; the numeric console summary survives that
 case. Only the pure latency-policy test was run locally for this correction; no cost measurement, database or build was run.
 
+## DB-05/JOB-05 integration and matched runner diagnosis
+
+Merged `origin/main` at `e5f9706a` (DB-05 key rotation and JOB-05 effects/retries). Request-account tracking and
+notification capture coexist. Selected PostgreSQL `User::save` and `save_rotated` share a coverage wrapper; it locks
+and reads the exact previous revision, captures the successful stored revision and promotes the edge only after COMMIT.
+The selected flush locks and reads `(uuid, updated_at)` even for one account. DB-05's three-column authenticated
+`RETURNING` and `is_replaced` refusal remain intact; coverage is recorded only after that refusal check. Key-copy
+replacement uses the same flush. Main's fenced transactions for Send saves and attachment writes are retained;
+only anonymous Send access retains its existing autocommit CTE and edge capture. Missing exact previous state never
+certifies coverage: it remains subject to the forcing comparison backstop. No pacing or admission policy changed.
+
+The production-path chain test now also checks profile save, rotation followed by the revision flush, key-copy
+replacement, authenticated multi-account flush, stale-key save refusal and stale authenticated flush refusal.
+Successful steps must produce exact previous/committed coverage once; refused changes must expose no committed edge.
+These PostgreSQL tests and the merged-source build await CI; no heavy local build or database run was performed.
+
+The once-only opt0 rerun of head `2be4bdfd` also failed ordinary availability at both fleet sizes. The two prior
+samples, retained in [the diagnosis bundle](evidence/BUS-05/matched-diagnosis/validation.json), establish real HTTP 503s
+from replica A. The label `rejectedRefreshes` counts the whole refresh-plus-sync task, not just token endpoint failures.
+The token ledger proves some 503s; failures after token 200 cannot be attributed from those old artifacts because GET
+sync outcomes were not saved. Old artifacts also lack CPU/event-loop measurements and discard checkout-stage logs.
+Two- and four-second refusals are consistent with the lab's two-second acquisition deadline, but do not prove whether
+semaphore, validation or SQL contention was responsible. Unique cohort user/device IDs exclude a single-account
+refresh stampede. Neither the load generation nor the rejection definition changed in the preceding harness patch.
+
+The next runner sample labels opt0 and opt2 separately. The existing functional job keeps both opt0 cohorts; a separate
+job builds the matched opt2 test artifact (debug0, LTO off, codegen units 256, one build job) and runs both cohorts with
+all correctness assertions unchanged. The separate job avoids consuming the functional job's timeout margin. Results
+for this merged head are **pending**; neither profile is declared sound before those measurements.
+
+Diagnostics now retain each token-refresh and sync status/duration separately, transport error names and revision
+verification, raw outside-request durations, per-replica checkout failure counts and the previously emitted numeric
+checkout log lines. The wave samples server process CPU seconds and PostgreSQL CPU percentage, harness CPU time,
+event-loop utilization/lag and journal-worker diagnostics. Sampling starts asynchronously so it does not hold back
+client hint consumers or create an initial request burst. Measurement failures are explicit records, never fabricated
+zero CPU. Payloads, tokens, keys and SQL are excluded. No new production logging was added.
+
+Pacing remains 60 hints/s per replica. A blind reduction to 30/s would give `23 + 3 + 1500/30 = 76 seconds` before read
+and retrieval overhead, failing the 60-second N2 target. Any change to pacing or the final smoke/performance CI split
+requires the matched-runner evidence and a subsequent decision; neither has been pre-empted here.
+
 ## Hand-offs
 
 | Package | Required integration or measurement |

@@ -451,6 +451,53 @@ async fn postgres_bus_revision_edges_form_one_chain() {
     user.save(&conn).await.unwrap();
     let mut peer = User::new(&format!("chain-{}@baseline.example", Uuid::new_v4()), None);
     peer.save(&conn).await.unwrap();
+    // DB-05: save, rotation, key-copy replacement and authenticated RETURNING retain exact coverage.
+    conn.authenticated(&user);
+    let mut stale = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+    for operation in 0..4 {
+        let before = User::revision_date(&user.uuid, &conn).await.unwrap();
+        match operation {
+            0 => user.save(&conn).await.unwrap(),
+            1 => {
+                let previous = user.private_key.clone();
+                conn.transaction(RevisionScope::user(&user.uuid), async || {
+                    User::lock_for_rotation(&user.uuid, &conn).await?;
+                    user.private_key = Some("synthetic-rotated-key".to_owned());
+                    user.save_rotated(previous, &conn).await?;
+                    User::try_update_uuid_revision(&user.uuid, &conn).await
+                })
+                .await
+                .unwrap();
+            }
+            2 => User::replace_key_copy(&user.uuid, &conn, async || Ok(())).await.unwrap(),
+            _ => conn
+                .transaction(RevisionScope::Users(vec![user.uuid.clone(), peer.uuid.clone()]), async || {
+                    User::try_update_uuid_revisions(&[user.uuid.clone(), peer.uuid.clone()], &conn).await
+                })
+                .await
+                .unwrap(),
+        }
+        let after = User::revision_date(&user.uuid, &conn).await.unwrap();
+        let edge = conn.notification_edges.store.take(&user.uuid).expect("committed rotation step is covered");
+        assert_eq!((edge.previous, edge.committed), (before, after));
+        assert!(conn.notification_edges.store.take(&user.uuid).is_none());
+        conn.notification_edges.drain_committed();
+    }
+    assert!(stale.save(&conn).await.is_err(), "stale key save must still be refused");
+    assert!(conn.notification_edges.drain_committed().is_empty(), "refused rotation emits no committed coverage");
+    let stale_conn = pool.get().await.unwrap();
+    stale_conn.authenticated(&stale);
+    assert!(
+        stale_conn
+            .transaction(RevisionScope::user(&user.uuid), async || {
+                User::try_update_uuid_revision(&user.uuid, &stale_conn).await
+            })
+            .await
+            .is_err(),
+        "authenticated RETURNING must still check is_replaced"
+    );
+    assert!(stale_conn.notification_edges.drain_committed().is_empty());
+    drop(stale_conn);
     conn.run(|db| {
         use diesel::RunQueryDsl;
         diesel::sql_query("UPDATE users SET updated_at = '2037-01-01' WHERE uuid IN ($1,$2)")

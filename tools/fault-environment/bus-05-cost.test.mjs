@@ -7,6 +7,8 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { event, expectStatus, sqlLiteral, startBusLab } from './bus-lab.mjs';
 import { Ledger, reconcile } from './ledger.mjs';
+import {measureWave,clientOutcome} from './bus-05-wave-diagnostics.mjs';
+const profile=process.env.VW_BUS05_PROFILE??'opt0';
 const options={postgresPair:true,entrypoint:'api::notifications::postgres::tests::postgres_bus_recovery_lab_replica'};
 const pool=Number(process.env.VW_BUS05_POOL??10);
 
@@ -21,8 +23,8 @@ function assertOutsideLatency({count,ci,maxMs,phaseLatencies}) {
 const baselineQuery=({kind,sql,result})=>kind==='execute' && /SELECT .*"users"\."uuid".*"users"\."updated_at"/s.test(sql) && /^SELECT \d+$/.test(result??'');
 const revisionQuery=({kind,sql,result})=>kind==='execute' && /^SELECT uuid, \(extract\(epoch FROM updated_at\)/.test(sql) && /^SELECT \d+$/.test(result??'');
 for(const count of [1_500,5_000]) {
- test(`BUS-05 changing-account and fleet convergence cost at ${count} sockets, pool ${pool}`,{timeout:720_000},async(t)=>{
-    const {lab,client}=await startBusLab(t,`bus05-cost-${count}-pool-${pool}`,{JOB_POLL_INTERVAL_MS:'0',DATABASE_MAX_CONNS:String(pool),VW_BUS05_CAPACITY:'1'},options);
+ test(`BUS-05 changing-account and fleet convergence cost ${profile} at ${count} sockets, pool ${pool}`,{timeout:720_000},async(t)=>{
+    const {lab,client}=await startBusLab(t,`bus05-cost-${profile}-${count}-pool-${pool}`,{JOB_POLL_INTERVAL_MS:'0',DATABASE_MAX_CONNS:String(pool),VW_BUS05_CAPACITY:'1'},options);
     const {Recorder,signUp,Hub,encrypted}=client;
     const setup=lab.ledger('cost-setup',{worker:true});
     class Enrollment extends Recorder {
@@ -104,37 +106,48 @@ for(const count of [1_500,5_000]) {
     assert.ok(rate>0,'the actual paced adapter reports its lab dispatch budget');
     const budgetMs=Math.max(60_000,26_000+count/rate*1_000+30_000);
     const outside=lab.ledger('cost-ordinary',{worker:true});let stopOutside=false,firstHintAt;const ordinary=[];
-    const outsideWork=(async()=>{let n=0;while(!stopOutside){const start=performance.now(),minimum=Date.now();
+    const outsideWork=(async()=>{let n=0;while(!stopOutside){const start=performance.now(),minimum=Date.now(),utc=new Date().toISOString();
         const login=await lab.call('A','POST','/identity/connect/token',{form:{grant_type:'password',username:editor.account.email,
             password:client.PASSWORD_HASH,scope:'api offline_access',client_id:'web',deviceType:'9',deviceIdentifier:editor.id,deviceName:'outside-wave'}},
             {ledger:outside,effect:{kind:'device',id:editor.id,minimum}});
-        ordinary.push({kind:'login',status:login.status,elapsedMs:performance.now()-start,phase:firstHintAt!==undefined&&start>=firstHintAt?'during':'before'});
-        const editStart=performance.now();
+        ordinary.push({utc,kind:'login',status:login.status,elapsedMs:performance.now()-start,phase:firstHintAt!==undefined&&start>=firstHintAt?'during':'before'});
+        const editStart=performance.now(),editUtc=new Date().toISOString();
         const edited=await lab.call('A','PUT',`/api/ciphers/${seed.id}`,{token:editor.token,json:{type:2,name:encrypted(`outside-${n++}`),secureNote:{type:0}}},
             {ledger:outside,effect:{kind:'cipher',id:seed.id},witness:({revisionDate})=>({revisionDate})});
-        ordinary.push({kind:'edit',status:edited.status,elapsedMs:performance.now()-editStart,phase:firstHintAt!==undefined&&editStart>=firstHintAt?'during':'before'});
+        ordinary.push({utc:editUtc,kind:'edit',status:edited.status,elapsedMs:performance.now()-editStart,phase:firstHintAt!==undefined&&editStart>=firstHintAt?'during':'before'});
         await delay(Math.max(0,start+1_000-performance.now()));
     }})();
+    const outcomes=[];setup.diagnostics();
+    const finishMeasurements=measureWave(lab,profile);
     let nextClient=0,hints=0;const completed=[];
     const wave=await Promise.allSettled(Array.from({length:count},async()=>{
         while(nextClient<sockets.length){const socket=sockets[nextClient++];const deadline=usable+budgetMs;let hint;
             while(!hint){const frame=await socket.hub.next(Math.max(1,deadline-performance.now()));if(event(frame)?.Type===17)hint=event(frame);}
             firstHintAt??=performance.now();hints++;assert.equal(hint.Payload.UserId,socket.sub);assert.equal(hint.ContextId,null);
-            const token=expectStatus(await lab.call('A','POST','/identity/connect/token',{form:{grant_type:'refresh_token',client_id:'web',refresh_token:socket.refreshToken}},
-                {ledger:setup,effect:{kind:'cohort-device',id:socket.sub}}),200);
-            const sync=expectStatus(await lab.call('A','GET','/api/sync',{token:token.access_token}),200);
-            assert.ok(sync.ciphers.some((c)=>c.name===marker&&Date.parse(c.revisionDate)===Date.parse(fixed)),'client holds committed R');
+            const token=expectStatus(await clientOutcome(outcomes,socket.sub,'refresh',()=>lab.call('A','POST','/identity/connect/token',{form:{grant_type:'refresh_token',client_id:'web',refresh_token:socket.refreshToken}},
+                {ledger:setup,effect:{kind:'cohort-device',id:socket.sub}})),200);
+            const sync=expectStatus(await clientOutcome(outcomes,socket.sub,'sync',()=>lab.call('A','GET','/api/sync',{token:token.access_token})),200);
+            const verifiedRevision=sync.ciphers.some((c)=>c.name===marker&&Date.parse(c.revisionDate)===Date.parse(fixed));
+            outcomes.findLast(r=>r.client===socket.sub&&r.stage==='sync').verifiedRevision=verifiedRevision;
+            assert.ok(verifiedRevision,'client holds committed R');
             completed.push(performance.now()-usable);
         }
     }));
     stopOutside=true;await outsideWork;await lab.seal(outside);
+    await finishMeasurements();
+    lab.event('bus05-journal-diagnostics',{profile,setup:setup.diagnostics(),outside:outside.diagnostics()});
+    for(const outcome of outcomes)lab.event('bus05-client-outcome',outcome);
+    for(const outcome of ordinary)lab.event('bus05-ordinary-outcome',outcome);
+    const outcomeCounts=Object.fromEntries(['refresh','sync'].map(stage=>[stage,outcomes.filter(r=>r.stage===stage)
+        .reduce((counts,r)=>{const key=r.status??r.error??'no-response';counts[key]=(counts[key]??0)+1;return counts;},{})]));
+    console.log('BUS05 client-outcomes '+JSON.stringify({profile,count,outcomeCounts}));
     const outsideTimes=ordinary.map(({elapsedMs})=>elapsedMs).sort((a,b)=>a-b);
     const outside503=ordinary.filter(({status})=>status===503).length;
     const phaseLatencies=Object.fromEntries(['before','during'].map((phase)=>{
         const times=ordinary.filter((entry)=>entry.phase===phase).map(({elapsedMs})=>elapsedMs).sort((a,b)=>a-b);
         return [phase,{requests:times.length,p99Ms:times[Math.ceil(times.length*.99)-1],maxMs:times.at(-1)}];
     }));
-    const outsideMetrics={count,pool,rate,hints,rejectedRefreshes:wave.filter(({status})=>status==='rejected').length,requests:ordinary.length,statuses:ordinary.reduce((counts,{status})=>({...counts,[status]:(counts[status]??0)+1}),{}),
+    const outsideMetrics={profile,count,pool,rate,hints,rejectedRefreshes:wave.filter(({status})=>status==='rejected').length,requests:ordinary.length,statuses:ordinary.reduce((counts,{status})=>({...counts,[status]:(counts[status]??0)+1}),{}),
         p99Ms:outsideTimes[Math.ceil(outsideTimes.length*.99)-1],maxMs:outsideTimes.at(-1),phaseLatencies};
     lab.event('bus05-outside-wave',outsideMetrics);
     // This numeric summary must survive even when an assertion fails or artifact upload is cancelled.

@@ -1,7 +1,7 @@
 {
   "attachment, reserve": {
-    "roundTrips": 14,
-    "statements": 12,
+    "roundTrips": 15,
+    "statements": 13,
     "pings": 2,
     "prepared": 0,
     "commits": 1,
@@ -14,7 +14,8 @@
       "BEGIN",
       "SELECT ciphers (personal lock or organization candidate)",
       "SELECT ciphers_collections",
-      "UPDATE users (with INSERT attachments)",
+      "INSERT attachments",
+      "UPDATE users",
       "COMMIT",
       "SELECT attachments",
       "SELECT ciphers_collections",
@@ -70,8 +71,8 @@
     "sequence": []
   },
   "file Send, reserve": {
-    "roundTrips": 8,
-    "statements": 6,
+    "roundTrips": 9,
+    "statements": 7,
     "pings": 2,
     "prepared": 0,
     "commits": 1,
@@ -83,7 +84,8 @@
       "-- a connection from the pool",
       "BEGIN",
       "SELECT org_policies",
-      "UPDATE users (with INSERT sends)",
+      "INSERT sends",
+      "UPDATE users",
       "COMMIT"
     ]
   },

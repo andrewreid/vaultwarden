@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { totpCodes } from "./authenticators.mjs";
-import { sql, withInnoDbRowLock } from "./database.mjs";
+import { sql, withRowLock } from "./database.mjs";
 import { EXTERNAL_URL, PASSWORD_HASH, Recorder, Server, encrypted, signUp, until } from "./lib.mjs";
 import { collectionsOf, createOrganization, join, login, many, sendData, sync } from "./through-proxy.mjs";
 
@@ -122,7 +122,7 @@ test("DB-04 InnoDB locks the smallest affected user before any larger user", inn
     const lock = (uuid) => `SELECT uuid FROM users WHERE uuid = '${uuid}' FOR UPDATE`;
     let request;
     try {
-        await withInnoDbRowLock(lock(users[0].uuid), async () => {
+        await withRowLock(lock(users[0].uuid), async () => {
             request = createShared(users.at(-1).device, org, collection, "wait for smallest user");
             const early = request.then(({ status }) => { throw new Error(`Organization cipher create completed early (${status})`); });
             const waiting = waitForUserLock(server);
@@ -164,7 +164,7 @@ test("DB-04 InnoDB relocks when an invite changes a waiting writer's scope", inn
     let request;
     // Stage the same confirmed membership rows an invite and confirmation would leave. Publish them
     // as the blocking transaction releases the owner's lock, after the edit has discovered its scope.
-    await withInnoDbRowLock(`SELECT uuid FROM users WHERE uuid = '${ownerId}' FOR UPDATE;
+    await withRowLock(`SELECT uuid FROM users WHERE uuid = '${ownerId}' FOR UPDATE;
         INSERT INTO users_organizations (uuid, user_uuid, org_uuid, access_all, akey, status, atype)
         VALUES (UUID(), '${newcomerId}', '${org}', true, '', 2, 2)`, async () => {
         request = renameCollection(owner, org, collection, "renamed after invite");
@@ -195,7 +195,7 @@ test("DB-04 InnoDB rolls back when a write queues an unplanned revision", {
     let request;
     // The edit can lock the existing users and verify its scope, but must then wait to write the
     // collection. Publish a legacy direct grant at that point, too late for scope revalidation.
-    await withInnoDbRowLock(`SELECT uuid FROM collections WHERE uuid = '${collection}' FOR UPDATE;
+    await withRowLock(`SELECT uuid FROM collections WHERE uuid = '${collection}' FOR UPDATE;
         INSERT INTO users_collections (user_uuid, collection_uuid, read_only, hide_passwords, manage)
         VALUES ('${outsiderId}', '${collection}', false, false, false)`, async () => {
         request = renameCollection(owner, org, collection, "must roll back");

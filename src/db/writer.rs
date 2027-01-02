@@ -97,6 +97,7 @@ impl DbPool {
             revision_transaction: std::sync::Mutex::default(),
             #[cfg(postgresql)]
             notification_edges: super::notification_edges::Capture::default(),
+            account: super::RequestAccount::default(),
             lease: self.lease.clone(),
             #[cfg(mysql)]
             mysql: None,

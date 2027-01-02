@@ -1,6 +1,7 @@
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use derive_more::{AsRef, Deref, Display, From};
 use diesel::prelude::*;
+use rocket::http::Status;
 use serde_json::Value;
 use std::cmp;
 
@@ -164,6 +165,21 @@ pub struct User {
     pub security_state: Option<String>,
     pub security_version: Option<i32>,
     /// JSON `{"wrappedUserKey1", "wrappedUserKey2"}` for sessions that still hold the v1 user key. Opaque to us.
+    pub v2_upgrade_token: Option<String>,
+}
+
+/// What a key rotation compares after it locked the account, see [`User::lock_for_rotation`].
+#[derive(Queryable, Selectable)]
+#[diesel(table_name = users)]
+pub struct LockedAccount {
+    pub updated_at: NaiveDateTime,
+    pub akey: String,
+    pub private_key: Option<String>,
+    pub public_key: Option<String>,
+    pub key_id: Option<KeyId>,
+    pub signed_public_key: Option<String>,
+    pub security_state: Option<String>,
+    pub security_version: Option<i32>,
     pub v2_upgrade_token: Option<String>,
 }
 
@@ -552,15 +568,32 @@ impl User {
         }))
     }
 
+    /// Refuses to replace a private key with another: then a key rotation has changed the account since this copy of it
+    /// was read, and saving the copy would bring the previous keys back. The rotation itself uses
+    /// [`Self::save_rotated`].
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        #[cfg(postgresql)]
-        if crate::db::notification_edges::enabled() && conn.is_postgresql().await && !conn.in_transaction() {
-            return conn.transaction(RevisionScope::user(&self.uuid), async || self.save_row(conn).await).await;
-        }
-        self.save_row(conn).await
+        self.save_with_coverage(self.private_key.clone(), false, conn).await
     }
 
-    async fn save_row(&mut self, conn: &DbConn) -> EmptyResult {
+    /// [`Self::save`] with new keys, for an account that still has the private key `previous`, after
+    /// [`Self::lock_for_rotation`].
+    pub async fn save_rotated(&mut self, previous: Option<String>, conn: &DbConn) -> EmptyResult {
+        self.save_with_coverage(previous, true, conn).await
+    }
+
+    async fn save_with_coverage(&mut self, previous: Option<String>, is_rotation: bool, conn: &DbConn) -> EmptyResult {
+        #[cfg(postgresql)]
+        if crate::db::notification_edges::enabled() && conn.is_postgresql().await && !conn.in_transaction() {
+            return conn
+                .transaction(RevisionScope::user(&self.uuid), async || {
+                    self.save_over(previous, is_rotation, conn).await
+                })
+                .await;
+        }
+        self.save_over(previous, is_rotation, conn).await
+    }
+
+    async fn save_over(&mut self, previous: Option<String>, is_rotation: bool, conn: &DbConn) -> EmptyResult {
         if !crate::util::is_valid_email(&self.email) {
             err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
         }
@@ -568,7 +601,7 @@ impl User {
         #[cfg(postgresql)]
         let edge_owner = self.uuid.clone();
         #[cfg(postgresql)]
-        let previous = if crate::db::notification_edges::enabled() && conn.is_postgresql().await {
+        let edge_previous = if crate::db::notification_edges::enabled() && conn.is_postgresql().await {
             Some(db_run! { conn:
                 postgresql {
                     users::table.find(&edge_owner).select(users::updated_at).for_no_key_update()
@@ -582,42 +615,78 @@ impl User {
         let now = Utc::now().naive_utc();
         self.updated_at = now;
         let user = &*self;
-        let stored: Option<NaiveDateTime> = db_run! { conn:
+        let unrotated = users::private_key.is_null().or(users::private_key.eq(previous));
+        // The revision that it was saved with, where the database returns it, or `None` if the keys were replaced
+        let saved: Option<Option<NaiveDateTime>> = db_run! { conn:
             mysql {
-                diesel::insert_into(users::table)
-                    .values(user)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
+                // There is no condition on an upsert
+                let updated: usize = diesel::update(users::table.find(&user.uuid).filter(unrotated))
                     .set((user, users::updated_at.eq(mysql_revision_at!(now))))
                     .execute(conn)
-                    .map(|_| None)
+                    .map_res("Error saving user")?;
+                if updated > 0 {
+                    return Ok(Some(None));
+                }
+                let exists: bool = diesel::select(diesel::dsl::exists(users::table.find(&user.uuid)))
+                    .get_result(conn)
+                    .map_res("Error saving user")?;
+                if is_rotation || exists {
+                    return Ok(None);
+                }
+                diesel::insert_into(users::table)
+                    .values(user)
+                    .execute(conn)
+                    .map(|_| Some(None))
                     .map_res("Error saving user")
             }
             postgresql {
-                diesel::insert_into(users::table)
-                    .values(user)
-                    .on_conflict(users::uuid)
-                    .do_update()
-                    .set((user, users::updated_at.eq(postgresql_revision_at!(now))))
-                    .returning(users::updated_at)
-                    .get_result(conn)
-                    .map(Some)
+                let changes = (user, users::updated_at.eq(postgresql_revision_at!(now)));
+                let revision = if is_rotation {
+                    // An upsert waits for whoever has added a row that refers to the account, as its `SET` has the email,
+                    // which is unique. An update only does when the email really changes.
+                    diesel::update(users::table.find(&user.uuid).filter(unrotated))
+                        .set(changes)
+                        .returning(users::updated_at)
+                        .get_result(conn)
+                } else {
+                    let upsert = diesel::insert_into(users::table)
+                        .values(user)
+                        .on_conflict(users::uuid)
+                        .do_update()
+                        .set(changes);
+                    diesel::query_dsl::methods::FilterDsl::filter(upsert, unrotated)
+                        .returning(users::updated_at)
+                        .get_result(conn)
+                };
+                revision
+                    .optional()
+                    .map(|revision| revision.map(Some))
                     .map_res("Error saving user")
             }
             sqlite {
-                diesel::insert_into(users::table)
-                    .values(user)
-                    .on_conflict(users::uuid)
-                    .do_update()
-                    .set((user, users::updated_at.eq(sqlite_revision_at!(now))))
-                    .execute(conn)
-                    .map(|_| None)
+                let changes = (user, users::updated_at.eq(sqlite_revision_at!(now)));
+                let saved = if is_rotation {
+                    diesel::update(users::table.find(&user.uuid).filter(unrotated)).set(changes).execute(conn)
+                } else {
+                    let upsert = diesel::insert_into(users::table)
+                        .values(user)
+                        .on_conflict(users::uuid)
+                        .do_update()
+                        .set(changes);
+                    diesel::query_dsl::methods::FilterDsl::filter(upsert, unrotated).execute(conn)
+                };
+                saved
+                    .map(|rows| (rows > 0).then_some(None))
                     .map_res("Error saving user")
             }
         }?;
+        let Some(stored) = saved else {
+            return Err(Self::stale_key_error());
+        };
+        conn.account_saved(self);
         if let Some(stored) = stored {
             #[cfg(postgresql)]
-            if let Some(Some(previous)) = previous {
+            if let Some(Some(previous)) = edge_previous {
                 conn.notification_edges.record(
                     vec![crate::db::notification_edges::Edge {
                         user: self.uuid.clone(),
@@ -632,6 +701,104 @@ impl User {
         } else {
             self.read_revision(conn).await
         }
+    }
+
+    /// For a request that was computed against the account as it was before a concurrent change.
+    pub(crate) fn stale_key_error() -> Error {
+        Error::new_msg("The account was changed by another request. Sync and try again.")
+            .with_code(Status::Conflict.code)
+    }
+
+    /// Lock the account in a transaction. Nobody else can revise it until that ends, and what is read after this is what
+    /// the last change left. Take it before any write to the devices of the user. On PostgreSQL it has to be the first
+    /// lock of the transaction, which then can't write anything but the account and what belongs to it alone, such as its
+    /// devices and passkeys: others lock the items first and the account last.
+    pub async fn lock(uuid: &UserId, conn: &DbConn) -> ApiResult<LockedAccount> {
+        Self::lock_account(uuid, false, conn).await
+    }
+
+    /// [`Self::lock`] for a key rotation, which goes on to write the items of the user. On PostgreSQL it locks all of them
+    /// before the account, in the order that is in docs/ha/DB-05-atomic-key-rotation.md. MySQL locks the account first
+    /// everywhere, and SQLite has one writer.
+    pub async fn lock_for_rotation(uuid: &UserId, conn: &DbConn) -> ApiResult<LockedAccount> {
+        Self::lock_account(uuid, true, conn).await
+    }
+
+    async fn lock_account(uuid: &UserId, is_rotation: bool, conn: &DbConn) -> ApiResult<LockedAccount> {
+        macro_rules! account {
+            () => {
+                users::table.find(uuid).select(LockedAccount::as_select())
+            };
+        }
+        #[cfg(not(postgresql))]
+        let _ = is_rotation;
+        let account: QueryResult<Option<LockedAccount>> = db_run! { conn:
+            postgresql {
+                if is_rotation {
+                    for rows in [
+                        "users_organizations WHERE user_uuid = $1 ORDER BY uuid",
+                        "ciphers WHERE user_uuid = $1 ORDER BY uuid",
+                        "attachments WHERE cipher_uuid IN \
+                         (SELECT uuid FROM ciphers WHERE user_uuid = $1 AND organization_uuid IS NULL) ORDER BY id",
+                        "folders WHERE user_uuid = $1 ORDER BY uuid",
+                        "sends WHERE user_uuid = $1 ORDER BY uuid",
+                        "emergency_access WHERE grantor_uuid = $1 ORDER BY uuid",
+                    ] {
+                        diesel::sql_query(format!("SELECT 1 FROM {rows} FOR NO KEY UPDATE"))
+                            .bind::<diesel::sql_types::Text, _>(uuid)
+                            .execute(conn)?;
+                    }
+                    // Whoever has added a row that refers to the account holds a share lock on it, and may wait for one of
+                    // the rows above. This lock doesn't wait for that, unlike `FOR UPDATE`.
+                    account!().for_no_key_update().first(conn).optional()
+                } else {
+                    // Saving the user later takes this lock as well, see `save_over()`. With a weaker one now, that would
+                    // have to wait for whoever has added a row that refers to the account, who in turn waits to revise it.
+                    account!().for_update().first(conn).optional()
+                }
+            }
+            mysql { account!().for_update().first(conn).optional() }
+            // The transaction already has the writer lock
+            sqlite { account!().first(conn).optional() }
+        };
+        account.map_err(Error::auth_storage)?.ok_or_else(Self::stale_key_error)
+    }
+
+    /// Runs `operation`, which stores something that depends on the user key, in a transaction that a key rotation can't
+    /// overlap with. Refused if one has replaced the user key since the request authenticated. For what a rotation has to
+    /// encrypt again see [`Self::replace_key_copy`].
+    pub async fn with_current_key<F, Fut, T>(uuid: &UserId, conn: &DbConn, operation: F) -> ApiResult<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ApiResult<T>>,
+    {
+        conn.transaction(RevisionScope::user(uuid), async || {
+            let stored = Self::lock(uuid, conn).await?;
+            if conn
+                .account_in_transaction(std::slice::from_ref(uuid))
+                .is_some_and(|account| account.private_key != stored.private_key)
+            {
+                return Err(Self::stale_key_error());
+            }
+            operation().await
+        })
+        .await
+    }
+
+    /// [`Self::with_current_key`] for a copy of the user key that isn't part of the vault, or the key pair that it is
+    /// for. This revises the account. A rotation that has authenticated before was made for the previous key pair, and
+    /// notices that it is another one by the revision.
+    pub async fn replace_key_copy<F, Fut, T>(uuid: &UserId, conn: &DbConn, operation: F) -> ApiResult<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ApiResult<T>>,
+    {
+        Self::with_current_key(uuid, conn, async || {
+            let value = operation().await?;
+            Self::try_update_uuid_revision(uuid, conn).await?;
+            Ok(value)
+        })
+        .await
     }
 
     pub async fn check_persist_kdf_upgrade(&mut self, pwd_hash: &str, conn: &DbConn) -> EmptyResult {
@@ -794,31 +961,50 @@ impl User {
         let edge_capture = conn.notification_edges.clone();
         #[cfg(postgresql)]
         let edge_transaction = conn.transaction_open.load(std::sync::atomic::Ordering::Acquire);
-        db_run! { conn:
+        // By the time that it is revised the account is locked, so a key rotation has either committed or has to wait
+        let account = conn.account_in_transaction(&uuids);
+        let account = account.as_ref();
+        let () = db_run! { conn:
             postgresql {
-                if crate::db::notification_edges::enabled() && edge_transaction {
-                    let previous: Vec<(UserId, NaiveDateTime)> = users::table
-                        .filter(users::uuid.eq_any(&uuids)).order(users::uuid)
-                        .select((users::uuid,users::updated_at)).for_no_key_update()
-                        .load(conn).map_res("Error locking notification revision recipients")?;
-                    let committed: Vec<(UserId, NaiveDateTime)> = diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
-                        .set(users::updated_at.eq(postgresql_revision_at!(now)))
-                        .returning((users::uuid,users::updated_at)).load(conn)
-                        .map_res("Error updating notification revision recipients")?;
-                    let previous: std::collections::HashMap<_,_> = previous.into_iter().collect();
-                    edge_capture.record(committed.into_iter().filter_map(|(user,committed)| {
-                        previous.get(&user).copied().map(|previous| crate::db::notification_edges::Edge {user,previous,committed})
-                    }).collect(),true);
+                let previous: std::collections::HashMap<UserId, NaiveDateTime> = if crate::db::notification_edges::enabled() {
+                    users::table.filter(users::uuid.eq_any(&uuids)).order(users::uuid)
+                        .select((users::uuid,users::updated_at)).for_no_key_update().load::<(UserId,NaiveDateTime)>(conn)
+                        .map_res("Error locking notification revision recipients")?.into_iter().collect()
+                } else {
+                    if uuids.len() > 1 && tries == 1 {
+                        users::table.filter(users::uuid.eq_any(&uuids)).order(users::uuid).select(users::uuid)
+                            .for_no_key_update().load::<UserId>(conn).map_res("Error locking users affected by the change")?;
+                    }
+                    std::collections::HashMap::new()
+                };
+                let record = |revised: Vec<(UserId,NaiveDateTime)>| {
+                    edge_capture.record(revised.into_iter().filter_map(|(user,committed)|previous.get(&user).copied()
+                        .map(|previous|crate::db::notification_edges::Edge{user,previous,committed})).collect(),edge_transaction);
+                };
+                if let Some(account) = account {
+                    // The same statement tells whether the user key was replaced, to save a round trip. It also returns
+                    // the revision of each account, for whoever announces those.
+                    let replaced = users::uuid
+                        .eq(&account.user)
+                        .and(users::private_key.is_distinct_from(&account.private_key));
+                    let revised: Vec<(UserId, NaiveDateTime, bool)> =
+                        diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
+                            .set(users::updated_at.eq(postgresql_revision_at!(now)))
+                            .returning((users::uuid, users::updated_at, replaced))
+                            .get_results(conn)
+                            .map_res("Error updating user revisions")?;
+                    if revised.iter().any(|(_, _, is_replaced)| *is_replaced) {
+                        return Err(Self::stale_key_error());
+                    }
+                    record(revised.into_iter().map(|(user,date,_)|(user,date)).collect());
                     return Ok(());
                 }
-                if uuids.len() > 1 && tries == 1 {
-                    // Lock with a separate statement so the UPDATE takes its snapshot after any wait for a writer.
-                    users::table
-                        .filter(users::uuid.eq_any(&uuids))
-                        .order(users::uuid)
-                        .select(users::uuid)
-                        .for_no_key_update()
-                        .load::<UserId>(conn).map_res("Error locking users affected by the change")?;
+                if crate::db::notification_edges::enabled() {
+                    let revised = diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
+                        .set(users::updated_at.eq(postgresql_revision_at!(now))).returning((users::uuid,users::updated_at))
+                        .load(conn).map_res("Error updating notification revision recipients")?;
+                    record(revised);
+                    return Ok(());
                 }
                 retry(|| {
                     diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
@@ -844,7 +1030,7 @@ impl User {
                         query.sql(") ORDER BY uuid").execute(conn)
                     }, tries).map_res("Error updating user revisions")?;
                 }
-                Ok(())
+                EmptyResult::Ok(())
             }
             sqlite {
                 // The bundled SQLite has a finite bind limit. The transaction's write lock spans all batches.
@@ -855,9 +1041,30 @@ impl User {
                             .execute(conn)
                     }, tries).map_res("Error updating user revisions")?;
                 }
-                Ok(())
+                EmptyResult::Ok(())
             }
+        }?;
+
+        // PostgreSQL has returned it above
+        #[cfg(any(mysql, sqlite))]
+        if let Some(account) = account {
+            let () = db_run! { conn:
+                mysql, sqlite {
+                    let stored: Option<Option<String>> = users::table
+                        .find(&account.user)
+                        .select(users::private_key)
+                        .first(conn)
+                        .optional()
+                        .map_res("Error reading the account keys")?;
+                    if stored.is_some_and(|private_key| private_key != account.private_key) {
+                        return Err(Self::stale_key_error());
+                    }
+                    EmptyResult::Ok(())
+                }
+                postgresql { let _ = (conn, account); EmptyResult::Ok(()) }
+            }?;
         }
+        Ok(())
     }
 
     pub async fn update_all_revisions(conn: &DbConn) -> EmptyResult {
@@ -1293,6 +1500,147 @@ mod revision_tests {
             user.save(&conn).await.unwrap();
             assert_eq!(wire().await, first + 1347);
             assert_eq!(user.updated_at.and_utc().timestamp_millis(), first + 1347);
+        });
+    }
+}
+
+#[cfg(all(test, sqlite))]
+mod rotation_tests {
+    use super::*;
+    use crate::db::{models::Organization, test_db};
+
+    /// An account with a private key, and a copy of it that the request of another session has read.
+    async fn account(conn: &DbConn) -> (User, User) {
+        let mut user = User::new(&format!("{}@example.com", get_uuid()), None);
+        user.akey = "user key 1".into();
+        user.private_key = Some("private key 1".into());
+        user.save(conn).await.unwrap();
+        let copy = User::find_by_uuid(&user.uuid, conn).await.unwrap();
+        (user, copy)
+    }
+
+    async fn rotate(user: &mut User, conn: &DbConn) -> EmptyResult {
+        let previous = user.private_key.replace("private key 2".into());
+        user.akey = "user key 2".into();
+        user.save_rotated(previous, conn).await
+    }
+
+    fn is_conflict<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
+        result.unwrap_err().get_code() == Status::Conflict.code
+    }
+
+    /// A copy of the account from before a rotation can't bring the previous keys back.
+    #[test]
+    fn stale_account_is_not_saved_over_a_rotation() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let (mut user, mut stale) = account(&conn).await;
+            let mut other = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+            rotate(&mut user, &conn).await.unwrap();
+
+            stale.name = "changed".into();
+            assert!(is_conflict(stale.save(&conn).await));
+            // Another rotation that began with the previous key as well
+            assert!(is_conflict(rotate(&mut other, &conn).await));
+            let stored = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+            assert_eq!((stored.akey.as_str(), stored.private_key.as_deref()), ("user key 2", Some("private key 2")));
+            assert_ne!(stored.name, "changed");
+
+            // The current one can be saved, as can the first keys of an account without
+            user.name = "changed".into();
+            user.save(&conn).await.unwrap();
+            let mut invited = User::new("invited@example.com", None);
+            invited.save(&conn).await.unwrap();
+            invited.private_key = Some("first".into());
+            invited.save(&conn).await.unwrap();
+        });
+    }
+
+    /// What a request writes that authenticated before a rotation is under the previous user key.
+    #[test]
+    fn request_from_before_a_rotation_is_refused() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let (mut user, stale) = account(&conn).await;
+            let (other, _) = account(&conn).await;
+            let request = db.conn();
+            request.authenticated(&stale);
+            let save =
+                async |owner: &User, conn: &DbConn| Folder::new(owner.uuid.clone(), "name".into()).save(conn).await;
+            save(&user, &request).await.unwrap();
+            User::with_current_key(&user.uuid, &request, async || Ok(())).await.unwrap();
+
+            rotate(&mut user, &conn).await.unwrap();
+            assert!(is_conflict(save(&user, &request).await));
+            assert!(is_conflict(User::with_current_key(&user.uuid, &request, async || Ok(())).await));
+            assert_eq!(Folder::try_find_by_user(&user.uuid, &conn).await.unwrap().len(), 1);
+            // It says nothing about what others own, and jobs have no account
+            save(&other, &request).await.unwrap();
+            save(&user, &conn).await.unwrap();
+
+            // The request that replaced the keys goes on with the new ones
+            drop(request);
+            let rotating = db.conn();
+            rotating.authenticated(&user);
+            user.private_key = Some("private key 3".into());
+            user.save_rotated(Some("private key 2".into()), &rotating).await.unwrap();
+            save(&user, &rotating).await.unwrap();
+        });
+    }
+
+    /// The copies of the user key that others have stay as they are when something else about them is saved.
+    #[test]
+    fn stale_rows_keep_the_rotated_keys() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let (user, _) = account(&conn).await;
+            let org: Organization = test_db::organization(&conn).await;
+
+            let new = || Some("new".to_owned());
+            let old = || Some("old".to_owned());
+            let mut member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
+            (member.reset_password_key, member.v2_upgrade_token) = (old(), old());
+            member.save(&conn).await.unwrap();
+            let mut access = EmergencyAccess::new(user.uuid.clone(), "contact@example.com".into(), 2, 0, 7);
+            access.key_encrypted = old();
+            access.save(&conn).await.unwrap();
+            let mut device = Device::new(DeviceId::from(get_uuid()), user.uuid.clone(), "device".into(), 9);
+            device.encrypted_user_key = old();
+            (device.encrypted_public_key, device.encrypted_private_key) = (old(), old());
+            device.save(true, &conn).await.unwrap();
+
+            let mut stale_member = Membership::find_by_uuid(&member.uuid, &conn).await.unwrap();
+            let mut stale_access =
+                EmergencyAccess::find_by_uuid_and_grantor_uuid(&access.uuid, &user.uuid, &conn).await.unwrap();
+            let mut stale_device = Device::find_by_user(&user.uuid, &conn).await.remove(0);
+            (member.reset_password_key, member.v2_upgrade_token) = (new(), new());
+            member.save_with_recovery_key(&conn).await.unwrap();
+            access.key_encrypted = new();
+            access.save_with_key(&conn).await.unwrap();
+            device.encrypted_user_key = new();
+            (device.encrypted_public_key, device.encrypted_private_key) = (new(), new());
+            device.save_trust(&conn).await.unwrap();
+
+            stale_member.akey = "changed".into();
+            stale_member.save(&conn).await.unwrap();
+            stale_access.wait_time_days = 1;
+            stale_access.save(&conn).await.unwrap();
+            stale_device.name = "changed".into();
+            stale_device.save(true, &conn).await.unwrap();
+
+            let member = Membership::find_by_user(&user.uuid, &conn).await.remove(0);
+            assert_eq!(
+                (member.akey.as_str(), member.reset_password_key, member.v2_upgrade_token),
+                ("changed", new(), new())
+            );
+            let access = EmergencyAccess::find_by_uuid_and_grantor_uuid(&access.uuid, &user.uuid, &conn).await.unwrap();
+            assert_eq!((access.wait_time_days, access.key_encrypted), (1, new()));
+            let device = Device::find_by_user(&user.uuid, &conn).await.remove(0);
+            assert_eq!(device.name, "changed");
+            assert_eq!(
+                [device.encrypted_user_key, device.encrypted_public_key, device.encrypted_private_key],
+                [new(), new(), new()]
+            );
         });
     }
 }

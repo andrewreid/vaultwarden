@@ -54,7 +54,7 @@ export class WorkerLedger{
         if(message.kind==='error'){
             const error=call.error??new Error(message.error.message);error.name=message.error.name;call.reject(error);
         }else if(message.kind==='sealed')call.resolve();
-        else call.resolve({...call.answer,id:message.id,outcome:message.outcome});
+        else call.resolve({...call.answer,id:message.id,outcome:message.outcome,errorName:call.error?.name});
     }
     async attempt(replica,effect,send,witness=()=>({})){
         await this.#ready;

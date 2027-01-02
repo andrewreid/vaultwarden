@@ -228,14 +228,18 @@ impl WebauthnCredential {
     ) -> EmptyResult {
         let now = Utc::now().naive_utc();
         conn.run(move |conn| {
-            diesel::update(webauthn_credentials::table.filter(webauthn_credentials::uuid.eq(&self.uuid)))
-                .set((
-                    webauthn_credentials::encrypted_user_key.eq(Some(encrypted_user_key)),
-                    webauthn_credentials::encrypted_public_key.eq(Some(encrypted_public_key)),
-                    webauthn_credentials::updated_at.eq(now),
-                ))
-                .execute(conn)
-                .map_res("Error saving passkey")
+            diesel::update(
+                webauthn_credentials::table
+                    .filter(webauthn_credentials::uuid.eq(&self.uuid))
+                    .filter(webauthn_credentials::user_uuid.eq(&self.user_uuid)),
+            )
+            .set((
+                webauthn_credentials::encrypted_user_key.eq(Some(encrypted_user_key)),
+                webauthn_credentials::encrypted_public_key.eq(Some(encrypted_public_key)),
+                webauthn_credentials::updated_at.eq(now),
+            ))
+            .execute(conn)
+            .map_res("Error saving passkey")
         })
         .await
     }

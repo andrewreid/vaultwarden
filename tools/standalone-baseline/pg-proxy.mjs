@@ -143,7 +143,7 @@ export class PostgresProxy {
     // - "hold-after": PostgreSQL completes the statement, but its answer waits for `release()`; `held` and
     //   `completed` establish that the effect is durable before the client can continue.
     // - "hold-both": independently holds before forwarding and after durable completion.
-    // Returns the fault. `fault.fired` tells whether it happened. `clear()` takes it away, and releases it.
+    // Returns the fault. `fault.fired` tells whether it happened, `fault.at` at which statement. `clear()` takes it away, and releases it.
     interrupt(mode, sql, { skip = 0, always = false } = {}) {
         const fault = { mode, sql, skip, always, fired: false };
         fault.held = new Promise((resolve) => (fault.onHeld = resolve));
@@ -168,6 +168,7 @@ export class PostgresProxy {
             return undefined;
         }
         fault.fired = true;
+        fault.at = trip.sql;
         return fault;
     }
 

@@ -523,6 +523,7 @@ export class Lab {
     #captureLog(replica, log, pid) {
         // Retain only recognized diagnostics. Request paths, SQL, exception text and payloads can contain secrets.
         const lines = log.split("\n").flatMap((line) => {
+            if (/^BUS05 capacity (?:checkout_failure=[a-z-]+|checkout_us=\d+ semaphore_us=\d+)$/.test(line)) return [line];
             const match = line.match(/^\[([\d :.-]+)\]\[[\w: ]+\]\[(\w+)\] (.+)$/);
             if (!match) return [];
             const [, time, level, message] = match;

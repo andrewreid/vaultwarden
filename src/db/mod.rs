@@ -162,10 +162,23 @@ pub struct DbConn {
     revision_transaction: std::sync::Mutex<Option<RevisionTransaction>>,
     #[cfg(postgresql)]
     pub(crate) notification_edges: notification_edges::Capture,
+    account: RequestAccount,
     /// That of the scheduled job which has this connection. Each transaction then checks it first.
     lease: Option<Lease>,
     #[cfg(mysql)]
     mysql: Option<MysqlTransactionMode>,
+}
+
+/// The account that a request authenticated as, shared by all connections of that request. Jobs and anonymous requests
+/// have none.
+type RequestAccount = Arc<std::sync::Mutex<Option<AccountKey>>>;
+
+/// An account with its private key, which the user key wraps. Only a key rotation replaces the private key of an account
+/// that has one, so a different one means that the user key was replaced.
+#[derive(Clone)]
+pub(crate) struct AccountKey {
+    pub(crate) user: UserId,
+    pub(crate) private_key: Option<String>,
 }
 
 #[derive(Default)]
@@ -509,6 +522,11 @@ impl DbPool {
         self
     }
 
+    #[cfg(postgresql)]
+    pub(crate) fn has_job_lease(&self) -> bool {
+        self.lease.is_some()
+    }
+
     // Get a connection from the pool
     pub async fn get(&self) -> Result<DbConn, Error> {
         if self.deployment {
@@ -534,6 +552,7 @@ impl DbPool {
             revision_transaction: std::sync::Mutex::default(),
             #[cfg(postgresql)]
             notification_edges: notification_edges::Capture::default(),
+            account: RequestAccount::default(),
             lease: self.lease.clone(),
             #[cfg(mysql)]
             mysql: self.mysql,
@@ -730,7 +749,9 @@ impl DbConn {
     /// Send external notifications only after this returns successfully.
     ///
     /// Nested model calls join the transaction. Propagate their errors to the outermost caller.
-    /// User revision bumps are written once per user before the commit.
+    /// User revision bumps are written once per user before the commit. When they include the account that the request
+    /// authenticated as, and a key rotation has replaced its user key since, the transaction is refused instead: what
+    /// the client encrypted is under the previous key.
     pub(crate) async fn transaction<F, Fut, T>(&self, scope: RevisionScope, operation: F) -> Result<T, Error>
     where
         F: FnOnce() -> Fut,
@@ -837,6 +858,26 @@ impl DbConn {
             lease.lose("the claim can't be checked");
         }
         is_held
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn job_allows(&self, duration: Duration) -> bool {
+        self.lease.as_ref().is_some_and(|lease| lease.allows(duration))
+    }
+
+    /// Wait outside the transaction so a renewal may give the next mail a full submission window.
+    #[cfg(postgresql)]
+    pub(crate) async fn wait_for_job_mail_budget(&self) -> Result<Duration, Error> {
+        let lease = self.lease.as_ref().ok_or_else(|| Error::new_msg(LEASE_LOST))?;
+        let timeout = lease.mail_timeout();
+        let budget = timeout + Duration::from_millis(250);
+        while lease.is_active() {
+            if lease.allows(budget) {
+                return Ok(timeout);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(Error::new_msg(LEASE_LOST))
     }
 
     fn require_active_lease(&self) -> Result<(), Error> {
@@ -1036,6 +1077,35 @@ impl DbConn {
             }
             None => Ok(false),
         }
+    }
+
+    /// Remember the account of this request, as it was when it authenticated.
+    pub(crate) fn authenticated(&self, user: &User) {
+        self.request_account().get_or_insert_with(|| AccountKey {
+            user: user.uuid.clone(),
+            private_key: user.private_key.clone(),
+        });
+    }
+
+    /// The request itself stored `user` with other keys, which are the ones to expect from now on.
+    pub(crate) fn account_saved(&self, user: &User) {
+        if let Some(account) = self.request_account().as_mut()
+            && account.user == user.uuid
+        {
+            account.private_key.clone_from(&user.private_key);
+        }
+    }
+
+    /// The account of this request, if a transaction is open that revises it.
+    pub(crate) fn account_in_transaction(&self, revised: &[UserId]) -> Option<AccountKey> {
+        if !self.transaction_open.load(Ordering::Acquire) {
+            return None;
+        }
+        self.request_account().clone().filter(|account| revised.contains(&account.user))
+    }
+
+    fn request_account(&self) -> std::sync::MutexGuard<'_, Option<AccountKey>> {
+        self.account.lock().expect("request account lock poisoned")
     }
 
     fn revision_transaction(&self) -> std::sync::MutexGuard<'_, Option<RevisionTransaction>> {
@@ -1328,14 +1398,13 @@ impl<'r> FromRequest<'r> for DbConn {
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
         match request.rocket().state::<DbPool>() {
             Some(p) => match p.get().await {
-                Ok(dbconn) => {
+                Ok(mut dbconn) => {
+                    dbconn.account = Arc::clone(request.local_cache(RequestAccount::default));
                     #[cfg(postgresql)]
-                    let dbconn = {
-                        let mut dbconn = dbconn;
+                    {
                         dbconn.notification_edges.store =
                             Arc::clone(request.local_cache(|| Arc::new(notification_edges::Store::default())));
-                        dbconn
-                    };
+                    }
                     Outcome::Success(dbconn)
                 }
                 _ => Outcome::Error((Status::ServiceUnavailable, ())),
@@ -1493,6 +1562,7 @@ pub mod test_db {
                 revision_transaction: std::sync::Mutex::default(),
                 #[cfg(postgresql)]
                 notification_edges: super::notification_edges::Capture::default(),
+                account: super::RequestAccount::default(),
                 lease: None,
                 #[cfg(mysql)]
                 mysql: None,

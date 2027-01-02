@@ -9,6 +9,7 @@ import { isVaultRecovery } from "./bus-recovery-hints.mjs";
 
 const ORG_KEYS = 6;
 const LOG_OUT = 11;
+const PASSWORD_CHANGED = 1001;
 const USER_REMOVED = 1503;
 const NEW_PASSWORD = Buffer.from("another synthetic hash").toString("base64");
 const event = (message) => message[4][0];
@@ -27,10 +28,11 @@ async function onlyRecoveryPending(hub, user) {
     }
 }
 
-// The statements that make the database refuse to insert or delete the rows with this value, and that undo it. An upsert
-// counts as an insert on all databases, also when it ends up updating the row.
+// The statements that make the database refuse to insert, update or delete the rows with this value, and that undo it. An upsert
+// counts as an insert on all databases, also when it ends up updating the row. Saving an account that exists is no upsert
+// on MySQL, but an update.
 export function refusal(dialect, { table, operation, column = "uuid", value }) {
-    assert.match(`${table} ${operation} ${column} ${value}`, /^[a-z_]+ (?:INSERT|DELETE) [a-z_]+ [\da-f-]{36}$/);
+    assert.match(`${table} ${operation} ${column} ${value}`, /^[a-z_]+ (?:INSERT|UPDATE|DELETE) [a-z_]+ [\da-f-]{36}$/);
     const row = operation === "DELETE" ? "OLD" : "NEW";
     const matches = `${row}.${column} = '${value}'`;
     const trigger = `CREATE TRIGGER bus04_refuse BEFORE ${operation} ON ${table} FOR EACH ROW`;
@@ -42,7 +44,7 @@ export function refusal(dialect, { table, operation, column = "uuid", value }) {
             };
         case "mysql":
             return {
-                create: `DELIMITER //\n${trigger} IF ${matches} THEN\nSIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'BUS-04 refused';\n`
+                create: `DELIMITER //\n${table === "users" ? trigger.replace("INSERT", "UPDATE") : trigger} IF ${matches} THEN\nSIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'BUS-04 refused';\n`
                     + "END IF //\nDELIMITER ;\n",
                 drop: "DROP TRIGGER bus04_refuse;\n",
             };
@@ -62,6 +64,7 @@ export function refusal(dialect, { table, operation, column = "uuid", value }) {
 export async function exerciseCommitOrder(t, { origin, listeners, refuse, recoveryHints = false }) {
     const recorder = new Recorder(origin);
     const secret = { masterPasswordHash: PASSWORD_HASH };
+    const eventRange = new URLSearchParams({ start: recorder.inOneWeek.toISOString().replace(/^\d+/, "2000"), end: recorder.inOneWeek.toISOString() });
     const revisionOf = (device) => device.ok("GET", "/api/accounts/revision-date");
 
     async function connect(t, device) {
@@ -124,8 +127,15 @@ export async function exerciseCommitOrder(t, { origin, listeners, refuse, recove
 
     {
         const { device, id } = await account("password");
+        const { id: orgId } = await createOrganization(device);
         await announcesOnce("password change", {
             device, refused: userRow(id), type: LOG_OUT, context: device.id,
+            async logged() {
+                const path = `/api/organizations/${orgId}/events?${eventRange}`;
+                // The change ends this session as well
+                if ((await device.call("GET", path)).status === 401) assert.equal((await device.login(NEW_PASSWORD)).status, 200);
+                return (await device.ok("GET", path)).data.filter(({ type }) => type === PASSWORD_CHANGED).length;
+            },
             run: () => device.call("POST", "/api/accounts/password", {
                 ...secret, newMasterPasswordHash: NEW_PASSWORD, key: encrypted("password key"),
             }),
@@ -176,8 +186,7 @@ export async function exerciseCommitOrder(t, { origin, listeners, refuse, recove
     await announcesOnce("member removal", {
         device: member, refused: memberRow("DELETE"), type: ORG_KEYS,
         async logged() {
-            const range = new URLSearchParams({ start: recorder.inOneWeek.toISOString().replace(/^\d+/, "2000"), end: recorder.inOneWeek.toISOString() });
-            const { data } = await owner.ok("GET", `/api/organizations/${org.id}/events?${range}`);
+            const { data } = await owner.ok("GET", `/api/organizations/${org.id}/events?${eventRange}`);
             return data.filter((event) => event.type === USER_REMOVED && event.organizationUserId === membership).length;
         },
         run: () => owner.call("DELETE", `/api/organizations/${org.id}/users/${membership}`),

@@ -52,7 +52,7 @@ jobs:
       - name: Check runner
         run: |
           shellcheck tools/fault-environment/run.sh tools/fault-environment/real-store.sh
-          node --test tools/fault-environment/ledger.test.mjs tools/fault-environment/worker-ledger.test.mjs tools/fault-environment/qualify-object-store.test.mjs tools/standalone-baseline/checks/hub.test.mjs tools/standalone-baseline/pg-proxy.test.mjs tools/standalone-baseline/bus-recovery-hints.test.mjs
+          node --test tools/fault-environment/ledger.test.mjs tools/fault-environment/worker-ledger.test.mjs tools/fault-environment/bus-05-wave-diagnostics.test.mjs tools/fault-environment/qualify-object-store.test.mjs tools/standalone-baseline/checks/hub.test.mjs tools/standalone-baseline/pg-proxy.test.mjs tools/standalone-baseline/bus-recovery-hints.test.mjs
           node --test --test-name-pattern='outside workload latency guard' tools/fault-environment/bus-05-cost.test.mjs
 
       - name: Build PostgreSQL and S3 binary
@@ -112,7 +112,7 @@ jobs:
           echo "VW_BASELINE_TEST_BIN=${test_bin}" >> "$GITHUB_ENV"
           VW_BASELINE_TEST_BIN="${test_bin}" node --test --test-concurrency=1 \
             tools/fault-environment/bus-03.test.mjs tools/fault-environment/job-03.test.mjs \
-            tools/fault-environment/job-04.test.mjs
+            tools/fault-environment/job-04.test.mjs tools/fault-environment/job-05.test.mjs
 
       - name: Committed events across replicas
         if: ${{ !cancelled() && env.VW_BASELINE_TEST_BIN != '' }}
@@ -122,6 +122,7 @@ jobs:
         env:
           # The 40-reset qualification passed on b6bee4d1; keep five regression repetitions.
           VW_BUS05_RESET_REPETITIONS: "5"
+          VW_BUS05_PROFILE: opt0
         if: ${{ !cancelled() && env.VW_BASELINE_TEST_BIN != '' }}
         run: |
           reset_cpus="$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')"
@@ -145,6 +146,48 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fault-evidence
+          path: ${{ env.VW_FAULT_EVIDENCE_DIR }}
+          if-no-files-found: ignore
+
+  optimized-cost:
+    name: Optimized PostgreSQL recovery cost (opt2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_LTO: "false"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-D warnings"
+      VW_BUS05_PROFILE: opt2
+      VW_CONTAINER_CPUS: "2"
+      VW_CONTAINER_MEMORY: 1536M
+      VW_FAULT_EVIDENCE_DIR: ${{ github.workspace }}/optimized-cost-evidence
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential libpq-dev libssl-dev openssl pkg-config
+      - name: Build matched optimized test executable and measure both cohorts
+        run: |
+          set -o pipefail
+          rustup toolchain install
+          test_bin="$(cargo test --locked --features postgresql,s3 --bin vaultwarden --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "vaultwarden" and .profile.test) | .executable')"
+          test -x "$test_bin"
+          VW_BASELINE_TEST_BIN="$test_bin" node --test tools/fault-environment/bus-05-cost.test.mjs
+      - name: Upload optimized cost evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: optimized-cost-evidence
           path: ${{ env.VW_FAULT_EVIDENCE_DIR }}
           if-no-files-found: ignore
 

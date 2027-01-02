@@ -101,6 +101,18 @@ impl Folder {
         .await
     }
 
+    /// Only the name, in the transaction of a key rotation. Nothing happens if the user has no such folder anymore.
+    pub async fn rotate_name(&self, conn: &DbConn) -> EmptyResult {
+        let now = Utc::now().naive_utc();
+        conn.run(|conn| {
+            diesel::update(folders::table.find(&self.uuid).filter(folders::user_uuid.eq(&self.user_uuid)))
+                .set((folders::name.eq(&self.name), folders::updated_at.eq(now)))
+                .execute(conn)
+                .map_res("Error saving folder")
+        })
+        .await
+    }
+
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
         conn.transaction(RevisionScope::user(&self.user_uuid), async || {
             User::try_update_uuid_revision(&self.user_uuid, conn).await?;
