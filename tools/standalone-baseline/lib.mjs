@@ -105,9 +105,16 @@ export class Server {
         return this.#dataFolder;
     }
 
-    // Starts a server on an empty data folder. `env` adds to or replaces the baseline configuration.
-    static async start(env = {}) {
+    // How the process ended, if it did so by itself
+    get exitCode() {
+        return this.#child?.exitCode;
+    }
+
+    // Starts a server on an empty data folder. `env` adds to or replaces the baseline configuration. `onCreated` gets the
+    // server before its process starts, for what it does before it is ready.
+    static async start(env = {}, onCreated = () => {}) {
         const server = new Server();
+        onCreated(server);
         if (EXTERNAL_URL) {
             server.url = EXTERNAL_URL;
             return server;

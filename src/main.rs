@@ -91,8 +91,11 @@ async fn main() -> Result<(), Error> {
 
     let pool = create_db_pool().await;
     jobs::schedule_jobs(pool.clone());
-    db::models::TwoFactor::migrate_u2f_to_webauthn(&pool.get().await.unwrap()).await.unwrap();
-    db::models::TwoFactor::migrate_credential_to_passkey(&pool.get().await.unwrap()).await.unwrap();
+    // Where several servers can share the database, `create_db_pool` has done this already
+    if !db::ACTIVE_DB_TYPE.get().is_some_and(db::DbConnType::serializes_migrations) {
+        pool.get().await.unwrap().run(db::models::TwoFactor::migrate_u2f_to_webauthn).await.unwrap();
+        pool.get().await.unwrap().run(db::models::TwoFactor::migrate_credential_to_passkey).await.unwrap();
+    }
 
     let extra_debug = matches!(level, log::LevelFilter::Trace | log::LevelFilter::Debug);
     launch_rocket(pool, extra_debug).await // Blocks until program termination.
@@ -539,8 +542,15 @@ fn check_web_vault() {
     }
 }
 
+/// Stops the start if it fails, as a failed migration does.
+fn convert_credentials(conn: &mut db::DbConnInner) {
+    db::models::TwoFactor::migrate_u2f_to_webauthn(conn).unwrap();
+    db::models::TwoFactor::migrate_credential_to_passkey(conn).unwrap();
+}
+
 async fn create_db_pool() -> db::DbPool {
-    match util::retry_db(db::DbPool::from_config, CONFIG.db_connection_retries()).await {
+    let connect = || db::DbPool::from_config(convert_credentials, db::bootstrap::Incompatible::Warn);
+    match util::retry_db(connect, CONFIG.db_connection_retries()).await {
         Ok(p) => p,
         Err(e) => {
             error!("Error creating database pool: {e:?}");

@@ -97,7 +97,7 @@ pub struct U2FRegistration {
     pub migrated: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WebauthnRegistration {
     pub id: i32,
     pub name: String,
@@ -304,7 +304,7 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: Headers, con
     let data: EnableWebauthnData = data.into_inner();
     let mut user = headers.user;
 
-    let mut registrations: Vec<_> = get_webauthn_registrations(&user.uuid, &conn).await?.1;
+    let registrations = get_webauthn_registrations(&user.uuid, &conn).await?.1;
     let keys: Vec<i32> = registrations.iter().map(|r| r.id).collect();
     two_factor::validate_webauthn(&data.user_verification_token, &user.uuid, &keys, !keys.is_empty())?;
 
@@ -324,18 +324,20 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: Headers, con
     let credential = WEBAUTHN.finish_passkey_registration(&data.device_response.into(), &state)?;
 
     // TODO: Check for repeated ID's
-    registrations.push(WebauthnRegistration {
+    let registration = WebauthnRegistration {
         id: data.id,
         name: data.name,
         migrated: false,
 
         credential,
-    });
+    };
 
     // Save the registrations and return them
-    TwoFactor::new(user.uuid.clone(), TwoFactorType::Webauthn, serde_json::to_string(&registrations)?)
-        .save(&conn)
-        .await?;
+    let registrations = change_registrations(&user.uuid, &conn, |registrations| {
+        registrations.push(registration.clone());
+        Ok((true, registrations.clone()))
+    })
+    .await?;
     generate_recover_code(&mut user, &conn).await;
 
     log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
@@ -378,8 +380,8 @@ async fn inner_delete_webauthns(
 ) -> JsonResult {
     let user = &headers.user;
     super::remove_2fa(&headers, conn, async |removal| {
-        let Some(mut tf) = TwoFactor::try_find_by_user_and_type(&user.uuid, TwoFactorType::Webauthn, conn).await?
-        else {
+        // Locked, as the account's lock doesn't stop a login from storing the counter of a key in between
+        let Some(mut tf) = TwoFactor::lock_by_user_and_type(&user.uuid, TwoFactorType::Webauthn, conn).await? else {
             err!("Webauthn data not found!")
         };
 
@@ -463,6 +465,44 @@ pub async fn get_webauthn_registrations(
     }
 }
 
+/// Adds a key to an account, or stores what a login tells about one. `change` gets the keys as they are stored, and returns
+/// whether it changed them, and what this returns.
+///
+/// If another request stored others in the meantime, possibly on another server, `change` gets those and decides again.
+/// So nobody's change is lost or undone, as long as `change` takes nothing from an earlier call.
+async fn change_registrations<T>(
+    user_id: &UserId,
+    conn: &DbConn,
+    mut change: impl FnMut(&mut Vec<WebauthnRegistration>) -> Result<(bool, T), Error>,
+) -> Result<T, Error> {
+    for _ in 0..TwoFactor::MAX_TRIES {
+        let stored = TwoFactor::try_find_by_user_and_type(user_id, TwoFactorType::Webauthn, conn)
+            .await
+            .map_err(Error::auth_storage)?;
+        let mut registrations: Vec<WebauthnRegistration> = match &stored {
+            Some(stored) => serde_json::from_str(&stored.data)?,
+            None => Vec::new(),
+        };
+
+        let (changed, result) = change(&mut registrations)?;
+        if !changed {
+            return Ok(result);
+        }
+
+        let data = serde_json::to_string(&registrations)?;
+        let done = if let Some(stored) = stored {
+            stored.replace_data(&stored.data, &data, conn).await?
+        } else {
+            TwoFactor::new(user_id.clone(), TwoFactorType::Webauthn, data).save(conn).await?;
+            true
+        };
+        if done {
+            return Ok(result);
+        }
+    }
+    err!("The Webauthn keys of the account kept changing")
+}
+
 pub async fn generate_webauthn_login(user_id: &UserId, conn: &DbConn) -> JsonResult {
     // Load saved credentials
     let creds: Vec<Passkey> =
@@ -533,35 +573,45 @@ pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &Db
     let rsp: PublicKeyCredentialCopy = serde_json::from_str(response)?;
     let rsp: PublicKeyCredential = rsp.into();
 
-    let mut registrations = get_webauthn_registrations(user_id, conn).await?.1;
+    // The login only counts once what it tells about its key is stored
+    change_registrations(user_id, conn, |registrations| {
+        // We need to check for and update the backup_eligible flag when needed.
+        // Vaultwarden did not have knowledge of this flag prior to migrating to webauthn-rs v0.5.x
+        // Because of this we check the flag at runtime and update the registrations and state when needed
+        let backup_flags_updated = check_and_update_backup_eligible(&rsp, registrations, &mut state)?;
 
-    // We need to check for and update the backup_eligible flag when needed.
-    // Vaultwarden did not have knowledge of this flag prior to migrating to webauthn-rs v0.5.x
-    // Because of this we check the flag at runtime and update the registrations and state when needed
-    let backup_flags_updated = check_and_update_backup_eligible(&rsp, &mut registrations, &mut state)?;
+        let authentication_result = WEBAUTHN.finish_passkey_authentication(&rsp, &state)?;
 
-    let authentication_result = WEBAUTHN.finish_passkey_authentication(&rsp, &state)?;
+        let Some(reg) =
+            registrations.iter_mut().find(|reg| ct_eq(reg.credential.cred_id(), authentication_result.cred_id()))
+        else {
+            err!(
+                "Credential not present",
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn2fa
+                }
+            )
+        };
 
-    for reg in &mut registrations {
-        if ct_eq(reg.credential.cred_id(), authentication_result.cred_id()) {
-            // If the cred id matches and the credential is updated, Some(true) is returned
-            // In those cases, update the record, else leave it alone
-            let credential_updated = reg.credential.update_credential(&authentication_result) == Some(true);
-            if credential_updated || backup_flags_updated {
-                TwoFactor::new(user_id.clone(), TwoFactorType::Webauthn, serde_json::to_string(&registrations)?)
-                    .save(conn)
-                    .await?;
-            }
-            return Ok(());
+        // The above compared the counter with that of when the challenge was made. Since then another login can have
+        // stored a later one, or the same if this is a copy of its request.
+        let stored_counter = Credential::from(reg.credential.clone()).counter;
+        let counter = authentication_result.counter();
+        if (counter > 0 || stored_counter > 0) && counter <= stored_counter {
+            err!(
+                "The signature counter of the credential didn't increase",
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn2fa
+                }
+            )
         }
-    }
 
-    err!(
-        "Credential not present",
-        ErrorEvent {
-            event: EventType::UserFailedLogIn2fa
-        }
-    )
+        // If the credential is updated, Some(true) is returned
+        // In those cases, update the record, else leave it alone
+        let credential_updated = reg.credential.update_credential(&authentication_result) == Some(true);
+        Ok((credential_updated || backup_flags_updated, ()))
+    })
+    .await
 }
 
 #[serde_as]

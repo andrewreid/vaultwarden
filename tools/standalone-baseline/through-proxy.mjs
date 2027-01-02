@@ -10,8 +10,8 @@ export const needsPostgres = {
     skip: (EXTERNAL_URL || !DATABASE_URL?.startsWith("postgresql:")) && "needs a server of its own on PostgreSQL",
 };
 
-// Creates the tables, for suites whose tests each start a server at the same time. Servers that start together on an
-// empty database run the same migrations and fail.
+// Creates the tables, for suites whose tests each start a server at the same time. Otherwise one of them would migrate
+// while the others wait, and a test could see the statements of that.
 export async function migrate() {
     await (await startThroughProxy()).stop();
 }
