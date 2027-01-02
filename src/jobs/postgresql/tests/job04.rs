@@ -900,6 +900,8 @@ async fn job04_a_stuck_holder_is_not_passed_over_for_later_runs() {
                 .unwrap();
         }
     }
+    // So that this ends, even if nobody has closed it
+    db.admin.batch_execute(&format!("SELECT pg_terminate_backend({pid})")).unwrap();
     later.insert(0, run(Job::PurgeSends));
     assert_eq!(order, later[..8]);
     assert!(!holder.await.unwrap());

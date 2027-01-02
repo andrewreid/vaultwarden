@@ -48,14 +48,17 @@ clock_timestamp()` on. There is no time at which both or neither hold.
 |---|---|---|
 | Handler, `hold` | `FOR KEY SHARE`, until its transaction ends | Keeps the run from being taken over before it has committed. Lets a renewal through |
 | `renew`, `complete`, `fail` | `FOR NO KEY UPDATE` | They change the row |
-| Takeover of a run that nobody works on, `take_over` | `FOR UPDATE SKIP LOCKED` | Conflicts with both, and skips the run instead of waiting |
-| Takeover of one whose holder still has a transaction, `end_handlers` and then `take_over` | `FOR NO KEY UPDATE`, then `FOR UPDATE` | See [below](#ending-what-is-open) |
+| Takeover, `first_expired` | `FOR NO KEY UPDATE` | Lets handlers be, and keeps renewals and other takeovers out |
+| Takeover, `take_over` | `FOR UPDATE` | Conflicts with all of them, so it waits until no handler has a transaction open. See [below](#ending-what-is-open) |
 
 So a transaction that began under a current claim can still commit shortly after the expiry. Nobody can have the run by
 then, and the takeover comes after it or ends it.
 
 Takeover raises the generation by one in the same statement that sets the new owner and expiry. The generation never goes
-down, also if the same process gets its own run back. The run that expired first is taken first.
+down, also if the same process gets its own run back.
+
+**The run that expired first is taken first, whether or not its holder still has a transaction open.** Runs that expired later
+and are free don't come before it, however many there are and however fast more are added.
 
 ### How a handler gets it
 
@@ -98,8 +101,21 @@ for one lock or for several in a row, does nothing, or hangs in its `COMMIT`.
 **100 s if the holder froze inside of a transaction of the store itself**, which is a renewal or the recording of the outcome.
 These aren't marked. They are short, and PostgreSQL ends them after 10 s. The poll that finds one waits for it that long.
 
-Both are within the 120 s of J1. Each poll takes one run of a job, so if several runs of the same job are lost at once, each
-further one takes 30 s more.
+Both are within the 120 s of J1. Each poll takes one run of a job, in the order in which they expired. So if several runs of the
+same job are lost at once, each further one takes 30 s more. One that expires later never adds to that.
+
+#### A run that can't be taken
+
+The session of an earlier holder may not be closed for lack of [the permission](#the-permission-that-it-needs), or it doesn't end
+within the 10 s of the `lock_timeout`. Then this attempt is rolled back to its savepoint, logged with the time of the run, and the
+same poll goes on with the next expired run. That one can be free or have a holder that is stuck as well. So:
+
+- Runs that expired later are still taken, one for each poll.
+- The run that failed is tried first again at each poll, and logged each time. It is free once the transaction of its holder ends.
+- If the poll gets no run at all, it returns the first error, and the scheduler logs that too.
+
+**A server that the database refuses** doesn't come that far, such as one whose database now belongs to another deployment. It gets
+no connection, so it ends nothing and takes nothing, and reports `Unavailable`. It has no lock either, so the other servers go on.
 
 ### The scheduler
 
@@ -112,10 +128,11 @@ A transaction of a handler locks its run, so it has to end before the run can be
 to that. It doesn't need the earlier holder for it, which may not be able to do anything.
 
 Each transaction of a handler is **marked** with its run, by an advisory lock that it shares and that ends with it
-(`MARK`). `recover` then does this in one transaction, if no expired run is free:
+(`MARK`). `recover` does this in one transaction:
 
-1. It locks the run that expired first with `FOR NO KEY UPDATE`. That lets the transactions of handlers be, but waits for a
-   renewal that is under way and keeps out any other. So if the claim has expired now, it has for good.
+1. It locks the run that expired first, of those that weren't tried yet, with `FOR NO KEY UPDATE`. That lets the transactions
+   of handlers be, but waits for a renewal that is under way and keeps out any other. So if the claim has expired now, it has
+   for good.
 2. It looks for the sessions with the mark of this run in `pg_locks`, and closes them with `pg_terminate_backend`. To cancel the
    statement wouldn't do: the handler can be between two, and would go on with the next.
 3. It takes the run with `FOR UPDATE`, which waits until these transactions are rolled back, and raises the generation.
@@ -156,8 +173,9 @@ The settings above are `SET LOCAL`, so they end with the transaction, and no req
 different roles, each needs to be a member of the others or of `pg_signal_backend`. The latter can close every session of the
 server that isn't one of a superuser.
 
-If it is missing, the takeover stores nothing and reports `JobStoreError::NotPermitted`, which the log shows. Unlike
-`Unavailable` this doesn't pass by itself. The run is then free when the transaction of the earlier holder ends on its own.
+If it is missing, the run isn't taken, which the log shows as `NotPermitted`. Unlike `Unavailable` this doesn't pass by itself. The
+run is then free when the transaction of the earlier holder ends on its own. [Others](#a-run-that-cant-be-taken) are taken
+meanwhile.
 
 ### With the pool of a deployment
 
@@ -267,7 +285,8 @@ SELECT job, occurrence, partition, generation, owner, outcome, claimed_at
 | `Taking over scheduled job … of … from process … as generation …` | INFO. The earlier holder didn't end it |
 | `Scheduled job … of … has to stop as generation …: …` | WARN, once for each lost claim, with the reason. `a write was rejected` says that the database refused one |
 | `Ended … database session(s) of scheduled job …, whose claim has expired` | WARN, by the process that takes over. The handler had a transaction open. The errors that it logs then come from this |
-| `Could not claim scheduled job …: NotPermitted` | WARN, at each poll. The role may not close the session of another server, see [the permission](#the-permission-that-it-needs) |
+| `Could not take over scheduled job … of …: …` | WARN, at each poll that failed to take this run. `NotPermitted`: the role may not close the session of another server, see [the permission](#the-permission-that-it-needs). Others are taken meanwhile |
+| `Could not claim scheduled job …: …` | WARN, if the poll got no run because of an error |
 | `Could not renew the claim of scheduled job …` | WARN, for each try that failed |
 | `Scheduled job … has lost its claim, so its outcome is not recorded` | WARN |
 
@@ -343,6 +362,8 @@ VW_BASELINE_TEST_BIN=/path/to/vaultwarden-test node --test tools/fault-environme
 | A worker that is stuck but not frozen | `job04_an_active_statement_ends_with_the_lease`, with the real `execute` and a pool that is used up. `lab_an_active_statement_ends_with_the_lease_of_production` is the same with 60 s and 50 s. Both run with each kind of pool |
 | No other session is closed | `job04_a_holder_that_cannot_act_loses_its_run_at_once`, next to sessions with almost the same lock: another class, run, form of key or database, a handler whose claim is fine, and one of another schema. `job04_a_connection_that_went_back_is_not_closed`, `job04_the_limits_end_with_the_transaction` |
 | A holder that renews just before it would be closed | `job04_a_renewal_and_a_takeover_wait_for_each_other`, in both orders |
+| The run that expired first comes first | `job04_a_stuck_holder_is_not_passed_over_for_later_runs`. Its holder is in a statement that runs for an hour, and a free run that expired later is added before each of eight polls. The first poll takes the run of that holder, and the others follow in their order |
+| A run that can't be taken keeps no other | `job04_a_takeover_says_if_it_may_not_end_a_session`: one that expired later and has a holder too, and then a free one. `job04_a_session_that_does_not_end_keeps_only_its_own_run`. `job04_a_server_of_another_deployment_takes_nothing` |
 | A session that ends late | `job04_a_takeover_waits_for_a_session_that_ends_late` |
 | A missing permission | `job04_a_takeover_says_if_it_may_not_end_a_session`, with two roles that are no superusers |
 | The writer is replaced while a job is stuck | `job-04.test.mjs`. The holder is frozen in a transaction, the writer stops, and its standby is promoted. The other process takes the run there as generation 2. The old writer, started alone, has generation 1 and nothing of the transaction, and the holder is rejected once it resumes |
@@ -369,7 +390,8 @@ The drill with two processes uses a tenth of the times of production, apart from
 | Standalone baseline, MySQL | 117 | 0 | 29 |
 | Standalone baseline, PostgreSQL | 298 | 0 | 24 |
 
-These are for the branch with `main` merged, up to CFG-05 PR 4. The baselines are those of `main`. The PostgreSQL run
+These are for the branch with `main` merged, up to CFG-05 PR 4. The order of the takeover was changed after that, with CFG-05 PR 5
+merged. `job-04.test.mjs` and the tests of the jobs were run again for it, and the others are left to the CI. The baselines are those of `main`. The PostgreSQL run
 includes the schema comparison with the build of `main`, and `job-03.test.mjs` starts that build on a database that has both
 migrations of the jobs.
 
@@ -380,18 +402,20 @@ On Linux arm64, in a container with 3 CPUs, 5 GiB and no added capabilities, nex
 | | Repeated | Failed |
 |---|---:|---:|
 | The nine points of connection loss | 50 times each | 0 |
-| The 17 tests against PostgreSQL | 30 times | 0 |
+| The then 17 tests against PostgreSQL | 30 times | 0 |
 | The unit tests of the jobs | 40 times | 0 |
 
 ### Mutants
 
 100 mutants, each one change to the code or the migration, run against the unit tests, the tests against PostgreSQL and the one
-of the ten handlers. The whole set was run again for the final code. All are killed in the end. Four survived that run, and the
+of the ten handlers. The whole set was run again after a takeover had learned to end what is open. All are killed in the end. Four survived that run, and the
 tests were extended for them:
 
 - a takeover that doesn't wait until the session it closed is gone, as it mostly is by then
 - one that looks at ended runs too, or at those of other jobs
 - a mark that stays with the connection after the transaction
+
+19 more are for the order of the takeover, all killed.
 
 One change isn't in the set, as it makes no difference: to leave out `locktype = 'advisory'`. Only these locks have the three other
 values.
@@ -406,7 +430,8 @@ values.
 | Takeover keeps the generation, or always sets 2 | `job04_only_the_latest_generation_can_write` |
 | It ignores the expiry, leaves out its last moment, or goes by another clock | `job04_a_claim_lasts_until_its_expiry_by_the_database_clock` |
 | It takes ended runs, the newest first, or all partitions | `job04_only_the_latest_generation_can_write`, `job04_each_expired_run_goes_to_one_worker_oldest_first` |
-| It waits for locks, or takes a weaker one | `job04_a_transaction_of_a_handler_holds_its_claim_until_it_ends` |
+| It takes a free run first, or passes over one that is locked | `job04_a_stuck_holder_is_not_passed_over_for_later_runs` |
+| It stops at a run that can't be taken, tries it again and again, doesn't return the error, or has no savepoint | `job04_a_takeover_says_if_it_may_not_end_a_session`. The second one never ends |
 | It keeps the expiry or the owner | `job04_a_claim_lasts_until_its_expiry_by_the_database_clock` |
 | A renewal changes nothing, adds to the old expiry, or goes by another clock. A claim gets half a lease | `job04_a_renewal_lasts_a_full_lease_from_the_database_time` |
 | No limit for a transaction that hangs, of a handler or of the store | `job04_a_transaction_that_hangs_is_ended` |
