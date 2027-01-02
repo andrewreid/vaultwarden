@@ -184,6 +184,7 @@ A folder that can't be synced, and a file in `TMP_FOLDER` that can't be read, ar
 | P, then D | X removes it, and so may the writer. Gone | 400 or 404 |
 | The folder of a Send is removed while its file is staged (filesystem) | The publication fails. Gone | 404 |
 | The item is moved, shared or rotated | Valid, with the new owner and key | 400 |
+| The account key is rotated during the upload to a Send | Valid, with the new key. 503, [since the session is from before](#drills) | The session has ended. 400 after a new login |
 | Two reservations at once near the limit | Both can commit, [L6](#limits-and-hand-offs) | – |
 
 ## Deletion
@@ -258,7 +259,7 @@ A removal that isn't part of a deletion acts on an absent row. That is only a pr
 
 | Gate | Says | Shown by |
 | --- | --- | --- |
-| **G1** [DB-05](https://github.com/andrewreid/vaultwarden/pull/42) is in the build | A key rotation writes only Sends and items that exist and still belong to the account, in the transaction that writes them. Before it, a rotation writes back what it read earlier, and a deleted row returns | Drill 4. It **fails** without DB-05 and is never skipped, so this can't be merged before it |
+| **G1** [DB-05](https://github.com/andrewreid/vaultwarden/pull/42) is in the build | A key rotation writes only Sends and items that exist and still belong to the account, in the transaction that writes them. Before it, a rotation writes back what it read earlier, and a deleted row returns | Drill 4, which failed before DB-05 was merged and is never skipped |
 | **G2** No older writer | No process from before this version can write to the database or the storage. An older one can return rows, write bytes at any time, and replace objects | The [cutover](#operations), and a line in the log of each start. Not enforced: a floor for the version belongs to AVL-03 and OBS-03 |
 | **G3** Authoritative history | One fenced writer, and no acknowledged commit is lost. A deletion that is lost with its writer returns the row without its bytes | U6 locks on a verified writer. The rest is the precondition of DB-07 |
 
@@ -389,7 +390,7 @@ VW_BASELINE_FILE_STORAGE=s3 node --test tools/standalone-baseline/fil-03.test.mj
 | 1 | The confirmation fails: 503, the object and the row stay | Statement fails, connection is cut before it, before and after the commit, and another session holds the lock for 7 seconds |
 | 2 | The file of an upload to a deleted row can't be removed: 503 or the refusal, Unreferenced | Folder permissions, 500 and 403 for the `DELETE` |
 | 3 | The parts of a failed upload can't be removed: the answer is that of the part | 500 and 403, each for the part and the abort |
-| 4 | A Send and an item that are deleted during a key rotation stay deleted, also during an upload. If the rotation was first the deletion is refused, and succeeds when it is repeated | The rotation is held before it locks anything, where the deletion is committed first, and at its first write, where the deletion waits and then gets 409. **Needs DB-05** |
+| 4 | A Send and an item that are deleted during a key rotation stay deleted, also during an upload. If the rotation was first the deletion is refused, and succeeds when it is repeated | The rotation is held before it locks anything, where the deletion is committed first, and at its first write, where the deletion waits and then gets 409 |
 | 5 | An upload that publishes after another was acknowledged changes nothing | `SIGSTOP` with a partial staged file, or the request held at S3. Continued, and killed |
 | 6 | A wrong size changes nothing: 1 byte less, 1 more, and 2 MiB more | Held at its lookup until a valid upload is acknowledged |
 | 7 | A publication after the deletion: removed, or Unreferenced if the writer is killed. The older link reads it in between, and expires | Deletion while the upload is held |
@@ -408,8 +409,10 @@ VW_BASELINE_FILE_STORAGE=s3 node --test tools/standalone-baseline/fil-03.test.mj
 
 **The second point of drill 4.** At its first write the rotation has its locks, so the deletion waits for it. It is then refused with 409 `The account was changed by another
 request. Sync and try again.`, as the rotation has ended the session that sent it. That is accepted on the condition that the refusal leaves the row, as the rotation wrote it, and the bytes untouched, which the drill asserts.
-Nothing was acknowledged, and the same deletion succeeds after a new login. This was observed in a trial merge with the head `80ee6ab0` of #42. That pull request is still being changed, so the drill has to
-run again on what is merged.
+Nothing was acknowledged, and the same deletion succeeds after a new login.
+
+**An upload to a Send during a rotation.** Its confirmation revises the owner's account, and DB-05 refuses that to a request that authenticated before the keys were replaced. So U6 is Failed: 503, and the file
+stays. The Send is complete, has the new key and is listed after the next sync, but the client isn't told. The confirmation of an attachment only reads, and answers 200. Drill 4 asserts both.
 
 Unit tests in `src/storage` cover each row of the [table of failures](#failures), for the answer and for the startup check, a check that its time limit ends while it writes, a folder that can't be set up, and
 an upload whose folder can't be synced. That a full disk keeps the server running was also tried once by hand, with a volume of 2 MiB that had no room for `.incomplete`.
@@ -422,4 +425,5 @@ an upload whose folder can't be synced. That a full disk keeps the server runnin
 - **Durability after a loss of power.** The tests show that an upload isn't acknowledged if its folders can't be synced, not that a disk keeps what was synced. This is handed to **LAB-01**.
 - A failover of the writer during an upload, which needs the lab of DB-07. Files of 525 MB, uploads of more than two parts, and clocks that differ.
 - The Android and iOS clients were read, not run.
-- The drain of JOB-05 on the leftovers of drill 4. It isn't merged, and has to run that drill when it is.
+- The drain of JOB-05 together with an upload, as the replicas here run their jobs locally. By reading: it removes a file only if its intent was committed with the removal of the row, and the row is absent in
+  the same check. A rotation can't bring that row back, and its ID isn't issued again. An upload that publishes after the drain finds its row absent and removes its own file, and if both remove it, both succeed. The drain itself is tested in `job-05.test.mjs`.

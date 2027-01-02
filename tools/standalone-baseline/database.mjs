@@ -38,10 +38,11 @@ async function query(client, statement) {
     return output.split("\n").filter(Boolean);
 }
 
-// Run a check on other connections while an isolated InnoDB session holds a row lock.
-export async function withInnoDbRowLock(statement, action, { commit = false } = {}) {
+// Run a check on other connections while an isolated session of the database server holds a row lock.
+export async function withRowLock(statement, action, { commit = false } = {}) {
     if (!CLIENT) throw new Error("VW_BASELINE_SQL_CLIENT isn't set, see run.sh");
-    const client = spawn(CLIENT[0], [...CLIENT.slice(1), "--unbuffered"], { stdio: ["pipe", "pipe", "pipe"] });
+    const unbuffered = process.env.VW_BASELINE_DATABASE_URL.startsWith("mysql:") ? ["--unbuffered"] : [];
+    const client = spawn(CLIENT[0], [...CLIENT.slice(1), ...unbuffered], { stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     client.stdout.on("data", (data) => { stdout += data; });
@@ -52,7 +53,7 @@ export async function withInnoDbRowLock(statement, action, { commit = false } = 
     let completed = false;
     try {
         client.stdin.write(`START TRANSACTION;\n${statement};\nSELECT 'lock acquired';\n`);
-        await until("the InnoDB lock holder is ready", () => {
+        await until("the lock holder is ready", () => {
             if (stderr && (client.exitCode !== null || client.pid === undefined)) throw new Error(stderr);
             return stdout.includes("lock acquired\n");
         }, 5_000);

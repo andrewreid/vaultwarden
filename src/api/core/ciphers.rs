@@ -648,25 +648,56 @@ pub async fn update_cipher_from_data(
     .await
 }
 
-/// [`update_cipher_from_data`] for a rotation: like upstream, the personal ownership policy doesn't apply.
-pub async fn rotate_cipher_data(
-    cipher: &mut Cipher,
-    data: CipherData,
-    headers: &Headers,
-    conn: &DbConn,
-    nt: &Notify<'_>,
-) -> EmptyResult {
-    save_cipher_data(cipher, data, headers, None, conn, nt, UpdateType::None, false, false).await
+/// The checks of [`rotate_cipher`], to run on every cipher before the first is saved. `attachments` are all that the
+/// cipher has.
+pub fn validate_rotated_cipher(cipher: &Cipher, data: &CipherData, attachments: &[Attachment]) -> EmptyResult {
+    let is_blob = data.is_blob();
+    data.validate_content(is_blob)?;
+    data.validate_type_data(is_blob)?;
+
+    // Unlike for an edit, to the millisecond that clients keep: the rotation would undo what was saved since
+    if let Some(known) = &data.last_known_revision_date {
+        match NaiveDateTime::parse_from_str(known, "%+") {
+            Err(err) => warn!("Error parsing LastKnownRevisionDate '{}': {err}", known.escape_debug()),
+            Ok(known) if cipher.updated_at.and_utc().timestamp_millis() > known.and_utc().timestamp_millis() => {
+                err_code!(
+                    "The client copy of this cipher is out of date. Resync the client and try again.",
+                    Status::Conflict.code
+                )
+            }
+            Ok(_) => (),
+        }
+    }
+
+    // The key of an attachment is under the key of its item. Without one it's under the user key, and has to be replaced.
+    let keeps_item_key = cipher.key.is_some() && data.key.is_some();
+    let is_included = |id| data.attachments2.as_ref().is_some_and(|included| included.contains_key(id));
+    if !keeps_item_key && attachments.iter().any(|attachment| !is_included(&attachment.id)) {
+        err!("All existing attachments must be included in the rotation")
+    }
+    Ok(())
 }
 
-/// The checks of [`rotate_cipher_data`] that need the database, to run on every cipher before the first is saved
-pub async fn validate_rotated_cipher(
-    cipher: &Cipher,
-    data: &CipherData,
-    headers: &Headers,
+/// Saves the re-encrypted content of a cipher and its attachments, in the transaction of a rotation. Like upstream, the
+/// personal ownership policy doesn't apply, and the folder, the favorite and the archive date stay as they are.
+pub async fn rotate_cipher(
+    cipher: &mut Cipher,
+    mut data: CipherData,
+    attachments: &mut [Attachment],
     conn: &DbConn,
 ) -> EmptyResult {
-    validate_cipher_update(cipher, data, headers, conn, UpdateType::None).await
+    set_cipher_content(cipher, &mut data)?;
+    cipher.rotate_content(conn).await?;
+
+    let mut included = data.attachments2.take().unwrap_or_default();
+    for attachment in attachments {
+        if let Some(data) = included.remove(&attachment.id) {
+            attachment.akey = Some(data.key);
+            attachment.file_name = data.file_name;
+            attachment.rotate_key(conn).await?;
+        }
+    }
+    Ok(())
 }
 
 #[expect(
@@ -3475,5 +3506,66 @@ mod custom_role_tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+
+    fn item(key: Option<&str>) -> Cipher {
+        let mut cipher = Cipher::new(1);
+        cipher.key = key.map(String::from);
+        cipher.updated_at = "2026-01-02T03:04:05.678912".parse().unwrap();
+        cipher
+    }
+
+    fn data(extra: &Value) -> CipherData {
+        let mut data = json!({ "type": 1, "name": "name", "login": {} });
+        data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(data).unwrap()
+    }
+
+    #[test]
+    fn rotated_cipher_has_to_be_the_latest() {
+        let known = |date: &str| {
+            validate_rotated_cipher(&item(None), &data(&json!({ "lastKnownRevisionDate": date })), &[]).is_ok()
+        };
+        // Clients keep milliseconds
+        assert!(known("2026-01-02T03:04:05.678Z"));
+        assert!(known("2026-01-02T03:04:05.678912Z"));
+        assert!(known("2026-01-02T03:04:06Z"));
+        assert!(!known("2026-01-02T03:04:05.677Z"));
+        assert!(!known("2026-01-02T03:04:05Z"));
+        assert!(validate_rotated_cipher(&item(None), &data(&json!({})), &[]).is_ok());
+        assert!(validate_rotated_cipher(&item(None), &data(&json!({ "type": 99 })), &[]).is_err());
+    }
+
+    #[test]
+    fn rotated_cipher_has_to_include_what_is_under_the_user_key() {
+        let attachments = ["one", "two"].map(|id| {
+            Attachment::new(
+                serde_json::from_value(json!(id)).unwrap(),
+                CipherId::from(String::new()),
+                String::new(),
+                1,
+                None,
+            )
+        });
+        let all = json!({ "one": { "fileName": "", "key": "" }, "two": { "fileName": "", "key": "" } });
+        let some = json!({ "one": { "fileName": "", "key": "" } });
+        for (stored, new, included, allowed) in [
+            (None, None, Some(&all), true),
+            (None, None, Some(&some), false),
+            (None, None, None, false),
+            (None, Some("key"), None, false),
+            (Some("key"), None, None, false),
+            // The attachments are under the key of the item, which stays the same
+            (Some("key"), Some("again"), None, true),
+        ] {
+            let data = data(&json!({ "key": new, "attachments2": included }));
+            let result = validate_rotated_cipher(&item(stored), &data, &attachments);
+            assert_eq!(result.is_ok(), allowed, "{stored:?} {new:?} {included:?}");
+        }
     }
 }

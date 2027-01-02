@@ -140,7 +140,7 @@ export class PostgresProxy {
     // - "fail": PostgreSQL answers with an error, and the connection stays. With `always`, to all that match from then on.
     // - "hold": it waits until `release()` is called. `held` resolves once it waits.
     // - "hold-after": PostgreSQL runs the statement, and its answer waits in the same way.
-    // Returns the fault. `fault.fired` tells whether it happened. `clear()` takes it away, and releases it.
+    // Returns the fault. `fault.fired` tells whether it happened, `fault.at` at which statement. `clear()` takes it away, and releases it.
     interrupt(mode, sql, { skip = 0, always = false } = {}) {
         const fault = { mode, sql, skip, always, fired: false };
         fault.held = new Promise((resolve) => (fault.onHeld = resolve));
@@ -162,6 +162,7 @@ export class PostgresProxy {
             return undefined;
         }
         fault.fired = true;
+        fault.at = trip.sql;
         return fault;
     }
 

@@ -181,8 +181,8 @@ tries again on its next run.
 | Rotation, another device adds an item meanwhile | It is under the old key, and the rotation succeeds | The old key is gone | High | DB-05 |
 | Rotation, another device edits an item meanwhile | The later write. The edit under the old key, or the rotation's copy without the edit | None | High | DB-05 |
 | Rotation, the answer to the last write is lost | The rotation is complete, the client got an error and wasn't told which key is valid | Log in with the new password | Medium | DB-05 |
-| Password, address or stamp, before `INSERT users` | The old password, address and stamp, new refresh tokens. Access tokens from before are still accepted | Log in again | Medium | DB-05, owner to confirm |
-| Recovery, before `INSERT users` | A mail about it and the old password. If it was asked for, no second factor | Repeat | **High**: the account has lost its second factor | DB-05, owner to confirm |
+| Password, address or stamp, before `INSERT users` | The old password, address and stamp, new refresh tokens. Access tokens from before are still accepted | Log in again | Medium | DB-05 |
+| Recovery, before `INSERT users` | A mail about it and the old password. If it was asked for, no second factor | Repeat | **High**: the account has lost its second factor | Recovery and takeover follow-up |
 
 #### What a rotation leaves
 
@@ -303,9 +303,9 @@ Four paths, and no two are alike. FIL-03 has to look at each:
 |---|---|---|---|---|
 | Accept, after `DELETE invitations` | The contact is still invited, and has an account already | Accept again | Low | DB-06 |
 | Approve, the mail fails | The access is granted, the owner got an error | It shows after a reload | Medium | DB-06 |
-| Take over, before `INSERT users` | The old password, sessions ended | Repeat | Medium | DB-05, owner to confirm |
-| Take over, before `DELETE twofactor` | The new password, with the second factor of the owner | Repeat while the access is granted | Medium | DB-05, owner to confirm |
-| Take over, between two organizations | A member of some of them still, under another person's password | Repeat | **High** | DB-05, owner to confirm |
+| Take over, before `INSERT users` | The old password, sessions ended | Repeat | Medium | Recovery and takeover follow-up |
+| Take over, before `DELETE twofactor` | The new password, with the second factor of the owner | Repeat while the access is granted | Medium | Recovery and takeover follow-up |
+| Take over, between two organizations | A member of some of them still, under another person's password | Repeat | **High** | Recovery and takeover follow-up |
 
 ## Errors that are read as an answer
 
@@ -510,9 +510,9 @@ It acts on the statement itself, so nothing depends on timing.
 
 | Test | DB-01 observation | Target | Package |
 |---|---|---|---|
-| Rotation, lost before each kind of write | The vault is under two keys, and finally all under one that the password doesn't give. The wrap that is stored for a trusted device is of the new key. Access tokens are still accepted | All old, and refresh tokens still work | DB-05 |
-| Rotation, another device adds an item | Both succeed, and the item is under the old key | One of them is refused | DB-05 |
-| Password change, lost before the account | Old password, other device logged out and its refresh token refused. Its access token is still accepted | Nothing changed | DB-05, owner to confirm |
+| Rotation, lost before each kind of write | The vault is under two keys, and finally all under one that the password doesn't give. The wrap that is stored for a trusted device is of the new key. Access tokens are still accepted | DB-05 · Target verified: all old, and refresh tokens still work |
+| Rotation, another device adds an item | Both succeed, and the item is under the old key | DB-05 · Target verified: one of them is refused |
+| Password change, lost before the account | Old password, other device logged out and its refresh token refused. Its access token is still accepted | DB-05 · Target verified: nothing changed |
 | Edit with folder, favorite and attachment, lost at three points | Each time a part, and a newer revision. First the name and the key of the attachment | DB-06 · SQL target verified by DB-04 |
 | Delete of an item, lost before its own row | An item without folder, favorite, attachment and file | DB-04 · Target verified for standalone hard delete |
 | New organization, lost before its collection | The rows of the organization and the membership, and no collection | No rows | DB-06 |
@@ -535,6 +535,10 @@ It acts on the statement itself, so nothing depends on timing.
 asserts its target for SQL rows. The interrupted standalone hard delete fixture asserts that both SQL rows and
 attachment bytes survive a cut before the cipher delete commits. See [DB-04](DB-04-revisions-with-data.md) for the new boundaries and
 measurements.
+
+**DB-05 verification.** The two rotation fixtures and the password change assert their target. Hazards 1 and 2 are closed, and
+hazard 9 for the password, the address and the security stamp. Recovery by an organization and taking over an account are
+as they were, and belong to a follow-up package. See [DB-05](DB-05-atomic-key-rotation.md#for-other-packages).
 
 **To flip one**, change its line in `NOW` at the top of the file from `CURRENT` to `TARGET`. Both states are written in
 the test, and a test fails when the server is at the other, or at neither. Statuses are compared exactly. Where a
@@ -587,8 +591,9 @@ to cut. The sequences are those of the same code, so the gaps between the writes
 - **DB-05** Put everything from `accounts.rs:1799` on in one transaction, with the checks inside and the account row
   locked. An item that another device adds doesn't touch that row with a condition, so every write of a personal item
   has to lock or compare it too. Notify only after the commit. An attachment that can't be read must fail the rotation
-  and not be skipped. Flip two lines, and a third if it takes on the password. With that come the address, the stamp,
-  the recovery by an organization and taking over an account.
+  and not be skipped. Flip two lines, and a third if it takes on the password. With that come the address and the stamp.
+- **Recovery and takeover follow-up** Recovery by an organization and taking over an account, each atomic with ending the
+  sessions.
 - **DB-06** Edits, deletes, new organizations, collection access, and everything that deletes in a loop. Decide for
   actions on several items whether they are all or nothing. Move events, mails and notifications behind the commit.
   Keep the conditions of `register_access` and of the one-time code. Delete files after the commit, never inside.
@@ -645,8 +650,8 @@ confirm**:
 | Policies that aren't enforced when their lookup fails (3) | IAM-04 | The same change |
 | Listing the emergency contacts deletes invitations when a lookup fails (11) | IAM-04 | The same lookup as at login |
 | Interrupted change of the password, the address or the security stamp (9) | DB-05 | They share `set_password` and the order of the writes with a rotation |
-| Interrupted recovery by an organization (9) | DB-05 | The same, and it removes the second factor before it saves |
-| Interrupted takeover by an emergency contact (9) | DB-05 | The same, and it leaves the organizations one by one |
+| Interrupted recovery by an organization (9) | Recovery and takeover follow-up | The same, and it removes the second factor before it saves |
+| Interrupted takeover by an emergency contact (9) | Recovery and takeover follow-up | The same, and it leaves the organizations one by one |
 
 ### Not covered
 

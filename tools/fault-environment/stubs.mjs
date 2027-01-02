@@ -81,11 +81,13 @@ export async function smtpStub() {
                     continue;
                 }
                 if (message) {
-                    const { mode } = stub.record({ envelope, message: message.join("\r\n") });
+                    const { mode, replyDelay } = stub.record({ envelope, message: message.join("\r\n") });
                     message = undefined;
                     envelope = [];
                     if (mode === "hang") return;
-                    socket.write(mode === "fail" ? "550 fault SMTP rejected DATA\r\n" : "250 queued\r\n");
+                    const reply = mode === "fail" ? "550 fault SMTP rejected DATA\r\n" : "250 queued\r\n";
+                    if (replyDelay) setTimeout(() => { if (!socket.destroyed) socket.write(reply); }, replyDelay);
+                    else socket.write(reply);
                     continue;
                 }
                 const command = line.split(/[ :]/, 1)[0].toUpperCase();

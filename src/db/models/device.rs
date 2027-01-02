@@ -34,11 +34,16 @@ pub struct Device {
     pub refresh_token: String,
     pub twofactor_remember: Option<String>,
 
+    // [`Self::save`] leaves the stored keys of a trusted device alone, as the copy that it saves can be from before a key
+    // rotation: use [`Self::save_trust`].
     /// Device private key encrypted with the device key (trusted-device / TDE).
+    #[diesel(skip_update)]
     pub encrypted_private_key: Option<String>,
     /// Device public key encrypted with the user key.
+    #[diesel(skip_update)]
     pub encrypted_public_key: Option<String>,
     /// User symmetric key encrypted with the device public key.
+    #[diesel(skip_update)]
     pub encrypted_user_key: Option<String>,
 }
 
@@ -256,6 +261,23 @@ impl Device {
         }
     }
 
+    /// Only the keys of a trusted device.
+    pub async fn save_trust(&mut self, conn: &DbConn) -> EmptyResult {
+        self.updated_at = Utc::now().naive_utc();
+        conn.run(|conn| {
+            diesel::update(devices::table.find((&self.uuid, &self.user_uuid)))
+                .set((
+                    devices::encrypted_private_key.eq(&self.encrypted_private_key),
+                    devices::encrypted_public_key.eq(&self.encrypted_public_key),
+                    devices::encrypted_user_key.eq(&self.encrypted_user_key),
+                    devices::updated_at.eq(self.updated_at),
+                ))
+                .execute(conn)
+                .map_res("Error saving device keys")
+        })
+        .await
+    }
+
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
             diesel::delete(devices::table.filter(devices::user_uuid.eq(user_uuid)))
@@ -373,13 +395,31 @@ impl Device {
     pub async fn rotate_refresh_tokens_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
         // Generate a new token per device.
         // We cannot do a single UPDATE with one value because each device needs a unique token.
-        let devices = Self::find_by_user(user_uuid, conn).await;
-        for mut device in devices {
-            device.refresh_token = Self::generate_refresh_token();
-            device.twofactor_remember = None;
-            device.save(false, conn).await?;
+        let devices = Self::try_find_by_user(user_uuid, conn).await.map_res("Error loading devices")?;
+        for device in devices {
+            device.replace_refresh_token(conn).await?;
         }
         Ok(())
+    }
+
+    /// Not a save of the whole device, which would bring back one that has been removed meanwhile.
+    async fn replace_refresh_token(&self, conn: &DbConn) -> EmptyResult {
+        let tries = conn.max_tries(10);
+        conn.run(|conn| {
+            crate::util::retry(
+                || {
+                    diesel::update(devices::table.find((&self.uuid, &self.user_uuid)))
+                        .set((
+                            devices::refresh_token.eq(Self::generate_refresh_token()),
+                            devices::twofactor_remember.eq(None::<String>),
+                        ))
+                        .execute(conn)
+                },
+                tries,
+            )
+            .map_res("Error saving device")
+        })
+        .await
     }
 
     pub async fn clear_twofactor_remember_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {

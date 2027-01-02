@@ -73,6 +73,7 @@ impl DbPool {
             permit: Some(permit),
             transaction_open: std::sync::atomic::AtomicBool::new(false),
             revision_transaction: std::sync::Mutex::default(),
+            account: super::RequestAccount::default(),
             lease: self.lease.clone(),
             #[cfg(mysql)]
             mysql: None,

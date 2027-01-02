@@ -82,9 +82,9 @@ queries do not promise a folder UUID sort. New cross-object coordinators must no
 
 DB-06 does lock `users` rows on PostgreSQL. `transaction_then` calls `User::write_revisions` after the body:
 multiple recipients are locked with ordered `FOR NO KEY UPDATE`, then updated; one recipient is locked by its UPDATE.
-The PostgreSQL Send and personal-attachment `WriteWithRevision` fast paths also update/lock their owner row in the
-same statement after the dependent object write, rather than waiting for the deferred revision flush. These converted
-routes acquire no later parent-object lock after that owner update. Foreign-key checks may also take compatible
+The PostgreSQL `WriteWithRevision` fast path of counted Send access also updates/locks its owner row in the same
+statement after the Send, rather than waiting for the deferred revision flush, and acquires no later parent-object lock.
+Since DB-05, Send and personal-attachment saves use the deferred flush, which compares the account key. Foreign-key checks may also take compatible
 `KEY SHARE` references on accounts while inserting children; they do not replace the final revision write lock.
 
 An account-first transaction is allowed only when it subsequently touches sub-account rows and revises only that

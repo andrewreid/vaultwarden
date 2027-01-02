@@ -4303,7 +4303,7 @@ async fn put_reset_password_enrollment(
     // A new key already wraps the current user key and a withdrawal leaves none. An upgrade token left from an earlier
     // V2 upgrade would only get the member unenrolled by the account recovery V2 upgrade.
     membership.v2_upgrade_token = None;
-    membership.save(&conn).await?;
+    membership.save_with_recovery_key(&conn).await?;
 
     let event_type = if membership.reset_password_key.is_some() {
         EventType::OrganizationUserResetPasswordEnroll
@@ -4705,7 +4705,7 @@ mod tests {
             for (i, status) in [(2, MembershipStatus::Accepted), (3, MembershipStatus::Confirmed)] {
                 members[i].status = status as i32;
                 members[i].reset_password_key = Some("key".into());
-                members[i].save(&conn).await.unwrap();
+                members[i].save_with_recovery_key(&conn).await.unwrap();
             }
             let data = GetOrgUserData {
                 include_collections: None,

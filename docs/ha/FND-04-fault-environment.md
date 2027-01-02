@@ -174,7 +174,7 @@ baseline extensions.
 | DB-07 and LAB-01 | Persist the received acknowledgement before collecting its SQL witness. If PostgreSQL dies in between today, the missing response record makes the outcome unverified. |
 | DB-06 (closed) | DB-04 made cipher create transactional. DB-06 extends compound boundaries and reuses IAM-04 temporary 503 classification; fault probes now prove rollback and unchanged revision before retry. Uncertain commit responses remain ambiguous. |
 | DB-06 | Key cipher history by cipher ID. The current name marker cannot follow a rename, and the ledger has no trash or restore operation model. |
-| DB-05 | Check the full intended state when a registration or login response is ambiguous. Those probes currently establish row presence. |
+| IAM-05 | Check the full intended state when a registration or login response is ambiguous. Those probes currently establish row presence. |
 | JOB-04 | The deletion probe of these drills checks the cipher SQL row. The [FIL-02](FIL-02-shared-storage.md) suite also checks attachment rows and bytes. |
 
 LAB-01 can move the replicas, clients and dependencies into separate network namespaces or hosts, add a proxy

@@ -39,6 +39,11 @@ mod lease;
 #[allow(dead_code, reason = "pending provider integration")]
 mod postgresql;
 
+#[cfg(postgresql)]
+mod shared_handlers;
+#[cfg(postgresql)]
+pub(crate) use shared_handlers::cancel_timeout_notices;
+
 pub(crate) use lease::Lease;
 #[cfg(postgresql)]
 pub(crate) use postgresql::PostgresJobStore;
@@ -153,6 +158,10 @@ impl Job {
 
     /// Runs the handler. Most of them log their errors themselves and return nothing, which counts as success.
     async fn run(self, pool: DbPool) -> EmptyResult {
+        #[cfg(postgresql)]
+        if pool.has_job_lease() {
+            return shared_handlers::run(self, pool).await;
+        }
         match self {
             // Purge sends that are past their deletion date.
             Self::PurgeSends => api::purge_sends(pool).await,
@@ -221,7 +230,7 @@ pub(crate) struct Run {
     partition: Option<String>,
 }
 
-/// The right to do a run. Exactly one of `complete` and `fail` ends it.
+/// The right to attempt a run. Completing or releasing a claim ends this generation.
 #[allow(dead_code, reason = "pending provider integration")]
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Claim {
@@ -250,6 +259,7 @@ pub(crate) enum JobStoreError {
 /// A shared store may evaluate due times atomically with claiming them. Only `Fenced` additionally
 /// promises expiring claims and takeover. See docs/ha/JOB-02-job-store.md and JOB-03-persisted-runs.md.
 pub(crate) trait JobStore: Clone + Send + Sync + 'static {
+    #[allow(dead_code, reason = "pending provider integration")]
     fn capabilities(&self) -> &'static [Capability];
 
     /// The local scheduler reads its clock once per job. A shared store can instead evaluate the
@@ -286,10 +296,6 @@ pub(crate) trait JobStore: Clone + Send + Sync + 'static {
 
     /// Ends the claim of a run that returned an error or panicked. The store decides whether it is tried again.
     fn fail(&self, claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send;
-
-    /// Claims a run of this job that the store wants to be done again, or returns `None`. One at a time, as a claim that
-    /// expires starts to do so right away. Only asked of a store that is `Fenced`.
-    fn recover(&self, job: Job) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send;
 }
 
 /// For a server that is the only one on its database. It grants every claim and keeps nothing, so it neither keeps
@@ -323,10 +329,6 @@ impl JobStore for LocalJobStore {
 
     fn fail(&self, _claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send {
         ready(Ok(()))
-    }
-
-    fn recover(&self, _job: Job) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send {
-        ready(Ok(None))
     }
 }
 
@@ -380,13 +382,7 @@ where
     /// the store knows. With a store that is `Fenced` this includes a run that another process didn't end.
     fn tick(&mut self) -> Vec<JoinHandle<()>> {
         let mut started = Vec::new();
-        let recovers = self.store.capabilities().contains(&Capability::Fenced);
         for scheduled in &mut self.jobs {
-            if recovers {
-                let (store, job) = (self.store.clone(), scheduled.job);
-                let claim = async move { store.recover(job).await };
-                started.push(tokio::spawn(execute(self.store.clone(), job, claim, self.handler.clone())));
-            }
             if let Some(claim) = self.store.poll(scheduled, || self.clock.now()) {
                 started.push(tokio::spawn(execute(self.store.clone(), scheduled.job, claim, self.handler.clone())));
             }
@@ -433,13 +429,17 @@ async fn execute<F>(
     let result = AssertUnwindSafe(async { handler(job, handler_lease).await }).catch_unwind().await;
     // No renewal is under way any more when the claim ends, which it would take for a lost one
     renewals.shutdown().await;
-    if lease.is_some_and(|lease| !lease.is_active()) {
+    if lease.as_ref().is_some_and(|lease| !lease.is_active()) {
         warn!("Scheduled job {job:?} has lost its claim, so its outcome is not recorded");
         return;
     }
-    let recorded = match result {
-        Ok(Ok(())) => store.complete(claim).await,
-        Ok(Err(_)) | Err(_) => store.fail(claim).await,
+    let recorded = if matches!(result, Ok(Ok(()))) {
+        store.complete(claim).await
+    } else {
+        if lease.is_some() {
+            warn!("Scheduled job {job:?} of {} failed at generation {}", claim.run.occurrence, claim.generation);
+        }
+        store.fail(claim).await
     };
     if let Err(error) = recorded {
         warn!("Could not record the outcome of scheduled job {job:?}: {error:?}");

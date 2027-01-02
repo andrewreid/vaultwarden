@@ -773,6 +773,8 @@ impl<'r> FromRequest<'r> for Headers {
             }
         }
 
+        conn.authenticated(&user);
+
         Outcome::Success(Self {
             host,
             device,

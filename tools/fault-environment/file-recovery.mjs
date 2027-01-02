@@ -988,11 +988,16 @@ test("interrupted uploads and deletions on two managed replicas", { timeout: 300
             }
             const left = await rows();
             const [found, bytes] = [await state(target), object(target)];
+            const [rotated, deleted] = statuses;
             if (write) {
                 write.release();
-                await write.answer;
+                const answer = await write.answer;
+                // The confirmation for a Send revises the account, which a request from before the rotation can't do any more.
+                // That isn't a proof that the Send is gone, so its file stays. The one for an attachment only reads
+                if (deleted === 200) ok(answer, kind === "send" ? 404 : 400);
+                else if (kind === "send") unavailable(answer, name);
+                else ok(answer);
             }
-            const [rotated, deleted] = statuses;
             results.push(`${name}: ${await state(target)}, ${left} rows`);
             if (deleted === 200) {
                 assert.ok([200, 409].includes(rotated), `${name}: ${rotated}`);
