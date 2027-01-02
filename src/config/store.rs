@@ -122,8 +122,11 @@ impl ManagedJsonRelease {
         Release::from_bytes(&read_file(&self.path).await?, &self.expected)
     }
 
-    fn mutation_refusal() -> Error {
-        Error::new_msg("Configuration is managed. Deploy a new release to change it.")
+    fn mutation_refusal(&self) -> Error {
+        Error::new_msg(format!(
+            "Configuration is managed. Release {} is read-only. Deploy a new release to change it.",
+            self.expected.revision
+        ))
     }
 }
 
@@ -134,11 +137,11 @@ impl ConfigStore for ManagedJsonRelease {
     }
 
     fn save(&self, _config_json: String) -> impl Future<Output = Result<(), Error>> + Send {
-        ready(Err(Self::mutation_refusal()))
+        ready(Err(self.mutation_refusal()))
     }
 
     fn delete(&self) -> impl Future<Output = Result<(), Error>> + Send {
-        ready(Err(Self::mutation_refusal()))
+        ready(Err(self.mutation_refusal()))
     }
 
     fn capabilities(&self) -> &'static [Capability] {
