@@ -628,7 +628,10 @@ pub(crate) mod admission {
                 ("keepalives_count", "3"),
             ] {
                 if !self.parts.parameters.contains_key(name) {
-                    url.push_str(&format!("&{name}={value}"));
+                    url.push('&');
+                    url.push_str(name);
+                    url.push('=');
+                    url.push_str(value);
                 }
             }
             LibpqUrl(url)

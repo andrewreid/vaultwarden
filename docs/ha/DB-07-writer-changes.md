@@ -353,6 +353,11 @@ The new boolean fields do not change its wire or logging behavior. SQLite, MySQL
 do not get role checks, a shortened idle timeout or shortened waits. Deployment mode deliberately adds these checks and
 pool-idle retirement and returns IAM-04 503 on transaction outages. Startup still cannot select it without CFG-05 integration.
 
+The only listener compatibility extension is explicit `keepalives_count`: the existing PostgreSQL notification
+boundary now translates that libpq spelling to tokio-postgres' equivalent setting. Previously it refused that spelling.
+Already accepted standalone listener URLs retain their existing settings; no new transport default is injected there.
+This deliberate narrow extension prevents an admitted managed URL from failing later in the current listener.
+
 There is no schema/data migration to roll back. Reverting this package removes deployment retirement and deadline
 protection; withdraw deployment traffic before doing that. Never use a downgrade to bypass the fencing requirement.
 The lab's reseed is destructive only to its disposable old copy, after evidence capture; it is not a recovery procedure

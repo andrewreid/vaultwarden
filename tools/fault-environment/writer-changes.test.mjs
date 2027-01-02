@@ -169,6 +169,26 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
                     lab.event("writer-session-contract", { contract: name, results: stdout.split("\n").filter((line) => line.startsWith("DB07 ")) });
                 }
             }
+            if (scenario === "planned") {
+                // Preflight succeeded; change the server while the lock request is held on the wire.
+                const guard = lab.proxies.A.interrupt("hold", /pg_try_advisory_xact_lock/);
+                const attempt = promisify(execFile)(resolve(process.env.VW_BASELINE_TEST_BIN),
+                    ["--exact", "db::writer::tests::writer_migrate_once", "--ignored", "--nocapture"],
+                    { timeout: 15000, env: { ...process.env, VW_DB07_DATABASE_URL: lab.proxies.A.url, ENV_FILE: "/dev/null" } });
+                try {
+                    await reached(guard);
+                    await pair.sql(5432, "ALTER SYSTEM SET default_transaction_read_only = on");
+                    await pair.sql(5432, "SELECT pg_reload_conf()");
+                    guard.release();
+                    assert.match((await attempt).stdout, /migration-result=Err\(NotWriter/);
+                    lab.event("migration-post-lock-role-change", { outcome: "NotWriter", stepRan: false });
+                } finally {
+                    lab.proxies.A.clear();
+                    await pair.sql(5432, "ALTER SYSTEM SET default_transaction_read_only = off");
+                    await pair.sql(5432, "SELECT pg_reload_conf()");
+                    await attempt.catch(() => {});
+                }
+            }
             const revoke = await lab.control(ledger, "A", { kind: "stamp", email: victim.account.email, actor: "operator" }, async () => {
                 await pair.sql(5432, `UPDATE users SET security_stamp = 'db07-revoked' WHERE email = ${literal(victim.account.email)}`);
                 return { status: 200 };
