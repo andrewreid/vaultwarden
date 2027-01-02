@@ -72,7 +72,10 @@ and requires all coordinated workers to be stopped first.
 - **CFG-05** can dispatch its admitted PostgreSQL jobs selection to
   `jobs::schedule_postgresql_jobs(pool)`. The adapter's declaration is
   `jobs::PostgresJobStore::CAPABILITIES`. CFG-05 PR 6 must test that the production entry point selects this store and applies its
-  migration set before polling. That production selection is outside this package.
+  migration set before polling. The production entry point using the PostgreSQL store remains untested.
+  PR 6 should pass the startup's shared `Turns` into the migration helper and retry `Held`.
+  The helper currently creates its own wait settings. Applying it after core migrations is a
+  documented caller rule that the helper does not enforce. That production selection is outside this package.
   The two-replica lab starts the ignored `jobs::postgresql::tests::job03_lab_replica` test as each
   server process. The entry point exists only in the test executable and uses disposable probe jobs.
 - **JOB-04** owns lease expiry, heartbeat and takeover. The run already stores process UUID
@@ -80,6 +83,8 @@ and requires all coordinated workers to be stopped first.
   for that work. A crashed worker, a normal restart during a handler, an ambiguous claim commit, or a failed
   completion or failure write can leave a permanent current claim. A body that finished may still
   look current, so future recovery can repeat it. A current claim alone does not fence handler writes.
+  The migration helper currently handles exactly one version using a single constant and an
+  empty-record check. It must become a list when a second migration is added.
 - **JOB-05** owns retry, retention, same-job overlap across occurrences and coordination between
   emergency timeout and reminder handlers. Finished runs and failed runs remain recorded. There
   is no pruning policy in this package. At one run per minute, each job adds 525,600 rows per year

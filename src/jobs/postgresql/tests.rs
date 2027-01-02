@@ -544,10 +544,23 @@ async fn job03_extension_migration_is_serialized_and_refuses_unknown_versions() 
     let mut conn = DbConnInner::Postgresql(connection(&db.url));
     migrate(&mut conn).unwrap();
     assert_eq!(db.snapshot(), snapshot);
-    db.admin.batch_execute("INSERT INTO job_store_migrations VALUES ('29990101000000')").unwrap();
-    assert!(migrate(&mut conn).is_err());
-    assert_eq!(db.snapshot(), snapshot);
-    assert_eq!(db.count("job_store_migrations"), 2);
+    for unknown in ["20100101000000", "29990101000000"] {
+        sql_query("INSERT INTO job_store_migrations VALUES ($1)")
+            .bind::<Text, _>(unknown)
+            .execute(&mut db.admin)
+            .unwrap();
+        assert!(
+            matches!(migrate(&mut conn), Err(MigrationError::Unknown(versions))
+            if versions == [unknown]),
+            "unknown migration {unknown} must be identified"
+        );
+        assert_eq!(db.snapshot(), snapshot);
+        assert_eq!(db.count("job_store_migrations"), 2);
+        sql_query("DELETE FROM job_store_migrations WHERE version = $1")
+            .bind::<Text, _>(unknown)
+            .execute(&mut db.admin)
+            .unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

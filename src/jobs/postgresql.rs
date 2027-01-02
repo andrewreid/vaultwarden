@@ -37,29 +37,33 @@ pub(crate) fn migrate(conn: &mut DbConnInner) -> Result<(), MigrationError> {
         let DbConnInner::Postgresql(conn) = conn else {
             return Err(MigrationError::Failed("PostgreSQL jobs require PostgreSQL".to_owned()));
         };
-        let step = |conn: &mut PgConnection| -> QueryResult<()> {
+        let step = |conn: &mut PgConnection| -> Result<(), MigrationError> {
             #[derive(QueryableByName)]
             struct Version {
                 #[diesel(sql_type = Text)]
                 version: String,
             }
-            conn.batch_execute("CREATE TABLE IF NOT EXISTS job_store_migrations (version TEXT PRIMARY KEY)")?;
-            let versions =
-                sql_query("SELECT version FROM job_store_migrations ORDER BY version").load::<Version>(conn)?;
-            if versions.iter().any(|v| v.version != MIGRATION_VERSION) {
-                return Err(diesel::result::Error::RollbackTransaction);
+            let failed = |_| MigrationError::Failed("PostgreSQL job schema migration failed".to_owned());
+            conn.batch_execute("CREATE TABLE IF NOT EXISTS job_store_migrations (version TEXT PRIMARY KEY)")
+                .map_err(failed)?;
+            let versions = sql_query("SELECT version FROM job_store_migrations ORDER BY version")
+                .load::<Version>(conn)
+                .map_err(failed)?;
+            let unknown: Vec<_> =
+                versions.iter().filter(|v| v.version != MIGRATION_VERSION).map(|v| v.version.clone()).collect();
+            if !unknown.is_empty() {
+                return Err(MigrationError::Unknown(unknown));
             }
             if versions.is_empty() {
-                conn.batch_execute(MIGRATION_SQL)?;
+                conn.batch_execute(MIGRATION_SQL).map_err(failed)?;
                 sql_query("INSERT INTO job_store_migrations (version) VALUES ($1)")
                     .bind::<Text, _>(MIGRATION_VERSION)
-                    .execute(conn)?;
+                    .execute(conn)
+                    .map_err(failed)?;
             }
             Ok(())
         };
-        step(conn).map_err(|_| {
-            MigrationError::Failed("PostgreSQL job schema migration failed or has an unknown version".to_owned())
-        })
+        step(conn)
     })
 }
 
