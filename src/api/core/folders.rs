@@ -5,7 +5,7 @@ use crate::{
     api::{EmptyResult, JsonResult, Notify, UpdateType},
     auth::Headers,
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         models::{Folder, FolderId},
     },
     util::deser_opt_nonempty_str,
@@ -77,13 +77,18 @@ async fn put_folder(
 ) -> JsonResult {
     let data: FolderData = data.into_inner();
 
-    let Some(mut folder) = Folder::find_by_uuid_and_user(&folder_id, &headers.user.uuid, &conn).await else {
-        err!("Invalid folder", "Folder does not exist or belongs to another user")
-    };
+    let folder = conn
+        .transaction(RevisionScope::user(&headers.user.uuid), async || {
+            let Some(mut folder) = Folder::lock_for_update(&folder_id, &headers.user.uuid, &conn).await? else {
+                err!("Invalid folder", "Folder does not exist or belongs to another user")
+            };
 
-    folder.name = data.name;
+            folder.name = data.name;
 
-    folder.save(&conn).await?;
+            folder.save(&conn).await?;
+            Ok(folder)
+        })
+        .await?;
     nt.send_folder_update(UpdateType::SyncFolderUpdate, &folder, &headers.device, &conn).await;
 
     Ok(Json(folder.to_json()))
@@ -96,13 +101,18 @@ async fn delete_folder_post(folder_id: FolderId, headers: Headers, conn: DbConn,
 
 #[delete("/folders/<folder_id>")]
 async fn delete_folder(folder_id: FolderId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
-    let Some(folder) = Folder::find_by_uuid_and_user(&folder_id, &headers.user.uuid, &conn).await else {
-        err!("Invalid folder", "Folder does not exist or belongs to another user")
-    };
+    let folder = conn
+        .transaction(RevisionScope::user(&headers.user.uuid), async || {
+            let Some(folder) = Folder::lock_for_update(&folder_id, &headers.user.uuid, &conn).await? else {
+                err!("Invalid folder", "Folder does not exist or belongs to another user")
+            };
 
-    // Delete the actual folder entry
-    folder.delete(&conn).await?;
+            // Delete the actual folder entry
+            folder.delete(&conn).await?;
 
+            Ok(folder)
+        })
+        .await?;
     nt.send_folder_update(UpdateType::SyncFolderDelete, &folder, &headers.device, &conn).await;
     Ok(())
 }

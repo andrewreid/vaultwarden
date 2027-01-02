@@ -1856,9 +1856,9 @@ test("concurrent factor removals enforce policy when the last provider goes away
     try {
         await Promise.race([hold.held, first.then(() => assert.fail("first removal did not reach the factor list"))]);
         second = removeWebauthn();
-        await until("second removal is waiting for the account lock", async () => {
+        await until("second removal is waiting for the membership fence", async () => {
             const [waiting] = await sql(recorder.server, `SELECT COUNT(*) FROM pg_stat_activity
-                WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FROM "users"%FOR UPDATE%'`);
+                WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FROM "users_organizations"%ORDER BY%FOR NO KEY UPDATE%'`);
             return Number(waiting) === 1;
         });
         proxy.clear();

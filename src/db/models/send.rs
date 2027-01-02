@@ -44,6 +44,9 @@ pub struct Send {
     password_iter: Option<i32>,
 
     pub max_access_count: Option<i32>,
+    // Only register_access may change this on an existing row. An owner edit or rotation
+    // can hold a model read before a recipient consumed a use.
+    #[diesel(skip_update)]
     pub access_count: i32,
     pub emails: Option<String>,
 
@@ -275,6 +278,9 @@ impl Send {
         let write = || {
             diesel::update(sends::table)
                 .filter(sends::uuid.eq(uuid))
+                .filter(sends::disabled.eq(false))
+                .filter(sends::deletion_date.gt(revision_date))
+                .filter(sends::expiration_date.is_null().or(sends::expiration_date.gt(revision_date)))
                 .filter(
                     sends::max_access_count.is_null().or(sends::access_count.nullable().lt(sends::max_access_count)),
                 )
@@ -332,22 +338,50 @@ impl Send {
         now < self.deletion_date
     }
 
-    pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+    pub(crate) async fn delete_rows(&self, conn: &DbConn) -> EmptyResult {
+        let () = conn
+            .transaction(RevisionScope::user(&self.user_uuid), async || {
+                User::try_update_uuid_revision(&self.user_uuid, conn).await?;
+                SendOTP::delete_all_by_send(&self.uuid, conn).await?;
+
+                conn.run(move |conn| {
+                    diesel::delete(sends::table.filter(sends::uuid.eq(&self.uuid)))
+                        .execute(conn)
+                        .map_res("Error deleting send")
+                })
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete_file(&self) -> EmptyResult {
         if self.atype == SendType::File as i32 {
             let operator = CONFIG.opendal_operator_for_path_type(&PathType::Sends)?;
-            operator.delete_with(&format!("{}/", self.uuid)).recursive(true).await.ok();
+            operator.delete_with(&format!("{}/", self.uuid)).recursive(true).await?;
         }
+        Ok(())
+    }
 
+    pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+        self.delete_rows(conn).await?;
+        self.delete_file().await
+    }
+
+    pub(crate) async fn delete_if_due(
+        &self,
+        cutoff: NaiveDateTime,
+        conn: &DbConn,
+    ) -> Result<Option<Self>, crate::Error> {
         conn.transaction(RevisionScope::user(&self.user_uuid), async || {
-            User::try_update_uuid_revision(&self.user_uuid, conn).await?;
-            SendOTP::delete_all_by_send(&self.uuid, conn).await?;
-
-            conn.run(move |conn| {
-                diesel::delete(sends::table.filter(sends::uuid.eq(&self.uuid)))
-                    .execute(conn)
-                    .map_res("Error deleting send")
-            })
-            .await
+            let Some(current) = Self::lock(&self.uuid, conn).await? else {
+                return Ok(None);
+            };
+            if current.deletion_date >= cutoff {
+                return Ok(None);
+            }
+            current.delete_rows(conn).await?;
+            Ok(Some(current))
         })
         .await
     }
@@ -365,6 +399,15 @@ impl Send {
 
     pub(crate) async fn try_find_by_uuid(uuid: &SendId, conn: &DbConn) -> QueryResult<Option<Self>> {
         conn.run(move |conn| sends::table.filter(sends::uuid.eq(uuid)).first::<Self>(conn).optional()).await
+    }
+
+    pub(crate) async fn lock(uuid: &SendId, conn: &DbConn) -> Result<Option<Self>, crate::Error> {
+        assert!(conn.in_transaction());
+        db_run! { conn:
+            mysql, postgresql { sends::table.find(uuid).for_update().first::<Self>(conn).optional() }
+            sqlite { sends::table.find(uuid).first::<Self>(conn).optional() }
+        }
+        .map_res("Error locking Send")
     }
 
     pub async fn find_by_uuid_and_user(uuid: &SendId, user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
@@ -581,6 +624,54 @@ mod tests {
     use super::*;
     use crate::db::test_db;
     use diesel::connection::SimpleConnection;
+
+    #[test]
+    fn stale_send_models_cannot_lose_counts_or_consume_invalid_sends() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let mut user = User::new("counter@example.com", None);
+            user.save(&conn).await.unwrap();
+            let mut send = Send::new(
+                SendType::Text,
+                SendAuthType::None,
+                user.uuid,
+                "name".into(),
+                None,
+                "{}".into(),
+                "key".into(),
+                None,
+                None,
+                None,
+                Utc::now().naive_utc() + TimeDelta::days(1),
+                false,
+                false,
+            );
+            send.save(&conn).await.unwrap();
+            let mut stale = Send::find_by_uuid(&send.uuid, &conn).await.unwrap();
+            assert!(send.register_access(&conn).await.unwrap());
+            assert!(stale.register_access(&conn).await.unwrap());
+            // stale still holds count 1 while the database has count 2.
+            stale.name = "edited".into();
+            stale.save(&conn).await.unwrap();
+            assert_eq!(Send::find_by_uuid(&send.uuid, &conn).await.unwrap().access_count, 2);
+            for constraint in ["disabled", "expired", "deleted", "maximum"] {
+                let mut current = Send::find_by_uuid(&send.uuid, &conn).await.unwrap();
+                current.disabled = constraint == "disabled";
+                current.expiration_date =
+                    (constraint == "expired").then(|| Utc::now().naive_utc() - TimeDelta::seconds(1));
+                current.deletion_date = Utc::now().naive_utc()
+                    + if constraint == "deleted" {
+                        -TimeDelta::days(1)
+                    } else {
+                        TimeDelta::days(1)
+                    };
+                current.max_access_count = (constraint == "maximum").then_some(2);
+                current.save(&conn).await.unwrap();
+                assert!(!stale.register_access(&conn).await.unwrap(), "{constraint}");
+                assert_eq!(Send::find_by_uuid(&send.uuid, &conn).await.unwrap().access_count, 2);
+            }
+        });
+    }
 
     #[test]
     fn deleting_send_removes_send_otp_rows() {

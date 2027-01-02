@@ -1,0 +1,212 @@
+{
+  "source_head": "5e57140fcd7053bb4201a335350426549c056930",
+  "main_merge": "4d3c647f",
+  "revision_and_transaction_paths_unchanged": true,
+  "feature_tests": [
+    {
+      "features": "mysql",
+      "suites": [
+        {
+          "passed": 213,
+          "failed": 0,
+          "ignored": 3
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 21,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "passed": 237,
+      "failed": 0,
+      "ignored": 3
+    },
+    {
+      "features": "postgresql",
+      "suites": [
+        {
+          "passed": 240,
+          "failed": 0,
+          "ignored": 36
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 9,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 22,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "passed": 274,
+      "failed": 0,
+      "ignored": 36
+    },
+    {
+      "features": "sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode",
+      "suites": [
+        {
+          "passed": 306,
+          "failed": 0,
+          "ignored": 38
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 13,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 9,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 29,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "passed": 358,
+      "failed": 0,
+      "ignored": 38
+    },
+    {
+      "features": "sqlite,mysql,postgresql",
+      "suites": [
+        {
+          "passed": 298,
+          "failed": 0,
+          "ignored": 38
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 13,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 9,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 29,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "passed": 350,
+      "failed": 0,
+      "ignored": 38
+    },
+    {
+      "features": "sqlite",
+      "suites": [
+        {
+          "passed": 265,
+          "failed": 0,
+          "ignored": 3
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 11,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 28,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "passed": 305,
+      "failed": 0,
+      "ignored": 3
+    }
+  ],
+  "clippy": "passed",
+  "build": "passed",
+  "bin_sha256": "1913a50be25f499a0877a8ee545dc3cce31e20513ac6fc3773ac4fba1d704859",
+  "tests_sha256": "6c3e755092aa3c7fbad5bcaec0cc1a9e41d5d5285c99102bdb5fe5ca635f8499",
+  "postgresql_baseline": {
+    "command": "tools/standalone-baseline/run.sh postgresql",
+    "passed": 376,
+    "skipped": 23,
+    "failed": 0,
+    "seconds": 596.642307083,
+    "slow_network_fixtures": true
+  },
+  "pre_cfg_baselines": {
+    "source_head": "1221386c78c905ac6fd9aed2a01994754aff662e",
+    "sqlite": {
+      "passed": 130,
+      "skipped": 68,
+      "failed": 0,
+      "seconds": 388.877610125
+    },
+    "postgresql": {
+      "passed": 376,
+      "skipped": 23,
+      "failed": 0,
+      "seconds": 608.938340583
+    },
+    "mysql_subset": {
+      "pattern": "DB-06|DB-04|revision",
+      "passed": 42,
+      "skipped": 42,
+      "failed": 0,
+      "seconds": 47.176406917
+    },
+    "compound": {
+      "passed": 1,
+      "skipped": 0,
+      "failed": 0,
+      "seconds": 4.453892583
+    }
+  }
+}

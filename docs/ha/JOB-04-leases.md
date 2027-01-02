@@ -86,6 +86,7 @@ They are [J0 of FND-02](FND-02-service-objectives.md#job-takeover), which is sti
 | It is renewed | 20 s after the last renewal that worked, and once more at 40 s if that failed | The process, steady |
 | The holder stops | 50 s after the last renewal that worked, counted from **before** it was asked for | The process, steady |
 | PostgreSQL ends a transaction of a job in which nothing happens | 10 s (`idle_in_transaction_session_timeout`, only for this transaction) | The database |
+| PostgreSQL ends a handler transaction's lock wait (`DbConn::transaction`, DB-06) | 5 s (`lock_timeout`, only for this transaction) | The database |
 | PostgreSQL ends a statement of the store itself that waits for a lock | 10 s (`lock_timeout`, only for this transaction) | The database |
 
 The clock of the process can't be set, and never decides whether a claim is valid. It only makes the holder stop early.
@@ -154,7 +155,9 @@ PostgreSQL rolls back what it closes. The handler gets an error, as with a lost 
 has hung for ten seconds or more, for example because it waits for a synchronous standby, and is ended like anything else. It
 can be stored all the same, before the takeover, while the handler gets an error. [The table](#the-jobs) says what that means.
 
-The settings above are `SET LOCAL`, so they end with the transaction, and no request ever has them.
+The settings above are `SET LOCAL`, so they end with the transaction and do not leak onto pooled connections.
+The five-second lock timeout also applies to ordinary request transactions through `DbConn::transaction`; the
+ten-second idle timeout and run mark apply only to leased handler transactions.
 
 #### Why it isn't done differently
 
@@ -206,7 +209,7 @@ even if a later answer says otherwise.
   open. This holds while the database is unreachable too.
 - It doesn't start another mail or file deletion. One that it is already in ends normally. A mail is limited by
   `SMTP_TIMEOUT`.
-- After the rows of a cipher are committed as deleted, its attachment files are still removed. Nobody else would.
+- After the rows of a cipher or Send are committed as deleted, its files are still removed. Nobody else would.
 - When it returns, neither `completed` nor `failed` is recorded.
 
 ### A database that can't be reached
@@ -230,7 +233,7 @@ All ten check their claim in each transaction that writes. What differs is what 
 
 | Job | Transactions | Outside of the database | If the run is repeated, or a worker is lost in between |
 |---|---|---|---|
-| `purge-sends` | One for each Send. Another for its event | Deletes the folder of the file **before** the row | The file can be deleted twice, which is harmless. A Send can be deleted **without its event** |
+| `purge-sends` | One for each Send, after locking and rechecking its due date. Another for its event | Deletes the folder of the file **after** the row (DB-06) | A file can be left behind after a stored deletion if the process ends before cleanup. A Send can be deleted **without its event** |
 | `purge-trashed-ciphers` | One for each cipher, with its attachment rows | Deletes the attachment files **after** the rows | No row twice. **A file can be left behind** if the process ends in between, as today, or if the commit hung until the run was taken over and was stored after all |
 | `send-incomplete-2fa-notifications` | One for each login, after its mail | **Mail before** the row is deleted | **The mail is sent again** |
 | `emergency-request-timeout` | One for each request. Only from `RecoveryInitiated` | Two mails after it | Granted once. **One or both mails can be missing**, and are never sent twice |
@@ -300,7 +303,9 @@ They have the job, its time, the process UUID and the generation, and neither ro
 - **A large purge isn't limited by this** as long as its claim is renewed. If it isn't, such as with a pool that is used up, the
   statement is rolled back and the next generation starts over. All purges but those of events, SSO logins and Send codes
   have a transaction for each row, and keep what they have done.
-- **A handler can wait for a lock for as long as its claim is renewed**, as before. It has no `lock_timeout` of its own.
+- **Handler transactions through `DbConn::transaction` have DB-06's five-second lock timeout.** A timed-out item
+  transaction rolls back; handlers such as Send purge log the failure and continue with later items. JOB-05 owns retry.
+  The job store's own statements retain their ten-second lock timeout. Renewing a claim does not extend a lock wait.
 - **Each server needs its own database sessions.** A pooler that gives the session of a transaction to another client right after
   it would undo what `let_go` is for. BUS-03 excludes those already.
 - **No more than 2³¹ runs** in a database, for the `id`. That is enough for ten jobs in each second for six years.

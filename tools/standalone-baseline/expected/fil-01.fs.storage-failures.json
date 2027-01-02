@@ -56,10 +56,10 @@
     }
   },
   "sendDelete": {
-    "status": 200,
+    "status": 400,
     "headers": {
       "cache-control": "no-cache, no-store, max-age=0",
-      "content-type": null
+      "content-type": "application/json"
     }
   },
   "userDelete": {

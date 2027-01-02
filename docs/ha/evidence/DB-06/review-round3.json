@@ -1,0 +1,219 @@
+{
+  "source_head": "4f6eb0625a5ed68e27524fd62fb3e3ae91052066",
+  "merged_main": "3d2fc2b8404fb4f962bcb4b879d033d0356fa33a",
+  "scope": "Third review: bulk-assignment actor scope, four new race tests and two small coverage extensions. Full feature matrix and full baselines are assigned to CI this round.",
+  "features": "sqlite,mysql,postgresql",
+  "build_env": {
+    "CARGO_PROFILE_DEV_DEBUG": "0",
+    "CARGO_BUILD_JOBS": "4"
+  },
+  "runtime": {
+    "application": "macOS host",
+    "database_runtime": "Apple container",
+    "database_cpus": 2,
+    "database_memory": "2G",
+    "matrices": "sequential"
+  },
+  "executable_sha256": {
+    "before": "fe9307962e7fd71233ca74a734bc7f0d20b4b5cea58417456308fd041fc3e153",
+    "after": "f93fb9383c797b9f4dbd0e999a971d019935e592bb5f98a828a18026eb8cabcd",
+    "merged": "c3f69036b885e604f486ca513a3806d7a1942b1bbd4efb0d411382bf32868a7d",
+    "merged_tests": "e001a442374e7c79612e142feb52d20b355e9a04dbe29fcd5c262bd9aeabba26",
+    "mutant": "7e6b40aede0d4eb120a1181e366dc16e9bc239ce84d418fb13f3d85996c7b6e8"
+  },
+  "subsets": {
+    "postgresql": {
+      "command": "tools/standalone-baseline/run.sh postgresql --test-name-pattern=^DB-06",
+      "counts": {
+        "tests": 101,
+        "pass": 100,
+        "fail": 0,
+        "skipped": 1
+      },
+      "duration_ms": 118491.567042,
+      "skips": "PostgreSQL proxy prerequisite on other backends; opt-in SQLite/S3 cleanup fixture."
+    },
+    "mysql": {
+      "command": "tools/standalone-baseline/run.sh mysql --test-name-pattern=^DB-06",
+      "counts": {
+        "tests": 79,
+        "pass": 36,
+        "fail": 0,
+        "skipped": 43
+      },
+      "duration_ms": 18705.91075,
+      "skips": "PostgreSQL proxy prerequisite on other backends; opt-in SQLite/S3 cleanup fixture."
+    },
+    "sqlite": {
+      "command": "tools/standalone-baseline/run.sh sqlite --test-name-pattern=^DB-06",
+      "counts": {
+        "tests": 79,
+        "pass": 36,
+        "fail": 0,
+        "skipped": 43
+      },
+      "duration_ms": 15535.75,
+      "skips": "PostgreSQL proxy prerequisite on other backends; opt-in SQLite/S3 cleanup fixture."
+    }
+  },
+  "b7": {
+    "source_before": "321d0de4ad930e0363d77f24944c0e001c27ba8d",
+    "source_after": "1b4e6977",
+    "repetitions_per_variant": 1,
+    "items": 500,
+    "database_added_latency_ms": 1,
+    "extra_members": 1000,
+    "paced_member_writers": 6,
+    "pool": 24,
+    "command": "LARGE_RTT=1 LARGE_SIZE=1000 LARGE_WRITERS=6 LARGE_ONLY='bulk assignment, 500 items' VW_CONTAINER_CPUS=2 VW_CONTAINER_MEMORY=2G bash run.sh <source> <immutable-binary> LARGE",
+    "workload_sha256": {
+      "run.sh": "784fd9c742c515691dfd2878850111d9f956b30b8e5e3dcc19421155a4a38286",
+      "zz-large.test.mjs": "a89ff73667b5093707b10f687f609139bad66b5bb04d61f4d7647dd08931f2e2"
+    },
+    "source": "Unchanged reviewer workload; only LARGE_ONLY filters the existing operation list.",
+    "before": {
+      "assignment_status": 200,
+      "assignment_ms": 5328,
+      "member_statuses": {
+        "200": 6,
+        "503": 5
+      },
+      "member_p50_ms": 5014,
+      "member_max_ms": 5097,
+      "unrelated_reads": 88,
+      "unrelated_read_p50_ms": 10,
+      "unrelated_read_max_ms": 20,
+      "host_busy_percent": 20,
+      "database_throttled_ms": 0
+    },
+    "after": {
+      "assignment_status": 200,
+      "assignment_ms": 5606,
+      "member_statuses": {
+        "200": 125
+      },
+      "member_p50_ms": 74,
+      "member_max_ms": 163,
+      "unrelated_reads": 92,
+      "unrelated_read_p50_ms": 10,
+      "unrelated_read_max_ms": 59,
+      "host_busy_percent": 33,
+      "database_throttled_ms": 0
+    }
+  },
+  "mutants": [
+    {
+      "variant": "instrumented-control",
+      "test_pattern": "^DB-06 (confirmation rechecks|bulk assignment permits|bulk assignment fences|sharing and import|item creation uses)",
+      "exit_code": 0,
+      "executable_sha256": "7e6b40aede0d4eb120a1181e366dc16e9bc239ce84d418fb13f3d85996c7b6e8",
+      "counts": {
+        "tests": 34,
+        "pass": 34,
+        "fail": 0,
+        "skipped": 0
+      },
+      "assertion_evidence": null
+    },
+    {
+      "variant": "confirm-status-recheck",
+      "test_pattern": "^DB-06 confirmation rechecks status",
+      "exit_code": 1,
+      "executable_sha256": "7e6b40aede0d4eb120a1181e366dc16e9bc239ce84d418fb13f3d85996c7b6e8",
+      "counts": {
+        "tests": 26,
+        "pass": 25,
+        "fail": 1,
+        "skipped": 0
+      },
+      "assertion_evidence": "\u2716 failing tests:\n\ntest at ../../../../../../private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:791:43\n\u2716 DB-06 confirmation rechecks status inside its transaction without mail (1997.945166ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  200 !== 400\n  \n      at TestContext.<anonymous> (file:///private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:810:12)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:385:3) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 200,\n    expected: 400,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "variant": "confirm-policy-recheck",
+      "test_pattern": "^DB-06 confirmation rechecks policy",
+      "exit_code": 1,
+      "executable_sha256": "7e6b40aede0d4eb120a1181e366dc16e9bc239ce84d418fb13f3d85996c7b6e8",
+      "counts": {
+        "tests": 26,
+        "pass": 25,
+        "fail": 1,
+        "skipped": 0
+      },
+      "assertion_evidence": "\u2716 failing tests:\n\ntest at ../../../../../../private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:791:43\n\u2716 DB-06 confirmation rechecks policy inside its transaction without mail (2190.526583ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  200 !== 400\n  \n      at TestContext.<anonymous> (file:///private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:810:12)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:385:3) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 200,\n    expected: 400,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "variant": "bulk-assign-admin-scope",
+      "test_pattern": "^DB-06 bulk assignment permits",
+      "exit_code": 1,
+      "executable_sha256": "7e6b40aede0d4eb120a1181e366dc16e9bc239ce84d418fb13f3d85996c7b6e8",
+      "counts": {
+        "tests": 26,
+        "pass": 25,
+        "fail": 1,
+        "skipped": 0
+      },
+      "assertion_evidence": "\u2716 failing tests:\n\ntest at ../../../../../../private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:815:1\n\u2716 DB-06 bulk assignment permits an unrelated member write while held (6917.186416ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  503 !== 200\n  \n      at file:///private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:830:32\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async held (file:///private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:14:9)\n      at async file:///private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:826:24\n      at async PostgresProxy.record (file:///private/tmp/db06-r3-mutant/tools/standalone-baseline/pg-proxy.mjs:128:13)\n      at async TestContext.<anonymous> (file:///private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:825:19)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:385:3) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 503,\n    expected: 200,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "variant": "bulk-share-admin-scope",
+      "test_pattern": "^DB-06 sharing and import",
+      "exit_code": 1,
+      "executable_sha256": "7e6b40aede0d4eb120a1181e366dc16e9bc239ce84d418fb13f3d85996c7b6e8",
+      "counts": {
+        "tests": 29,
+        "pass": 27,
+        "fail": 2,
+        "skipped": 0
+      },
+      "assertion_evidence": "\u2716 failing tests:\n\ntest at ../../../../../../private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:1143:71\n\u2716 bulk sharing (1504.11825ms)\n  AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:\n  \n    assert.ok(!locks.some((q) => /FROM \"organizations\"/.test(q.sql)))\n  \n      at TestContext.<anonymous> (file:///private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:1171:16)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async TestContext.<anonymous> (file:///private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:1143:63)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:385:3) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: '==',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "variant": "actor-fence-desc",
+      "test_pattern": "^DB-06 item creation uses",
+      "exit_code": 1,
+      "executable_sha256": "7e6b40aede0d4eb120a1181e366dc16e9bc239ce84d418fb13f3d85996c7b6e8",
+      "counts": {
+        "tests": 26,
+        "pass": 25,
+        "fail": 1,
+        "skipped": 0
+      },
+      "assertion_evidence": "\u2716 failing tests:\n\ntest at ../../../../../../private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:882:1\n\u2716 DB-06 item creation uses only actor memberships and fences administration (1537.377459ms)\n  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /ORDER BY \"users_organizations\"\\.\"uuid\"(?: ASC)? FOR NO KEY UPDATE/. Input:\n  \n  'SELECT \"users_organizations\".\"org_uuid\" FROM \"users_organizations\" WHERE (\"users_organizations\".\"user_uuid\" = $1) ORDER BY \"users_organizations\".\"uuid\" DESC FOR NO KEY UPDATE'\n  \n      at TestContext.<anonymous> (file:///private/tmp/db06-r3-mutant/tools/standalone-baseline/compound-races.test.mjs:900:12)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:385:3) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 'SELECT \"users_organizations\".\"org_uuid\" FROM \"users_organizations\" WHERE (\"users_organizations\".\"user_uuid\" = $1) ORDER BY \"users_organizations\".\"uuid\" DESC FOR NO KEY UPDATE',\n    expected: /ORDER BY \"users_organizations\"\\.\"uuid\"(?: ASC)? FOR NO KEY UPDATE/,\n    operator: 'match',\n    diff: 'simple'\n  }\n"
+    }
+  ],
+  "mutation_definitions": {
+    "confirm-status-recheck": "Skip only the Accepted-status check inside confirm_invite_impl transaction; leave mail preflight unchanged.",
+    "confirm-policy-recheck": "Skip only OrgPolicy::check_user_allowed inside confirm_invite_impl transaction; leave mail preflight unchanged.",
+    "bulk-assign-admin-scope": "Replace bulk collection assignment OrganizationActor scope with Organization scope (the pre-fix behavior).",
+    "bulk-share-admin-scope": "Replace put_cipher_share_selected OrganizationActor scope with Organization scope.",
+    "actor-fence-desc": "Order Membership::fence_all_of_user by descending membership UUID instead of ascending."
+  },
+  "job04_integration": {
+    "source_head": "83b5a89377067e0e88f427e7779343c5f1e7c0e1",
+    "merged_main": "c9611c96d4ff09f99e8257f3cd7c23f8344b2001",
+    "conflicts": [
+      "src/api/core/sends.rs"
+    ],
+    "resolution": "Keep cutoff, locked delete_if_due and row-first SQL deletion with file cleanup outside SQL; add may_continue before each item and conn.leased around the audit event. DbConn::transaction inherits job lease validation after BEGIN and before commit. Correct JOB-04 row-first Send cleanup documentation.",
+    "compile": {
+      "features": "sqlite,mysql,postgresql",
+      "application": "passed",
+      "matching_test_executable": "passed"
+    },
+    "executable_sha256": {
+      "application": "20310520ffaa2e9d4f2851923bac2795b6997e9dbef294708fdf45277f1bab3c",
+      "tests": "f19ca1a54f875dd76392d3f53f610b79ddd32c5584614af638c47eae2e0fe726"
+    },
+    "postgresql": {
+      "command": "tools/standalone-baseline/run.sh postgresql --test-name-pattern=^DB-06",
+      "counts": {
+        "tests": 101,
+        "pass": 100,
+        "fail": 0,
+        "skipped": 1
+      },
+      "duration_ms": 117615.839625
+    },
+    "not_repeated": "MySQL/SQLite subsets, B7 cell and mutants retain pre-JOB-04 attribution; feature matrix and full baselines assigned to CI."
+  }
+}

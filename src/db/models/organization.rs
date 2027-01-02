@@ -1078,7 +1078,14 @@ impl Membership {
     }
 
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+        let scope = RevisionScope::user(&self.user_uuid);
+        #[cfg(postgresql)]
+        let scope = if crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Postgresql) {
+            RevisionScope::organization(&self.org_uuid, std::slice::from_ref(&self.user_uuid))
+        } else {
+            scope
+        };
+        conn.transaction(scope, async || {
             // The legacy `access_all` flag reaches every collection, which a Custom role may only do through its
             // permissions, so it must never be stored on one. `set_type` takes care of this.
             if self.has_type(MembershipType::Custom) && self.access_all {
@@ -1290,6 +1297,38 @@ impl Membership {
                 .load::<Self>(conn)
         })
         .await
+    }
+
+    /// Fence every existing membership before any object or account lock.
+    pub(crate) async fn fence_all_of_user(user: &UserId, conn: &DbConn) -> Result<Vec<OrganizationId>, Error> {
+        db_run! { conn:
+            postgresql {
+                users_organizations::table.filter(users_organizations::user_uuid.eq(user))
+                    .order(users_organizations::uuid).select(users_organizations::org_uuid)
+                    .for_no_key_update().load::<OrganizationId>(conn)
+            }
+            mysql, sqlite { let _ = (conn, user); QueryResult::Ok(Vec::new()) }
+        }
+        .map_res("Error fencing memberships")
+    }
+
+    pub(crate) async fn lock_by_user_and_org(
+        user: &UserId,
+        org: &OrganizationId,
+        conn: &DbConn,
+    ) -> Result<Option<Self>, Error> {
+        assert!(conn.in_transaction());
+        db_run! { conn:
+            postgresql {
+                users_organizations::table.filter(users_organizations::user_uuid.eq(user))
+                    .filter(users_organizations::org_uuid.eq(org)).first::<Self>(conn).optional()
+            }
+            mysql, sqlite {
+                users_organizations::table.filter(users_organizations::user_uuid.eq(user))
+                    .filter(users_organizations::org_uuid.eq(org)).first::<Self>(conn).optional()
+            }
+        }
+        .map_res("Error locking organization membership")
     }
 
     pub async fn find_invited_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {

@@ -10,7 +10,7 @@ them, and how many round trips it makes. Work package
 | Status | This records and demonstrates. **Nothing is fixed here**, and the server, its configuration and its dependencies are unchanged |
 | Measured | 2027-01-01, debug build, PostgreSQL of `playwright/docker-compose.yml`, on one machine |
 
-**Current** is what the code does and what the tests assert today. **Target** is what a later package has to deliver,
+**Current** below is the measured historical `42fab506` behavior, not a claim about later binaries. DB-04 commits revisions with data; [DB-06](DB-06-compound-mutations.md) supersedes the compound mutation, authorization-fence, Send count and post-commit byte-cleanup hazards below. The proxy interruption expectations now assert those boundaries. **Target** is what the owning package has to deliver,
 and always names that package. Where no package names a hazard in its acceptance criteria, one is proposed here and
 marked **owner to confirm**, see [gaps](#gaps-in-the-plan).
 

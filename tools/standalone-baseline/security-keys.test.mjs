@@ -18,7 +18,7 @@ const secret = { masterPasswordHash: PASSWORD_HASH };
 const STORES_KEYS = /^UPDATE "twofactor"/;
 // A removal is a transaction, which first locks the account, then the keys. Before it changes those, it forgets the
 // devices that the account trusts.
-const LOCKS_ACCOUNT = /^SELECT "users"\."uuid" FROM "users" .*FOR UPDATE/;
+const LOCKS_ACCOUNT = /^SELECT "users"\."uuid" FROM "users" .*FOR NO KEY UPDATE/;
 const FORGETS_DEVICES = /^UPDATE "devices"/;
 const TAKES_CHALLENGE = /^DELETE FROM "twofactor" WHERE .*"uuid" = \$1.*"data" = \$2/;
 
