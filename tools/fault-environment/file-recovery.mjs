@@ -292,7 +292,10 @@ test("interrupted uploads and deletions on two managed replicas", { timeout: 300
             accountData: { folders, ciphers, sends },
         });
     });
-    const drill = (name, options, run = options) => t.test(name, { timeout: 60_000, ...(run !== options && options) }, run);
+    // VW_FAULT_DRILLS is a regular expression for the names of those to run, to work on some of them
+    const chosen = new RegExp(process.env.VW_FAULT_DRILLS ?? "");
+    const drill = (name, options, run = options) => t.test(name, { timeout: 60_000, ...(run !== options && options),
+        ...(!chosen.test(name) && { skip: "not in VW_FAULT_DRILLS" }) }, run);
     const s3Only = { skip: !S3 && "needs the S3 stub to hold a request" };
     const unprivileged = { skip: !S3 && process.getuid?.() === 0 && "folder permissions don't stop root" };
     // They have servers of their own, and take as long as the repetition of the check does. What they need of the two
@@ -736,6 +739,20 @@ test("interrupted uploads and deletions on two managed replicas", { timeout: 300
             assert.equal(await sql(`SELECT akey FROM attachments WHERE id = '${target.file}'`), key, "the upload doesn't bring the earlier key back");
             if (key === KEY) ok(await own.B.call("DELETE", `/api/ciphers/${target.parent}`));
         }
+    });
+
+    await drill("16. an item that its uploader can't lock any more, with its attachment", async () => {
+        // No request moves an item to another account. The row still promises the file, so it has to stay
+        const [own, other] = [await newAccount(), await newAccount()];
+        const target = await reserve.attachment(own.A);
+        const write = await held(own, target, fill("t"));
+        await sql(`UPDATE ciphers SET user_uuid = (SELECT uuid FROM users WHERE email = '${other.A.account.email}') WHERE uuid = '${target.parent}'`);
+        write.release();
+        unavailable(await write.answer, "without the item");
+        assert.equal(await state(target), "Valid");
+        assert.deepEqual(deletesOf(target), []);
+        ok(await remove(other.B, target));
+        assert.equal(await state(target), "Gone");
     });
 
     await drill("17. each dependency of a request", async () => {

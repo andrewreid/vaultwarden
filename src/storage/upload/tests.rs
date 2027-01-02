@@ -92,6 +92,31 @@ async fn syncs_the_folders_of_the_file() {
     upload.sync_folders().await.unwrap();
 }
 
+/// Runs `action` while files can be created in `folder`, but the folder can't be opened to sync it. Returns nothing for
+/// root, which permissions don't stop.
+#[cfg(unix)]
+pub(in crate::storage) async fn without_sync<T>(folder: &Path, action: impl Future<Output = T>) -> Option<T> {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+
+    std::fs::set_permissions(folder, Permissions::from_mode(0o300)).unwrap();
+    let is_root = std::fs::File::open(folder).is_ok();
+    let result = action.await;
+    std::fs::set_permissions(folder, Permissions::from_mode(0o700)).unwrap();
+    (!is_root).then_some(result)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_upload_whose_folder_cannot_be_synced_is_not_acknowledged() {
+    let folder = Folder::new();
+    let item = folder.0.join("item");
+    std::fs::create_dir(&item).unwrap();
+    if let Some(result) = without_sync(&item, publish(folder.path(), "item/file", &file("first"))).await {
+        assert_eq!(result.unwrap_err().get_code(), 503);
+    }
+    assert_eq!(std::fs::read(item.join("file")).unwrap(), b"first", "it may be there after a restart");
+}
+
 #[test]
 fn only_an_outage_is_unavailable_and_only_in_ha_mode() {
     let error = |kind| opendal::Error::new(kind, "");

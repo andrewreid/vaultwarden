@@ -1,7 +1,7 @@
 use std::io;
 
 use super::{
-    upload::tests::{Folder, entries},
+    upload::tests::{Folder, entries, without_sync},
     *,
 };
 
@@ -58,6 +58,16 @@ async fn a_folder_that_cannot_be_written_is_incapable() {
     std::fs::set_permissions(&folder.0, Permissions::from_mode(0o700)).unwrap();
     if !is_root {
         assert_eq!(verdict, Verdict::Incapable(REFUSED));
+    }
+    assert!(is_clean(&folder));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_cannot_be_synced_is_incapable() {
+    let folder = Folder::new();
+    if let Some(verdict) = without_sync(&folder.0, check(folder.path())).await {
+        assert_eq!(verdict, Verdict::Incapable(NOT_SYNCED));
     }
     assert!(is_clean(&folder));
 }

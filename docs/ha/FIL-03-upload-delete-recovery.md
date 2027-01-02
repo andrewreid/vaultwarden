@@ -373,9 +373,9 @@ VW_BASELINE_FILE_STORAGE=s3 node --test tools/standalone-baseline/fil-03.test.mj
 | 13 | The startup check | Seven stores that aren't capable, folders that can't be written, an outage, and a kill during the check |
 | 14 | Each leftover is removed twice, and by several at once | – |
 | 15 | The row is deleted during the upload, by attachment, item, purge and Send deletion | Upload held before its publication |
-| 16 | The item is moved, shared or rotated during the upload | Same |
+| 16 | The item is moved, shared or rotated during the upload. Nothing is removed if the uploader can't lock it any more | Same, and the owner changed in SQL |
 | 17 | Each dependency in turn: 503 with its header and body, and no row changes. 400 for a refusal | Proxy, and 500, 403 and 409 from S3 |
-| 18 | Standalone is unchanged: requests to S3, sizes, replacement, hints | None. The build before this change and this one also sent the same SQL to PostgreSQL and the same requests to S3 for 28 uploads, reservations, shares and deletions |
+| 18 | Standalone is unchanged: requests to S3, sizes, replacement, hints | None. The build before this change and this one also sent the same SQL to PostgreSQL and the same requests to S3 for 27 uploads, reservations, shares and deletions |
 | 19 | S3 handles a request after its process died: refused if something is there, Unreferenced after a deletion | Request released after the kill |
 
 That a writer reports `Unsupported`, and which errors are outages, is covered by unit tests in `src/storage`.
