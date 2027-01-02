@@ -181,7 +181,6 @@ impl Cipher {
                         #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Text>)]
                         authority_orgs: Vec<OrganizationId>,
                     }
-                    let ids = connection.authority_cipher_ids(uuid);
                     #[derive(QueryableByName)]
                     #[diesel(check_for_backend(diesel::pg::Pg))]
                     struct Candidate {
@@ -192,6 +191,7 @@ impl Cipher {
                         #[diesel(sql_type = diesel::sql_types::Bool)]
                         shared_candidate: bool,
                     }
+                    let ids = connection.authority_cipher_ids(uuid);
                     // The personal branch never even references the membership table. If a concurrent
                     // transfer changes its predicate while we wait, no row is returned and the request aborts.
                     let candidate = diesel::sql_query(
@@ -218,6 +218,13 @@ impl Cipher {
                             return Ok(Some(candidate.cipher));
                         }
                         Some(candidate) if !candidate.shared_candidate => {
+                            // The locking predicate lost its original row. A fresh existence read
+                            // preserves the missing-item result after deletion without replaying any write.
+                            if ciphers::table.find(uuid).select(ciphers::uuid)
+                                .first::<CipherId>(conn).optional()?.is_none() {
+                                return Ok(None);
+                            }
+                            // An ownership transfer needs a new transaction and authority lock plan.
                             return Err(diesel::result::Error::DatabaseError(
                                 diesel::result::DatabaseErrorKind::SerializationFailure,
                                 Box::new("Cipher ownership changed during lock acquisition".to_owned())));
@@ -247,13 +254,13 @@ impl Cipher {
         }
         .map_res("Error locking cipher")?;
         if let Some(cipher) = &cipher {
-            cipher.lock_access(user, conn).await?;
+            cipher.lock_access(user, conn)?;
         }
         Ok(cipher)
     }
 
     /// The membership fence is acquired before any cipher lock, and retained through commit.
-    pub(crate) async fn lock_access(&self, user: &UserId, conn: &DbConn) -> EmptyResult {
+    pub(crate) fn lock_access(&self, user: &UserId, conn: &DbConn) -> EmptyResult {
         assert!(conn.in_transaction());
         #[cfg(postgresql)]
         if crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Postgresql)

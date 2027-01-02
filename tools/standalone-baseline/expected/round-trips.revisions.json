@@ -30,7 +30,7 @@
       "SELECT users",
       "-- a connection from the pool",
       "BEGIN",
-      "SELECT ciphers",
+      "SELECT ciphers (personal lock or organization candidate)",
       "SELECT ciphers_collections",
       "INSERT ciphers",
       "UPDATE users",

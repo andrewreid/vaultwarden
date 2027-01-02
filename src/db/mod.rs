@@ -625,10 +625,10 @@ mod transaction_error_tests {
         fn connect(&self) -> Result<(), Self::Error> {
             Err(std::io::Error::other("test unavailable"))
         }
-        fn is_valid(&self, _: &mut ()) -> Result<(), Self::Error> {
+        fn is_valid(&self, (): &mut ()) -> Result<(), Self::Error> {
             Ok(())
         }
-        fn has_broken(&self, _: &mut ()) -> bool {
+        fn has_broken(&self, (): &mut ()) -> bool {
             false
         }
     }
@@ -776,7 +776,7 @@ impl DbConn {
                 return Ok(());
             }
             RevisionScope::Ciphers(ids, _) => {
-                self.revision_transaction().as_mut().expect("transaction opened").authority_cipher_ids = ids.clone();
+                self.revision_transaction().as_mut().expect("transaction opened").authority_cipher_ids.clone_from(ids);
                 return Ok(());
             }
             _ => {}

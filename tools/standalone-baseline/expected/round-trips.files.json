@@ -12,7 +12,7 @@
       "SELECT users",
       "-- a connection from the pool",
       "BEGIN",
-      "SELECT ciphers",
+      "SELECT ciphers (personal lock or organization candidate)",
       "SELECT ciphers_collections",
       "UPDATE users (with INSERT attachments)",
       "COMMIT",
@@ -38,7 +38,7 @@
       "SELECT attachments",
       "SELECT ciphers",
       "BEGIN",
-      "SELECT ciphers",
+      "SELECT ciphers (personal lock or organization candidate)",
       "SELECT ciphers_collections",
       "SELECT attachments",
       "COMMIT"

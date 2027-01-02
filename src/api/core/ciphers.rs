@@ -2524,15 +2524,10 @@ async fn move_cipher_selected(
     let cipher_count = data.ids.len();
     let single_cipher = conn
         .transaction(RevisionScope::Ciphers(data.ids.clone(), user_id.clone()), async || {
-            if let Some(folder) = &data.folder_id
-                && Folder::lock(folder, user_id, &conn).await?.is_none()
-            {
-                err!("Invalid folder", "Folder does not exist or belongs to another user")
-            }
             let mut ids = data.ids;
             ids.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
             ids.dedup();
-            let mut single = None;
+            let mut ciphers = Vec::with_capacity(ids.len());
             for id in ids {
                 let Some(cipher) = Cipher::lock(&id, user_id, &conn).await? else {
                     err!("Cipher doesn't exist")
@@ -2540,6 +2535,17 @@ async fn move_cipher_selected(
                 if !cipher.is_accessible_to_user(user_id, CipherAccessScope::User, &conn).await {
                     err!("Cipher is not accessible for the current user")
                 }
+                ciphers.push(cipher);
+            }
+            // All cipher locks precede a folder reference, including when another transaction
+            // needs to write both classes (for example account key rotation).
+            if let Some(folder) = &data.folder_id
+                && Folder::lock(folder, user_id, &conn).await?.is_none()
+            {
+                err!("Invalid folder", "Folder does not exist or belongs to another user")
+            }
+            let mut single = None;
+            for cipher in ciphers {
                 cipher.move_to_folder(data.folder_id.clone(), user_id, &conn).await?;
                 if cipher_count == 1 {
                     single = Some(cipher);

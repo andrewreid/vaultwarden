@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { randomUUID } from "node:crypto";
+import { sql } from "./database.mjs";
 import { PASSWORD_HASH, encrypted, signUp, until } from "./lib.mjs";
 import { collectionsOf, createOrganization, importData, join, login, needsPostgres, startThroughProxy, sync } from "./through-proxy.mjs";
 
@@ -238,10 +240,14 @@ test("DB-06 waiting imports use current collection authority", needsPostgres, as
 });
 
 async function authorityFixture(t) {
-    const a = await startThroughProxy({ DATABASE_MAX_CONNS: "24", ORG_GROUPS_ENABLED: "true" });
+    const tag = randomUUID();
+    const bApplication = `db06-authority-b-${tag}`;
+    const a = await startThroughProxy({ DATABASE_MAX_CONNS: "24", ORG_GROUPS_ENABLED: "true",
+        DATABASE_CONN_INIT: `SET application_name = 'db06-authority-a-${tag}'` });
     let b;
     t.after(async () => { if (b) await b.stop(); await a.stop(); });
     b = await startThroughProxy({ DATABASE_MAX_CONNS: "24", ORG_GROUPS_ENABLED: "true",
+        DATABASE_CONN_INIT: `SET application_name = '${bApplication}'`,
         DATA_FOLDER: a.recorder.server.dataFolder, DOMAIN: a.recorder.server.url });
     const owner = await signUp(a.recorder, "authority-owner");
     const member = await signUp(a.recorder, "authority-member");
@@ -257,10 +263,10 @@ async function authorityFixture(t) {
     const cipher = await owner.ok("POST", "/api/ciphers/create", {
         cipher: login("authority original", { organizationId: org }), collectionIds: [collection],
     });
-    return { a, b, owner, ownerB, member, org, collection, membership, group, cipher };
+    return { a, b, bApplication, owner, ownerB, member, org, collection, membership, group, cipher };
 }
 
-async function writeMustFence(t, fixture, pattern, write, revoke, observer = fixture.b.proxy) {
+async function writeMustFence(t, fixture, pattern, write, revoke) {
     const { a, b } = fixture;
     const hold = a.proxy.interrupt("hold", pattern);
     const writing = write();
@@ -272,8 +278,9 @@ async function writeMustFence(t, fixture, pattern, write, revoke, observer = fix
         await Promise.race([
             until("revocation waits on the held authority", async () => {
                 assert.equal(settled, false, "revocation overtook an authorized write");
-                const rows = await observer.query("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'");
-                return Number(rows[0]?.[0]) > 0;
+                const rows = await sql(b.recorder.server, `SELECT count(*) FROM pg_stat_activity
+                    WHERE application_name = '${fixture.bApplication}' AND wait_event_type = 'Lock'`);
+                return Number(rows[0]) > 0;
             }, 4_000),
             revoking.then((r) => { throw new Error(`revocation did not wait: ${r.status}`); }),
         ]);
@@ -392,7 +399,6 @@ test("DB-06 a new membership waits until the administrative fence commits", need
     const f = await authorityFixture(t);
     const { owner, ownerB, org, membership, group, collection, a, b } = f;
     const newcomer = await signUp(a.recorder, "newly-fenced");
-    const { randomUUID } = await import("node:crypto");
     const inserted = randomUUID();
     await writeMustFence(t, f, /^INSERT INTO "groups"/,
         () => owner.call("PUT", `/api/organizations/${org}/groups/${group.id}`, {
@@ -406,7 +412,7 @@ test("DB-06 a new membership waits until the administrative fence commits", need
                     (SELECT uuid FROM users WHERE email = '${newcomer.account.email}')))).*
                 FROM users_organizations template WHERE template.uuid = '${membership}'`);
             return { status: 200 };
-        }, a.proxy);
+        });
     const rows = await b.proxy.query(`SELECT count(*) FROM users_organizations WHERE org_uuid = '${org}' AND user_uuid IN
         (SELECT uuid FROM users WHERE email = '${newcomer.account.email}')`);
     assert.equal(Number(rows[0][0]), 1);
@@ -593,7 +599,7 @@ test("DB-06 organization purge keeps owner authority fenced until row deletion c
             await b.proxy.query(`UPDATE users_organizations SET status = -1 WHERE org_uuid = '${org}'
                 AND user_uuid IN (SELECT uuid FROM users WHERE email = '${owner.account.email}')`);
             return { status: 200 };
-        }, f.a.proxy);
+        });
     const rows = await b.proxy.query(`SELECT count(*) FROM ciphers WHERE uuid = '${cipher.id}'`);
     assert.equal(Number(rows[0][0]), 0);
 });
@@ -629,4 +635,89 @@ test("DB-06 personal edit keeps nineteen round trips and adds no membership lock
     assert.ok(lock);
     assert.doesNotMatch(lock.sql, /users_organizations|groups|collections|FOR SHARE/);
     assert.ok(!trips.some((q) => q.kind === "execute" && /users_organizations/.test(q.sql) && /FOR (?:NO KEY UPDATE|UPDATE|SHARE)/.test(q.sql)));
+});
+
+test("DB-06 deletion invalidating a selected personal lock retains the missing-item response without resurrection", needsPostgres, async (t) => {
+    const f = await authorityFixture(t);
+    const { a, b, owner, ownerB } = f;
+    const cipher = await owner.ok("POST", "/api/ciphers", login("personal deletion snapshot"));
+    const hold = b.proxy.interrupt("hold", /^DELETE FROM "ciphers"/);
+    const deleting = ownerB.call("DELETE", `/api/ciphers/${cipher.id}`);
+    let editing;
+    try {
+        await hold.held;
+        editing = owner.call("PUT", `/api/ciphers/${cipher.id}`, login("must not resurrect", {
+            lastKnownRevisionDate: cipher.revisionDate,
+        }));
+        await until("the selected personal row waits behind deletion", async () => {
+            const rows = await sql(a.recorder.server, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'WITH selected%'");
+            return Number(rows[0]) > 0;
+        });
+    } finally { b.proxy.clear(); }
+    assert.equal((await deleting).status, 200);
+    const response = await editing;
+    assert.equal(response.status, 400);
+    assert.match(response.body.message, /Cipher doesn't exist/);
+    const retry = await owner.call("PUT", `/api/ciphers/${cipher.id}`, login("same edit retried", {
+        lastKnownRevisionDate: cipher.revisionDate,
+    }));
+    assert.equal(retry.status, 400);
+    assert.match(retry.body.message, /Cipher doesn't exist/);
+    assert.equal((await owner.call("GET", `/api/ciphers/${cipher.id}`)).status, 400);
+    const rows = await sql(a.recorder.server, `SELECT count(*) FROM ciphers WHERE uuid = '${cipher.id}'`);
+    assert.deepEqual(rows, ["0"]);
+    const open = await sql(a.recorder.server, "SELECT count(*) FROM pg_stat_activity WHERE state LIKE 'idle in transaction%'");
+    assert.deepEqual(open, ["0"]);
+    await owner.ok("POST", "/api/ciphers", login("after deletion snapshot recovery"));
+});
+
+test("DB-06 bulk move locks every cipher before its folder while an edit and folder deletion race", needsPostgres, async (t) => {
+    const f = await authorityFixture(t);
+    const { a, b, owner, ownerB } = f;
+    const folder = await owner.ok("POST", "/api/folders", { name: encrypted("bulk destination") });
+    const ciphers = await Promise.all([0, 1].map((n) => owner.ok("POST", "/api/ciphers", login(`bulk folder race ${n}`))));
+    ciphers.sort((left, right) => left.id.localeCompare(right.id));
+    const cipherLock = /^(?:WITH selected AS MATERIALIZED|SELECT .* FROM "ciphers" WHERE .*FOR UPDATE)/s;
+    const hold = b.proxy.interrupt("hold", cipherLock, { skip: 1 });
+    const trips = await b.proxy.record(async () => {
+        const moving = ownerB.call("POST", "/api/ciphers/move", {
+            ids: ciphers.map((c) => c.id).reverse(), folderId: folder.id,
+        });
+        let editing, deleted;
+        try {
+            await Promise.race([hold.held, moving.then((response) => {
+                throw new Error(`bulk move finished before the second cipher barrier: ${response.status}`);
+            })]);
+            editing = owner.call("PUT", `/api/ciphers/${ciphers[0].id}`, login("waiting single edit", { folderId: folder.id }));
+            await until("single edit waits behind the bulk cipher lock", async () => {
+                const rows = await sql(a.recorder.server, `SELECT count(*) FROM pg_stat_activity
+                    WHERE application_name LIKE 'db06-authority-a-%' AND wait_event_type = 'Lock'
+                    AND query LIKE 'WITH selected%'`);
+                return Number(rows[0]) > 0;
+            });
+            // Neither cipher operation may already hold the destination folder reference.
+            deleted = await owner.call("DELETE", `/api/folders/${folder.id}`);
+        } finally { b.proxy.clear(); }
+        const [move, edit] = await Promise.all([moving, editing]);
+        assert.equal(deleted.status, 200);
+        assert.equal(move.status, 400);
+        assert.match(move.body.message, /Invalid folder/);
+        assert.equal(edit.status, 400);
+        assert.match(edit.body.message, /Invalid folder/);
+    });
+    const executed = trips.filter((q) => q.kind === "execute");
+    const cipherLocks = executed.flatMap((q, index) => cipherLock.test(q.sql) ? [index] : []);
+    const folderLock = executed.findIndex((q) => /FROM "folders".*FOR SHARE/s.test(q.sql));
+    assert.equal(cipherLocks.length, 2);
+    assert.ok(folderLock > cipherLocks.at(-1), "all cipher locks must precede the folder reference");
+    for (const cipher of ciphers) {
+        const current = await owner.ok("GET", `/api/ciphers/${cipher.id}`);
+        assert.equal(current.folderId, null);
+        assert.equal(current.name, cipher.name);
+        assert.equal(current.revisionDate, cipher.revisionDate);
+    }
+    assert.deepEqual(await sql(a.recorder.server, "SELECT count(*) FROM pg_stat_activity WHERE state LIKE 'idle in transaction%'"), ["0"]);
+    const recovery = await owner.ok("POST", "/api/folders", { name: encrypted("new bulk destination") });
+    await owner.ok("POST", "/api/ciphers/move", { ids: ciphers.map((c) => c.id), folderId: recovery.id });
+    for (const cipher of ciphers) assert.equal((await owner.ok("GET", `/api/ciphers/${cipher.id}`)).folderId, recovery.id);
 });

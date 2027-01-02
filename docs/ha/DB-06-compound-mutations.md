@@ -62,13 +62,52 @@ with the existing out-of-date/resync message. A client can resync and submit a n
 server. Imports ignore supplied old item revisions because they create new IDs. Omitted or malformed revisions retain
 the legacy unconditional-edit behavior; valid concurrent blind edits serialize with the later writer winning.
 
-PostgreSQL acquires authority fences before object locks. The global order is organization parent rows (administrative
-operations only), membership rows in membership UUID order, ciphers in cipher UUID order, then folders and child rows.
+The normative PostgreSQL **coordinator/parent-row** lock order for DB-06 and subsequent account rotation is:
+
+1. Organization parent rows, in organization UUID order, when administration needs a gate.
+2. Membership rows (`users_organizations`), in membership UUID order, before object locks.
+3. Ciphers, in cipher UUID order for a batch, before their folder references or attachment metadata.
+4. Folders and folder references; bulk move takes all selected cipher locks before the shared folder reference.
+5. Sends and their OTP children; attachment rows and cipher companion rows remain subordinate to their cipher parent.
+6. Account rows (`users`) **last**, with revision recipients deduplicated and ordered by **user UUID**, before commit.
+
+This is an order of conflicting coordinator/parent locks, not a claim that every SQL child write is globally sorted
+by table. Cipher attachment, favorite, archive and folder/collection-link writes occur after their own cipher parent;
+per-cipher deletion can remove those children before locking a later cipher or deleting folders during personal purge.
+Collection/group administration and grant writes run under the organization/membership fence. Existing folder-batch
+queries do not promise a folder UUID sort. New cross-object coordinators must not assume otherwise.
+
+DB-06 does lock `users` rows on PostgreSQL. `transaction_then` calls `User::write_revisions` after the body:
+multiple recipients are locked with ordered `FOR NO KEY UPDATE`, then updated; one recipient is locked by its UPDATE.
+The PostgreSQL Send and personal-attachment `WriteWithRevision` fast paths also update/lock their owner row in the
+same statement after the dependent object write, rather than waiting for the deferred revision flush. These converted
+routes acquire no later parent-object lock after that owner update. Foreign-key checks may also take compatible
+`KEY SHARE` references on accounts while inserting children; they do not replace the final revision write lock.
+
+A PostgreSQL account-first rotation can deadlock against this order: an edit owns a cipher (or membership) and waits
+for the revision's account row, while rotation owns that account row and waits for the cipher (or membership).
+Therefore an account-first guard is **not compatible** with DB-06 merely because revisions are deferred. DB-05 must
+conform to the campaign design ruling before merging; changing that guard or the shared revision mechanism is a
+separate follow-up, not implemented here.
+
+The account placement intentionally differs by engine. **MySQL/MariaDB lock sorted `users` rows first**, through
+DB-04's `RevisionScope` prelock, then run the body; this prevents foreign-key lock upgrades and establishes the
+post-wait mutation snapshot, including statement-based binary logging mode. PostgreSQL retains its authority/object
+fences followed by account revision writes and their FK-compatible `NO KEY UPDATE` locks. **SQLite uses
+`BEGIN IMMEDIATE`**, so its writer lock serializes the body and revision flush without row-lock ordering. A caller
+must use the engine's existing transaction mechanism, not impose PostgreSQL's users-last order on InnoDB.
+
 Ordinary organization edits take `FOR NO KEY UPDATE` on all of the actor's existing memberships before the first
 cipher lock; the dependent CTE completes those fences before locking the cipher. Bulk plans inspect all requested
 cipher IDs before choosing the personal fast path. Personal-only edits query and lock only `ciphers`, with the same
-number of database round trips as before this fence change. If a transfer invalidates a selected personal row before
-its lock is obtained, the request rolls back with the exact temporary 503 response and can resync.
+number of database round trips as before this fence change. If a deletion invalidates a selected personal row before
+its lock is obtained, one fresh existence read returns the existing missing-item HTTP 400 (`Cipher doesn't exist`);
+retrying the same edit also returns 400. This retains the pre-review DB-06 missing-row behavior while preventing
+stale-model resurrection. A transfer leaving an existing row instead rolls back with the exact temporary 503 response
+and requires a fresh request and authority plan. The exceptional existence read adds one round trip only on this
+invalidated-lock path. No mutation callback is replayed and no new authority fence is acquired after an object lock.
+A held-delete test proves 400 on the waiting edit and retry, no cipher row, no open transaction and subsequent
+request recovery; the previous immutable binary fails that same test with 503.
 
 Organization/collection/group administration first locks organization parent rows with `FOR UPDATE`, then all
 memberships of those organizations with `FOR NO KEY UPDATE`. This intentionally costs O(organization members): it
@@ -128,8 +167,10 @@ storage back.
 * Bulk operations are all or nothing, including invalid or inaccessible item IDs. The old personal move route could
   move a subset and then return an error; it now leaves the entire batch unchanged. ID-list trash/restore/archive/move batches deduplicate item IDs. Bulk result ordering follows UUID
   lock order where the old JSON set already supplied no stable order.
+* Bulk collection-access grants commit as one batch instead of one transaction per collection/grant. A later failure leaves all grants and revisions unchanged, and collection audit events follow the batch commit.
 * SQL outages and transient contention at these shared transaction boundaries return the IAM-04 503 shape instead
   of a misleading 400. SQLite's unknown storage errors retain IAM-04's conservative temporary classification.
+* A personal edit interrupted by an ownership transfer returns the temporary 503 response so a new request can plan current authority locks. A concurrent hard deletion retains the missing-item 400 response on both the waiting edit and retry.
 * File Send cleanup failure is reported after its SQL deletion, rather than ignored. A rollback preserves its bytes.
 * Ordinary success payloads, notification types, Send token lifetimes and database selection are unchanged. No public
   provider selector, migration, new dependency or protected configuration file was introduced.
@@ -161,7 +202,7 @@ compound edit after its cipher/folder writes and inside the favorite statement; 
 and database session, then reconciles the pre-recorded ambiguous operation against the other replica. It restarts the
 process, races two edits across replicas, and races one-use Send access across both replicas.
 
-### Commands and results
+### Original implementation validation (historical)
 
 Local runs used macOS arm64, Node.js 24.15.0, Rust 1.100.1 (Homebrew), synthetic accounts and Apple `container`
 for one database at a time (2 CPU / 2 GiB per database). Harness images were PostgreSQL 18.7, MySQL 9.7.4 and MariaDB 12.3.3; SQLite used the system-linked backend. Build environment:
@@ -214,9 +255,9 @@ and [compares only the account revision with its last-sync watermark](https://gi
 A future cipher or hint timestamp alone does not advance that watermark or create a full-sync loop. DB-04's separate
 account-revision clock-skew limit remains. This is a source audit, not client interoperability qualification.
 
-### Query and concurrency observations
+### Original query and concurrency observations (historical)
 
-The committed round-trip snapshots retain one commit per SQL mutation. Personal create/edit/folder/favorite totals
+Before the membership-fence follow-up, the round-trip snapshots retained one commit per SQL mutation. Personal create/edit/folder/favorite totals
 remain 16 / 19 / 24 warm round trips. Shared edits cost 38 instead of DB-04's 27, independent of the measured 2 or 11
 recipients: the added queries hold membership, group and collection authority through commit and reread the affected
 audience. This is a PostgreSQL standalone cost of the narrower row-lock design. It avoids a new user-wide prelock but
@@ -229,35 +270,13 @@ favorite edits achieved 1,030 requests/s and alternating shared/personal edits 7
 achieved 317 requests/s and mixed organization creates/edits 376 requests/s. These are finite local functional-load
 samples, with other local work in progress, not latency or capacity qualifications.
 
-### Deliberate mutation tests
+### Mutation runner
 
 `python3 tools/standalone-baseline/compound-mutants.py` applies, builds and tests one changed production source at a
-time, restores exact source bytes and rebuilds production afterwards. MySQL/PostgreSQL client library build settings
-above are needed on this machine. Eighteen compiled mutants were written and killed; zero survivors. Initial
-compile-only failures were corrected and rerun and are not counted as kills. The mutant campaign predates only the final import destination lock; its killing tests were rerun positively in
-the final feature and focused suites. Machine-readable results are in
+time, restores exact source bytes and rebuilds production afterwards. The MySQL/PostgreSQL client library build
+settings above are needed on this machine. The original campaign killed 18 mutants; the expanded campaign and
+current survivors are recorded in [Expanded mutation evidence](#expanded-mutation-evidence) and the machine-readable
 [`compound-mutants.results.json`](../../tools/standalone-baseline/compound-mutants.results.json).
-
-| Mutant | Killing test |
-|---|---|
-| `ignore-stale-revision` | `cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew` |
-| `second-resolution-conflicts` | `cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew` |
-| `clock-may-regress` | `cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew` |
-| `edit-overwrites-count` | `stale_send_models_cannot_lose_counts_or_consume_invalid_sends` |
-| `disabled-counted` | `stale_send_models_cannot_lose_counts_or_consume_invalid_sends` |
-| `expired-counted` | `stale_send_models_cannot_lose_counts_or_consume_invalid_sends` |
-| `deleted-counted` | `stale_send_models_cannot_lose_counts_or_consume_invalid_sends` |
-| `stale-counter-increment` | `stale_send_models_cannot_lose_counts_or_consume_invalid_sends` |
-| `one-extra-use` | `stale_send_models_cannot_lose_counts_or_consume_invalid_sends` |
-| `ignore-maximum` | `Send use is at most once` |
-| `skip-folder-companion` | `compound create and edit` |
-| `edit-trashed-item` | `revocation and deletion fence later edits` |
-| `bulk-no-transaction` | `bulk deletion restoration` |
-| `skip-favorite-companion` | `compound create and edit` |
-| `skip-attachment-metadata` | `compound create and edit` |
-| `absent-direct-grant-unfenced` | `an absent direct grant cannot revoke a group edit past its authorization` |
-| `purge-stale-personal-owner` | `waiting purges use current ownership and owner authority` |
-| `purge-revoked-owner` | `waiting purges use current ownership and owner authority` |
 
 
 ## Known limits and hand-offs
@@ -343,7 +362,7 @@ an upload arriving after deletion was refused. Only the intervening deletion rac
 size correction, and retry with a still-existing reservation remain covered; a deleted reservation requires a new
 reservation and ID. This does not remove a supported flow for uploading without a reservation.
 
-Follow-up local checks used the same production binary (the only Rust addition is a mapper test):
+The first general-fault follow-up, before the membership-fence review below, used the same production binary (the only Rust addition was a mapper test):
 
 | CI fault-job command | Result |
 |---|---|
@@ -383,7 +402,7 @@ revocation during organization purge. Other barriers prove revocation before bul
 aliases), current confirmed membership for save/import, deleted reservation reload, and new membership insertion.
 The timestamp conflict and general-fault ledger contracts are unchanged.
 
-Reviewer scripts were copied unchanged and run against standalone debug binaries with identical
+The initial membership-fence measurements below precede bulk-access consolidation. Reviewer scripts were copied unchanged and run against standalone debug binaries with identical
 `sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode` flags and the same harness tree. PostgreSQL ran alone in
 Apple container, 2 CPUs / 1536 MiB. Base was `11988fa6`. Runs were sequential, alternating base/fixed, two repetitions
 of SWEEP and two of the 35-second mixed STRESS workload; the unseeded closed-loop workloads and host scheduling
@@ -411,12 +430,11 @@ not a capacity objective or a production latency guarantee.
 With one response-delay proxy, six human-paced editors and one group writer, at 10/20/40 ms database RTT, base group
 p50 was 872/1,386/2,312 ms; fixed was 876/1,681/2,841 ms. Both completed all phases without failures. The earlier
 review's uncoordinated single-run measurement of shared edits was 38 versus 27 RPCs and local medians about
-18/13.6 versus 10.9/12.5 ms; it remains a historical observation, not a new benchmark. Current proxy snapshots record
-the final statement sequences; personal edits explicitly assert 19 warm round trips and no membership lock.
+18/13.6 versus 10.9/12.5 ms; it remains a historical observation, not a new benchmark. The final merged proxy snapshots record 31 warm round trips for shared edits (2 members, overlapping group access, and 11 members), down from the first implementation's 38, versus base 27. Personal edits remain at 19 warm round trips and explicitly assert no membership lock. The proxy counts protocol execute messages: BEGIN and transaction-local SET share one message and round trip, though they are two SQL commands.
 
 The permanent large-organization fixture inserts synthetic memberships to exactly 1,000 and 5,000 rows. Group-change
 fences lock one organization row and exactly those membership rows. Seven requests measured p50/max of 30.3/34.7 ms
-at 1,000 and 105.0/135.5 ms at 5,000 on this host. In both cases an editor arriving while the administrative write was
+at 1,000 and 105.0/135.5 ms at 5,000 on this host. Two regular-feature merged full runs measured 35.9/75.1 and 21.5/35.6 ms at 1,000, and 123.4/187.9 and 62.3/81.6 ms at 5,000. The final post-move focused run measured 127.2/266.7 ms at 1,000 and 95.5/114.0 ms at 5,000; shared-host timing varies substantially, so these are observations rather than a latency bound. In both cases an editor arriving while the administrative write was
 held waited, then succeeded after commit. Ordinary organization edits lock only their actor's memberships (one in
 these fixtures); personal edits lock no membership. Broad administrative fence cost is O(members), intentionally
 paid on authority mutation to close missing/deleted-grant and membership-insertion races.
@@ -444,3 +462,195 @@ successful deletion can also lack its event. An identical retry stops at a missi
 event for that object and cannot repair a lost event. Neither route issues an explicit notification call; model user
 revision changes commit per deletion. The follow-up must choose an atomic batch or explicit per-item results,
 reconcile retry semantics, and move audit events after the relevant commit. This package leaves those routes unchanged.
+
+
+### Bulk-access consolidation and final contention measurement
+
+An instrumented repetition attributed the long request to
+`POST /organizations/<org>/collections/bulk-access`: three collections, each with one group grant and four direct
+grants, caused 18 separate transactions (3 × (collection save + group grant + 4 direct grants)). The first global
+maxima of 8,710/13,019 ms did not retain route information, so their exact attribution cannot be recovered. The
+repeat reproduced a 13,808 ms bulk-access request whose controller SQL span was 13,725 ms; the remaining 83 ms
+includes header reads, pool checkout and HTTP/runtime overhead. Another controller span ran 18,571 ms after the
+15-second client deadline had already expired. Repeated organization-gate waits dominated those spans. Native base
+logs confirmed `ForeignKeyViolation` on `archives_cipher_uuid_fkey` and `ciphers_collections_cipher_uuid_fkey`: archive
+and collection assignment used stale cipher models while organization purge deleted their parents. The converted
+cipher coordinators prevent those failures.
+
+Bulk access now uses one outer organization transaction for fresh authorization, all collection/group/direct grant
+writes and revisions. A backend-specific trigger rejects the second collection's grant after the first has been
+changed; the permanent test verifies both collections and the member revision roll back, then verifies the successful
+control. Audit events follow commit. An intermediate-COMMIT mutant makes this test observe the partial first grant
+and fail.
+
+Two uninstrumented 35-second STRESS runs on the final production source merged with `762c69b5` completed with zero
+deadlocks, 503s, timeouts, panics or BAD responses. Slowest requests were 1,904 and 4,227 ms. Group edits completed
+60/42 and group deletions 30/21, versus the base's 793/435 edits and 533/301 deletions in the earlier alternating runs.
+Bulk access completed 60/42 batches, all 200. The organization gate and membership fences deliberately serialize
+competing authority mutations and editors; their throughput cost remains material even after removing repeated
+batch commits. This is explicit local evidence, not proof of an FND-02 capacity objective.
+
+The final instrumented repetition completed without a timeout or 503. Its slowest request was a 6,041 ms group edit:
+6,033 ms lay within its controller SQL span, including 4,849 ms for the organization locking query and 1,155 ms for
+the membership locking query. The final bulk-access maximum was 5,394 ms with one transaction and a 5,358 ms SQL
+span. The instrumented proxy changes scheduling and observes protocol durations, not pure lock durations; even one
+SQL command can acquire multiple locks. This explains why a per-lock five-second deadline cannot bound a request.
+The deterministic permanent timeout fixture holds an editor fence and runs both member revocation and group
+creation: both report the native PostgreSQL lock-timeout cause and exactly HTTP 503,
+`{"error":"temporarily_unavailable"}`, `Retry-After: 5`, no-store. Release permits recovery, and no transaction remains
+open. The matching Rust capsule verifies `lock_timeout` is 5s inside a transaction, 0 after both commit and rollback,
+and 0 on the same backend PID after pool reuse.
+
+### Expanded mutation evidence
+
+The manifest now contains 40 compiled mutants: 38 killed and two surviving redundant checks. The first 18 were
+compiled in the original implementation phase; the expanded fence, purge, metadata, cleanup and batch controls
+were compiled during this follow-up. Intermediate source-anchor/build problems were corrected and are not counted
+as kills. The result artifact retains concrete assertion failures for the expanded cases. Final merged-build results are recorded in the validation table below.
+
+The nested direct-grant lock mutation survives after bulk-access consolidation because that API now holds the
+outer organization membership fence throughout. The confirmed-status filter in the shared save helper also
+survives: current callers require confirmed status again in `can_edit_any_collection`, `has_custom_permission`,
+write-access predicates, or the enclosing collection-bearing coordinator under the same membership fence. Both
+defensive checks remain in production. They are reported as survivors with their limited API-level redundancy,
+not as kills. The obsolete variant that disabled the old `lock_access` SHARE chain no longer removes the actual
+fence; the new editor-CTE and administrative-membership fence mutants each fail held-at-write assertions.
+
+| Mutant | Result | Killing test / assessment |
+|---|---|---|
+| `ignore-stale-revision` | killed | cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew |
+| `second-resolution-conflicts` | killed | cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew |
+| `edit-overwrites-count` | killed | stale_send_models_cannot_lose_counts_or_consume_invalid_sends |
+| `disabled-counted` | killed | stale_send_models_cannot_lose_counts_or_consume_invalid_sends |
+| `expired-counted` | killed | stale_send_models_cannot_lose_counts_or_consume_invalid_sends |
+| `deleted-counted` | killed | stale_send_models_cannot_lose_counts_or_consume_invalid_sends |
+| `stale-counter-increment` | killed | stale_send_models_cannot_lose_counts_or_consume_invalid_sends |
+| `one-extra-use` | killed | stale_send_models_cannot_lose_counts_or_consume_invalid_sends |
+| `ignore-maximum` | killed | Send use is at most once |
+| `skip-folder-companion` | killed | compound create and edit |
+| `edit-trashed-item` | killed | revocation and deletion fence later edits |
+| `bulk-no-transaction` | killed | bulk deletion restoration |
+| `skip-favorite-companion` | killed | compound create and edit |
+| `skip-attachment-metadata` | killed | compound create and edit |
+| `clock-may-regress` | killed | cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew |
+| `purge-stale-personal-owner` | killed | DB-06 waiting purges |
+| `purge-revoked-owner` | killed | DB-06 waiting purges |
+| `editor-membership-fence` | killed | DB-06 held writes fence |
+| `admin-membership-fence` | killed | DB-06 held writes fence |
+| `org-purge-authority-fence` | killed | DB-06 organization purge keeps |
+| `folder-assignment-fence` | killed | DB-06 folder references |
+| `bulk-collection-permission` | killed | bulk collection routes |
+| `bulk-collection-order` | killed | DB-06 bulk share move |
+| `bulk-share-ownership` | killed | DB-06 bulk share requires |
+| `attachment-reservation-reload` | killed | DB-06 upload reloads |
+| `partial-access-check` | killed | DB-06 partial updates and attachment deletion |
+| `attachment-delete-access-check` | killed | DB-06 partial updates and attachment deletion |
+| `import-confirmed-membership` | killed | DB-06 waiting saves and empty-item imports |
+| `personal-purge-byte-cleanup` | killed | DB-06 personal purge removes |
+| `mysql-bulk-org-recipient-prelock` | killed | DB-06 partial updates and attachment deletion |
+| `absent-direct-grant-unfenced` | survived | The final bulk-access API outer organization membership fence makes this nested fence mutation redundant on this route. |
+| `membership-insertion-parent-gate` | killed | DB-06 a new membership waits |
+| `destination-authority-fence` | killed | DB-06 destination collection authority |
+| `bulk-share-order` | killed | DB-06 bulk share move |
+| `save-confirmed-membership` | survived | Current API paths repeat the confirmed-status requirement in access predicates or the enclosing coordinator while the same membership fence is held. |
+| `trash-purge-deadline-recheck` | killed | DB-06 scheduled purges recheck |
+| `send-purge-deadline-recheck` | killed | DB-06 scheduled purges recheck |
+| `bulk-cleanup-continues` | killed | DB-06 bulk byte cleanup |
+| `send-cleanup-emits-delete` | killed | DB-06 bulk byte cleanup |
+| `bulk-access-intermediate-commit` | killed | DB-06 bulk collection access updates |
+
+
+### Final merged-source validation (2027-01-02)
+
+These checks use the production tree after the one merge of main `762c69b5` (DB-03 and BUS-04),
+the membership-fence/bulk-access changes and the invalidated-personal-lock existence check. The last bulk-move folder-lock reordering is distinguished below.
+Database lanes run sequentially with Apple container, 2 CPU / 2 GiB; binaries and matching Rust test
+executables are immutable copies. Regular baselines use exactly `sqlite,mysql,postgresql`, without
+`unsafe_test_mode`; file lanes add `s3`, and fault lanes use exactly `postgresql,s3` as CI does.
+
+| Final-source Rust check | Passed unit / integration tests | Ignored opt-in unit tests |
+|---|---|---|
+| `cargo test --locked --features sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode` | 288 / 41 | 18 |
+| `cargo test --locked --features sqlite,mysql,postgresql` | 280 / 41 | 18 |
+| `cargo test --locked --features sqlite` | 258 / 38 | 3 |
+| `cargo test --locked --features mysql` | 206 / 22 | 3 |
+| `cargo test --locked --features postgresql` | 224 / 23 | 16 |
+
+All five configurations passed with zero failures. Full-target clippy using the full six-feature set,
+formatting, shellcheck and targeted typos passed. The combined standalone-runner, fault-ledger and
+object-store-qualification unit command passed all 33 tests. Linux/MSRV toolchains, Linux process-local
+TLS trust cases, a real external object store and the opt-in `iam06` suite were not run locally.
+
+
+| Regular standalone baseline | Passed / skipped | Duration |
+|---|---|---|
+| Full SQLite, `VW_BASELINE_BUS_SLOW=1 VW_NET01_SLOW=1` | 129 / 48 | 350.7 s |
+| Full MariaDB | 129 / 48 | 387.8 s |
+| Full MySQL | 129 / 48 | 565.5 s |
+| Full PostgreSQL, final production source, `VW_BASELINE_DEADLINE_SECONDS=900` | 345 / 25 | 503.0 s |
+
+These three full runs precede the final PostgreSQL-only invalidated-lock existence probe and the last bulk-move
+folder-lock reordering. Before that last reordering, the immutable binary passed all 12 portable DB-06 cases again on each of SQLite, MariaDB and MySQL (35 runner passes,
+22 PostgreSQL/feature skips each). An earlier setup attempt used the unsafe-enabled performance binary and correctly
+failed the bootstrap-log warning assertion; the full results above use the regular CI feature set. No bootstrap
+expectation was weakened. General runner counts include test-file entries with no selected fixture.
+
+The full PostgreSQL run before the last bulk-move reordering passed all 12 portable cases and 21 PostgreSQL DB-06 fixtures, including nested
+permission barriers, all-statement interruptions, one-use/count races, exact timeout responses and same-connection
+pool reuse. The first regular-feature run exposed the invalidated personal deletion lock returning 503 in the broad
+race. The final existence probe restores 400, and both the deterministic negative control and clean full rerun above
+verify that fix; the broad expectation remains 200/400. No request deadline or scheduler expectation was changed.
+
+
+| Additional final-source standalone lane | Result |
+|---|---|
+| `VW_BASELINE_INNODB_STATEMENT=1 .../run.sh mariadb --test-name-pattern='statement-based binary logging|unplanned revision'` | 26 runner passes, one backend/feature skip, zero failures. |
+| Same command on MySQL | 26 runner passes, one backend/feature skip, zero failures. |
+| `VW_BASELINE_FILE_STORAGE=s3 .../run.sh sqlite` | Eight passed, one backend-specific skip, zero failures. |
+| S3 `.../run.sh mariadb --test-name-pattern='organization purge releases member locks'` | One passed. |
+| Same S3 command on MySQL | One passed. |
+
+`.../run.sh` here is `tools/standalone-baseline/run.sh`. Statement and S3 database selections use the unchanged
+60-second lane deadline. S3 checks include first-byte-cleanup failure continuing to later objects and all committed
+hints/events, Send deletion signaling after cleanup failure, and the successful cleanup control.
+
+
+| Final fault-lane command (before the last bulk-move lock reordering) | Passed / skipped |
+|---|---|
+| General `tools/fault-environment/run.sh`, local / loopback S3 | 13 / 0 each; Linux trust-dependent push portions explicitly omitted by the fixture. |
+| `node --test tools/fault-environment/iam04.test.mjs` | 2 / 0 |
+| `run.sh shared-storage`, local / loopback S3 | 19 / 6; 21 / 4 |
+| `run.sh auth-state` | 10 / 0 |
+| `run.sh compound` | 1 / 0 |
+| `node --test tools/fault-environment/interrupt.test.mjs` | 1 / 0 |
+| `node --test tools/fault-environment/bus-03.test.mjs` | 11 / 0 |
+| `node --test tools/fault-environment/bus-04.test.mjs` | 19 / 2 |
+
+All ten lane invocations passed with zero failures against the CI-exact PostgreSQL/S3 binary and matching test
+executable. The six general-scenario `rollback-observed` records independently prove absent attempted rows,
+unchanged revision and zero open replica transactions. A scan of all 63 retained fault log files found no panic.
+The ledger continues to treat 503 as client-ambiguous. Real-store qualification and Linux TLS-dependent portions
+remain unestablished locally. The final move-only reordering does not change the paths these fault lanes exercise.
+
+
+The final bulk-move change acquires and authorizes every selected cipher in UUID order before taking the destination
+folder's shared reference. A deterministic three-way fixture holds the second cipher query after the first cipher is
+owned, starts a single edit of that first item, and deletes the destination folder. Deletion succeeds while both cipher
+requests are pending; after release both requests return 400 `Invalid folder`, with unchanged cipher contents and
+revisions, no folder links, no open transaction, and a successful new-folder bulk-move control. The recorded SQL
+asserts both cipher locks precede the folder reference. The immutable pre-reordering binary fails this same fixture
+with folder deletion returning 503 rather than 200. The existing held-write folder-deletion fixture and bulk UUID-order
+fixture also pass on the final binary. These two final compatibility/order negative controls are additional to the
+40-mutant campaign; fixture-development barrier mistakes are not counted as kills.
+
+All five Rust feature sets in the table above were repeated after this final reordering and passed with the same
+counts. Full-target clippy, formatting and targeted typos passed again. No account rotation code changed; the explicit
+engine-specific account-lock placement and DB-05 hand-off above are part of the package contract.
+
+
+The last immutable binary then passed `tools/standalone-baseline/run.sh <backend>
+--test-name-pattern='DB-06|^round trips$'` on all four backends: SQLite, MariaDB and MySQL each had 34 runner passes,
+23 PostgreSQL/feature skips, zero failures; PostgreSQL had 75 passes, one feature skip, zero failures in 118.2 s.
+These final-source selections include all 12 portable cases, all 22 PostgreSQL DB-06 fixtures and the PostgreSQL
+round-trip snapshots. They follow the folder-lock reordering; the earlier full baseline and fault counts are not
+claimed as full reruns after that last move-only change.

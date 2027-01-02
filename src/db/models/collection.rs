@@ -1076,6 +1076,7 @@ impl CollectionUser {
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
         conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+            #[cfg(postgresql)]
             let grant = &self;
             db_run! { conn:
                 postgresql {

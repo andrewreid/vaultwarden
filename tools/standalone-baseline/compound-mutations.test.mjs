@@ -247,7 +247,7 @@ test("DB-06 Send use is at most once and owner edits preserve access counts", lo
 });
 
 test("DB-06 revocation and deletion fence later edits", local, async (t) => {
-    const { owner, recorder } = await fixture(t);
+    const { owner, recorder, server } = await fixture(t);
     const member = await signUp(recorder, "db06-member");
     const { id: org } = await createOrganization(owner);
     const [collection] = await collectionsOf(owner, org);
@@ -278,8 +278,11 @@ test("DB-06 revocation and deletion fence later edits", local, async (t) => {
         ...Array.from({ length: 4 }, () => owner.call("PUT", `/api/ciphers/${cipher.id}`, login("racing edit"))),
     ]);
     assert.equal(results[0].status, 200);
-    assert.ok(results.slice(1).every((r) => [200, 400].includes(r.status)));
+    assert.ok(results.slice(1).every((r) => [200, 400].includes(r.status)), JSON.stringify(results));
     assert.ok(!(await ownItems(owner)).some((c) => c.id === cipher.id));
+    if (backend === "postgresql") assert.deepEqual(await sql(server, `SELECT count(*) FROM pg_stat_activity
+        WHERE datname = current_database() AND state LIKE 'idle in transaction%'`), ["0"]);
+    await item(owner, "recovery after concurrent deletion");
 });
 
 test("DB-06 logical cipher revisions advance during bursts and future collection hints stay newer", local, async (t) => {
