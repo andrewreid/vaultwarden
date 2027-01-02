@@ -417,7 +417,7 @@ async fn wait_for(path: &Path) {
 #[ignore = "launched explicitly by the JOB-03 network fault harness"]
 async fn lab_claim_connection_loss() {
     let url = std::env::var("VW_JOB03_TEST_DATABASE_URL").unwrap();
-    let store = PostgresJobStore::new(test_pool(&url));
+    let store = PostgresJobStore::new(DbPool::job_fault_fixture(&url));
     let expected = match std::env::var("VW_JOB03_CUT_POINT").unwrap().as_str() {
         "before" => JobStoreError::Unavailable,
         "after" => JobStoreError::Ambiguous,
