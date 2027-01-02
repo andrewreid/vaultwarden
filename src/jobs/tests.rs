@@ -104,18 +104,18 @@ enum Event {
 /// Answers a claim as it is told to, and reports what it is asked for. All else is up to the local store.
 #[derive(Clone)]
 struct TestStore {
-    capabilities: &'static [Capability],
     events: UnboundedSender<Event>,
     refusal: Option<Result<Option<()>, JobStoreError>>,
+    end_error: Option<JobStoreError>,
 }
 
 impl TestStore {
     fn new() -> (Self, UnboundedReceiver<Event>) {
         let (events, receiver) = unbounded_channel();
         let store = Self {
-            capabilities: LocalJobStore.capabilities(),
             events,
             refusal: None,
+            end_error: None,
         };
         (store, receiver)
     }
@@ -123,7 +123,7 @@ impl TestStore {
 
 impl JobStore for TestStore {
     fn capabilities(&self) -> &'static [Capability] {
-        self.capabilities
+        LocalJobStore.capabilities()
     }
 
     async fn claim(&self, run: Run) -> Result<Option<Claim>, JobStoreError> {
@@ -140,12 +140,12 @@ impl JobStore for TestStore {
 
     async fn complete(&self, claim: Claim) -> Result<(), JobStoreError> {
         self.events.send(Event::Completed(claim.run.clone())).unwrap();
-        LocalJobStore.complete(claim).await
+        self.end_error.map_or(LocalJobStore.complete(claim).await, Err)
     }
 
     async fn fail(&self, claim: Claim) -> Result<(), JobStoreError> {
         self.events.send(Event::Failed(claim.run.clone())).unwrap();
-        LocalJobStore.fail(claim).await
+        self.end_error.map_or(LocalJobStore.fail(claim).await, Err)
     }
 
     async fn recover(&self, job: Job) -> Result<Option<Claim>, JobStoreError> {
@@ -166,7 +166,7 @@ async fn occurrences(schedule: &str, ticks: &[&str]) -> Vec<Vec<DateTime<Utc>>> 
     let (clock, _sleeps) = TestClock::new("2026-06-15T00:00:00Z");
     let (store, mut events) = TestStore::new();
     let jobs = vec![(Job::PurgeSends, schedule.parse().unwrap())];
-    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_| Ok(()));
+    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_, _| Ok(()));
     let mut all = Vec::new();
     for now in ticks {
         clock.set(now);
@@ -253,7 +253,7 @@ async fn each_job_has_its_own_reading_and_its_own_last_tick() {
     clock.step = Duration::from_millis(600);
     let (store, mut events) = TestStore::new();
     let jobs = vec![every_second(Job::PurgeSends), every_second(Job::EventCleanup)];
-    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_| Ok(()));
+    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_, _| Ok(()));
 
     // Read at 0.8 s and 1.4 s. The second job doesn't take the first one's reading for its own last tick.
     assert!(scheduler.tick().is_empty());
@@ -279,7 +279,7 @@ async fn jobs_are_dispatched_in_their_order() {
     let (clock, _sleeps) = TestClock::new("2026-06-15T00:00:00Z");
     let (store, mut events) = TestStore::new();
     let jobs = Job::ALL.map(every_second).into();
-    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_| Ok(()));
+    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_, _| Ok(()));
     assert!(scheduler.tick().is_empty());
     clock.advance(Duration::from_secs(1));
     for run in scheduler.tick() {
@@ -298,7 +298,7 @@ async fn events_of(
     let (mut store, mut events) = TestStore::new();
     store.refusal = refusal;
     let events_of_handler = store.events.clone();
-    let handler = move |job| {
+    let handler = move |job, _lease| {
         let (events, outcome) = (events_of_handler.clone(), outcome.clone());
         events.send(Event::Called(job)).unwrap();
         async move {
@@ -351,10 +351,11 @@ async fn nothing_runs_without_a_claim() {
 /// That holds for any time, unlike what can be seen by waiting.
 #[test]
 fn a_poll_interval_of_zero_builds_and_keeps_nothing() {
+    type Handler = fn(Job, Option<Lease>) -> std::future::Ready<EmptyResult>;
     let (held, mut kept) = unbounded_channel::<()>();
     start(
         || 0,
-        move || -> Scheduler<SystemClock, LocalJobStore, fn(Job) -> std::future::Ready<EmptyResult>> {
+        move || -> Scheduler<SystemClock, LocalJobStore, Handler> {
             held.send(()).unwrap();
             unreachable!()
         },
@@ -423,7 +424,7 @@ async fn the_scheduler_ticks_first_then_sleeps_and_never_waits_for_a_run() {
     let release = Arc::new(Semaphore::new(0));
     let handler = {
         let (events, release) = (store.events.clone(), Arc::clone(&release));
-        move |job| {
+        move |job, _lease| {
             let (events, release) = (events.clone(), Arc::clone(&release));
             async move {
                 events.send(Event::Handled(job)).unwrap();
@@ -471,12 +472,8 @@ async fn the_scheduler_ticks_first_then_sleeps_and_never_waits_for_a_run() {
     }
 }
 
-/// Takes claims through their life, one way and the other. **This is a smoke test and doesn't show that a store works.**
-/// A store may discard all that it is told, as the local one does, and nothing that it promises is broken by that. What a
-/// store declares beyond this is what can be tested, so one that declares something needs tests of its own for that.
-async fn lifecycle_smoke_test<S: JobStore>(store: S) {
-    assert_eq!(store.capabilities(), [], "this test says nothing about what these promise, see JOB-03");
-
+/// Shared lifecycle contract. Each provider also tests the guarantees that it declares.
+pub(super) async fn store_lifecycle_contract<S: JobStore>(store: S) {
     let run = run_of(Job::PurgeSends, "2026-06-15T10:05:00Z");
     let claim = store.claim(run.clone()).await.unwrap().expect("nobody else has it");
     assert_eq!(claim.run, run);
@@ -515,16 +512,8 @@ async fn lifecycle_smoke_test<S: JobStore>(store: S) {
 
 #[tokio::test]
 async fn local_store_passes_the_smoke_test() {
-    lifecycle_smoke_test(LocalJobStore).await;
-}
-
-/// It grants everything and discards the rest, so it must not get away with a promise of more
-#[tokio::test]
-#[should_panic(expected = "this test says nothing about what these promise")]
-async fn smoke_test_is_not_enough_for_a_store_that_promises_more() {
-    let (mut store, _events) = TestStore::new();
-    store.capabilities = &[Capability::Fenced];
-    lifecycle_smoke_test(store).await;
+    assert_eq!(LocalJobStore.capabilities(), []);
+    store_lifecycle_contract(LocalJobStore).await;
 }
 
 /// Each run has its own clock, also if they take turns. Everything else has the one of the system.
@@ -661,7 +650,7 @@ fn default_schedules_over_a_day() {
                 .map(|(job, schedule)| {
                     let scheduled = ScheduledJob {
                         job,
-                        schedule,
+                        schedule: schedule.into(),
                         last_tick: None,
                     };
                     (scheduled, Vec::new())
@@ -874,7 +863,7 @@ mod limits {
     async fn run_job_by(clock: &TestClock, job: Job, pool: &DbPool) {
         let handler = {
             let (clock, pool) = (clock.clone(), pool.clone());
-            move |job: Job| HANDLER_CLOCK.scope(clock.clone(), job.run(pool.clone()))
+            move |job: Job, _lease| HANDLER_CLOCK.scope(clock.clone(), job.run(pool.clone()))
         };
         *clock.now.lock().unwrap() -= TimeDelta::seconds(1);
         let mut scheduler = Scheduler::new(clock.clone(), LocalJobStore, vec![every_second(job)], handler);
@@ -1057,4 +1046,67 @@ mod limits {
             });
         });
     }
+}
+
+#[test]
+fn store_errors_are_logged() {
+    const CHILD: &str = "VW_JOB03_LOG_TEST";
+    struct Logger(Mutex<Vec<String>>);
+    impl log::Log for Logger {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            self.0.lock().unwrap().push(record.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+    static LOGGER: Logger = Logger(Mutex::new(Vec::new()));
+    if env::var_os(CHILD).is_none() {
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "jobs::tests::store_errors_are_logged"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        return;
+    }
+    log::set_logger(&LOGGER).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
+    let runtime = Runtime::new().unwrap();
+    runtime.block_on(async {
+        let (mut store, _events) = TestStore::new();
+        store.refusal = Some(Err(JobStoreError::Unavailable));
+        let job = Job::PurgeSends;
+        execute(store.clone(), job, store.claim(run_of(job, "2026-06-15T10:00:00Z")), |_, _| ready(Ok(()))).await;
+        assert!(
+            LOGGER
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("Could not claim scheduled job") && line.contains("Unavailable"))
+        );
+        store.refusal = None;
+        store.end_error = Some(JobStoreError::Ambiguous);
+        for success in [true, false] {
+            LOGGER.0.lock().unwrap().clear();
+            execute(store.clone(), job, store.claim(run_of(job, "2026-06-15T10:00:00Z")), |_, _| {
+                ready(if success {
+                    Ok(())
+                } else {
+                    Err(Error::new("synthetic failure", ""))
+                })
+            })
+            .await;
+            assert!(
+                LOGGER
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line.contains("Could not record the outcome") && line.contains("Ambiguous"))
+            );
+        }
+    });
 }

@@ -2,6 +2,7 @@ pub(crate) mod bootstrap;
 mod query_logger;
 #[cfg(test)]
 mod tests;
+mod writer;
 
 use std::{
     sync::{
@@ -34,6 +35,7 @@ use crate::{
         models::{Cipher, CipherId, CollectionId, MembershipId, OrganizationId, User, UserId},
     },
     error::{Error, MapResult},
+    jobs::{self, Lease},
 };
 
 // These changes are based on Rocket 0.5-rc wrapper of Diesel: https://github.com/SergioBenitez/Rocket/blob/v0.5-rc/contrib/sync_db_pools
@@ -123,6 +125,9 @@ impl diesel::r2d2::ManageConnection for DbConnManager {
 
     fn is_valid(&self, conn: &mut Self::Connection) -> Result<(), Self::Error> {
         use diesel::r2d2::R2D2Connection;
+        if matches!(self.database, Database::Deployment(_)) {
+            return writer::verify(conn).map_err(|_| pool_error(&"the database writer is unavailable"));
+        }
         conn.ping().map_err(|e| match self.database {
             Database::Standalone(_) => diesel::r2d2::Error::QueryError(e),
             Database::Deployment(_) => pool_error(&"the connection to the database was lost"),
@@ -148,11 +153,14 @@ pub enum DbConnType {
 pub static ACTIVE_DB_TYPE: OnceLock<DbConnType> = OnceLock::new();
 
 pub struct DbConn {
+    deployment: bool,
     conn: Arc<Mutex<Option<PooledConnection<DbConnManager>>>>,
     permit: Option<OwnedSemaphorePermit>,
     transaction_open: AtomicBool,
     revision_transaction: std::sync::Mutex<Option<RevisionTransaction>>,
     account: RequestAccount,
+    /// That of the scheduled job which has this connection. Each transaction then checks it first.
+    lease: Option<Lease>,
     #[cfg(mysql)]
     mysql: Option<MysqlTransactionMode>,
 }
@@ -173,6 +181,12 @@ pub(crate) struct AccountKey {
 struct RevisionTransaction {
     /// Users whose revision the outer transaction writes before COMMIT.
     pending: Vec<UserId>,
+    #[cfg(postgresql)]
+    authority_orgs: Option<Vec<OrganizationId>>,
+    #[cfg(postgresql)]
+    personal_cipher_plan: bool,
+    #[cfg(postgresql)]
+    authority_cipher_ids: Vec<CipherId>,
     #[cfg(mysql)]
     prelocked: Option<Vec<UserId>>,
 }
@@ -183,8 +197,10 @@ struct RevisionTransaction {
 pub(crate) enum RevisionScope {
     Users(Vec<UserId>),
     Organization(OrganizationId, Vec<UserId>),
+    OrganizationActor(OrganizationId, UserId),
     Collection(CollectionId, Vec<UserId>),
     Cipher(CipherId, UserId),
+    Ciphers(Vec<CipherId>, UserId),
     Membership(MembershipId),
     All,
 }
@@ -198,6 +214,10 @@ impl RevisionScope {
         Self::Organization(org.clone(), extra.to_vec())
     }
 
+    pub(crate) fn organization_actor(org: &OrganizationId, actor: &UserId) -> Self {
+        Self::OrganizationActor(org.clone(), actor.clone())
+    }
+
     pub(crate) fn for_cipher(cipher: &Cipher, actor: Option<&UserId>) -> Self {
         let mut users: Vec<_> = actor.cloned().into_iter().collect();
         users.extend(cipher.user_uuid.clone());
@@ -207,6 +227,8 @@ impl RevisionScope {
         }
     }
 }
+
+const LEASE_LOST: &str = "The scheduled job has lost its claim";
 
 #[cfg(mysql)]
 const REVISION_SCOPE_CHANGED: &str = "The users affected by this change were not all locked. Please retry the request.";
@@ -275,15 +297,19 @@ impl CustomizeConnection<DbConnInner, diesel::r2d2::Error> for PoolConnOptions {
         };
         // First, as the statements of the options aren't meant for the database of another deployment
         bootstrap::verify_deployment(conn, deployment_id).map_err(|e| pool_error(&e))?;
-        self.options.on_acquire(conn).map_err(|_| pool_error(&"DATABASE_CONN_INIT failed"))
+        self.options.on_acquire(conn).map_err(|_| pool_error(&"DATABASE_CONN_INIT failed"))?;
+        writer::verify(conn).map_err(|_| pool_error(&"the database writer is unavailable"))
     }
 }
 
 #[derive(Clone)]
 pub struct DbPool {
+    deployment: bool,
     // This is an 'Option' so that we can drop the pool in a 'spawn_blocking'.
     pool: Option<Pool<DbConnManager>>,
     semaphore: Arc<Semaphore>,
+    /// Passed on to each connection
+    lease: Option<Lease>,
     #[cfg(mysql)]
     mysql: Option<MysqlTransactionMode>,
 }
@@ -293,6 +319,7 @@ impl Drop for DbConn {
         let conn = Arc::clone(&self.conn);
         let permit = self.permit.take();
         let transaction_open = self.transaction_open.load(Ordering::Acquire);
+        let lease = self.lease.take();
 
         // Since connection can't be on the stack in an async fn during an
         // await, we have to spawn a new blocking-safe thread...
@@ -306,6 +333,9 @@ impl Drop for DbConn {
                     if let Err(error) = conn.batch_execute("ROLLBACK") {
                         error!("Failed to roll back a cancelled database transaction: {error}");
                     }
+                }
+                if let Some(lease) = lease {
+                    jobs::let_go(&mut conn, &lease);
                 }
                 drop(conn);
             }
@@ -328,6 +358,29 @@ impl Drop for DbPool {
 }
 
 impl DbPool {
+    /// A fault fixture owns a single checkout and never starts a background replacement when
+    /// it returns broken. This lets its process finish with every libpq operation joined by
+    /// the Tokio runtime, before the native libraries run their process exit handlers.
+    #[cfg(all(test, postgresql))]
+    pub(crate) fn job_fault_fixture(url: &str) -> Self {
+        let pool = Pool::builder()
+            .max_size(1)
+            .min_idle(Some(0))
+            .connection_timeout(Duration::from_secs(2))
+            .build(DbConnManager::new(url))
+            .unwrap_or_else(|_| panic!("could not open the fault fixture pool"));
+        // As `open` does. The errors of the driver are told apart by it.
+        ACTIVE_DB_TYPE.set(DbConnType::Postgresql).ok();
+        Self {
+            deployment: false,
+            pool: Some(pool),
+            semaphore: Arc::new(Semaphore::new(1)),
+            lease: None,
+            #[cfg(mysql)]
+            mysql: None,
+        }
+    }
+
     /// The database bootstrap of a standalone server: for the configured database URL, guess its type, run migrations,
     /// create pool, and return it. Each try of `retry_db` starts from the beginning.
     ///
@@ -339,14 +392,7 @@ impl DbPool {
     ) -> Result<Self, Error> {
         let db_url = CONFIG.database_url();
         let conn_type = DbConnType::from_url(&db_url)?;
-
-        // Only set the default instrumentation if the log level is specifically set to either warn, info or debug
-        if log_enabled!(target: "vaultwarden::db::query_logger", log::Level::Warn)
-            || log_enabled!(target: "vaultwarden::db::query_logger", log::Level::Info)
-            || log_enabled!(target: "vaultwarden::db::query_logger", log::Level::Debug)
-        {
-            drop(diesel::connection::set_default_instrumentation(query_logger::simple_logger));
-        }
+        install_query_logger();
 
         let mut turns = Turns::new(bootstrap::MIGRATION_WAIT, incompatible);
         // Each round has a connection of its own, which is closed before the next, and before the pool opens its own
@@ -392,6 +438,9 @@ impl DbPool {
                     return Err(Error::new("Failed to run DATABASE_CONN_INIT", e.to_string()));
                 }
                 Err(MigrationError::Unavailable(e)) => return Err(e.into()),
+                // Only `bootstrap::admit` asks for a deployment and for the writer
+                Err(MigrationError::Deployment(e)) => return Err(Error::new("Wrong deployment", e.to_string())),
+                Err(MigrationError::NotWriter) => return Err(writer::unavailable()),
             }
         }
 
@@ -405,9 +454,10 @@ impl DbPool {
     }
 
     /// The same for an independent bootstrap. Each new connection is only used if its database belongs to the deployment.
-    #[allow(dead_code, reason = "pending provider integration")]
+    /// The database was migrated by `bootstrap::admit`, before the config was there.
     pub(crate) fn open_deployment(writer: &WriterUrl, deployment_id: &str) -> Result<Self, Error> {
-        let limit = Duration::from_secs(u64::from(CONFIG.database_timeout()));
+        install_query_logger();
+        let limit = Duration::from_secs(u64::from(CONFIG.database_timeout())).min(writer::ACQUIRE_LIMIT);
         let manager = DbConnManager {
             database: Database::Deployment(writer.for_libpq(limit)),
         };
@@ -415,13 +465,25 @@ impl DbPool {
     }
 
     fn open_with(manager: DbConnManager, deployment_id: Option<String>) -> Result<Self, Error> {
+        let deployment = deployment_id.is_some();
         let conn_type = manager.conn_type()?;
         let max_conns = CONFIG.database_max_conns();
-        let pool = Pool::builder()
-            .max_size(max_conns)
-            .min_idle(Some(CONFIG.database_min_conns()))
-            .idle_timeout(Some(Duration::from_secs(u64::from(CONFIG.database_idle_timeout()))))
-            .connection_timeout(Duration::from_secs(u64::from(CONFIG.database_timeout())))
+        let idle = Duration::from_secs(u64::from(CONFIG.database_idle_timeout()));
+        let idle = if deployment {
+            idle.min(writer::POOL_IDLE)
+        } else {
+            idle
+        };
+        let builder =
+            Pool::builder().max_size(max_conns).min_idle(Some(CONFIG.database_min_conns())).idle_timeout(Some(idle));
+        let duration = Duration::from_secs(u64::from(CONFIG.database_timeout()));
+        let duration = if deployment {
+            duration.min(writer::ACQUIRE_LIMIT)
+        } else {
+            duration
+        };
+        let pool = builder
+            .connection_timeout(duration)
             .connection_customizer(Box::new(PoolConnOptions {
                 deployment_id,
                 options: DbConnOptions {
@@ -440,15 +502,27 @@ impl DbPool {
         }
 
         Ok(Self {
+            deployment,
             #[cfg(mysql)]
             mysql,
             pool: Some(pool),
             semaphore: Arc::new(Semaphore::new(max_conns as usize)),
+            lease: None,
         })
+    }
+
+    /// The same pool for the handler of a scheduled job, which may only write while it has this lease. A server whose
+    /// job store has no leases gives none, and then nothing changes.
+    pub(crate) fn with_lease(mut self, lease: Option<Lease>) -> Self {
+        self.lease = lease;
+        self
     }
 
     // Get a connection from the pool
     pub async fn get(&self) -> Result<DbConn, Error> {
+        if self.deployment {
+            return self.get_writer().await;
+        }
         let duration = Duration::from_secs(u64::from(CONFIG.database_timeout()));
         let permit = match timeout(duration, Arc::clone(&self.semaphore).acquire_owned()).await {
             Ok(p) => p.expect("Semaphore should be open"),
@@ -462,14 +536,26 @@ impl DbPool {
         let c =
             run_blocking(move || pool.get_timeout(duration)).await.map_res("Error retrieving connection from pool")?;
         Ok(DbConn {
+            deployment: false,
             conn: Arc::new(Mutex::new(Some(c))),
             permit: Some(permit),
             transaction_open: AtomicBool::new(false),
             revision_transaction: std::sync::Mutex::default(),
             account: RequestAccount::default(),
+            lease: self.lease.clone(),
             #[cfg(mysql)]
             mysql: self.mysql,
         })
+    }
+}
+
+/// Only set the default instrumentation if the log level is specifically set to either warn, info or debug
+fn install_query_logger() {
+    if log_enabled!(target: "vaultwarden::db::query_logger", log::Level::Warn)
+        || log_enabled!(target: "vaultwarden::db::query_logger", log::Level::Info)
+        || log_enabled!(target: "vaultwarden::db::query_logger", log::Level::Debug)
+    {
+        drop(diesel::connection::set_default_instrumentation(query_logger::simple_logger));
     }
 }
 
@@ -480,11 +566,9 @@ fn mysql_url(url: &str) -> String {
 }
 
 impl DbConnType {
-    /// A standalone server needs no guarantees from its database, so none are declared yet.
-    #[allow(dead_code, clippy::unused_self, reason = "pending provider integration")]
-    pub(crate) fn capabilities(&self) -> &'static [crate::provider::Capability] {
-        &[]
-    }
+    /// What PostgreSQL guarantees as the database of a deployment. A standalone server needs nothing of its database. DB-07
+    /// declares the writer here, and until then no HA profile and no PostgreSQL extension is admitted.
+    pub(crate) const CAPABILITIES: &'static [crate::provider::Capability] = &[];
 
     /// Whether servers that start together take turns to migrate the database, and convert its credentials as a part of
     /// that. With the others only one server may use the database, and it converts them once its jobs are scheduled.
@@ -571,15 +655,81 @@ impl DbConnType {
 /// before it writes fixes a read snapshot, and upgrading it after another connection has
 /// committed fails immediately with "database is locked" instead of waiting out
 /// `busy_timeout`. `BEGIN IMMEDIATE` acquires the lock before the first read, so contention
-/// waits. MySQL and PostgreSQL have no such snapshot-upgrade failure and keep plain `BEGIN`.
+/// waits. MySQL keeps plain `BEGIN`; PostgreSQL also sets a transaction-local lock deadline in the same round trip.
 fn begin_transaction_stmt(conn: &DbConnInner) -> &'static str {
     match conn {
         #[cfg(mysql)]
         DbConnInner::Mysql(_) => "BEGIN",
         #[cfg(postgresql)]
-        DbConnInner::Postgresql(_) => "BEGIN",
+        DbConnInner::Postgresql(_) => "BEGIN; SET LOCAL lock_timeout = '5s'",
         #[cfg(sqlite)]
         DbConnInner::Sqlite(_) => "BEGIN IMMEDIATE",
+    }
+}
+
+// Use IAM-04's typed outage/lock classification at vault write boundaries too. Preserve
+// existing validation and permanent-error responses; only transient storage failures change.
+fn transaction_error(error: Error) -> Error {
+    let original = error.get_code();
+    let classified = Error::auth_storage(error);
+    if classified.get_code() == Status::ServiceUnavailable.code {
+        classified
+    } else {
+        classified.with_code(original)
+    }
+}
+
+#[cfg(test)]
+mod transaction_error_tests {
+    use super::*;
+    use diesel::result::{DatabaseErrorKind as Kind, Error as DbError};
+    #[test]
+    fn transaction_mapping_preserves_rejections_and_only_promotes_transient_storage_errors() {
+        for (message, code) in [("stale revision", 400), ("validation failed", 400), ("permission denied", 403)] {
+            let error = Error::new_msg(message).with_code(code);
+            let body = error.to_string();
+            let mapped = transaction_error(error);
+            assert_eq!(mapped.get_code(), code);
+            assert_eq!(mapped.to_string(), body);
+        }
+        for kind in [Kind::UniqueViolation, Kind::ForeignKeyViolation, Kind::NotNullViolation, Kind::CheckViolation] {
+            let error =
+                Error::from(DbError::DatabaseError(kind, Box::new("already exists or invalid data".to_owned())));
+            let body = error.to_string();
+            let mapped = transaction_error(error);
+            assert_eq!(mapped.get_code(), 400);
+            assert_eq!(mapped.to_string(), body);
+        }
+        assert_eq!(transaction_error(Error::from(DbError::NotFound)).get_code(), 400);
+        assert_eq!(transaction_error(Error::from(DbError::BrokenTransactionManager)).get_code(), 503);
+        let pool_driver =
+            diesel::r2d2::Error::ConnectionError(diesel::ConnectionError::BadConnection("test unavailable".into()));
+        assert_eq!(transaction_error(Error::from(pool_driver)).get_code(), 503);
+        for kind in [Kind::ClosedConnection, Kind::SerializationFailure, Kind::ReadOnlyTransaction] {
+            let error = Error::from(DbError::DatabaseError(kind, Box::new("temporary fault".to_owned())));
+            assert_eq!(transaction_error(error).get_code(), 503);
+        }
+    }
+    #[derive(Debug)]
+    struct UnavailablePool;
+    impl diesel::r2d2::ManageConnection for UnavailablePool {
+        type Connection = ();
+        type Error = std::io::Error;
+        fn connect(&self) -> Result<(), Self::Error> {
+            Err(std::io::Error::other("test unavailable"))
+        }
+        fn is_valid(&self, (): &mut ()) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn has_broken(&self, (): &mut ()) -> bool {
+            false
+        }
+    }
+    #[test]
+    fn checkout_failure_is_transient() {
+        let pool = Pool::builder().max_size(1).build_unchecked(UnavailablePool);
+        let error = pool.get_timeout(Duration::from_millis(1)).unwrap_err();
+        assert_eq!(transaction_error(Error::from(error)).get_code(), 503);
     }
 }
 
@@ -599,7 +749,7 @@ impl DbConn {
         if self.in_transaction() {
             return operation().await;
         }
-        self.transaction_then(scope, operation, async |value| Ok(value)).await
+        self.transaction_then(scope, operation, async |value| Ok(value)).await.map_err(transaction_error)
     }
 
     /// Read the revision written by this transaction while a failure can still roll back its data.
@@ -616,6 +766,7 @@ impl DbConn {
             Ok((value, User::revision_date(user, self).await?))
         })
         .await
+        .map_err(transaction_error)
     }
 
     async fn transaction_then<F, Fut, T, R>(
@@ -641,7 +792,9 @@ impl DbConn {
         let result = async {
             let value = result?;
             User::write_revisions(revisions, self).await?;
-            after_revisions(value).await
+            let value = after_revisions(value).await?;
+            self.require_active_lease()?;
+            Ok(value)
         }
         .await;
         if result.is_ok() {
@@ -651,14 +804,70 @@ impl DbConn {
             } else {
                 drop(self.rollback_transaction().await);
             }
-            committed.map_res("Error committing database transaction")?;
+            let committed = committed.map_res("Error committing database transaction");
+            if self.deployment {
+                committed.map_err(Error::auth_storage)?;
+            } else {
+                committed?;
+            }
         } else if self.transaction_open.load(Ordering::Acquire) {
             drop(self.rollback_transaction().await);
         }
-        result
+        if self.deployment {
+            result.map_err(Error::auth_storage)
+        } else {
+            result
+        }
+    }
+
+    /// Runs a single write of a scheduled job, in a transaction that checks its lease. Without one it only runs the write.
+    /// Several writes that belong together take `transaction` instead, which checks it as well.
+    pub(crate) async fn leased<F, Fut, T>(&self, write: F) -> Result<T, Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        if self.lease.is_none() {
+            return write().await;
+        }
+        self.transaction(RevisionScope::Users(Vec::new()), write).await
+    }
+
+    /// Whether a scheduled job may go on to do something that no transaction can take back, such as to send a mail. Asks
+    /// the database, unless the job has no lease. The answer can be outdated by the time that it is used.
+    ///
+    /// A job that isn't told so has to stop, and gives up its lease: then its run isn't completed, but done again.
+    pub(crate) async fn may_continue(&self) -> bool {
+        let is_held = self.leased(async || Ok(())).await.is_ok();
+        if !is_held && let Some(lease) = &self.lease {
+            lease.lose("the claim can't be checked");
+        }
+        is_held
+    }
+
+    fn require_active_lease(&self) -> Result<(), Error> {
+        match &self.lease {
+            Some(lease) if !lease.is_active() => Err(Error::new_msg(LEASE_LOST)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Locks the claim of the scheduled job until the transaction ends, so that no other process can take it over before.
+    async fn hold_lease(&self, lease: &Lease) -> Result<(), Error> {
+        let held =
+            self.run(|conn| jobs::hold(conn, lease)).await.map_res("Error checking the claim of a scheduled job")?;
+        if held {
+            return Ok(());
+        }
+        lease.lose("a write was rejected, as the claim has expired or was taken over");
+        Err(Error::new_msg(LEASE_LOST))
     }
 
     async fn begin_transaction(&self) -> Result<(), Error> {
+        self.require_active_lease()?;
+        if self.deployment {
+            self.run(writer::verify).await.map_err(|_| writer::unavailable())?;
+        }
         self.run(|conn| {
             #[cfg(mysql)]
             if matches!(self.mysql, Some(MysqlTransactionMode::ReadCommitted)) {
@@ -671,6 +880,9 @@ impl DbConn {
         .map_res("Error starting database transaction")?;
         self.transaction_open.store(true, Ordering::Release);
         self.revision_transaction().get_or_insert_default();
+        if let Some(lease) = &self.lease {
+            self.hold_lease(lease).await?;
+        }
         Ok(())
     }
 
@@ -704,7 +916,101 @@ impl DbConn {
         }
         #[cfg(not(mysql))]
         let _ = scope;
-        self.begin_transaction().await
+        self.begin_transaction().await?;
+        #[cfg(postgresql)]
+        self.prepare_postgres_authority(scope).await?;
+        Ok(())
+    }
+
+    #[cfg(postgresql)]
+    async fn prepare_postgres_authority(&self, scope: &RevisionScope) -> Result<(), Error> {
+        match scope {
+            RevisionScope::Users(_) => return Ok(()),
+            RevisionScope::OrganizationActor(_, actor) => {
+                let orgs = models::Membership::fence_all_of_user(actor, self).await?;
+                self.set_authority_orgs(orgs);
+                return Ok(());
+            }
+            RevisionScope::Cipher(id, _) => {
+                self.revision_transaction().as_mut().expect("transaction opened").authority_cipher_ids =
+                    vec![id.clone()];
+                return Ok(());
+            }
+            RevisionScope::Ciphers(ids, _) => {
+                self.revision_transaction().as_mut().expect("transaction opened").authority_cipher_ids.clone_from(ids);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let connection = self;
+        let orgs = crate::db_run! { connection:
+            postgresql {
+                use diesel::prelude::*;
+                use schema::{organizations, collections, users_organizations};
+                // Administrative coordinators share this gate; NO KEY UPDATE permits child foreign-key checks.
+                // Existing editors finish before their membership fence is acquired; later editors wait for administration.
+                let orgs = match scope {
+                    RevisionScope::Organization(org, _) => organizations::table.filter(organizations::uuid.eq(org))
+                        .order(organizations::uuid).select(organizations::uuid).for_no_key_update().load::<OrganizationId>(connection)?,
+                    RevisionScope::Collection(id, _) => organizations::table.filter(organizations::uuid.eq_any(
+                        collections::table.find(id).select(collections::org_uuid)))
+                        .order(organizations::uuid).select(organizations::uuid).for_no_key_update().load::<OrganizationId>(connection)?,
+                    RevisionScope::Membership(id) => organizations::table.filter(organizations::uuid.eq_any(
+                        users_organizations::table.find(id).select(users_organizations::org_uuid)))
+                        .order(organizations::uuid).select(organizations::uuid).for_no_key_update().load::<OrganizationId>(connection)?,
+                    RevisionScope::All => organizations::table.order(organizations::uuid).select(organizations::uuid)
+                        .for_no_key_update().load::<OrganizationId>(connection)?,
+                    _ => unreachable!(),
+                };
+                if let RevisionScope::Membership(id) = scope {
+                    users_organizations::table.find(id).select(users_organizations::uuid)
+                        .for_no_key_update().load::<MembershipId>(connection)?;
+                    QueryResult::Ok(Vec::new())
+                } else {
+                    users_organizations::table.filter(users_organizations::org_uuid.eq_any(&orgs))
+                        .order(users_organizations::uuid).select(users_organizations::uuid)
+                        .for_no_key_update().load::<MembershipId>(connection)?;
+                    QueryResult::Ok(orgs)
+                }
+            }
+            mysql, sqlite { let _ = connection; diesel::QueryResult::Ok(Vec::<OrganizationId>::new()) }
+        }.map_res("Error fencing organization authority")?;
+        self.revision_transaction().as_mut().expect("transaction opened").authority_orgs = Some(orgs);
+        Ok(())
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn authority_orgs(&self) -> Option<Vec<OrganizationId>> {
+        self.revision_transaction().as_ref().and_then(|tx| tx.authority_orgs.clone())
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn authority_cipher_ids(&self, fallback: &CipherId) -> Vec<String> {
+        let tx = self.revision_transaction();
+        let ids = &tx.as_ref().expect("transaction opened").authority_cipher_ids;
+        if ids.is_empty() {
+            vec![fallback.to_string()]
+        } else {
+            ids.iter().map(ToString::to_string).collect()
+        }
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn set_personal_cipher_plan(&self) {
+        let mut state = self.revision_transaction();
+        let state = state.as_mut().expect("transaction opened");
+        state.authority_orgs = Some(Vec::new());
+        state.personal_cipher_plan = true;
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn personal_cipher_plan(&self) -> bool {
+        self.revision_transaction().as_ref().is_some_and(|tx| tx.personal_cipher_plan)
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn set_authority_orgs(&self, orgs: Vec<OrganizationId>) {
+        self.revision_transaction().as_mut().expect("transaction opened").authority_orgs = Some(orgs);
     }
 
     #[cfg(mysql)]
@@ -789,6 +1095,7 @@ impl DbConn {
                 let (org, mut extra) = match scope {
                     RevisionScope::Users(users) => return Ok(users.clone()),
                     RevisionScope::Organization(org, extra) => (Some(org.clone()), extra.clone()),
+                    RevisionScope::OrganizationActor(org, actor) => (Some(org.clone()), vec![actor.clone()]),
                     RevisionScope::Collection(collection, extra) => {
                         let mut extra = extra.clone();
                         // Include existing direct grants, including stale ones from older data.
@@ -817,6 +1124,25 @@ impl DbConn {
                             org
                         });
                         (org, extra)
+                    }
+                    RevisionScope::Ciphers(ids, actor) => {
+                        let ownership = ciphers::table
+                            .filter(ciphers::uuid.eq_any(ids))
+                            .select((ciphers::organization_uuid, ciphers::user_uuid))
+                            .load::<(Option<OrganizationId>, Option<UserId>)>(conn)?;
+                        let mut users = vec![actor.clone()];
+                        let mut orgs = Vec::new();
+                        for (org, owner) in ownership {
+                            orgs.extend(org);
+                            users.extend(owner);
+                        }
+                        users.extend(
+                            users_organizations::table
+                                .filter(users_organizations::org_uuid.eq_any(orgs))
+                                .select(users_organizations::user_uuid)
+                                .load::<UserId>(conn)?,
+                        );
+                        return Ok(users);
                     }
                     RevisionScope::Membership(member) => {
                         return users_organizations::table
@@ -1187,11 +1513,13 @@ pub mod test_db {
 
         pub fn conn(&self) -> DbConn {
             DbConn {
+                deployment: false,
                 conn: Arc::new(Mutex::new(Some(self.pool.get().unwrap()))),
                 permit: None,
                 transaction_open: AtomicBool::new(false),
                 revision_transaction: std::sync::Mutex::default(),
                 account: super::RequestAccount::default(),
+                lease: None,
                 #[cfg(mysql)]
                 mysql: None,
             }

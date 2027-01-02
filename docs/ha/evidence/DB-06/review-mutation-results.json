@@ -1,0 +1,258 @@
+{
+  "source_head": "1221386c78c905ac6fd9aed2a01994754aff662e",
+  "features": "sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode",
+  "scope": "Every ^DB-06 test; one database matrix at a time",
+  "application_sha256": "d355f45210de40216e36550b4a3556530104e3294eb3bfebb2654c0d3daeefc3",
+  "corrected_test_executable_sha256": "cd4cccd899e9ca28cab8fb8ff946988c74f3b6d5ebbaa1dbd0fdcd6bcf47e3b5",
+  "control": {
+    "passed": 95,
+    "skipped": 1,
+    "failed": 0
+  },
+  "postgresql_summary": {
+    "killed": 15,
+    "survived": 5
+  },
+  "superseded_observations": [
+    "An unrelated mixed-item setup could fail after 64 random UUID attempts. Replaced with two items sorted before sharing the later one; reran CONTROL and initial variants. Setup failures are not killing proof.",
+    "The initial grant-save-fence failure missed a pause on the omitted helper query. Moved the pause to the grant INSERT; corrected result is retained.",
+    "Descending administrative membership order and absent editor order initially survived. Required ascending-order assertions now cover both; corrected reruns retained.",
+    "The initial timeout-session child cleared VW_MUT from its environment. Only the temporary mutation test helper forwards it; the corrected executable and rerun are used."
+  ],
+  "results": [
+    {
+      "mutant": "editor-fence-none",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "DB-06 an absent direct grant cannot revoke a group edit past its authorization",
+        "direct",
+        "group-membership",
+        "member",
+        "member-delete",
+        "group-delete",
+        "collection-delete",
+        "DB-06 held writes fence direct group member and collection revocations",
+        "DB-06 PostgreSQL membership lock timeout returns temporary failure and permits recovery",
+        "1000 members",
+        "5000 members",
+        "DB-06 authority fence cost at 1000 and 5000 organization members",
+        "shared item",
+        "personal item precedes a shared item",
+        "DB-06 shared edits and mixed batches lock current items and every actor fence"
+      ]
+    },
+    {
+      "mutant": "gate-for-update",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "DB-06 waiting purges use current ownership and owner authority",
+        "DB-06 confirmation and My Items provisioning commit together under the administrative gate",
+        "collection",
+        "bulk",
+        "DB-06 member edits serialize with collection edits and bulk access",
+        "DB-06 item creation uses only actor memberships and fences administration",
+        "DB-06 V2 upgrade writes follow the administrative gate and membership UUID order",
+        "sharing",
+        "import",
+        "DB-06 sharing and import take only actor membership fences before writes",
+        "demotion",
+        "restoration",
+        "policy",
+        "DB-06 demotion restoration and ownership policy provision My Items atomically"
+      ]
+    },
+    {
+      "mutant": "purge-org-my-items-ignored",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "DB-06 organization purge preserves members My Items and deletes shared items"
+      ]
+    },
+    {
+      "mutant": "bulk-access-manage",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "DB-06 bulk access rejects unmanaged collections and a membership revoked before its transaction"
+      ]
+    },
+    {
+      "mutant": "bulk-access-confirmed",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "DB-06 bulk access rejects unmanaged collections and a membership revoked before its transaction"
+      ]
+    },
+    {
+      "mutant": "bulk-assign-org",
+      "backend": "postgresql",
+      "exit": 0,
+      "result": "survived",
+      "failures": [],
+      "assessment": "Survives PostgreSQL because the independently fenced organization guard rejects the foreign item; killed by the portable negative test on SQLite and MySQL. The body check remains required across backends."
+    },
+    {
+      "mutant": "bulk-assign-confirmed",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "DB-06 bulk assignment rejects other organizations and unconfirmed actors"
+      ]
+    },
+    {
+      "mutant": "shared-item-lock-none",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "shared item",
+        "DB-06 shared edits and mixed batches lock current items and every actor fence",
+        "DB-06 an actual PostgreSQL deadlock returns the exact temporary response and rolls back"
+      ]
+    },
+    {
+      "mutant": "editor-fence-skips-batch",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "personal item precedes a shared item",
+        "DB-06 shared edits and mixed batches lock current items and every actor fence",
+        "DB-06 a later personal batch item transferred while waiting returns exact 503 and retries with a fresh fence"
+      ]
+    },
+    {
+      "mutant": "personal-ignores-batch",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "personal item precedes a shared item",
+        "DB-06 shared edits and mixed batches lock current items and every actor fence",
+        "DB-06 a later personal batch item transferred while waiting returns exact 503 and retries with a fresh fence"
+      ]
+    },
+    {
+      "mutant": "sort-mutate",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "DB-06 trash restore archive and hard delete lock cipher UUIDs in order"
+      ]
+    },
+    {
+      "mutant": "folder-lock-none-partial",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "DB-06 partial folder assignment holds the reference until its link commits"
+      ]
+    },
+    {
+      "mutant": "grant-save-fence",
+      "backend": "postgresql",
+      "exit": 0,
+      "result": "survived",
+      "failures": [],
+      "assessment": "Survives with the data-write pause: the tested API calls already hold the outer organization/membership fence. No lower-level helper protection was removed."
+    },
+    {
+      "mutant": "grant-delete-fence",
+      "backend": "postgresql",
+      "exit": 0,
+      "result": "survived",
+      "failures": [],
+      "assessment": "The tested API paths retain enclosing authority fences. This suite does not establish that the lower-level target fence can be removed from other callers."
+    },
+    {
+      "mutant": "fence-none-membership-scope",
+      "backend": "postgresql",
+      "exit": 0,
+      "result": "survived",
+      "failures": [],
+      "assessment": "Group-membership helpers use this scope, while tested higher-level calls retain enclosing authority protection. Standalone helper behavior is not proven redundant by this suite; the guard remains."
+    },
+    {
+      "mutant": "fence-admin-desc",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "DB-06 confirmation and My Items provisioning commit together under the administrative gate",
+        "collection",
+        "bulk",
+        "DB-06 member edits serialize with collection edits and bulk access",
+        "demotion",
+        "restoration",
+        "policy",
+        "DB-06 demotion restoration and ownership policy provision My Items atomically"
+      ]
+    },
+    {
+      "mutant": "editor-fence-unordered",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "shared item",
+        "DB-06 shared edits and mixed batches lock current items and every actor fence"
+      ]
+    },
+    {
+      "mutant": "unfenced-org-allowed",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "DB-06 a later personal batch item transferred while waiting returns exact 503 and retries with a fresh fence"
+      ]
+    },
+    {
+      "mutant": "purge-org-transfer-recheck",
+      "backend": "postgresql",
+      "exit": 0,
+      "result": "survived",
+      "failures": [],
+      "assessment": "The PostgreSQL authority guard independently rejects an item outside the planned organization before the purge predicate. The explicit predicate remains for defense and backend portability."
+    },
+    {
+      "mutant": "timeout-session",
+      "backend": "postgresql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "DB-06 PostgreSQL lock timeout resets on commit rollback and pool reuse"
+      ]
+    },
+    {
+      "mutant": "bulk-assign-org",
+      "backend": "sqlite",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "DB-06 bulk assignment cannot link a cipher to another organization"
+      ]
+    },
+    {
+      "mutant": "bulk-assign-org",
+      "backend": "mysql",
+      "exit": 1,
+      "result": "killed",
+      "failures": [
+        "DB-06 bulk assignment cannot link a cipher to another organization"
+      ]
+    }
+  ]
+}

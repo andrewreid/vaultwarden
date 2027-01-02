@@ -429,10 +429,13 @@ impl Event {
         let Some(dt) = crate::jobs::now().naive_utc().checked_sub_signed(days_to_retain) else {
             err!("Unable to calculate the event retention date, check 'EVENTS_DAYS_RETAIN'")
         };
-        conn.run(move |conn| {
-            diesel::delete(event::table.filter(event::event_date.lt(dt)))
-                .execute(conn)
-                .map_res("Error cleaning old events")
+        conn.leased(async || {
+            conn.run(move |conn| {
+                diesel::delete(event::table.filter(event::event_date.lt(dt)))
+                    .execute(conn)
+                    .map_res("Error cleaning old events")
+            })
+            .await
         })
         .await
     }

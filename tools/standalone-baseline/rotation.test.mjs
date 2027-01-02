@@ -9,6 +9,7 @@ import { before, describe, test } from "node:test";
 
 import { startRelay } from "./bus-01-relay.mjs";
 import { pushSkip } from "./bus-01-scenario.mjs";
+import { refusal } from "./bus-04-scenario.mjs";
 import { admin, sql, withRowLock } from "./database.mjs";
 import { EXTERNAL_URL, Recorder, Server, until } from "./lib.mjs";
 import { MailSink } from "./mail.mjs";
@@ -349,6 +350,10 @@ const CONCURRENT = {
         const { id } = await vault.itemNamed("plain item");
         return () => other.call("PUT", `/api/ciphers/${id}/delete`);
     },
+    "moves an item of its own and one of the organization to the trash": async (vault, other) => {
+        const ids = [(await vault.addItem("item to delete")).id, (await vault.addSharedItem("shared item")).id];
+        return () => other.call("PUT", "/api/ciphers/delete", { ids });
+    },
     "restores an item": async (vault, other) => {
         const { id } = await vault.itemNamed("item in the trash");
         return () => other.call("PUT", `/api/ciphers/${id}/restore`);
@@ -410,25 +415,27 @@ const CONCURRENT = {
     },
 };
 
-// What another session has stored but not committed when the rotation comes. It waits at the statement `at`, by default
-// the last one before the commit, which revises the account. `waits` tells whether the rotation has to wait for it, and
-// `expected` how the rotation and the write are answered.
+// What another session has locked or stored, but not committed, when the rotation comes. It is held at the statement `at`,
+// for most the last one before the commit, which revises the account. `waits` tells whether the second has to wait for the
+// first, and `expected` how the rotation and the write are answered. `late` is what both answer when the rotation is the
+// one that is held, with all its locks but that of the account.
 const REVISION = /^UPDATE "users" SET "updated_at"/;
+const ACCOUNT_LOCK = /^SELECT .* FROM "users" .* FOR NO KEY UPDATE/s;
 const PAUSED = {
-    // The new row in `users_collections` refers to the account, and the membership is saved after it
     "an administrator who changes the membership": {
-        ...{ at: /^DELETE FROM "groups_users"/, waits: false, expected: [200, 200] },
+        ...{ at: /^DELETE FROM "groups_users"/, waits: true, expected: [409, 200], late: [200, 200] },
         prepare: (vault) => vault.memberChange(),
     },
     "a session that deletes an attachment": {
-        ...{ at: REVISION, waits: true, expected: [409, 200] },
+        ...{ at: REVISION, waits: true, expected: [409, 200], late: [200, 409] },
         async prepare(vault) {
+            await vault.addAttachment(await vault.itemNamed("plain item"));
             const { id, attachments } = await vault.itemNamed("plain item");
             return () => vault.device.call("DELETE", `/api/ciphers/${id}/attachment/${attachments[0].id}`);
         },
     },
     "a session that corrects the size of an attachment": {
-        ...{ at: REVISION, waits: true, expected: [409, 200] },
+        ...{ at: REVISION, waits: true, expected: [409, 200], late: [200, 409] },
         async prepare(vault) {
             const { id } = await vault.itemNamed("plain item");
             const data = { key: vault.sealed(newKey()), fileName: vault.sealed("added.txt"), fileSize: 400 };
@@ -436,10 +443,25 @@ const PAUSED = {
             return () => vault.device.upload(`/api/ciphers/${id}/attachment/${attachmentId}`, "file", "file");
         },
     },
-    // The new item refers to the account
+    // It locks nothing that the rotation has, and only meets it at the account
     "a session that adds an item": {
-        ...{ at: REVISION, waits: false, expected: [200, 409] },
+        ...{ at: REVISION, waits: false, expected: [200, 409], late: [409, 200] },
         prepare: (vault) => () => vault.device.call("POST", "/api/ciphers", vault.itemData("added")),
+    },
+    "a session that changes an item of its own and one of the organization": {
+        ...{ at: REVISION, waits: true, expected: [409, 200], late: [200, 409] },
+        prepare: (vault) => CONCURRENT["moves an item of its own and one of the organization to the trash"](vault, vault.device),
+    },
+    // It has the membership and goes on to lock the item
+    "a session that shares an item": {
+        ...{ at: /^SELECT .* FROM "ciphers" .* FOR UPDATE/s, waits: true, expected: [409, 200], late: [200, 400] },
+        async prepare(vault) {
+            const collectionIds = [await vault.collection()];
+            const { id, revisionDate } = await vault.addItem("item to share");
+            // The rotation saves the item as well, so it is refused for its date
+            const cipher = vault.sharedItemData("item to share", { lastKnownRevisionDate: revisionDate });
+            return () => vault.device.call("PUT", `/api/ciphers/${id}/share`, { cipher, collectionIds });
+        },
     },
 };
 
@@ -553,7 +575,9 @@ describe("a key rotation and another session", { ...ownServer, concurrency: 5 },
     });
 
     test("the rotation locks in the order of everybody", needsPostgres, async (t) => {
-        const { proxy, recorder } = await start(t);
+        const mail = await MailSink.start();
+        t.after(() => mail.stop());
+        const { proxy, recorder } = await start(t, mail.env);
         const vault = await Vault.create(recorder, "lock-order");
         const tables = ["users_organizations", "ciphers", "attachments", "folders", "sends", "emergency_access", "users"];
         const isWrite = ({ sql }) => /^(INSERT|UPDATE|DELETE|WITH)/.test(sql);
@@ -573,32 +597,125 @@ describe("a key rotation and another session", { ...ownServer, concurrency: 5 },
             const saves = trips.filter(isWrite).map(({ summary }) => summary).filter((text) => /\busers\b/.test(text));
             assert.deepEqual(saves, ["UPDATE users", "UPDATE users"]);
         });
+
+        // Saving the recovery key takes the same locks as any other change of a membership
+        await t.test("sharing the key with the organization", async () => {
+            assert.equal((await vault.device.login(vault.masterPasswordHash)).status, 200);
+            const trips = await proxy.record(async () => assert.equal((await vault.enroll()).status, 200));
+            const locks = trips.filter(({ kind, sql }) => kind === "execute" && lock.test(sql));
+            assert.deepEqual(locks.map(({ summary }) => summary), ["SELECT organizations", "SELECT users_organizations"]);
+        });
     });
 
     test("another session has stored something and not committed it", needsPostgres, async (t) => {
         const { server, proxy, recorder } = await start(t);
         const vault = await Vault.create(recorder, "paused");
         const replica = await start(t, { RSA_KEY_FILENAME: join(server.dataFolder, "rsa_key") });
-        for (const [who, { at, waits, expected, prepare }] of Object.entries(PAUSED)) {
-            await t.test(who, async () => {
+        for (const [who, { at, waits, expected, late, prepare }] of Object.entries(PAUSED)) for (const isLate of [false, true]) {
+            await t.test(`${who}${isLate ? ", and the rotation is held" : ""}`, async () => {
                 const other = await vault.session("other", replica.recorder);
                 const write = await prepare(vault);
                 const rotation = await vault.passwordRotation(other);
                 const { password } = vault;
-                const fault = proxy.interrupt("hold", at);
-                const answer = write();
-                await until("the write is held", () => fault.fired);
+                const requests = [() => rotation.send(), write];
+                const [first, second] = isLate ? requests : requests.toReversed();
+                const held = isLate ? replica.proxy : proxy;
+                const fault = held.interrupt("hold", isLate ? ACCOUNT_LOCK : at);
+                const firstAnswer = first();
+                await until("the first is held", () => fault.fired);
                 let isAnswered = false;
-                const rotationAnswer = rotation.send().finally(() => (isAnswered = true));
-                // Longer than the rotation takes, and shorter than anybody waits for a lock
-                await Promise.race([rotationAnswer, pause(2_500)]);
-                proxy.clear();
-                assert.equal(!isAnswered, waits, "whether the rotation waits");
-                const answers = await Promise.all([rotationAnswer, answer]);
-                assert.deepEqual(answers.map(({ status }) => status), expected);
-                if (expected[0] === 200) rotation.done();
+                const secondAnswer = second().finally(() => (isAnswered = true));
+                // Longer than it takes, and shorter than anybody waits for a lock
+                await Promise.race([secondAnswer, pause(2_500)]);
+                held.clear();
+                assert.equal(!isAnswered, waits, "whether the second waits");
+                const answers = await Promise.all([firstAnswer, secondAnswer]);
+                const [rotationAnswer, answer] = isLate ? answers : answers.toReversed();
+                assert.deepEqual([rotationAnswer.status, answer.status], isLate ? late : expected);
+                if (rotationAnswer.status === 200) rotation.done();
                 await vault.snapshot([password, vault.password]);
                 assert.equal((await vault.device.login(vault.masterPasswordHash)).status, 200);
+            });
+        }
+    });
+
+    test("it is given up when it has to wait for too long", async (t) => {
+        // InnoDB waits for 50 seconds otherwise
+        const settings = BACKEND === "mysql" ? { DATABASE_CONN_INIT: "SET SESSION innodb_lock_wait_timeout = 2" } : {};
+        const { server, recorder } = await start(t, settings);
+        const vault = await Vault.create(recorder, "waiting");
+        const session = await listeners(t, vault);
+        const holders = { "the account": (action) => withAccountLocked(server, vault.id, action) };
+        if (BACKEND === "postgresql") {
+            const row = `SELECT uuid FROM users_organizations WHERE uuid = '${vault.membershipId}' FOR UPDATE`;
+            holders["a membership"] = (action) => withRowLock(row, action);
+        }
+        const rotation = await vault.passwordRotation();
+        const previous = await vault.snapshot();
+        await session.since();
+        for (const [what, hold] of Object.entries(holders)) {
+            const { status, body, headers } = await hold(() => rotation.send());
+            assert.deepEqual([status, body, headers["retry-after"]], [503, UNAVAILABLE, "5"], what);
+            assert.deepEqual(await vault.snapshot(), previous, what);
+            assert.equal((await vault.device.call("GET", "/api/accounts/profile")).status, 200, what);
+            assert.deepEqual(await session.since(), SILENCE, what);
+        }
+        await succeed(rotation);
+        assert.deepEqual(await vault.snapshot(), rotated(previous, rotation));
+    });
+
+    // Trying again won't help then, so it isn't the answer for an outage
+    test("the database refuses what it writes for good", needsPostgres, async (t) => {
+        const { server, recorder } = await start(t);
+        const vault = await Vault.create(recorder, "refused");
+        const rotation = await vault.passwordRotation();
+        const previous = await vault.snapshot();
+        const [{ id }] = (await vault.sync()).folders;
+        const { create, drop } = refusal("postgresql", { table: "folders", operation: "INSERT", value: id });
+        await sql(server, create);
+        const answer = await rotation.send().finally(() => sql(server, drop));
+        assert.equal(answer.status, 500);
+        assert.deepEqual(await vault.snapshot(), previous);
+        await succeed(rotation);
+    });
+
+    // The rotation has read the membership, and only replaces its recovery key
+    test("the membership ends meanwhile", async (t) => {
+        const { server, recorder } = await start(t);
+        const ends = { revoked: ["PUT", "/revoke"], removed: ["DELETE", ""] };
+        for (const [state, [method, path]] of Object.entries(ends)) for (const rotationFirst of [true, false]) {
+            await t.test(`${state}, ${rotationFirst ? "sent after the rotation" : "sent before the rotation"}`, async (t) => {
+                const vault = await Vault.create(recorder, `${state}-${rotationFirst}`);
+                const rotation = await vault.passwordRotation();
+                const end = () => vault.owner.device.call(
+                    method, `/api/organizations/${vault.organizationId}/users/${vault.membershipId}${path}`,
+                );
+                const requests = rotationFirst ? [() => rotation.send(), end] : [end, () => rotation.send()];
+                const answers = await withAccountLocked(server, vault.id, async () => {
+                    const sent = [];
+                    for (const request of requests) {
+                        sent.push(request());
+                        await pause(600);
+                    }
+                    return sent;
+                }).then((sent) => Promise.all(sent));
+                const [rotationAnswer, answer] = rotationFirst ? answers : answers.reverse();
+                t.diagnostic(`${rotationAnswer.status}, ${answer.status}`);
+                assert.equal(answer.status, 200);
+                assert.ok([200, 409].includes(rotationAnswer.status), `answered with ${rotationAnswer.status}`);
+                if (rotationAnswer.status === 200) rotation.done();
+                vault.isMember = state !== "removed";
+
+                const status = () => sql(server, `SELECT status FROM users_organizations WHERE uuid = '${vault.membershipId}'`);
+                const ended = await status();
+                if (vault.isMember) assert.ok(Number(ended[0]) < 0, `the status is ${ended[0]}`);
+                else assert.deepEqual(ended, []);
+                await vault.snapshot();
+                // So does one that comes later
+                assert.equal((await vault.device.login(vault.masterPasswordHash)).status, 200);
+                await succeed(await vault.passwordRotation());
+                assert.deepEqual(await status(), ended);
+                await vault.snapshot();
             });
         }
     });
@@ -608,20 +725,14 @@ describe("a key rotation and another session", { ...ownServer, concurrency: 5 },
         const { server, recorder } = await start(t);
         const vault = await Vault.create(recorder, "favorites");
         const replica = Proxy ? (await start(t, { RSA_KEY_FILENAME: join(server.dataFolder, "rsa_key") })).recorder : recorder;
-        const { owner, organizationId } = vault;
-        const change = await vault.memberChange();
-        assert.equal((await change()).status, 200);
+        const { owner } = vault;
         const ids = [];
-        const item = (favorite) => ({ ...vault.itemData("shared item", { key: newKey() }), organizationId, favorite });
-        for (let i = 0; i < 2; i++) {
-            const body = { cipher: item(true), collectionIds: [change.collectionId] };
-            ids.push((await owner.device.ok("POST", "/api/ciphers/create", body)).id);
-        }
+        for (let i = 0; i < 2; i++) ids.push((await vault.addSharedItem("shared item", { favorite: true })).id);
 
         for (let round = 0; round < 6; round++) {
             const member = await vault.session("other", replica);
             const rotation = await vault.keyRotation();
-            const edit = (device, id) => device.call("PUT", `/api/ciphers/${id}`, item(round % 2 === 1));
+            const edit = (device, id) => device.call("PUT", `/api/ciphers/${id}`, vault.sharedItemData("shared item", { favorite: round % 2 === 1 }));
             // The rotation comes after the others at first, and before them in the end
             const offset = (round - 2) * 15;
             const [rotationAnswer, ...answers] = await Promise.all([

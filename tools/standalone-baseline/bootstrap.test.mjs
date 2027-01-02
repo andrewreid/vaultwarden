@@ -163,6 +163,15 @@ test("bootstrap of an empty and of a migrated database", options, async (t) => {
 
 const postgresql = { skip: options.skip || (backend !== "postgresql" && "needs PostgreSQL") };
 
+test("standalone PostgreSQL leaves the job extension absent", postgresql, async (t) => {
+    const url = await migratedDatabase(t);
+    const rows = await admin(selectDatabase(url) +
+        "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'job_%';");
+    assert.deepEqual(rows, ["0"]);
+    assert.deepEqual(await admin(selectDatabase(url) +
+        "SELECT version FROM __diesel_schema_migrations ORDER BY version;"), migrations.map(({version}) => version));
+});
+
 test("log of the bootstrap of a migrated database", postgresql, async (t) => {
     const url = await migratedDatabase(t);
     matchesExpected(t, "bootstrap.postgresql-log", logOf(await start(t, url, LOG_QUERIES), url));
@@ -229,4 +238,28 @@ test("pool of a deployment", { skip: postgresql.skip || (!TEST_BIN && "needs VW_
     const env = { ...process.env, VW_BASELINE_DATABASE_URL: await emptyDatabase(t) };
     const { stdout } = await promisify(execFile)(TEST_BIN, args, { env });
     assert.match(stdout, /1 passed; 0 failed/);
+});
+
+test("standalone PostgreSQL schema matches the preceding binary byte for byte", {
+    ...postgresql, skip: postgresql.skip || (!process.env.VW_JOB03_PREVIOUS_BIN && "needs the preceding standalone binary"),
+}, async (t) => {
+    const url = await emptyDatabase(t);
+    const previous = process.env.VW_BASELINE_BIN;
+    process.env.VW_BASELINE_BIN = process.env.VW_JOB03_PREVIOUS_BIN;
+    const { Server: PreviousServer } = await import("./lib.mjs?job03-schema-base");
+    process.env.VW_BASELINE_BIN = previous;
+    const older = await PreviousServer.start({ ...ENV, DATABASE_URL: url });
+    t.after(() => older.stop());
+    await older.stop();
+    const schema = () => admin(selectDatabase(url) + `
+        SELECT table_name || '.' || column_name || ':' || data_type || ':' || udt_name || ':' || is_nullable
+            || ':' || coalesce(column_default, '')
+        FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name, ordinal_position;
+        SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE connamespace = 'public'::regnamespace
+            ORDER BY conrelid::regclass::text, conname;
+        SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY tablename, indexname;
+        SELECT version FROM __diesel_schema_migrations ORDER BY version;`);
+    const before = await schema();
+    await (await start(t, url)).stop();
+    assert.deepEqual(await schema(), before);
 });

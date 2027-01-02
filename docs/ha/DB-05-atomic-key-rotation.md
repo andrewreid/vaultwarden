@@ -17,7 +17,8 @@ account has it, or nothing has changed.
 `rotate-user-keys` without.
 
 1. Check the request by itself, and hash the new password. That is slow, so nothing is locked yet.
-2. Begin a transaction (`DbConn::transaction_with_revision` of DB-04) and lock the account.
+2. Begin a transaction (`DbConn::transaction_with_revision` of DB-04) and lock the account. On PostgreSQL the rows that it
+   is going to write are locked before, see the [order of the locks](#order-of-the-locks).
 3. Stop here with success if this exact rotation is stored already, see [a lost answer](#a-lost-answer).
 4. Refuse if the account was revised since the request authenticated. Each write of a personal item revises it, so that
    covers the security stamp, the keys and the set of items.
@@ -86,8 +87,9 @@ and `users_organizations.akey` are under other keys.
 
 ### Order of the locks
 
-On PostgreSQL a transaction takes its row locks in this order, and within a table by id. A rotation takes them with one
-statement per table, all before its first write.
+On PostgreSQL a transaction takes its row locks in the order of
+[DB-06](DB-06-compound-mutations.md#conflict-and-authorization-contract), and within a table by id. A rotation takes them
+with one statement per table, all before its first write.
 
 | | Rows | By a rotation |
 |---:|---|---|
@@ -115,7 +117,25 @@ takes the stronger lock even if the email stays as it is.
 and rows of the last kind: a change of the password, the address or the stamp, `replace_key_copy` and the approval of a
 login. They hold nothing that somebody else could wait for, and save the account with the upsert.
 
+Enrolling in account recovery and accepting an invitation store a recovery key as well. They take the locks of any other
+change of a membership: the organization, and then its memberships.
+
 On MySQL and MariaDB every transaction locks the accounts first, as in DB-04. SQLite has one writer. Nothing changes there.
+
+### Waiting for too long
+
+A rotation that doesn't get a lock gives up. Everything is rolled back, nobody is told anything, and the answer is the 503
+of [IAM-04](IAM-04-outages-and-rejection.md) with `Retry-After: 5`. The same request can be sent again. How long it waits is
+up to the database, and it counts for each lock and not for the request: 5 seconds on PostgreSQL, which `DbConn::transaction`
+sets since DB-06, 5 seconds on SQLite, and `innodb_lock_wait_timeout` on MySQL and MariaDB, which is 50 seconds unless it is
+configured. The server doesn't try again by itself. The hash of the new password is the slow part, and the client has to
+ask again anyway when something was changed while it waited.
+
+### Memberships
+
+A rotation reads the memberships after it has locked them, and writes two columns of them: the recovery key and its upgrade
+token. It does that with an `UPDATE` of the row. So it can't bring a membership back that was removed, and a revoked one
+stays revoked. An administrator who ends the membership first has revised the account, and the rotation is refused.
 
 ### A lost answer
 
@@ -160,8 +180,10 @@ wraps is encrypted the same way in the envelope of version 2. The server looks a
 
 | Criterion | Evidence |
 |---|---|
-| Revalidate the account version and guard concurrent edits inside the transaction | *it is refused when it does not match what is stored*: eight requests that don't match, seven of them because something changed between the client's sync and its rotation. *both write at the same time*: 20 kinds of writes by another session, each sent before and after the rotation while both wait for the account. A device and a passkey get another key pair there. On the database servers the other session is on a second server process. One wins, the other gets 409, and everything opens with the key that the password gives. An approval that comes first succeeds together with the rotation, and one that comes after is refused, without the key being stored or anybody being told |
-| Nobody waits for each other in a circle | *the rotation locks in the order of everybody* (PostgreSQL): the locking statements that the proxy sees, their order and strength, that nothing is written before them, and that the account isn't saved with an upsert. *another session has stored something and not committed it* (PostgreSQL): an administrator who changes the membership, a session that deletes an attachment or corrects its size, and one that adds an item are each held before they go on, until the rotation is done or waits. None gets a 503, and everything opens. *two members change the same items* (all databases): the account and another member change two items of the organization, both favorites of both, in opposite order, while the account rotates |
+| Revalidate the account version and guard concurrent edits inside the transaction | *it is refused when it does not match what is stored*: eight requests that don't match, seven of them because something changed between the client's sync and its rotation. *both write at the same time*: 21 kinds of writes by another session, each sent before and after the rotation while both wait for the account. A device and a passkey get another key pair there. On the database servers the other session is on a second server process. One wins, the other gets 409, and everything opens with the key that the password gives. An approval that comes first succeeds together with the rotation, and one that comes after is refused, without the key being stored or anybody being told |
+| A membership that ends meanwhile | *the membership ends meanwhile* (all databases): it is revoked or removed before or after the rotation, which wait for the same account. The status is the one that the administrator left, or there is no row, also after the next rotation |
+| Wait for too long | *it is given up when it has to wait for too long* (all databases): somebody else holds the account, or a membership on PostgreSQL. The answer is the 503, the snapshot is the one from before, the other session hears nothing and keeps working, and the same request succeeds afterwards |
+| Nobody waits for each other in a circle | *the rotation locks in the order of everybody* (PostgreSQL): the locking statements that the proxy sees, their order and strength, that nothing is written before them, and that the account isn't saved with an upsert. *another session has stored something and not committed it* (PostgreSQL): an administrator who changes the membership, and sessions that delete an attachment, correct its size, add an item, share one, or change a personal item and one of the organization together. Each is held before it goes on, until the rotation is done or waits, and then the rotation is held with its locks while they wait. None gets a 503, and everything opens. *two members change the same items* (all databases): the account and another member change two items of the organization, both favorites of both, in opposite order, while the account rotates |
 | Interrupt the rotation at every write | *each step*: the connection is cut at every statement from `BEGIN` to `COMMIT` (PostgreSQL, MySQL, MariaDB), the database refuses every statement (PostgreSQL), or every row write (SQLite, MySQL, MariaDB). After each the answer is 503, the snapshot is the one from before, and the same request succeeds once it isn't interrupted |
 | Lose a commit response | *the answer to the commit is lost*: the database commits, and the connection is cut before its answer arrives. The snapshot has everything under the new key. *the client sends the same request again* covers the answer of the server, also on SQLite |
 | A test client can open all affected items with the matching old or new key | The snapshot, after each of the above |
@@ -210,7 +232,7 @@ meanwhile* and *password change, interrupted*.
 
 ### Mutants
 
-45 changes of the production code, each built and tested by itself. 44 are killed. The last one changes
+46 changes of the production code, each tested by itself. 45 are killed. Number 45 changes
 nothing that a client can see: `DbConn::transaction` has locked the account on MySQL before the rotation does.
 
 | # | Mutant | Killed by |
@@ -260,6 +282,7 @@ nothing that a client can see: `DbConn::transaction` has locked the account on M
 | 43 | The attachments aren't locked before the account | another session has stored something: a deadlock |
 | 44 | The rotation saves the account with the upsert | another session has stored something: deadlocks |
 | 45 | The account isn't locked a second time, MySQL | survives, see above |
+| 46 | Saving a recovery key doesn't lock the organization first | the rotation locks in the order of everybody |
 
 The second and third survived at first. The trigger that refuses a write lost its count when the statement was undone, so
 every later write failed too and hid the ignored error. It keeps its count now.
@@ -300,17 +323,18 @@ Standalone servers answer as before, other than in these cases:
 - On MySQL and MariaDB a new account with an address that another one has is an error, as on the other databases. Saving an
   account was an upsert there that matched any unique key. It is an update or an insert now, as an upsert can't have a
   condition.
-- On PostgreSQL, reserving a file Send makes 9 round trips instead of 6, and reserving an attachment 15 instead of 12. Both
-  used one statement for the data and the revision. That can't be refused after it has compared the keys, as it would have
-  stored the data already, so they are transactions like the other writes. Saving a text Send changes in the same way.
+- On PostgreSQL, reserving a file Send makes 9 round trips instead of 8, and reserving an attachment 15 instead of 14. Both
+  used one statement for the data and the revision, which doesn't compare the keys. They are separate statements of the
+  same transaction now, as for the other writes. Saving a text Send changes in the same way.
 
 A failure of the database that isn't temporary is a 500, as the failure contract has it: trying again won't help. A trigger
 that refuses a row shows the difference. PostgreSQL gives its error the SQLSTATE P0001, which is none of an outage, so the
 answer is 500. Diesel passes on no code from SQLite, so IAM-04 takes every unknown error of SQLite for a temporary one and
 answers 503. That is on the safe side for clients, which keep their session and what they have cached.
 
-A transient failure keeps the classification of `Error::auth_storage`, which the rotation calls on the result of its
-transaction. DB-06 is changing where that happens for all transactions. Nothing here depends on the place.
+`DbConn::transaction` turns a transient failure into that 503 since DB-06, and leaves the status of every other error as it
+is. For those the rotation still calls `Error::auth_storage`, as a permanent failure of the database would be a 400
+otherwise. A refusal keeps its 409 or 400 through both.
 
 ## Known limits
 
@@ -324,8 +348,11 @@ transaction. DB-06 is changing where that happens for all transactions. Nothing 
   push to. If that fails it pushes nothing, as before, and the rotation still answers 200. The sockets don't depend on it.
 - **Folders have no revision in the request.** A folder that was renamed after the client's sync and before the request gets
   the name that the client had.
-- **A rotation holds all rows of the user until it commits.** On PostgreSQL another writer waits up to 5 seconds for one of
-  them, and then gets a 503. MySQL and MariaDB wait as long as `innodb_lock_wait_timeout` says, 50 seconds by default.
+- **A rotation holds all rows of the user until it commits.** Another writer waits for one of them as long as a rotation
+  would, and then gets a 503. On PostgreSQL these include the memberships, so the administration of an organization waits
+  for the rotations of its members. The other way around, a rotation waits for an administrative change, and a large one can
+  take [more than 5 seconds](DB-06-compound-mutations.md#behaviour-under-overload-and-long-administrative-changes). Then the
+  client has to send the rotation again.
 - **The comparison of the account is strict.** Any revision between authentication and the lock refuses the rotation, such as
   a change in an organization of the user. Nothing is written and the client can repeat it.
 - **A login request that is approved before a rotation commits** keeps the user key that it was approved with. The rotation
@@ -339,9 +366,16 @@ transaction. DB-06 is changing where that happens for all transactions. Nothing 
 
 ## For other packages
 
-- **DB-06** A write that is encrypted with the user key is covered when it revises the account in a `DbConn::transaction`,
-  and needs no check of its own. Use the methods above to save a copy of the user key. The [order of the
-  locks](#order-of-the-locks) holds for its transactions as well: memberships before items, and the accounts after both.
+- **Later writes of personal data** A write that is encrypted with the user key is covered when it revises the account in a
+  `DbConn::transaction`, and needs no check of its own. Use the methods above to save a copy of the user key. The [order of
+  the locks](#order-of-the-locks) holds for its transactions as well.
+- **Saving a membership** `Membership::save` leaves the recovery key and the upgrade token of a row that exists alone. Who
+  changes those, as accepting and enrolling do, needs `save_recovery_key` in the same transaction. An insert has all
+  columns.
+- **BUS-05** When a request has an account, the `UPDATE` in `User::write_revisions` that revises it on PostgreSQL returns
+  `(uuid, updated_at, is_replaced)` for each account. A capture of revisions can take the first two from there, after the
+  check of the third, and needs the previous revision from the locking `SELECT` before it, which only runs for several
+  accounts at once. `User::save_rotated` and `User::save` return the revision that they stored.
 - **BUS-04** The logout of a rotation is sent after the commit, and again when the client repeats a rotation that it
   doesn't know the end of. If the process ends right after the commit, nobody is told. The refresh tokens are replaced in
   the transaction, so the sessions notice at their next refresh.

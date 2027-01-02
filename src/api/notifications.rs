@@ -38,7 +38,7 @@ mod postgres;
 #[cfg(test)]
 mod tests;
 
-use local::LocalNotificationBus;
+pub(crate) use local::LocalNotificationBus;
 
 const ENVELOPE_VERSION: u16 = 1;
 
@@ -495,9 +495,9 @@ impl WebSocketUsers {
         if *NOTIFICATIONS_DISABLED {
             return;
         }
-        // Collection hints omit the user UUID and use the current time so the client syncs the collection change.
+        // Collection hints must be newer in client milliseconds even when the cipher's logical clock leads wall time.
         let (user_id, revision_date) = if collection_uuids.is_some() {
-            (None, Utc::now().naive_utc())
+            (None, Utc::now().naive_utc().max(cipher.updated_at + chrono::TimeDelta::milliseconds(1)))
         } else {
             (cipher.user_uuid.as_ref(), cipher.updated_at)
         };

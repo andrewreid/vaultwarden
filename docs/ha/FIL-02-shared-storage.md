@@ -299,14 +299,14 @@ S3 folders that differ between the replicas fail in the same ways.
 
 ## Hazards across replicas
 
-The suite pins H1 to H6, so the package that fixes one has to change its expectation. None of them needs more than one process, but
+The suite pins the remaining H1, H2, H4, H5 and H6 hazards. DB-06 closes H3 and the suite now asserts refusal of the waiting upload with no recreated row or new bytes. None of them needs more than one process, but
 a load balancer that retries on another replica, or a replica that is replaced during an upload, makes them more likely.
 
 | | What happens | Storage | Owner |
 | --- | --- | --- | --- |
 | H1 | Two uploads of the same attachment are both acknowledged, and the file is the start of one and the end of the other | File system | FIL-03 |
 | H2 | B deletes an attachment or a Send while A is storing its file. Both succeed, and the object stays without a row. The condition of a Send doesn't prevent it, unless the store answers 409 as AWS documents, and then only if there was an object to delete | S3 | FIL-03, FIL-04 for what is left |
-| H3 | B deletes an attachment while A is about to save its corrected size. Both succeed, and **the deleted attachment is back** ([ciphers.rs:1961](../../src/api/core/ciphers.rs#L1961) inserts if the row is gone) | Both | FIL-03, DB-06 |
+| H3 (closed by DB-06) | The upload reloads its reservation under the parent lock. If deletion committed first, correction returns 400 and cannot recreate the row. Byte orphaning after a later deletion remains H2. | Both | DB-06; H2 remains FIL-03 |
 | H4 | A replica that is killed during a multipart upload leaves it behind. Nothing aborts it, and it costs storage | S3 | FIL-04, and the operator's lifecycle rule |
 | H5 | A replica that is killed while storing leaves a truncated file, which the other serves with 200. **Links that were issued before the upload read the incomplete file already during any write.** An attachment can be uploaded again, which overwrites it. A Send can't, as it only checks whether a file exists: `File has already been uploaded.` | File system | FIL-03 |
 | H6 | A is killed after it sent an attachment to the store. The client uploads again through B, which is acknowledged. The store then completes the write of A, which replaces it. Harmless if both had the same bytes. A Send is protected by its condition | S3 | FIL-03 |
@@ -316,7 +316,7 @@ Found along the way:
 | | Owner |
 | --- | --- |
 | A binary without S3 support accepts `s3://` folders at startup. Reservations succeed, each upload and grant fails. A rolling update to the wrong image does this to one replica | CFG-05 and AVL-03, a check at startup |
-| An error while listing or deleting the files of a Send is ignored ([send.rs:298](../../src/db/models/send.rs#L298)), so missing `s3:ListBucket` permission is never noticed | FIL-03, OBS-02 |
+| DB-06 reports Send file cleanup errors after row deletion and emits the committed hint/event. Scheduled cleanup logs the error. Orphan reconciliation is still required. | FIL-03, OBS-02 |
 | A killed replica leaves its partial uploads in `TMP_FOLDER`. Nothing removes them | LAB-01, empty it before a start |
 | Both replicas run the purge for the same Sends and trash. The end state is right. Whether work or events are done twice was not tested | JOB-04 |
 | Limits for attachments and Sends are those of the replica that handles a request, while the use is counted for all. With different limits, one replica can accept the reservation of an attachment and the other refuse its upload. From the source, not tested | CFG-05 |
@@ -328,8 +328,7 @@ Found along the way:
   It needs a staging directory on the same file system, and for a Send it publishes with `renameat2(RENAME_NOREPLACE)` on Linux.
   A file system without support for that flag makes OpenDAL fail the upload. NFS may be one. That wasn't tested, so check Sends on NFS before choosing it.
 - A retry differs by type. That of an attachment overwrites what is there, and that of a Send is refused because something is there ([sends.rs:384](../../src/api/core/sends.rs#L384)). A fix has to tell a truncated file from a complete one.
-- H3 needs more than an `UPDATE` in place of the insert. The upload has to check that it changed a live reservation, and fail if it didn't. It also has to coordinate its end with a deletion,
-  or the bytes that it stores afterwards are orphans as in H2.
+- DB-06 reloads the live reservation under the cipher lock for H3. Coordinating later byte publication with deletion remains necessary to close H2.
 
 None of this was needed for the criteria of FIL-02.
 

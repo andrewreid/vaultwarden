@@ -1083,7 +1083,7 @@ impl Membership {
 
     /// [`Self::save`], and replaces the account recovery key with its upgrade token.
     pub async fn save_with_recovery_key(&self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+        conn.transaction(self.save_scope(), async || {
             self.save(conn).await?;
             self.save_recovery_key(conn).await
         })
@@ -1104,8 +1104,17 @@ impl Membership {
         .await
     }
 
+    /// What a save of this membership locks first. On PostgreSQL that is the organization, as for its administration.
+    fn save_scope(&self) -> RevisionScope {
+        #[cfg(postgresql)]
+        if crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Postgresql) {
+            return RevisionScope::organization(&self.org_uuid, std::slice::from_ref(&self.user_uuid));
+        }
+        RevisionScope::user(&self.user_uuid)
+    }
+
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+        conn.transaction(self.save_scope(), async || {
             // The legacy `access_all` flag reaches every collection, which a Custom role may only do through its
             // permissions, so it must never be stored on one. `set_type` takes care of this.
             if self.has_type(MembershipType::Custom) && self.access_all {
@@ -1317,6 +1326,38 @@ impl Membership {
                 .load::<Self>(conn)
         })
         .await
+    }
+
+    /// Fence every existing membership before any object or account lock.
+    pub(crate) async fn fence_all_of_user(user: &UserId, conn: &DbConn) -> Result<Vec<OrganizationId>, Error> {
+        db_run! { conn:
+            postgresql {
+                users_organizations::table.filter(users_organizations::user_uuid.eq(user))
+                    .order(users_organizations::uuid).select(users_organizations::org_uuid)
+                    .for_no_key_update().load::<OrganizationId>(conn)
+            }
+            mysql, sqlite { let _ = (conn, user); QueryResult::Ok(Vec::new()) }
+        }
+        .map_res("Error fencing memberships")
+    }
+
+    pub(crate) async fn lock_by_user_and_org(
+        user: &UserId,
+        org: &OrganizationId,
+        conn: &DbConn,
+    ) -> Result<Option<Self>, Error> {
+        assert!(conn.in_transaction());
+        db_run! { conn:
+            postgresql {
+                users_organizations::table.filter(users_organizations::user_uuid.eq(user))
+                    .filter(users_organizations::org_uuid.eq(org)).first::<Self>(conn).optional()
+            }
+            mysql, sqlite {
+                users_organizations::table.filter(users_organizations::user_uuid.eq(user))
+                    .filter(users_organizations::org_uuid.eq(org)).first::<Self>(conn).optional()
+            }
+        }
+        .map_res("Error locking organization membership")
     }
 
     pub async fn find_invited_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {

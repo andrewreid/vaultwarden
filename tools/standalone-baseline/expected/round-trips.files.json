@@ -11,9 +11,9 @@
       "SELECT devices",
       "SELECT users",
       "-- a connection from the pool",
-      "SELECT ciphers",
-      "SELECT ciphers_collections",
       "BEGIN",
+      "SELECT ciphers (personal lock or organization candidate)",
+      "SELECT ciphers_collections",
       "INSERT attachments",
       "UPDATE users",
       "COMMIT",
@@ -25,11 +25,11 @@
     ]
   },
   "attachment, upload": {
-    "roundTrips": 8,
-    "statements": 6,
+    "roundTrips": 11,
+    "statements": 9,
     "pings": 2,
     "prepared": 0,
-    "commits": 0,
+    "commits": 1,
     "waits": 0,
     "sequence": [
       "-- a connection from the pool",
@@ -37,8 +37,12 @@
       "SELECT users",
       "-- a connection from the pool",
       "SELECT attachments",
-      "2 x (SELECT ciphers)",
-      "SELECT ciphers_collections"
+      "SELECT ciphers",
+      "BEGIN",
+      "SELECT ciphers (personal lock or organization candidate)",
+      "SELECT ciphers_collections",
+      "SELECT attachments",
+      "COMMIT"
     ]
   },
   "attachment, grant": {
@@ -78,8 +82,8 @@
       "SELECT devices",
       "SELECT users",
       "-- a connection from the pool",
-      "SELECT org_policies",
       "BEGIN",
+      "SELECT org_policies",
       "INSERT sends",
       "UPDATE users",
       "COMMIT"
@@ -115,8 +119,8 @@
     ]
   },
   "file Send, grant": {
-    "roundTrips": 3,
-    "statements": 2,
+    "roundTrips": 6,
+    "statements": 5,
     "pings": 1,
     "prepared": 0,
     "commits": 1,
@@ -124,7 +128,10 @@
     "sequence": [
       "-- a connection from the pool",
       "SELECT sends",
-      "UPDATE users (with UPDATE sends)"
+      "BEGIN",
+      "SELECT sends",
+      "UPDATE users (with UPDATE sends)",
+      "COMMIT"
     ]
   }
 }

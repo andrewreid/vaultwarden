@@ -862,6 +862,9 @@ pub async fn emergency_request_timeout_job(pool: DbPool) {
         }
 
         if CONFIG.mail_enabled() {
+            if !conn.may_continue().await {
+                return;
+            }
             if let Err(e) = mail::send_emergency_access_recovery_timed_out(
                 &grantor_user.email,
                 &grantee_user.name,
@@ -872,6 +875,9 @@ pub async fn emergency_request_timeout_job(pool: DbPool) {
                 error!("Failed to send emergency access recovery time-out email for '{}': {e}", emer.uuid);
             }
 
+            if !conn.may_continue().await {
+                return;
+            }
             if let Err(e) = mail::send_emergency_access_recovery_approved(&grantee_user.email, &grantor_user.name).await
             {
                 error!("Failed to send emergency access recovery approved email for '{}': {e}", emer.uuid);
@@ -950,11 +956,15 @@ pub async fn emergency_notification_reminder_job(pool: DbPool) {
 
         // Only update the last notification date
         // Updating the whole record could cause issues when the emergency_request_timeout_job is also active
-        if let Err(e) = emer.update_last_notification_date_and_save(&now, &conn).await {
+        let record = async || emer.update_last_notification_date_and_save(&now, &conn).await;
+        if let Err(e) = conn.leased(record).await {
             error!("Unable to update emergency access reminder date for '{}': {e}", emer.uuid);
             continue;
         }
 
+        if CONFIG.mail_enabled() && !conn.may_continue().await {
+            return;
+        }
         if CONFIG.mail_enabled()
             && let Err(e) = mail::send_emergency_access_recovery_reminder(
                 &grantor_user.email,

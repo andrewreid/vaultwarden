@@ -62,13 +62,18 @@ for ref in "${image}" "${postgres}"; do
 done
 
 child=""
+run_errors=""
+remove_store() {
+  # Docker keeps the anonymous volume of the image otherwise
+  if [[ "${cli}" == docker ]]; then docker rm --force --volumes "${name}"; else container rm --force "${name}"; fi > /dev/null
+}
 cleanup() {
   local status=$? failed="" ref users
   trap - EXIT
   trap '' INT TERM
+  rm -f "${run_errors}"
   if "${cli}" inspect "${name}" > /dev/null 2>&1; then
-    # Docker keeps the anonymous volume of the image otherwise
-    if [[ "${cli}" == docker ]]; then docker rm --force --volumes "${name}"; else container rm --force "${name}"; fi > /dev/null \
+    remove_store \
       || { echo "Could not remove the container ${name}" >&2; failed=1; }
   fi
   for ref in ${absent[@]+"${absent[@]}"}; do
@@ -112,10 +117,21 @@ trap cleanup EXIT
 trap 'interrupted 130' INT
 trap 'interrupted 143' TERM
 
-port="$(node -p 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); }); ""' | head -n 1)"
-run "${cli}" run --detach --name "${name}" --cpus 2 --memory 1G --publish "127.0.0.1:${port}:8333" \
-  --env AWS_ACCESS_KEY_ID=fixture-key --env AWS_SECRET_ACCESS_KEY=fixture-secret \
-  "${image}" server -s3 -dir=/data -ip=127.0.0.1 -ip.bind=0.0.0.0 > /dev/null
+# Nothing holds the port until the runtime publishes it, so another process can take it in between
+run_errors="$(mktemp)"
+for attempt in 1 2 3 4 5; do
+  port="$(node -p 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); }); ""' | head -n 1)"
+  status=0
+  run "${cli}" run --detach --name "${name}" --cpus 2 --memory 1G --publish "127.0.0.1:${port}:8333" \
+    --env AWS_ACCESS_KEY_ID=fixture-key --env AWS_SECRET_ACCESS_KEY=fixture-secret \
+    "${image}" server -s3 -dir=/data -ip=127.0.0.1 -ip.bind=0.0.0.0 > /dev/null 2> "${run_errors}" || status=$?
+  cat "${run_errors}" >&2
+  [[ "${status}" != 0 ]] || break
+  if [[ "${attempt}" == 5 ]] || ! grep -qiE "address already in use|port is already allocated" "${run_errors}"; then
+    exit "${status}"
+  fi
+  remove_store 2> /dev/null || true
+done
 
 export VW_FAULT_STORAGE=s3
 export VW_FAULT_S3_UPSTREAM="s3://fixture-bucket?endpoint=http://127.0.0.1:${port}&region=us-west-2&access_key_id=fixture-key&secret_access_key=fixture-secret&enable_virtual_host_style=false"

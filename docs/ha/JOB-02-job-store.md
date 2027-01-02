@@ -95,8 +95,8 @@ the handler ended. That is what the scheduler owes a store.
 
 **What a store owes the scheduler can't be tested with the local one.** A store that discards every renewal, completion and
 failure, and never recovers a run, looks the same as the local store, because that is what the local store does. So
-`lifecycle_smoke_test` only shows that the operations work on a claim one after the other. It isn't evidence for the third
-column above, and fails for a store that declares any capability. JOB-03 supplies the assertions for those, in place of
+`store_lifecycle_contract` only shows that the operations work on a claim one after the other. It isn't evidence for the third
+column above, and each provider additionally verifies its declared capabilities. JOB-03 supplies the assertions for those, in place of
 that check.
 
 ### What came of a run
@@ -116,7 +116,9 @@ locally. A store that retries does, so JOB-05 has to make those handlers return 
 
 | `JobStoreError` | Meaning | What the holder or caller does |
 |---|---|---|
-| `Unavailable` | Nothing was done | No new run. A claim lasts until the time that it had |
+| `Unavailable` | Nothing was done, and it may work later | No new run. A claim lasts until the time that it had |
+| `Failed` | Nothing was done, and it isn't an outage. Added by [JOB-04](JOB-04-leases.md) | The same |
+| `NotPermitted` | Nothing was done. The database role may not end the session of an earlier holder. Added by [JOB-04](JOB-04-leases.md#the-permission-that-it-needs) | The same. It doesn't pass by itself |
 | `Stale` | The claim isn't current | Stop: no more durable work, and nothing sent |
 | `Ambiguous` | It may have been done or not | After `claim`: don't run. If it was granted, it expires and is recovered. After `renew`: count from the last renewal that is known to have worked. After `complete` or `fail`: leave it, as the run may be recovered and done again |
 
@@ -230,12 +232,13 @@ evaluations of jobs and 13,200 runs agreed, over three days of all default sched
   - Use database time for expiry, and fence by owner and generation.
   - Surface the errors of the store. The path that there is now is silent, as the local store has none.
   - Call `renew` and `recover`, which nothing does so far, and remove the `allow(dead_code)` from what is then used.
-  - Supply the assertions for what the store declares, in place of the check in `lifecycle_smoke_test`. They need two
-    distinct owners, and have to cover expiry, takeover, a stale completion, a completed run that is claimed again, and the
-    recovery of a claim whose grant was ambiguous.
+  - Run `store_lifecycle_contract` and add assertions for the store's declared capabilities with two distinct owners,
+    including stale completion and a completed run that is claimed again. JOB-04 adds expiry, takeover and recovery
+    of a claim whose grant was ambiguous when the store declares `Fenced`.
   - `Job` has no persisted name yet. Give each one that doesn't change when the code does.
   - Handlers still go by the clock of the process, see JOB-01. `jobs::now()` is the one place to change that.
-- **JOB-04**: the check inside the transactions of the handlers, and the stop at 50 s.
+- **JOB-04**: the check inside the transactions of the handlers, and the stop at 50 s. Done, see
+  [JOB-04](JOB-04-leases.md). Handlers are now called with the lease of their run, which is `None` for the local store.
 - **JOB-05**
   - Eight handlers report success even when they have logged a failure. Retries need outcomes with types.
   - The order of the jobs can't enforce that timeouts are evaluated before reminders. It only orders their dispatch, and

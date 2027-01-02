@@ -29,9 +29,9 @@
       "SELECT devices",
       "SELECT users",
       "-- a connection from the pool",
-      "SELECT ciphers",
-      "SELECT ciphers_collections",
       "BEGIN",
+      "SELECT ciphers (personal lock or organization candidate)",
+      "SELECT ciphers_collections",
       "INSERT ciphers",
       "UPDATE users",
       "COMMIT"

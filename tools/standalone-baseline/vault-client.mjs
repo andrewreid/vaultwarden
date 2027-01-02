@@ -70,6 +70,8 @@ export class Vault {
     password = PASSWORD;
     userKey = newKey();
     keys = keyPair();
+    isMember = true;
+    #collectionId;
     #reader;
 
     constructor(device) {
@@ -256,6 +258,26 @@ export class Vault {
         };
         const path = `/api/organizations/${this.organizationId}/users/${this.membershipId}`;
         return Object.assign((device = this.owner.device) => device.call("PUT", path, body), { collectionId: id });
+    }
+
+    // A collection of the organization that the account can write to
+    async collection() {
+        if (!this.#collectionId) {
+            const change = await this.memberChange();
+            assert.equal((await change()).status, 200);
+            this.#collectionId = change.collectionId;
+        }
+        return this.#collectionId;
+    }
+
+    // What is in an item of the organization is under a key that the account has nothing to do with
+    sharedItemData(name, extra) {
+        return { ...this.itemData(name, { key: newKey() }), organizationId: this.organizationId, ...extra };
+    }
+
+    async addSharedItem(name, extra) {
+        const body = { cipher: this.sharedItemData(name, extra), collectionIds: [await this.collection()] };
+        return this.owner.device.ok("POST", "/api/ciphers/create", body);
     }
 
     // The administrators of the organization can recover the account
@@ -491,7 +513,7 @@ export class Vault {
             assert.ok(open(previous, token.wrappedUserKey2).equals(userKey), "the upgrade token has another user key");
             assert.ok(opens("the upgrade token", () => open(userKey, token.wrappedUserKey1)).equals(previous));
             assert.equal(shared["organization upgrade token"], shared["upgrade token"]);
-        } else {
+        } else if (this.isMember) {
             isUserKey("the organization", this.organizationKeys.private, shared["organization"]);
             assert.equal(shared["organization upgrade token"], "");
         }
@@ -535,12 +557,13 @@ export class Vault {
         const concat = (name, column) => process.env.VW_BASELINE_DATABASE_URL?.startsWith("mysql:")
             ? `CONCAT('${name}=', COALESCE(${column}, ''))`
             : `'${name}=' || COALESCE(${column}, '')`;
-        const query = columns.map(([name, column, from]) => `SELECT ${concat(name, column)} FROM ${from}`).join(" UNION ALL ");
+        const isThere = ([, , from]) => this.isMember || !from.startsWith("users_organizations");
+        const query = columns.filter(isThere).map(([name, column, from]) => `SELECT ${concat(name, column)} FROM ${from}`).join(" UNION ALL ");
         const rows = (await sql(this.recorder.server, query)).map((row) => {
             const at = row.indexOf("=");
             return [row.slice(0, at), row.slice(at + 1)];
         });
-        assert.equal(rows.length, columns.length);
+        assert.equal(rows.length, columns.filter(isThere).length);
         return Object.fromEntries(rows);
     }
 }

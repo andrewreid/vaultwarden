@@ -8,6 +8,7 @@ use std::{
 use job_scheduler_ng::Schedule;
 use reqwest::Url;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
+use serde_json::json;
 
 use crate::{
     error::Error,
@@ -19,7 +20,6 @@ use crate::{
 };
 
 mod manager;
-#[allow(dead_code, reason = "pending managed startup integration")]
 mod release;
 #[allow(dead_code, reason = "metadata for managed configuration, pending provider integration")]
 pub(crate) mod schema;
@@ -29,9 +29,8 @@ mod tests;
 
 use manager::ConfigManager;
 pub use store::ConfigFileStatus;
-use store::JsonFileConfigStore;
-#[allow(unused_imports, reason = "pending provider integration")]
-pub(crate) use store::ManagedJsonRelease;
+use store::SelectedConfigStore;
+pub(crate) use store::{JsonFileConfigStore, ManagedJsonRelease};
 
 pub static SKIP_CONFIG_VALIDATION: AtomicBool = AtomicBool::new(false);
 
@@ -55,18 +54,39 @@ pub static CONFIG: LazyLock<Config> = LazyLock::new(|| {
 });
 
 pub struct Config {
-    manager: ConfigManager<JsonFileConfigStore>,
+    manager: ConfigManager<SelectedConfigStore>,
+    managed_revision: Option<&'static str>,
     templates: Handlebars<'static>,
     rocket_shutdown_handle: Mutex<Option<rocket::Shutdown>>,
 }
 
+/// As `load_dotenv` reports it for a standalone server, without the text of the line.
+fn refuse_dotenv(env_file: &str, line: Option<usize>) -> ! {
+    let line = line.map_or_else(String::new, |line| format!("\nIn the entry that ends on line {line}"));
+    println!(
+        "[ERROR] Failed parsing environment file: `{env_file}`{line}\nThe text isn't shown on a managed server, as it can \
+         have a credential.\nPlease fix and restart!\n"
+    );
+    exit(255);
+}
+
 fn load_dotenv() {
     let env_file = get_env("ENV_FILE").unwrap_or_else(|| String::from(".env"));
+    // A value with a NUL byte isn't an error of dotenv, but a panic that shows it
+    if crate::provider::asks_for_managed()
+        && let Some(line) = release::malformed_dotenv_line(&env_file)
+    {
+        refuse_dotenv(&env_file, Some(line));
+    }
     match dotenvy::from_path(&env_file) {
         Ok(()) => {
             println!("[INFO] Using environment file `{env_file}` for configuration.\n");
         }
         Err(e) => match e {
+            // The file itself can ask for a managed server, before the line with the error
+            dotenvy::Error::LineParse(..) if crate::provider::asks_for_managed() => {
+                refuse_dotenv(&env_file, release::malformed_dotenv_line(&env_file));
+            }
             dotenvy::Error::LineParse(msg, pos) => {
                 println!(
                     "[ERROR] Failed parsing environment file: `{env_file}`\nNear {msg:?} on position {pos}\nPlease fix and restart!\n"
@@ -100,6 +120,15 @@ fn load_dotenv() {
 }
 
 macro_rules! make_config {
+    ( @managed_support Secret, $value:expr, $ty:ident, $none_action:ident ) => {
+        make_config! { @support Password, $value, $ty, $none_action }
+    };
+    ( @managed_support DerivedSensitive, $value:expr, $ty:ident, $none_action:ident ) => {
+        make_config! { @support PrivacyMask, $value, $ty, $none_action }
+    };
+    ( @managed_support Public, $value:expr, $ty:ident, $none_action:ident ) => {
+        make_config! { @support Plain, $value, $ty, $none_action }
+    };
     ( @support PrivacyMask, $value:expr, String, $none_action:ident ) => {
         privacy_mask(make_config! { @support Plain, $value, String, $none_action })
     };
@@ -179,7 +208,6 @@ macro_rules! make_config {
             $none_action:ident $(, $default:expr)?;
         )+},
     )+) => {
-        #[allow(dead_code, reason = "pending provider integration")]
         pub(crate) const FIELD_METADATA: &[schema::Field] = &[
             $($(schema::Field {
                 name: stringify!($name),
@@ -298,8 +326,16 @@ macro_rules! make_config {
             fn from_env() -> Self {
                 // dotenv replaces variables that aren't valid Unicode, but its own errors come first
                 let encoding = crate::provider::check_input_encoding();
+                let garbled = release::garbled_input();
                 load_dotenv();
-                if let Err(refusal) = encoding.and_then(|()| crate::provider::resolve()) {
+                // A managed server takes nothing from a variable that it can't read, where a standalone one ignores it
+                let environment = encoding.and_then(|()| crate::provider::resolve()).and_then(|selection| {
+                    if selection.independent.is_some() {
+                        release::check_environment(garbled)?;
+                    }
+                    Ok(())
+                });
+                if let Err(refusal) = environment {
                     crate::provider::refuse(refusal);
                 }
 
@@ -387,7 +423,6 @@ macro_rules! make_config {
         struct ConfigItems { $($( $name: make_config! {@type $ty, $none_action}, )+)+ }
 
         impl ConfigItems {
-            #[allow(dead_code, reason = "pending managed startup integration")]
             fn fingerprint_values(&self) -> std::collections::BTreeMap<&'static str, serde_json::Value> {
                 let mut values = std::collections::BTreeMap::new();
                 $($(make_config! { @insert_policy $scope, values, $name, self.$name, $sensitivity, $none_action })+)+
@@ -504,14 +539,17 @@ macro_rules! make_config {
 
                 let active = self.manager.active();
                 let cfg = &active.config;
-
-                serde_json::Value::Object({
-                    let mut json = serde_json::Map::new();
-                    $($(
-                        json.insert(String::from(stringify!($name)), make_config! { @support $display, cfg.$name, $ty, $none_action });
-                    )+)+
-                    json
-                })
+                let managed = self.managed_revision().is_some();
+                let mut json = serde_json::Map::new();
+                $($(
+                    let value = if managed {
+                        make_config! { @managed_support $sensitivity, cfg.$name, $ty, $none_action }
+                    } else {
+                        make_config! { @support $display, cfg.$name, $ty, $none_action }
+                    };
+                    json.insert(String::from(stringify!($name)), value);
+                )+)+
+                serde_json::Value::Object(json)
             }
 
             pub fn get_overrides(&self) -> Vec<&'static str> {
@@ -1010,6 +1048,12 @@ fn check_iterations(iterations: i32, key: &str) -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+/// The format of `LOG_LEVEL` in lower case: a level, and then the levels of single targets.
+pub fn log_level_format() -> Result<regex::Regex, regex::Error> {
+    let levels = log::LevelFilter::iter().map(|lvl| lvl.as_str().to_lowercase()).collect::<Vec<String>>().join("|");
+    regex::Regex::new(&format!("^({levels})((,[^,=]+=({levels}))*)$"))
 }
 
 fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
@@ -1595,21 +1639,73 @@ pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
 ];
 
 impl Config {
+    pub(crate) fn managed_revision(&self) -> Option<&'static str> {
+        self.managed_revision
+    }
+
+    pub(crate) fn managed_edit_refusal(&self) -> Option<Error> {
+        let revision = self.managed_revision()?;
+        Some(Error::new_msg(format!(
+            "Configuration is managed by release {revision}. Deploy a new release to change it."
+        )))
+    }
+
+    pub(crate) fn ha_diagnostics(&self) -> Option<serde_json::Value> {
+        let selection = crate::provider::selection();
+        let independent = selection.independent.as_ref()?;
+        let intended_revision = independent.policy_revision.as_ref()?.as_str();
+        let applied_revision = self.managed_revision()?;
+        let report = crate::provider::report()?;
+        // Startup records a report only after activating the release whose bytes matched the pin.
+        Some(json!({
+            "mode": selection.config_mode.name(),
+            "profile": selection.profile.name(),
+            "deployment_id": independent.deployment_id,
+            "site_id": independent.site_id,
+            "intended_revision": intended_revision,
+            "applied_revision": applied_revision,
+            "policy_fingerprint": report.policy_fingerprint,
+            "local_settings": report.local_settings,
+            "providers": {
+                "config": selection.config.name(),
+                "bus": selection.bus.name(),
+                "jobs": selection.jobs.name(),
+                "availability": selection.availability.name(),
+            },
+        }))
+    }
+
     pub async fn load() -> Result<Self, Error> {
         // Loading from env and file
         let env = ConfigBuilder::from_env();
-        let data_folder = get_env("DATA_FOLDER").unwrap_or_else(|| String::from("data"));
-        let path = get_env("CONFIG_FILE").unwrap_or_else(|| storage::join_path(&data_folder, "config.json"));
-        let manager = ConfigManager::load(env, JsonFileConfigStore::new(path.clone()), &path).await?;
+        let selection = crate::provider::selection();
+        let manager = if let Some(independent) = &selection.independent {
+            release::start(&env, selection, independent)
+                .await
+                .unwrap_or_else(|refusal| crate::provider::refuse(refusal))
+        } else {
+            let data_folder = get_env("DATA_FOLDER").unwrap_or_else(|| String::from("data"));
+            let path = get_env("CONFIG_FILE").unwrap_or_else(|| storage::join_path(&data_folder, "config.json"));
+            let store = SelectedConfigStore::Json(JsonFileConfigStore::new(path.clone()));
+            ConfigManager::load(env, store, &path).await?
+        };
 
         Ok(Self {
             templates: load_templates(&manager.active().config.templates_folder),
             manager,
+            managed_revision: selection
+                .independent
+                .as_ref()
+                .and_then(|i| i.policy_revision.as_ref())
+                .map(crate::provider::Revision::as_str),
             rocket_shutdown_handle: Mutex::new(None),
         })
     }
 
     pub async fn update_config(&self, other: ConfigBuilder, ignore_non_editable: bool) -> Result<(), Error> {
+        if let Some(refusal) = self.managed_edit_refusal() {
+            return Err(refusal);
+        }
         // TODO: Remove values that are defaults
         let mut builder = other;
 
@@ -1685,6 +1781,9 @@ impl Config {
     }
 
     pub async fn delete_user_config(&self) -> Result<(), Error> {
+        if let Some(refusal) = self.managed_edit_refusal() {
+            return Err(refusal);
+        }
         // Invalidate CSS Cache because several config items might have impact on the rendered CSS
         self.manager.reset(crate::api::invalidate_css_cache).await
     }

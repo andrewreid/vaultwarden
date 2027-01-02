@@ -875,22 +875,21 @@ impl User {
                         .load::<UserId>(conn).map_res("Error locking users affected by the change")?;
                 }
                 if let Some(account) = account {
-                    // The same statement tells whether the user key was replaced, to save a round trip
+                    // The same statement tells whether the user key was replaced, to save a round trip. It also returns
+                    // the revision of each account, for whoever announces those.
                     let replaced = users::uuid
                         .eq(&account.user)
                         .and(users::private_key.is_distinct_from(&account.private_key));
-                    return diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
-                        .set(users::updated_at.eq(postgresql_revision_at!(now)))
-                        .returning(replaced)
-                        .get_results::<bool>(conn)
-                        .map_res("Error updating user revisions")
-                        .and_then(|replaced| {
-                            if replaced.contains(&true) {
-                                Err(Self::stale_key_error())
-                            } else {
-                                Ok(())
-                            }
-                        });
+                    let revised: Vec<(UserId, NaiveDateTime, bool)> =
+                        diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
+                            .set(users::updated_at.eq(postgresql_revision_at!(now)))
+                            .returning((users::uuid, users::updated_at, replaced))
+                            .get_results(conn)
+                            .map_res("Error updating user revisions")?;
+                    if revised.iter().any(|(_, _, is_replaced)| *is_replaced) {
+                        return Err(Self::stale_key_error());
+                    }
+                    return Ok(());
                 }
                 retry(|| {
                     diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
@@ -993,11 +992,12 @@ impl User {
         Self::try_find_by_uuid(uuid, conn).await.ok().flatten()
     }
 
-    /// Acquire the account lock as the first statement of a factor-removal transaction.
+    /// Serialize factor removals after their membership fences.
     pub(crate) async fn lock_factor_removal(uuid: &UserId, conn: &DbConn) -> QueryResult<()> {
         let query = users::table.filter(users::uuid.eq(uuid)).select(users::uuid);
         db_run! { conn:
-            mysql, postgresql { query.for_update().first::<UserId>(conn).map(|_| ()) }
+            postgresql { query.for_no_key_update().first::<UserId>(conn).map(|_| ()) }
+            mysql { query.for_update().first::<UserId>(conn).map(|_| ()) }
             // The transaction already acquired SQLite's writer lock.
             sqlite { query.first::<UserId>(conn).map(|_| ()) }
         }

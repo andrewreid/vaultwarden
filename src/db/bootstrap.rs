@@ -3,13 +3,18 @@
 //!
 //! In order: `connect`, `verify_deployment`, `migrate`, the conversions of `TwoFactor` inside `exclusively`, and then, once
 //! that connection is closed, `DbPool::open`. `DbPool::from_config` runs them for a standalone server, which
-//! has no deployment to verify.
+//! has no deployment to verify. `admit` runs them for a managed one, whose pool is then `DbPool::open_deployment`.
 
-use std::time::Duration;
+use std::{
+    io::{self, Write},
+    panic, thread,
+    time::Duration,
+};
 
 use diesel::{Connection, ConnectionError};
 
-use super::{DbConnInner, DbConnType};
+use super::{DbConnInner, DbConnType, models::TwoFactor};
+use crate::provider::{Independent, Refusal, refuse};
 
 /// Opens a single connection. SQLite creates the database if it doesn't exist, unless the URL says otherwise. How long it
 /// may take is up to the URL and the driver.
@@ -26,7 +31,6 @@ pub(crate) fn connect(conn_type: &DbConnType, url: &str) -> Result<DbConnInner, 
 
 /// What precedes the ID of the deployment in the comment of a PostgreSQL database. See docs/ha/DB-03-serialized-migrations.md.
 #[cfg(postgresql)]
-#[allow(dead_code, reason = "pending provider integration")]
 const DEPLOYMENT_COMMENT: &str = "vaultwarden deployment ";
 
 /// Reads the comment of the database that the session is connected to, as one nullable text. Every session that compares
@@ -103,7 +107,9 @@ pub(crate) const MIGRATION_WAIT: Duration = Duration::from_secs(30);
 pub(crate) enum MigrationError {
     /// Another server is in a step all this time, on the connection with this process ID, if PostgreSQL told it.
     Held(Option<i32>),
-    /// The database didn't answer before the step began.
+    /// Managed startup reached a non-writer. Wait unready, then reconnect within the startup budget.
+    NotWriter,
+    /// The database didn't answer before the step began. Or a managed server lost its connection in a step.
     Unavailable(diesel::result::Error),
     /// The database has these migrations, which this build doesn't know, and `Incompatible::Refuse` was asked for.
     Unknown(Vec<String>),
@@ -113,6 +119,8 @@ pub(crate) enum MigrationError {
     Failed(String),
     /// The migrations are applied, but the connection didn't get the settings that the conversions need.
     Settings(diesel::r2d2::Error),
+    /// Once the server had its turn, the database wasn't that of its deployment.
+    Deployment(DeploymentError),
 }
 
 /// What to do if the database speaks the protocol of PostgreSQL, but isn't what servers need to share it: it has migrations
@@ -123,7 +131,7 @@ pub(crate) enum Incompatible {
     /// Say so in a warning, and go on. This is what a standalone server does.
     Warn,
     /// Change nothing. For a server that is managed, see CFG-05 in docs/ha/DB-03-serialized-migrations.md.
-    #[allow(dead_code, reason = "pending provider integration")]
+    #[cfg_attr(not(postgresql), allow(dead_code))]
     Refuse,
 }
 
@@ -135,6 +143,8 @@ pub(crate) struct Turns {
     pub(super) incompatible: Incompatible,
     /// The database has no locks, and `incompatible` allows that.
     unserialized: bool,
+    /// The deployment that the database has to belong to at each turn. A standalone server has none.
+    deployment_id: Option<String>,
 }
 
 impl Turns {
@@ -143,6 +153,15 @@ impl Turns {
             wait,
             incompatible,
             unserialized: false,
+            deployment_id: None,
+        }
+    }
+
+    /// For a server that only changes the database of its deployment, and only if it knows all that is in there.
+    pub(crate) fn of_deployment(wait: Duration, deployment_id: &str) -> Self {
+        Self {
+            deployment_id: Some(deployment_id.to_owned()),
+            ..Self::new(wait, Incompatible::Refuse)
         }
     }
 }
@@ -190,7 +209,7 @@ pub(super) mod postgresql_lock {
         sql_types::{BigInt, Bool, Integer},
     };
 
-    use super::{DbConnInner, Incompatible, MigrationError, Turns};
+    use super::{DbConnInner, Incompatible, MigrationError, Turns, verify_deployment};
 
     /// Applications that share the database share the keys too, so this isn't a small number. `pg_locks` shows it in two
     /// halves, as the class 1987538281 and the object 1735549300.
@@ -202,10 +221,11 @@ pub(super) mod postgresql_lock {
     /// can have as its default, it would see what was there before it asked for the lock.
     const SEE_WHAT_OTHERS_STORED: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 
-    /// The other columns let PostgreSQL end the transaction, and with it the lock, if the server that has it is gone or
-    /// hangs. It does that after 30 seconds without a statement. That works through a connection pooler too, which still
-    /// answers for a server that is gone. The keep-alives notice one that is gone during a statement, or while it gets the
-    /// answer. All of them end with the transaction.
+    /// The other columns limit how long a server that is gone or hangs keeps the lock: PostgreSQL ends its session, and with
+    /// it the transaction, after 30 seconds in the transaction without a statement. That works through a connection pooler
+    /// too, which still answers for a server that is gone. None of them limits a statement that runs, as PostgreSQL doesn't
+    /// look at the connection meanwhile. The keep-alives only tell it that a peer has vanished, once it uses the connection
+    /// again. All of them end with the transaction. See "Waiting" in docs/ha/DB-03-serialized-migrations.md.
     const TRY_LOCK: &str = "SELECT pg_catalog.pg_try_advisory_xact_lock($1) AS acquired, \
         pg_catalog.set_config('idle_in_transaction_session_timeout', '30s', true), \
         pg_catalog.set_config('tcp_keepalives_idle', '30', true), \
@@ -268,6 +288,8 @@ pub(super) mod postgresql_lock {
             let mut is_done = false;
             let result = conn.transaction(|conn| {
                 conn.batch_execute(SEE_WHAT_OTHERS_STORED)?;
+                // Refuse is the managed bootstrap contract; Warn preserves standalone SQL exactly.
+                check_writer(conn, turns)?;
                 if !try_lock(postgresql(conn)).map_err(no_locks_or_error)? {
                     let is_over = started.elapsed() >= wait;
                     return Err(Rollback::Held(if is_over {
@@ -276,10 +298,25 @@ pub(super) mod postgresql_lock {
                         None
                     }));
                 }
+                // Again with the lock, as the database can have changed hands or its role while this server waited for it
+                check_writer(conn, turns)?;
+                if let Some(deployment_id) = &turns.deployment_id {
+                    verify_deployment(conn, deployment_id)
+                        .map_err(|e| Rollback::Step(MigrationError::Deployment(e)))?;
+                }
                 let result = step(conn).map_err(Rollback::Step)?;
                 is_done = true;
                 Ok(result)
             });
+            // Nothing of the step is stored, or all of it if only the answer to COMMIT was lost. The next connection of a
+            // managed server finds out which, as each step reads what is left to do. The driver itself knows whether it still
+            // has its connection, so this doesn't depend on what an error says.
+            if turns.deployment_id.is_some()
+                && matches!(result, Err(Rollback::Step(MigrationError::Failed(_)) | Rollback::Database(_)))
+                && let Err(lost) = postgresql(conn).version()
+            {
+                return Err(MigrationError::Unavailable(lost));
+            }
             match result {
                 Ok(result) => return Ok(result),
                 Err(Rollback::Step(e)) => return Err(e),
@@ -306,6 +343,18 @@ pub(super) mod postgresql_lock {
             }
             sleep(POLL_INTERVAL.min(wait));
         }
+    }
+
+    fn check_writer(conn: &mut DbConnInner, turns: &Turns) -> Result<(), Rollback> {
+        if turns.incompatible == Incompatible::Refuse {
+            super::super::writer::verify(conn).map_err(|e| match e {
+                Error::DatabaseError(diesel::result::DatabaseErrorKind::ReadOnlyTransaction, _) => {
+                    Rollback::Step(MigrationError::NotWriter)
+                }
+                e => Rollback::Database(e),
+            })?;
+        }
+        Ok(())
     }
 
     /// Only if the database itself says that it doesn't have what was asked for. After any other error it may well have
@@ -357,11 +406,140 @@ pub(crate) fn migrate(
     Ok(())
 }
 
-#[allow(unused_imports, reason = "pending provider integration")]
+/// Brings the database of an independent bootstrap to the schema of this build, and its credentials to the current format.
+/// It only connects to the one that `DATABASE_URL` names, and changes nothing unless that belongs to the deployment.
+///
+/// It returns once nothing is left to do and the connection is closed, or with why this server can't be admitted. This runs
+/// before the logger, so what it has to say goes to stderr, and never has a text of the driver, which can name the host and
+/// the user.
+pub(crate) fn admit(independent: &Independent) -> Result<(), Refusal> {
+    try_again(independent.db_attempts.get(), RETRY_INTERVAL, |wait| admit_once(independent, wait))
+}
+
+/// Calls `attempt` with how long it may wait for the lock, until it succeeds or it is no use to go on.
+///
+/// While another server migrates this waits without a limit. It only takes `attempts` that found no database, and as many
+/// that found one which isn't the writer. Neither counts for the other, so a failover can't use up what is left for an outage.
+pub(super) fn try_again(
+    attempts: u32,
+    interval: Duration,
+    mut attempt: impl FnMut(Duration) -> Result<(), Setback>,
+) -> Result<(), Refusal> {
+    let mut failures = 0;
+    let mut read_only = 0;
+    // The first round doesn't wait, so that somebody who watches is told at once
+    let mut wait = Duration::ZERO;
+    loop {
+        match attempt(wait) {
+            Ok(()) => return Ok(()),
+            Err(Setback::Held) => {
+                let text = "Another server is migrating the database, waiting until it is done";
+                let _written = writeln!(io::stderr(), "{text}");
+                wait = MIGRATION_WAIT;
+            }
+            Err(Setback::Unavailable) => {
+                failures += 1;
+                if failures >= attempts {
+                    return Err(Refusal::unavailable("database: unavailable"));
+                }
+                thread::sleep(interval);
+            }
+            Err(Setback::NotWriter) => {
+                if read_only == 0 {
+                    let text = "The database isn't the writer, waiting until it is";
+                    let _written = writeln!(io::stderr(), "{text}");
+                }
+                read_only += 1;
+                if read_only >= attempts {
+                    return Err(Refusal::unavailable("database: not the writer"));
+                }
+                thread::sleep(interval);
+            }
+            Err(Setback::Refused(refusal)) => return Err(refusal),
+        }
+    }
+}
+
+/// As `util::retry_db` has it
+const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Why one try of `admit` didn't get to the end.
+#[derive(Debug)]
+pub(super) enum Setback {
+    /// Another server had the lock for the whole round. This isn't a failure.
+    Held,
+    /// The database is a standby or read-only, and nothing was changed there.
+    NotWriter,
+    Unavailable,
+    Refused(Refusal),
+}
+
+/// One connection, from its start to its end.
+fn admit_once(independent: &Independent, wait: Duration) -> Result<(), Setback> {
+    let deployment_id = &independent.deployment_id;
+    let mut conn = connect_within(&independent.database, independent.db_timeout)?;
+    let refuse = |e| Setback::from((e, deployment_id.as_str()));
+    // Without the lock, so that it doesn't wait for that of another deployment
+    verify_deployment(&mut conn, deployment_id).map_err(MigrationError::Deployment).map_err(refuse)?;
+    let mut turns = Turns::of_deployment(wait, deployment_id);
+    migrate(&mut conn, false, &mut turns).map_err(refuse)?;
+    exclusively(&mut conn, &mut turns, convert_credentials).map_err(refuse)
+}
+
+/// The conversions can panic with what the driver said, and a release build doesn't unwind. So until they are done a panic
+/// ends the process with the refusal of any other failed step.
+fn convert_credentials(conn: &mut DbConnInner) -> Result<(), MigrationError> {
+    let hook = panic::take_hook();
+    panic::set_hook(Box::new(|_| refuse(migration_failed())));
+    let converted =
+        TwoFactor::migrate_u2f_to_webauthn(conn).and_then(|()| TwoFactor::migrate_credential_to_passkey(conn));
+    panic::set_hook(hook);
+    converted.map_err(|e| MigrationError::Failed(e.to_string()))
+}
+
+fn migration_failed() -> Refusal {
+    Refusal::unavailable("migration: failed")
+}
+
+impl From<ConnectError> for Setback {
+    fn from(error: ConnectError) -> Self {
+        match error {
+            ConnectError::TimedOut | ConnectError::Failed => Self::Unavailable,
+            // Another try would leave one more of them behind
+            ConnectError::Unfinished => Self::Refused(Refusal::unavailable("database: unavailable")),
+        }
+    }
+}
+
+/// The error, and the deployment that the server belongs to.
+impl From<(MigrationError, &str)> for Setback {
+    fn from((error, deployment_id): (MigrationError, &str)) -> Self {
+        Self::Refused(match error {
+            MigrationError::Held(_) => return Self::Held,
+            MigrationError::NotWriter => return Self::NotWriter,
+            MigrationError::Unavailable(_) | MigrationError::Deployment(DeploymentError::Unavailable) => {
+                return Self::Unavailable;
+            }
+            MigrationError::Deployment(e @ DeploymentError::Missing) => Refusal::config(format!(
+                "deployment: {e}. If it is the right one, its owner can set it with\n  \
+                COMMENT ON DATABASE <database> IS 'vaultwarden deployment {deployment_id}';"
+            )),
+            MigrationError::Deployment(e) => Refusal::config(format!("deployment: {e}")),
+            MigrationError::Unknown(versions) => Refusal::config(format!(
+                "migration: the database has migrations this version doesn't know: {}",
+                versions.join(", ")
+            )),
+            MigrationError::NoLocks(_) => {
+                Refusal::config("migration: the database has no advisory locks, which servers need to share it")
+            }
+            MigrationError::Failed(_) | MigrationError::Settings(_) => migration_failed(),
+        })
+    }
+}
+
 pub(crate) use admission::{ConnectError, InputError, LibpqUrl, WriterUrl, check_libpq_environment, connect_within};
 
 /// What an independent bootstrap accepts as its database, before and while it connects. A standalone server uses none of it.
-#[allow(dead_code, reason = "pending provider integration")]
 pub(crate) mod admission {
     use std::{
         collections::BTreeMap,
@@ -386,14 +564,15 @@ pub(crate) mod admission {
     use crate::{db::query_logger::hide_establishing, error::Error};
 
     /// The parameters that `DATABASE_URL` may have. libpq knows all of them. Of the driver of the notification listener,
-    /// `tokio-postgres`, they are those that it knows too, and the three files, which the listener has to read itself.
-    pub(crate) const PARAMETERS: [&str; 12] = [
+    /// `tokio-postgres`, these are shared except the three TLS files and keepalives_count, which its boundary translates.
+    pub(crate) const PARAMETERS: [&str; 13] = [
         "application_name",
         "channel_binding",
         "connect_timeout",
         "keepalives",
         "keepalives_idle",
         "keepalives_interval",
+        "keepalives_count",
         "sslcert",
         "sslkey",
         "sslmode",
@@ -404,7 +583,7 @@ pub(crate) mod admission {
 
     /// Other parameters of the two drivers. This only lets the error name them: what is in neither list is refused as well,
     /// but can be a part of a password that isn't percent-encoded.
-    pub(crate) const REFUSED_PARAMETERS: [&str; 41] = [
+    pub(crate) const REFUSED_PARAMETERS: [&str; 40] = [
         "client_encoding",
         "dbname",
         "fallback_application_name",
@@ -413,7 +592,6 @@ pub(crate) mod admission {
         "gsslib",
         "host",
         "hostaddr",
-        "keepalives_count",
         "keepalives_retries",
         "krbsrvname",
         "load_balance_hosts",
@@ -521,6 +699,10 @@ pub(crate) mod admission {
 
     use InputError::{Parameter, Url};
 
+    /// It is a device on every Unix, so no path below it can exist. libpq has a parameter to not send a certificate, but only
+    /// since version 16, and an older one refuses a URL that has it.
+    const NO_FILE: &str = "/dev/null";
+
     /// Refuses an environment that changes what libpq connects to. It takes the names of all variables, once the dotenv
     /// file is loaded. An empty variable counts too, as it does for libpq.
     pub(crate) fn check_libpq_environment(names: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<(), InputError> {
@@ -548,6 +730,7 @@ pub(crate) mod admission {
     }
 
     /// What the URL says, decoded.
+    #[allow(dead_code, reason = "for the listener, whose TLS settings come from here")]
     pub(crate) struct Parts {
         pub(crate) user: String,
         /// Only missing if there is a client certificate
@@ -561,6 +744,7 @@ pub(crate) mod admission {
         pub(crate) parameters: Parameters,
     }
 
+    #[allow(dead_code, reason = "for the listener, whose TLS settings come from here")]
     pub(crate) enum Host {
         /// The folder of a Unix socket
         Socket(String),
@@ -569,6 +753,7 @@ pub(crate) mod admission {
     }
 
     /// Checks the certificate of the server, and that it is for the host.
+    #[allow(dead_code, reason = "for the listener, whose TLS settings come from here")]
     pub(crate) struct Tls {
         pub(crate) roots: Roots,
         pub(crate) client: Option<ClientCertificate>,
@@ -582,6 +767,7 @@ pub(crate) mod admission {
     }
 
     /// The paths of two PEM files.
+    #[allow(dead_code, reason = "for the listener, whose TLS settings come from here")]
     pub(crate) struct ClientCertificate {
         pub(crate) certificate: String,
         pub(crate) key: String,
@@ -590,6 +776,7 @@ pub(crate) mod admission {
     pub(crate) type Parameters = BTreeMap<&'static str, String>;
 
     impl WriterUrl {
+        #[allow(dead_code, reason = "for the listener, whose TLS settings come from here")]
         pub(crate) fn parts(&self) -> &Parts {
             &self.parts
         }
@@ -597,15 +784,36 @@ pub(crate) mod admission {
         /// The URL for libpq, whose attempts to connect should take about `limit`.
         ///
         /// If it can, libpq prefers the encryption of Kerberos to TLS, and then checks no certificate. So that is turned off.
-        /// Neither parameter can be there twice, as `parse` refuses the first, and the second is only added if it is missing.
+        ///
+        /// What the URL leaves open, libpq takes from the home directory: a password from `~/.pgpass`, and a client
+        /// certificate and a revocation list from `~/.postgresql`. None of them was configured, nor would the listener use
+        /// them. So each gets a path where nothing can be, which libpq takes for a file that is missing.
+        ///
+        /// No parameter can be there twice. `parse` refuses most of them, and the others are only added if they are missing.
         pub(crate) fn for_libpq(&self, limit: Duration) -> LibpqUrl {
-            let url = format!("{}&gssencmode=disable", self.url);
-            if self.parts.parameters.contains_key("connect_timeout") {
-                return LibpqUrl(url);
+            let mut url =
+                format!("{}&gssencmode=disable&passfile={NO_FILE}/pgpass&sslcrl={NO_FILE}/root.crl", self.url);
+            if self.parts.tls.as_ref().is_none_or(|tls| tls.client.is_none()) {
+                url = format!("{url}&sslcert={NO_FILE}/postgresql.crt");
             }
-            // In whole seconds, where zero is no limit
-            let seconds = limit.as_millis().div_ceil(1000).clamp(1, 2_147_483_647);
-            LibpqUrl(format!("{url}&connect_timeout={seconds}"))
+            // Deployment-only transport defaults. Explicit operator choices remain authoritative.
+            let seconds = limit.as_millis().div_ceil(1000).clamp(1, 2_147_483_647).to_string();
+            for (name, value) in [
+                ("connect_timeout", seconds.as_str()),
+                ("tcp_user_timeout", "5000"),
+                ("keepalives", "1"),
+                ("keepalives_idle", "2"),
+                ("keepalives_interval", "1"),
+                ("keepalives_count", "3"),
+            ] {
+                if !self.parts.parameters.contains_key(name) {
+                    url.push('&');
+                    url.push_str(name);
+                    url.push('=');
+                    url.push_str(value);
+                }
+            }
+            LibpqUrl(url)
         }
 
         /// This reads the files that the URL names. It splits the URL as the drivers do, and refuses it where they differ.
@@ -759,7 +967,12 @@ pub(crate) mod admission {
             }
             // libpq would wait without an end
             "connect_timeout" if value.bytes().all(|b| b == b'0') => "must not be zero",
-            "connect_timeout" | "keepalives" | "keepalives_idle" | "keepalives_interval" | "tcp_user_timeout"
+            "connect_timeout"
+            | "keepalives"
+            | "keepalives_idle"
+            | "keepalives_interval"
+            | "keepalives_count"
+            | "tcp_user_timeout"
                 if !is_number(value) || value.parse::<i32>().is_err() =>
             {
                 "must be a number"
@@ -850,6 +1063,12 @@ pub(crate) mod admission {
     /// Reads a file with one key. Of several, the drivers don't use the same: OpenSSL takes the first, also if it is encrypted.
     fn private_key(path: &str, provider: &CryptoProvider) -> Result<PrivateKeyDer<'static>, InputError> {
         check_absolute("sslkey", path)?;
+        if fs::metadata(path).is_ok_and(|file| !libpq_takes_key(&file)) {
+            return Err(Parameter(
+                "sslkey",
+                "must be a file that only its owner can access, or that belongs to root and its group can read",
+            ));
+        }
         let read = || {
             let content = fs::read(path).ok()?;
             let mut keys = pem_labels(&content)?.into_iter().filter(|label| label.ends_with("PRIVATE KEY"));
@@ -860,6 +1079,24 @@ pub(crate) mod admission {
             provider.key_provider.load_private_key(key.clone_key()).is_ok().then_some(key)
         };
         read().ok_or(Parameter("sslkey", "must be a readable PEM file with one valid unencrypted private key"))
+    }
+
+    /// libpq refuses a key that others can read, which would only show as a failed connection.
+    #[cfg(unix)]
+    fn libpq_takes_key(file: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let others = if file.uid() == 0 {
+            0o037
+        } else {
+            0o077
+        };
+        file.is_file() && file.mode() & others == 0
+    }
+
+    #[cfg(not(unix))]
+    fn libpq_takes_key(file: &fs::Metadata) -> bool {
+        file.is_file()
     }
 
     fn check_client_certificate(certificate: &str, key: &str) -> Result<(), InputError> {
@@ -899,11 +1136,18 @@ pub(crate) mod admission {
     pub(crate) enum ConnectError {
         TimedOut,
         Failed,
+        /// It timed out, and the driver still hasn't given up.
+        Unfinished,
     }
 
-    /// Opens a single connection as `connect` does, but waits no longer than `limit` for it. A driver can't be interrupted,
-    /// so the thread that is still connecting then stays until the driver gives up, and closes what it got. Without a
-    /// `connect_timeout` in the URL that is at about the same time.
+    /// How much longer than twice the limit the driver may take to give up. libpq counts in whole seconds, and takes two for
+    /// one.
+    const GRACE: Duration = Duration::from_secs(5);
+
+    /// Opens a single connection as `connect` does, but fails if that takes longer than `limit`. A driver can't be
+    /// interrupted, so this then waits until it gives up, and a caller who tries again never has two attempts under way.
+    /// Without a `connect_timeout` in the URL that is at about the same time, for each address that the host has. If it takes
+    /// much longer, such as for the lookup of a name, its thread stays behind and the error says so.
     pub(crate) fn connect_within(writer: &WriterUrl, limit: Duration) -> Result<DbConnInner, ConnectError> {
         let url = writer.for_libpq(limit);
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -913,8 +1157,12 @@ pub(crate) mod admission {
             .map_err(|_| ConnectError::Failed)?;
         match receiver.recv_timeout(limit) {
             Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(ConnectError::TimedOut),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(ConnectError::Failed),
+            Err(mpsc::RecvTimeoutError::Timeout) => match receiver.recv_timeout(limit + GRACE) {
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(ConnectError::Unfinished),
+                // A connection that came too late is closed here
+                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => Err(ConnectError::TimedOut),
+            },
         }
     }
 }

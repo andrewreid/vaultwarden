@@ -23,11 +23,11 @@ const FILE_NAME = encrypted("file name");
 const KEY = encrypted("file key");
 const PAST = "2000-01-01T00:00:00Z";
 const TYPE = {
-    cipher: 0, cipherCreate: 1, hardDelete: 2, vault: 5, folder: 7, logout: 11,
+    cipher: 0, cipherCreate: 1, hardDelete: 2, ciphers: 4, vault: 5, folder: 7, logout: 11,
     sendCreate: 12, sendUpdate: 13, sendDelete: 14,
 };
 
-async function setup(t, { quotas = false, jobs = false } = {}) {
+async function setup(t, { quotas = false, jobs = false, events = false } = {}) {
     const root = EXTERNAL_URL ? undefined : await mkdtemp(join(tmpdir(), "vw-fil01-"));
     let server;
     t.after(async () => {
@@ -39,6 +39,7 @@ async function setup(t, { quotas = false, jobs = false } = {}) {
     const rsa = root && join(root, "rsa");
     const env = {
         JOB_POLL_INTERVAL_MS: "0",
+        ...(events && { ORG_EVENTS_ENABLED: "true" }),
         ...(db && { DATABASE_URL: `sqlite://${db}` }),
         ...(root && {
             RSA_KEY_FILENAME: rsa,
@@ -359,7 +360,8 @@ test("FIL-01 file Send reservation, upload, counted grants and validity windows"
 
     const remove = () => owner.call("DELETE", sendPath(send.id));
     const deleted = await observe(owner, hub, () => store ? store.whilePaused("DELETE", key, remove, async () => {
-        assert.equal((await ownerSend()).file.id, file, "Send SQL row remains visible during object deletion");
+        expectStatus(await owner.call("GET", sendPath(send.id)), 404);
+        // SQL withdrawal commits before potentially slow object cleanup.
         assert.equal(await fixture.bytes(key), CONTENT);
         assert.deepEqual(await messages(owner, hub), []);
     }) : remove(), [TYPE.sendDelete]);
@@ -676,7 +678,7 @@ test("FIL-01 storage faults leave reservations or orphaned objects", {
     const cascadeFile = await attach(owner, cascade);
     assert.deepEqual((await messages(owner, hub)).map(({ Type }) => Type), [TYPE.cipherCreate, TYPE.cipher]);
     const cipherDelete = await observe(owner, hub, () => fault("DELETE", attachmentKey(cascade, cascadeFile), 500,
-        () => owner.call("DELETE", cipherPath(cascade))), []);
+        () => owner.call("DELETE", cipherPath(cascade))), [TYPE.hardDelete]);
     expectStatus(cipherDelete, 400);
     expectStatus(await owner.call("GET", cipherPath(cascade)), 400);
     assert.equal(await bytes(attachmentKey(cascade, cascadeFile)), CONTENT);
@@ -685,7 +687,7 @@ test("FIL-01 storage faults leave reservations or orphaned objects", {
     outcomes.cipherDelete = wire(cipherDelete);
 
     const orgDelete = await observe(owner, hub, () =>
-        fault("DELETE", attachmentKey(orgCipher.id, orgFile), 500, purge), []);
+        fault("DELETE", attachmentKey(orgCipher.id, orgFile), 500, purge), [TYPE.vault]);
     expectStatus(orgDelete, 400);
     expectStatus(await getAttachment(owner, orgCipher.id, orgFile), 400);
     assert.equal(await bytes(attachmentKey(orgCipher.id, orgFile)), CONTENT);
@@ -695,7 +697,7 @@ test("FIL-01 storage faults leave reservations or orphaned objects", {
 
     const failedSendObjectDelete = await observe(owner, hub, () => fault("DELETE", sendKey(send), 403,
         () => owner.call("DELETE", sendPath(send.id))), [TYPE.sendDelete]);
-    expectStatus(failedSendObjectDelete, 200);
+    expectStatus(failedSendObjectDelete, 400);
     expectStatus(await owner.call("GET", sendPath(send.id)), 404);
     assert.equal(await bytes(sendKey(send)), CONTENT);
     assert.equal(expectStatus(await download(recorder, sendGrant.url), 200), CONTENT);
@@ -744,16 +746,16 @@ test("FIL-01 rollback and SQL failure after byte deletion", sqlite, async (t) =>
 
     db.exec("CREATE TRIGGER fail_send BEFORE DELETE ON sends BEGIN SELECT RAISE(ABORT, 'FIL-01 SQL fault'); END");
     const sendResult = await observe(owner, hub, () => owner.call("DELETE", sendPath(send.id)), []);
-    expectStatus(sendResult, 400);
+    expectStatus(sendResult, 503);
     expectStatus(await owner.call("GET", sendPath(send.id)), 200);
-    assert.equal(await bytes(sendKey(send)), null, "Send bytes went away before its row delete failed");
-    expectStatus(await download(recorder, sendGrant.url), 404);
+    assert.equal(await bytes(sendKey(send)), CONTENT, "Send rollback preserves bytes");
+    expectStatus(await download(recorder, sendGrant.url), 200);
     db.exec("DROP TRIGGER fail_send");
     expectStatus(await observe(owner, hub, () => owner.call("DELETE", sendPath(send.id)), [TYPE.sendDelete]), 200);
 
     db.exec("CREATE TRIGGER fail_cipher BEFORE DELETE ON ciphers BEGIN SELECT RAISE(ABORT, 'FIL-01 SQL fault'); END");
     const orgResult = await observe(owner, hub, purge, []);
-    expectStatus(orgResult, 400);
+    expectStatus(orgResult, 503);
     expectStatus(await getAttachment(owner, cipher.id, attachment), 200);
     assert.equal(await bytes(attachmentKey(cipher.id, attachment)), CONTENT, "purge rollback preserves the bytes");
     expectStatus(await download(recorder, attachmentGrant.url), 200);
@@ -787,15 +789,18 @@ test("FIL-01 scheduled purge of file Sends and trashed attachments", sqlite, asy
     const dueSend = async () => {
         backdate.run(due.id);
         await until("the scheduler deletes the due Send", () => !findSend.get(due.id));
+        await until("the scheduler removes the due Send bytes", async () => (await bytes(sendKey(due))) === null);
     };
     if (store) {
         await store.whilePaused("DELETE", sendKey(due), dueSend, async () => {
-            expectStatus(await owner.call("GET", sendPath(due.id)), 200);
+            expectStatus(await owner.call("GET", sendPath(due.id)), 404);
             assert.equal(await bytes(sendKey(due)), CONTENT);
         });
         await store.fail("DELETE", sendKey(orphanSend), 403, async () => {
             backdate.run(orphanSend.id);
             await until("the scheduler removes the Send despite the object delete failure", () => !findSend.get(orphanSend.id));
+            await until("the scheduler attempts the failing object deletion", () => store.requests.some(({ operation, key, status }) =>
+                operation === "DELETE" && key === sendKey(orphanSend) && status === 403));
         });
         await store.fail("DELETE", attachmentKey(orphanCipher.id, orphanFile), 500, async () => {
             backdateTrash.run(orphanCipher.id);
@@ -818,4 +823,50 @@ test("FIL-01 scheduled purge of file Sends and trashed attachments", sqlite, asy
     assert.match(server.log, /Purging sends/);
     assert.match(server.log, /Purging trashed ciphers/);
     assert.deepEqual(await messages(owner, hub), []);
+});
+
+test("DB-06 bulk byte cleanup continues and preserves deletion events and sync hints", {
+    skip: sqlite.skip || !S3,
+}, async (t) => {
+    const fixture = await setup(t, { events: true });
+    const { owner, store, bytes } = fixture;
+    const { cipher, org, collection } = await organizationCipher(owner);
+    const db = await database(t, fixture.db);
+    const hub = await owner.hub(t);
+    await messages(owner, hub);
+    const makePair = async (first) => {
+        const pair = [first ?? await owner.ok("POST", "/api/ciphers/create", {
+            cipher: note("delete one", { organizationId: org.id }), collectionIds: [collection.id],
+        }), await owner.ok("POST", "/api/ciphers/create", {
+            cipher: note("delete two", { organizationId: org.id }), collectionIds: [collection.id],
+        })];
+        pair.sort((a, b) => a.id.localeCompare(b.id));
+        for (const item of pair) item.attachment = await attach(owner, item.id);
+        await messages(owner, hub);
+        return pair;
+    };
+    const countEvents = (pair) => pair.map((item) => db.prepare(
+        "SELECT count(*) AS n FROM event WHERE event_type = 1102 AND cipher_uuid = ?").get(item.id).n);
+    const control = await makePair(cipher);
+    expectStatus(await observe(owner, hub, () => owner.call("DELETE", "/api/ciphers", {
+        ids: control.map((c) => c.id),
+    }), [TYPE.ciphers]), 200);
+    assert.deepEqual(countEvents(control), [1, 1], "positive control records both deletion events");
+    for (const item of control) assert.equal(await bytes(attachmentKey(item.id, item.attachment)), null);
+    const faulted = await makePair();
+    const firstKey = attachmentKey(faulted[0].id, faulted[0].attachment);
+    const secondKey = attachmentKey(faulted[1].id, faulted[1].attachment);
+    const response = await observe(owner, hub, () => store.fail("DELETE", firstKey, 403, () =>
+        owner.call("DELETE", "/api/ciphers", { ids: faulted.map((c) => c.id) })), [TYPE.ciphers]);
+    expectStatus(response, 400);
+    assert.deepEqual(countEvents(faulted), [1, 1], "cleanup failure cannot suppress committed events");
+    for (const item of faulted) expectStatus(await owner.call("GET", cipherPath(item.id)), 400);
+    assert.equal(await bytes(firstKey), CONTENT);
+    assert.equal(await bytes(secondKey), null, "later files are still removed");
+    const send = await fileSend(owner);
+    await messages(owner, hub);
+    expectStatus(await observe(owner, hub, () => store.fail("DELETE", sendKey(send), 403,
+        () => owner.call("DELETE", sendPath(send.id))), [TYPE.sendDelete]), 400);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM event WHERE event_type = 2509 AND send_uuid = ? AND org_uuid = ?").get(send.id, org.id).n, 1);
+    expectStatus(await owner.call("GET", sendPath(send.id)), 404);
 });

@@ -8,7 +8,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    thread::sleep,
+    thread::{self, sleep},
     time::{Duration, Instant},
 };
 
@@ -29,8 +29,9 @@ const POSTGRESQL_JOBS: &str = if cfg!(postgresql) {
     "JobStore postgresql requires feature postgresql"
 };
 const DATABASE_FEATURE: &str = "Database postgresql requires feature postgresql";
+/// For `configure_managed`. What comes after the selection is in tests/managed_startup.rs.
 const MANAGED_REFUSAL: &str = if cfg!(postgresql) {
-    "ConfigStore managed is not implemented"
+    "database: PGSERVICE must not be set, as only DATABASE_URL may describe the connection"
 } else {
     DATABASE_FEATURE
 };
@@ -290,7 +291,7 @@ fn selectors_refuse_precisely_in_both_input_forms() {
             assert_server_rejected(reason, |fixture| {
                 fixture.command.envs(IDENTITIES).env("DATABASE_URL", DATABASE_URL);
                 if value == "managed" {
-                    fixture.command.env("VW_HA_POLICY_REVISION", REVISION);
+                    fixture.command.env("VW_HA_POLICY_REVISION", REVISION).env("PGSERVICE", "marker");
                 }
                 if from_file {
                     fixture.write("input", format!("  {value} \n"));
@@ -386,7 +387,7 @@ fn identity_forms_grammar_and_usage() {
     });
 
     assert_server_rejected(MANAGED_REFUSAL, |fixture| {
-        fixture.command.env("VW_HA_CONFIG_MODE", "managed");
+        fixture.command.env("VW_HA_CONFIG_MODE", "managed").env("PGSERVICE", "marker");
         for (key, value) in
             IDENTITIES.into_iter().chain([("VW_HA_POLICY_REVISION", REVISION), ("DATABASE_URL", DATABASE_URL)])
         {
@@ -612,6 +613,163 @@ fn version_without_inputs() {
     assert_eq!(fixture.stream("stdout"), format!("Vaultwarden {version}\nWeb-Vault Version file missing\n"));
     assert_eq!(fixture.stream("stderr"), "");
     assert_eq!(fixture.files(), files);
+}
+
+/// A pipe gives its content once. Only the selection may take it, whatever looks at the mode before.
+#[cfg(unix)]
+#[test]
+fn the_mode_can_come_from_a_pipe() {
+    use std::io::Write;
+
+    fn start(mode: &str, is_fifo: bool, configure: impl FnOnce(&mut Fixture)) -> Fixture {
+        let mut fixture = Fixture::new(&["--version"]);
+        configure(&mut fixture);
+        if is_fifo {
+            let path = fixture.root.join("fifo");
+            assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+            fixture.command.env("VW_HA_CONFIG_MODE_FILE", &path);
+            fixture.spawn();
+            // Waits until the process opens it, and ends with this thread or with the test
+            let mode = mode.to_owned();
+            thread::spawn(move || fs::write(path, mode));
+        } else {
+            fixture.command.env("VW_HA_CONFIG_MODE_FILE", "/dev/stdin").stdin(Stdio::piped());
+            fixture.spawn();
+            let mut stdin = fixture.child.as_mut().unwrap().stdin.take().unwrap();
+            // It may have exited without reading this
+            let _written = stdin.write_all(mode.as_bytes());
+        }
+        fixture
+    }
+
+    let mut plain = Fixture::new(&["--version"]);
+    assert_eq!(plain.exit_code(), Some(0));
+    for is_fifo in [false, true] {
+        for dotenv in [None, Some("ICON_CACHE_TTL=1\n")] {
+            let mut fixture = start("standalone\n", is_fifo, |fixture| {
+                if let Some(dotenv) = dotenv {
+                    fixture.write(".env", dotenv);
+                }
+            });
+            assert_eq!(fixture.wait().code(), Some(0), "{}", fixture.stream("stderr"));
+            assert_eq!(fixture.stream("stderr"), "");
+            let stdout = fixture.stream("stdout");
+            assert!(stdout.ends_with(&plain.stream("stdout")), "{stdout}");
+        }
+
+        let mut fixture = start("managed\n", is_fifo, |fixture| {
+            fixture.command.envs(IDENTITIES).env("VW_HA_POLICY_REVISION", REVISION);
+            fixture.command.env("DATABASE_URL", DATABASE_URL).env("PGSERVICE", "marker");
+        });
+        assert_eq!(fixture.wait().code(), Some(12));
+        assert_eq!(fixture.stream("stderr"), format!("Error loading config:\n  {MANAGED_REFUSAL}\n\n"));
+
+        // dotenv fails before the selection reads anything
+        let mut fixture = start("standalone\n", is_fifo, |fixture| fixture.write(".env", "marker\n"));
+        assert_eq!(fixture.wait().code(), Some(255));
+        assert_eq!(
+            fixture.stream("stdout"),
+            "[ERROR] Failed parsing environment file: `.env`\nNear \"marker\" on position 6\nPlease fix and restart!\n\n"
+        );
+    }
+}
+
+/// What looks at the mode while dotenv fails has to understand it as the selection does. Otherwise a standalone server
+/// reports the error as a managed one, or a managed server shows the line.
+#[cfg(unix)]
+#[test]
+fn a_dotenv_error_follows_the_mode_of_the_selection() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    const SHOWN: &str =
+        "[ERROR] Failed parsing environment file: `.env`\nNear \"marker\" on position 6\nPlease fix and restart!\n\n";
+    const HIDDEN: &str = "[ERROR] Failed parsing environment file: `.env`\nIn the entry that ends on line 1\nThe text isn't \
+                          shown on a managed server, as it can have a credential.\nPlease fix and restart!\n\n";
+    const UNSUPPORTED: &str = "VW_HA_CONFIG_MODE has an unsupported value, expected standalone, managed, distributed";
+    const EMPTY: &str = " is empty";
+    const ENCODING_OF_VARIABLE: &str = "VW_HA_CONFIG_MODE is not valid Unicode";
+    const ENCODING_OF_FILE: &str = "VW_HA_CONFIG_MODE_FILE doesn't contain valid UTF-8";
+    const MANAGED: &str = "VW_HA_DEPLOYMENT_ID is required by VW_HA_CONFIG_MODE=managed";
+    const DISTRIBUTED: &str = "VW_HA_CONFIG_MODE=distributed requires VW_PROVIDER_CONFIG=postgresql";
+
+    // The refusal of the selection, if it has one: of the content of a file, and of the same value in the variable, which
+    // isn't trimmed
+    let cases: [(&[u8], Option<&str>, Option<&str>); 23] = [
+        (b"standalone", None, None),
+        (b"standalone\n", None, Some(UNSUPPORTED)),
+        (b"standalone\r\n", None, Some(UNSUPPORTED)),
+        (b" \t\r\nstandalone\x0B\x0C ", None, Some(UNSUPPORTED)),
+        ("\u{a0}standalone\u{a0}".as_bytes(), None, Some(UNSUPPORTED)),
+        ("\u{2003}standalone\u{85}\u{3000}\n".as_bytes(), None, Some(UNSUPPORTED)),
+        ("\u{feff}standalone".as_bytes(), Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        ("standalone\u{200b}".as_bytes(), Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        (b"Standalone", Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        (b"STANDALONE\n", Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        (b"stand alone", Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        // A variable can't have this
+        (b"standalone\0", Some(UNSUPPORTED), None),
+        (b"standalone\xff", Some(ENCODING_OF_FILE), Some(ENCODING_OF_VARIABLE)),
+        (b"standalone\xa0", Some(ENCODING_OF_FILE), Some(ENCODING_OF_VARIABLE)),
+        (b"\xff\xfes\0t\0", Some(ENCODING_OF_FILE), None),
+        (b"", Some(EMPTY), Some(EMPTY)),
+        ("\u{a0}\r\n".as_bytes(), Some(EMPTY), Some(UNSUPPORTED)),
+        (b"managed", Some(MANAGED), Some(MANAGED)),
+        (b"managed\r\n", Some(MANAGED), Some(UNSUPPORTED)),
+        ("\u{a0}managed\u{a0}".as_bytes(), Some(MANAGED), Some(UNSUPPORTED)),
+        ("\u{feff}managed".as_bytes(), Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        (b"Managed", Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        (b"distributed", Some(DISTRIBUTED), Some(DISTRIBUTED)),
+    ];
+    for (mode, of_file, of_variable) in cases {
+        for (is_file, refusal) in [(true, of_file), (false, of_variable)] {
+            if !is_file && mode.contains(&0) {
+                continue;
+            }
+            let fixture = |args: &[&str]| {
+                let mut fixture = Fixture::new(args);
+                if is_file {
+                    fixture.write("mode", mode);
+                    fixture.command.env("VW_HA_CONFIG_MODE_FILE", "mode");
+                } else {
+                    fixture.command.env("VW_HA_CONFIG_MODE", OsStr::from_bytes(mode));
+                }
+                fixture
+            };
+            let case = format!("{:?}, from a file: {is_file}", mode.escape_ascii().to_string());
+
+            let mut selection = fixture(&["--version"]);
+            let code = selection.exit_code();
+            let stderr = selection.stream("stderr");
+            if let Some(refusal) = refusal {
+                assert_eq!(code, Some(12), "{case}");
+                assert!(stderr.ends_with(&format!("{refusal}\n\n")), "{case}: {stderr}");
+            } else {
+                assert_eq!((code, stderr.as_str()), (Some(0), ""), "{case}");
+            }
+
+            for args in [&["--version"][..], &["backup"], &[]] {
+                // Without SQLite this doesn't load the configuration
+                if args == ["backup"] && !cfg!(sqlite) {
+                    continue;
+                }
+                let mut fixture = fixture(args);
+                fixture.write(".env", "marker\n");
+                assert_eq!(fixture.exit_code(), Some(255), "{case}, {args:?}");
+                let expected = if refusal.is_none() {
+                    SHOWN
+                } else {
+                    HIDDEN
+                };
+                let start = if args.is_empty() {
+                    banner()
+                } else {
+                    String::new()
+                };
+                assert_eq!(normalize(&fixture.stream("stdout")), start + expected, "{case}, {args:?}");
+                assert_eq!(fixture.stream("stderr"), "", "{case}, {args:?}");
+            }
+        }
+    }
 }
 
 #[cfg(sqlite)]
