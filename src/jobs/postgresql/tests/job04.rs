@@ -17,10 +17,14 @@ fn same(claim: &Claim) -> Claim {
 
 impl Fixture {
     fn with_effects() -> Self {
-        let mut db = Self::new();
+        Self::new().and_effects()
+    }
+
+    fn and_effects(mut self) -> Self {
+        let db = &mut self;
         db.admin.batch_execute("CREATE TABLE effects (step TEXT PRIMARY KEY)").unwrap();
         db.set_clock(GRANTED);
-        db
+        self
     }
 
     async fn until_a_claim_waits(&mut self) {
@@ -362,7 +366,7 @@ async fn job04_a_handler_that_was_told_to_stop_writes_nothing_more() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL test database"]
 async fn job04_a_transaction_that_hangs_loses_its_claim() {
-    let mut db = Fixture::with_effects();
+    let mut db = Fixture::without_limits().and_effects();
     let peer = db.peer();
     let job = Job::PurgeSends;
     let claim = db.store.claim(run(job)).await.unwrap().unwrap();
@@ -409,6 +413,261 @@ async fn job04_a_transaction_that_hangs_loses_its_claim() {
     .expect("the cursor is free before the process wakes up");
     assert!(!hung_claim.is_finished());
     assert_eq!(hung_claim.await.unwrap(), Err(JobStoreError::Unavailable));
+}
+
+/// What a pooled connection is left with: its process, whether it has a transaction open, and the limits of one
+fn session_state(conn: &mut DbConnInner) -> (i32, String) {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Integer)]
+        pid: i32,
+        #[diesel(sql_type = Text)]
+        state: String,
+    }
+    let row: Row = sql_query(
+        "SELECT pg_backend_pid() AS pid, concat_ws(' ', txid_current_if_assigned() IS NOT NULL,
+            current_setting('lock_timeout'), current_setting('idle_in_transaction_session_timeout')) AS state",
+    )
+    .get_result(conn)
+    .unwrap();
+    (row.pid, row.state)
+}
+
+/// The handler waits for the lock of somebody else, or for a long statement, and nothing else in its process gets a
+/// connection any more. Neither keeps its run from being taken over as soon as the claim has expired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job04_an_active_statement_ends_with_the_lease() {
+    let times = LeaseTimes {
+        length: Duration::from_secs(3),
+        renew: [Duration::from_millis(500), Duration::from_secs(1)],
+        stop: Duration::from_secs(2),
+    };
+    let waits = "UPDATE effects SET step = 'changed' WHERE step = 'locked'";
+    stuck_handlers(times, &[(Job::PurgeSends, waits), (Job::EventCleanup, "SELECT pg_sleep(30)")]).await;
+}
+
+/// The same with the times of production, which takes a minute
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "launched explicitly by the JOB-04 fault harness"]
+async fn lab_an_active_statement_ends_with_the_lease_of_production() {
+    stuck_handlers(TIMES, &[(Job::EventCleanup, "SELECT pg_sleep(600)")]).await;
+}
+
+async fn stuck_handlers(times: LeaseTimes, cases: &[(Job, &'static str)]) {
+    let mut db = Fixture::without_limits();
+    db.admin
+        .batch_execute("CREATE TABLE effects (step TEXT PRIMARY KEY); INSERT INTO effects VALUES ('locked')")
+        .unwrap();
+    db.store.times = times;
+    let other = PostgresJobStore {
+        pool: test_pool(&db.url),
+        owner: Uuid::new_v4(),
+        ..db.store.clone()
+    };
+    let mut rival = connection(&db.url);
+    rival.batch_execute("BEGIN; SELECT 1 FROM effects WHERE step = 'locked' FOR UPDATE").unwrap();
+
+    for &(job, statement) in cases {
+        let (tell, backend) = tokio::sync::oneshot::channel();
+        let store = db.store.clone();
+        let running = tokio::spawn(async move {
+            execute(store.clone(), job, store.claim(run(job)), async |_, lease| {
+                let conn = store.pool.clone().with_lease(lease).get().await.unwrap();
+                let worked = conn.transaction(RevisionScope::Users(Vec::new()), async || {
+                    effect(&conn, "partial").await?;
+                    tell.send(conn.run(session_state).await.0).unwrap();
+                    conn.run(move |conn| conn.batch_execute(statement)).await.map_err(Into::into)
+                });
+                assert!(worked.await.is_err(), "{job:?}");
+                // As most handlers do
+                Ok(())
+            })
+            .await;
+        });
+        let killed = backend.await.unwrap();
+        let mut rest = Vec::new();
+        for _ in 1..crate::CONFIG.database_max_conns() {
+            rest.push(db.store.pool.get().await.unwrap());
+        }
+
+        // No renewal works from now on
+        db.admin
+            .batch_execute(&format!(
+                "DROP TABLE IF EXISTS expiries;
+                 CREATE TABLE expiries AS SELECT lease_expires_at AS expiry FROM job_runs WHERE job = '{}'",
+                job.key()
+            ))
+            .unwrap();
+
+        let taken = timeout(times.length + Duration::from_secs(5), async {
+            loop {
+                if let Some(claim) = other.recover(job).await.unwrap() {
+                    break claim;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the run is free");
+        // By the limit of the holder, which is earlier than the expiry. So nobody has to wait for more than that.
+        assert!(!rest.is_empty() && taken.generation == 2, "{job:?}");
+        assert_eq!(
+            db.count(&format!(
+                "job_runs WHERE job = '{}' AND claimed_at < (SELECT expiry FROM expiries) + interval '0.5 s'",
+                job.key()
+            )),
+            1,
+            "{job:?}"
+        );
+        timeout(Duration::from_secs(1), running).await.expect("the handler goes on").unwrap();
+        assert_eq!(db.effects(), ["locked"], "{job:?} is rolled back");
+        assert_eq!(db.count(&format!("job_runs WHERE job = '{}' AND outcome IS NULL", job.key())), 1);
+        other.complete(taken).await.unwrap();
+
+        // The session is gone, and whoever gets a connection finds it as it should be
+        drop(rest);
+        let mut all = Vec::new();
+        for _ in 0..crate::CONFIG.database_max_conns() {
+            all.push(db.store.pool.get().await.unwrap());
+        }
+        for conn in all {
+            let (pid, state) = conn.run(session_state).await;
+            assert_ne!(pid, killed);
+            assert_eq!(state, "f 0 0");
+        }
+    }
+}
+
+/// The limits are only for the transactions of a job, whichever way they end
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job04_the_limits_end_with_the_transaction() {
+    let mut db = Fixture::without_limits().and_effects();
+    db.store.pool = DbPool::job_fault_fixture(&db.url);
+    let clean = async || {
+        let conn = db.store.pool.get().await.unwrap();
+        assert_eq!(conn.run(session_state).await.1, "f 0 0");
+    };
+    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+    clean().await;
+    db.store.renew(&claim).await.unwrap();
+    clean().await;
+    for works in [true, false] {
+        let conn = handler_conn(&db.store, &claim).await;
+        let result = conn.transaction(RevisionScope::Users(Vec::new()), async || {
+            assert_eq!(conn.run(session_state).await.1, "t 10s 10s");
+            if works {
+                Ok(())
+            } else {
+                Err(Error::new_msg("synthetic"))
+            }
+        });
+        assert_eq!(result.await.is_ok(), works);
+        drop(conn);
+        clean().await;
+    }
+}
+
+/// A handler goes by the result of its commit, as it deletes the files of a row once that is gone. So the end of its lease
+/// doesn't cut off one that is under way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job04_a_commit_that_is_under_way_is_not_cut_off() {
+    let mut db = Fixture::without_limits().and_effects();
+    db.admin
+        .batch_execute(
+            "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON effects DEFERRABLE INITIALLY DEFERRED
+                 FOR EACH ROW EXECUTE FUNCTION slow_commit()",
+        )
+        .unwrap();
+    let peer = db.peer();
+    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+    let lease = lease_of(&db.store, &claim);
+    let conn = db.store.pool.clone().with_lease(Some(lease.clone())).get().await.unwrap();
+    let handler = tokio::spawn(async move { conn.leased(async || effect(&conn, "stored").await).await.is_ok() });
+    timeout(Duration::from_secs(5), async {
+        while db.count(
+            "pg_stat_activity WHERE datname = current_database() AND query = 'COMMIT' AND wait_event = 'PgSleep'",
+        ) == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the commit is under way");
+    lease.lose("synthetic");
+    db.store.release(&lease).await.unwrap();
+    db.set_clock(EXPIRED);
+    assert_eq!(peer.recover(Job::PurgeSends).await, Ok(None));
+    assert!(handler.await.unwrap(), "it knows that it is stored");
+    assert_eq!(db.effects(), ["stored"]);
+    assert_eq!(peer.recover(Job::PurgeSends).await.unwrap().unwrap().generation, 2);
+}
+
+/// A worker that is frozen or cut off can't end its own session. PostgreSQL then ends the wait for the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job04_a_wait_for_a_lock_ends_without_the_worker() {
+    let mut db = Fixture::without_limits().and_effects();
+    db.admin.batch_execute("INSERT INTO effects VALUES ('locked')").unwrap();
+    let mut rival = connection(&db.url);
+    rival.batch_execute("BEGIN; SELECT 1 FROM effects FOR UPDATE").unwrap();
+    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+    let conn = handler_conn(&db.store, &claim).await;
+    let started = Instant::now();
+    let waited = conn.transaction(RevisionScope::Users(Vec::new()), async || {
+        conn.run(|conn| conn.batch_execute("DELETE FROM effects")).await.map_err(Into::into)
+    });
+    assert!(waited.await.is_err());
+    assert!((9..13).contains(&started.elapsed().as_secs()), "{:?}", started.elapsed());
+    db.set_clock(EXPIRED);
+    assert_eq!(db.peer().recover(Job::PurgeSends).await.unwrap().unwrap().generation, 2);
+}
+
+/// The session of a handler may be used for something else once its transaction has ended
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job04_only_an_open_transaction_is_ended() {
+    let mut db = Fixture::without_limits().and_effects();
+    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+    let lease = lease_of(&db.store, &claim);
+    let pool = db.store.pool.clone().with_lease(Some(lease.clone()));
+    let (ended, open) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+    let fail = async |conn: &DbConn| {
+        let fails = conn.leased(async || {
+            effect(conn, "ended").await?;
+            Err::<(), _>(Error::new_msg("synthetic"))
+        });
+        assert!(fails.await.is_err());
+    };
+    // One that goes back to the pool isn't even looked at
+    let returned = pool.get().await.unwrap();
+    fail(&returned).await;
+    assert_eq!(lease.release(|_| Err("looked at")), Err("looked at"));
+    drop(returned);
+    timeout(Duration::from_secs(5), async {
+        while lease.release(|_| Err("looked at")).is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("it is back in the pool");
+
+    fail(&ended).await;
+    // As the next one to have it would do
+    ended.run(|conn| conn.batch_execute("BEGIN; INSERT INTO effects VALUES ('next')")).await.unwrap();
+    let result = open.transaction(RevisionScope::Users(Vec::new()), async || {
+        effect(&open, "open").await?;
+        lease.lose("synthetic");
+        db.store.release(&lease).await.unwrap();
+        ended.run(|conn| conn.batch_execute("COMMIT")).await.expect("this is another transaction");
+        assert!(open.run(|conn| conn.batch_execute("SELECT 1")).await.is_err());
+        Ok(())
+    });
+    assert!(result.await.is_err());
+    assert_eq!(db.effects(), ["next"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

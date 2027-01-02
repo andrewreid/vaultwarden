@@ -6,7 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::time::sleep_until;
+use tokio::{
+    sync::Notify,
+    time::{sleep, sleep_until},
+};
 use uuid::Uuid;
 
 use super::{Claim, JobStore, JobStoreError, Run};
@@ -32,6 +35,9 @@ pub(super) const TIMES: LeaseTimes = LeaseTimes {
     stop: Duration::from_secs(50),
 };
 
+/// How long to wait before another attempt to end the transaction of a handler that has lost its lease
+const RELEASE_RETRY: Duration = Duration::from_secs(1);
+
 /// What the handler of a claimed run works under. A connection of a pool that has one checks it in each transaction.
 #[derive(Clone)]
 pub(crate) struct Lease(Arc<Inner>);
@@ -42,6 +48,24 @@ struct Inner {
     generation: i64,
     times: LeaseTimes,
     state: Mutex<State>,
+    /// Wakes up `enforce` once the lease is lost
+    lost: Notify,
+    /// One for each connection that the handler has
+    sessions: Mutex<Vec<Arc<Mutex<Option<Transaction>>>>>,
+}
+
+/// A connection of a handler, from its checkout until it goes back to the pool.
+pub(crate) struct Session {
+    lease: Lease,
+    transaction: Arc<Mutex<Option<Transaction>>>,
+}
+
+/// The last transaction of a session that has the lock on the run, as `pg_locks` tells it from any other. It may have
+/// ended since.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Transaction {
+    pub(super) backend: i32,
+    pub(super) id: i64,
 }
 
 struct State {
@@ -52,10 +76,43 @@ struct State {
     reported: bool,
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("lease lock poisoned")
+}
+
 impl State {
     fn renewed_by(&mut self, now: Instant, times: &LeaseTimes) -> Option<Instant> {
         self.renewed = self.renewed.filter(|at| now.saturating_duration_since(*at) < times.stop);
         self.renewed
+    }
+}
+
+impl Session {
+    pub(crate) fn lease(&self) -> &Lease {
+        &self.lease
+    }
+
+    /// Takes note of a transaction that has the lock on the run. Returns whether it can go on: either `release` finds it
+    /// here later, or the lease was lost before and it has to end on its own.
+    pub(super) fn begin(&self, transaction: Transaction) -> bool {
+        let mut current = lock(&self.transaction);
+        let is_active = self.lease.is_active();
+        *current = is_active.then_some(transaction);
+        is_active
+    }
+
+    /// The transaction is about to be committed, and can't be ended from here on. Otherwise it could be stored although the
+    /// handler gets an error, and leaves out what has to follow, such as to delete the files of a deleted row. Returns
+    /// whether it may be committed. Waits for a `release` as `end` does.
+    pub(crate) fn commit(&self) -> bool {
+        *lock(&self.transaction) = None;
+        self.lease.is_active()
+    }
+
+    /// The connection goes back to the pool, or is closed. Waits for a `release` that is at it, which so can't hit whoever
+    /// gets the connection next.
+    pub(crate) fn end(&self) {
+        *lock(&self.transaction) = None;
     }
 }
 
@@ -71,6 +128,8 @@ impl Lease {
                 renewed: Some(requested),
                 reported: false,
             }),
+            lost: Notify::new(),
+            sessions: Mutex::default(),
         }))
     }
 
@@ -91,8 +150,34 @@ impl Lease {
         self.renewed_by(Instant::now()).is_some()
     }
 
+    /// For another connection of the handler
+    pub(crate) fn session(&self) -> Session {
+        let transaction = Arc::default();
+        let mut sessions = lock(&self.0.sessions);
+        sessions.retain(|session| Arc::strong_count(session) > 1);
+        sessions.push(Arc::clone(&transaction));
+        Session {
+            lease: self.clone(),
+            transaction,
+        }
+    }
+
+    /// Ends the transactions that the handler still has open, each with `end`. None can begin any more, as this is only
+    /// for a lease that is lost. One whose `end` fails is kept, to try it again. Blocks.
+    pub(super) fn release<E>(&self, mut end: impl FnMut(Transaction) -> Result<(), E>) -> Result<(), E> {
+        let sessions = lock(&self.0.sessions).clone();
+        for session in sessions {
+            let mut current = lock(&session);
+            if let Some(transaction) = *current {
+                end(transaction)?;
+                *current = None;
+            }
+        }
+        Ok(())
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.state.lock().expect("lease lock poisoned")
+        lock(&self.0.state)
     }
 
     /// The last renewal, if the holder can still go on at this time
@@ -114,6 +199,7 @@ impl Lease {
     pub(crate) fn lose(&self, reason: &str) {
         let mut state = self.state();
         state.renewed = None;
+        self.0.lost.notify_one();
         if std::mem::replace(&mut state.reported, true) {
             return;
         }
@@ -134,16 +220,32 @@ pub(super) async fn keep(store: impl JobStore, claim: Claim, lease: Lease) {
             sleep_until((renewed + after).into()).await;
             let requested = Instant::now();
             if lease.renewed_by(requested).is_none() {
-                break 'renewed;
+                return;
             }
             match store.renew(&claim).await {
                 Ok(()) if lease.renew(requested, Instant::now()) => continue 'renewed,
-                Ok(()) => break 'renewed,
+                Ok(()) => return,
                 Err(JobStoreError::Stale) => return lease.lose("the claim has expired or was taken over"),
                 Err(error) => warn!("Could not renew the claim of scheduled job {job:?}: {error:?}"),
             }
         }
-        sleep_until((renewed + lease.0.times.stop).into()).await;
+        // `enforce` ends it, unless it is lost before
+        return;
+    }
+}
+
+/// Waits until the lease is lost or wasn't renewed in time, and then has the store end what the handler still has open.
+/// This can't be left to the handler, which may wait for the database, or to `keep`, which may as well.
+pub(super) async fn enforce(store: impl JobStore, lease: Lease) {
+    while let Some(renewed) = lease.renewed_by(Instant::now()) {
+        tokio::select! {
+            () = lease.0.lost.notified() => {}
+            () = sleep_until((renewed + lease.0.times.stop).into()) => {}
+        }
     }
     lease.lose("the claim was not renewed in time");
+    while let Err(error) = store.release(&lease).await {
+        warn!("Could not end the transaction of scheduled job {:?}: {error:?}", lease.run().job);
+        sleep(RELEASE_RETRY).await;
+    }
 }

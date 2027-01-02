@@ -643,7 +643,7 @@ mod pool_of_a_deployment {
 
     fn manager(writer: &WriterUrl) -> DbConnManager {
         DbConnManager {
-            database: Database::Deployment(writer.for_libpq(Duration::from_secs(5))),
+            database: Arc::new(Database::Deployment(writer.for_libpq(Duration::from_secs(5)))),
         }
     }
 

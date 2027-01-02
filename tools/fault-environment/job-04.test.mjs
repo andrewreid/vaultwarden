@@ -108,18 +108,22 @@ test("JOB-04 leases on two replicas", { timeout: 240_000 }, async (t) => {
         .split("\n");
     const owner = (replica) => read(`${replica}-owner`);
 
-    const runTest = (name, url, env = {}) => exec(bin, ["--ignored", ...name], {
-        timeout: 60_000,
+    const runTest = (name, url, env = {}, timeout = 60_000) => exec(bin, ["--ignored", ...name], {
+        timeout,
         env: {
             ...process.env, DATA_FOLDER: scratch, DATABASE_MAX_CONNS: "4", DATABASE_MIN_CONNS: "1", DATABASE_TIMEOUT: "2",
             VW_JOB03_TEST_DATABASE_URL: url, ...env,
         },
     });
 
+    // Takes a minute, so it runs next to the others
+    const production = runTest(["--exact", module + "lab_an_active_statement_ends_with_the_lease_of_production"],
+        lab.db.url("production"), {}, 120_000).catch((error) => error);
+
     await t.test("lease contract against the writer", async () => {
         const { stdout } = await runTest([module + "job04_"], lab.db.url("contract"));
-        assert.match(stdout, /9 passed; 0 failed/);
-        lab.event("job-04-lease-contract", { passed: 9 });
+        assert.match(stdout, /14 passed; 0 failed/);
+        lab.event("job-04-lease-contract", { passed: 14 });
     });
 
     await t.test("every handler writes only under its claim", async () => {
@@ -290,5 +294,11 @@ test("JOB-04 leases on two replicas", { timeout: 240_000 }, async (t) => {
             return Number(await sql("SELECT count(*) FROM job_runs WHERE outcome IS NULL AND lease_expires_at > clock_timestamp()")) === 0;
         }, LEASE_MS + 2_000);
         assert.equal(await sql("SELECT count(*) FROM (SELECT 1 FROM job_runs GROUP BY job, occurrence, partition HAVING count(*) > 1) AS twice"), "0");
+    });
+
+    await t.test("a handler that is stuck in a statement loses its run on time with the times of production", async () => {
+        const { stdout } = await production;
+        assert.match(stdout, /1 passed; 0 failed/);
+        lab.event("job-04-production-times", { releasedWithinMs: 500 });
     });
 });

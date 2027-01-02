@@ -39,7 +39,7 @@ mod lease;
 #[allow(dead_code, reason = "pending provider integration")]
 mod postgresql;
 
-pub(crate) use lease::Lease;
+pub(crate) use lease::{Lease, Session};
 #[cfg(postgresql)]
 pub(crate) use postgresql::PostgresJobStore;
 #[cfg(postgresql)]
@@ -50,7 +50,7 @@ pub(crate) use postgresql::migrate as migrate_postgresql_jobs;
 
 /// No other store has leases.
 #[cfg(not(postgresql))]
-pub(crate) fn hold(_conn: &mut DbConnInner, _lease: &Lease) -> diesel::QueryResult<bool> {
+pub(crate) fn hold(_conn: &mut DbConnInner, _session: &Session) -> diesel::QueryResult<bool> {
     Ok(false)
 }
 
@@ -273,6 +273,12 @@ pub(crate) trait JobStore: Clone + Send + Sync + 'static {
         None
     }
 
+    /// Ends the transactions that the handler of a lost lease still has open, so that they don't keep the run from being
+    /// taken over. It doesn't wait for the handler, which gets an error. Only asked of a store that returns leases.
+    fn release(&self, _lease: &Lease) -> impl Future<Output = Result<(), JobStoreError>> + Send {
+        ready(Ok(()))
+    }
+
     /// Extends a claim that hasn't ended. If this fails, it still lasts until the time that it had, except for `Stale`.
     fn renew(&self, claim: &Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send;
 
@@ -387,7 +393,7 @@ where
 }
 
 /// Claims a run, and ends the claim however the handler ends. Without a claim the handler isn't even called. A handler
-/// that loses its lease isn't stopped, but told so. Its claim is left to whoever has it then.
+/// that loses its lease isn't stopped, but told so, and its transaction is ended. Its claim is left to whoever has it then.
 async fn execute<F>(
     store: impl JobStore,
     job: Job,
@@ -406,7 +412,7 @@ async fn execute<F>(
         }
     };
     let lease = store.lease(&claim, requested);
-    let mut renewals = JoinSet::new();
+    let mut keepers = JoinSet::new();
     if let Some(lease) = &lease {
         // The process may have been suspended since it asked
         if !lease.is_active() {
@@ -417,13 +423,14 @@ async fn execute<F>(
             run: claim.run.clone(),
             generation: claim.generation,
         };
-        renewals.spawn(lease::keep(store.clone(), renewed, lease.clone()));
+        keepers.spawn(lease::keep(store.clone(), renewed, lease.clone()));
+        keepers.spawn(lease::enforce(store.clone(), lease.clone()));
     }
     // The panic hook has logged a panic by the time that it is caught
     let handler_lease = lease.clone();
     let result = AssertUnwindSafe(async { handler(job, handler_lease).await }).catch_unwind().await;
     // No renewal is under way any more when the claim ends, which it would take for a lost one
-    renewals.shutdown().await;
+    keepers.shutdown().await;
     if lease.is_some_and(|lease| !lease.is_active()) {
         warn!("Scheduled job {job:?} has lost its claim, so its outcome is not recorded");
         return;

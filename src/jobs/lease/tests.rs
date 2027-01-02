@@ -2,6 +2,8 @@
 
 use std::{collections::VecDeque, future::ready, thread::sleep};
 
+use futures::future;
+
 use super::*;
 use crate::{
     jobs::{Job, LocalJobStore, Scheduler, SystemClock, execute},
@@ -36,6 +38,7 @@ enum Asked {
     Complete,
     Fail,
     Recover,
+    Release,
 }
 
 /// Grants every claim with a lease, and answers renewals as it is told to. After that they all work.
@@ -43,7 +46,9 @@ enum Asked {
 struct LeasedStore {
     times: LeaseTimes,
     capabilities: &'static [Capability],
+    renewal_hangs: bool,
     renewals: Arc<Mutex<VecDeque<Result<(), JobStoreError>>>>,
+    releases: Arc<Mutex<VecDeque<Result<(), JobStoreError>>>>,
     asked: Arc<Mutex<Vec<(Asked, Instant)>>>,
 }
 
@@ -52,7 +57,9 @@ impl LeasedStore {
         Self {
             times: SHORT,
             capabilities: &[Capability::Fenced],
+            renewal_hangs: false,
             renewals: Arc::new(Mutex::new(renewals.into_iter().collect())),
+            releases: Arc::default(),
             asked: Arc::default(),
         }
     }
@@ -87,10 +94,13 @@ impl JobStore for LeasedStore {
         Some(Lease::new(claim, Uuid::from_u128(1), self.times, requested))
     }
 
-    fn renew(&self, renewed: &Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send {
+    async fn renew(&self, renewed: &Claim) -> Result<(), JobStoreError> {
         assert_eq!(*renewed, claim());
         self.note(Asked::Renew);
-        ready(self.renewals.lock().unwrap().pop_front().unwrap_or(Ok(())))
+        if self.renewal_hangs {
+            future::pending::<()>().await;
+        }
+        self.renewals.lock().unwrap().pop_front().unwrap_or(Ok(()))
     }
 
     fn complete(&self, _claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send {
@@ -101,6 +111,12 @@ impl JobStore for LeasedStore {
     fn fail(&self, _claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send {
         self.note(Asked::Fail);
         ready(Ok(()))
+    }
+
+    fn release(&self, lease: &Lease) -> impl Future<Output = Result<(), JobStoreError>> + Send {
+        assert!(!lease.is_active());
+        self.note(Asked::Release);
+        ready(self.releases.lock().unwrap().pop_front().unwrap_or(Ok(())))
     }
 
     async fn recover(&self, job: Job) -> Result<Option<Claim>, JobStoreError> {
@@ -163,13 +179,16 @@ async fn two_failed_renewals_end_the_lease_at_its_limit() {
         let store = LeasedStore::new([Err(error); 9]);
         let start = Instant::now();
         let lease = lease_from(start, SHORT);
-        let keeper = tokio::spawn(keep(store.clone(), claim(), lease.clone()));
+        let keepers = tokio::spawn(future::join(
+            keep(store.clone(), claim(), lease.clone()),
+            enforce(store.clone(), lease.clone()),
+        ));
         sleep_until((start + Duration::from_millis(700)).into()).await;
         assert!(lease.is_active(), "{error:?}: it has until its limit");
-        keeper.await.unwrap();
+        keepers.await.unwrap();
         assert!(start.elapsed() >= SHORT.stop);
         assert!(!lease.is_active());
-        assert_eq!(store.asked(), [Asked::Renew; 2], "{error:?}");
+        assert_eq!(store.asked(), [Asked::Renew, Asked::Renew, Asked::Release], "{error:?}");
     }
 }
 
@@ -214,8 +233,67 @@ async fn a_run_that_loses_its_lease_goes_on_and_records_nothing() {
             })
             .await;
         assert!(finished, "the handler isn't stopped");
-        assert_eq!(store.asked(), [Asked::Renew]);
+        assert_eq!(store.asked(), [Asked::Renew, Asked::Release]);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_lease_ends_what_the_handler_has_open_whatever_the_renewal_does() {
+    // The handler doesn't return, and the renewal doesn't either
+    for renewal_hangs in [false, true] {
+        let mut store = LeasedStore::new([Err(JobStoreError::Stale)]);
+        store.renewal_hangs = renewal_hangs;
+        store.releases = Arc::new(Mutex::new([Err(JobStoreError::Unavailable), Ok(())].into()));
+        let start = Instant::now();
+        let running = store.clone();
+        let run = tokio::spawn(async move { running.execute(async |_, _| future::pending().await).await });
+        sleep_until((start + SHORT.stop + RELEASE_RETRY + Duration::from_millis(500)).into()).await;
+        assert!(!run.is_finished());
+        run.abort();
+        let released: Vec<_> = store
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(asked, _)| *asked == Asked::Release)
+            .map(|(_, at)| *at)
+            .collect();
+        assert_eq!(released.len(), 2, "once more after a failure, and not again");
+        let due = start
+            + if renewal_hangs {
+                SHORT.stop
+            } else {
+                SHORT.renew[0]
+            };
+        assert!(released[0] >= due && released[0] < due + Duration::from_millis(400), "{:?}", released[0] - start);
+        assert!(released[1] >= released[0] + RELEASE_RETRY);
+    }
+}
+
+#[test]
+fn only_a_transaction_that_is_open_is_ended() {
+    let lease = lease_from(Instant::now(), TIMES);
+    let [open, returned, late] = [(); 3].map(|()| lease.session());
+    let of = |id| Transaction {
+        backend: 7,
+        id,
+    };
+    assert!(open.begin(of(1)) && open.begin(of(2)) && returned.begin(of(3)));
+    returned.end();
+    lease.lose("synthetic");
+    assert!(!late.begin(of(4)), "it has to end on its own");
+
+    let mut ended = Vec::new();
+    assert_eq!(lease.release(|_| Err("synthetic")), Err("synthetic"));
+    for _ in 0..2 {
+        lease
+            .release(|transaction| {
+                ended.push(transaction);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+    }
+    assert_eq!(ended, [of(2)]);
 }
 
 #[tokio::test]

@@ -34,7 +34,7 @@ use crate::{
         models::{Cipher, CipherId, CollectionId, MembershipId, OrganizationId, User, UserId},
     },
     error::{Error, MapResult},
-    jobs::{self, Lease},
+    jobs::{self, Lease, Session},
 };
 
 // These changes are based on Rocket 0.5-rc wrapper of Diesel: https://github.com/SergioBenitez/Rocket/blob/v0.5-rc/contrib/sync_db_pools
@@ -65,8 +65,9 @@ pub enum DbConnInner {
 }
 
 /// Custom connection manager that implements manual connection establishment
+#[derive(Clone)]
 pub struct DbConnManager {
-    database: Database,
+    database: Arc<Database>,
 }
 
 enum Database {
@@ -85,19 +86,19 @@ fn pool_error(text: &impl ToString) -> diesel::r2d2::Error {
 impl DbConnManager {
     pub fn new(database_url: &str) -> Self {
         Self {
-            database: Database::Standalone(database_url.to_owned()),
+            database: Arc::new(Database::Standalone(database_url.to_owned())),
         }
     }
 
     fn conn_type(&self) -> Result<DbConnType, Error> {
-        match &self.database {
+        match &*self.database {
             Database::Standalone(url) => DbConnType::from_url(url),
             Database::Deployment(url) => url.conn_type(),
         }
     }
 
     fn establish_connection(&self) -> Result<DbConnInner, diesel::r2d2::Error> {
-        let url = match &self.database {
+        let url = match &*self.database {
             Database::Standalone(url) => url,
             Database::Deployment(url) => {
                 return url
@@ -124,7 +125,7 @@ impl diesel::r2d2::ManageConnection for DbConnManager {
 
     fn is_valid(&self, conn: &mut Self::Connection) -> Result<(), Self::Error> {
         use diesel::r2d2::R2D2Connection;
-        conn.ping().map_err(|e| match self.database {
+        conn.ping().map_err(|e| match *self.database {
             Database::Standalone(_) => diesel::r2d2::Error::QueryError(e),
             Database::Deployment(_) => pool_error(&"the connection to the database was lost"),
         })
@@ -154,7 +155,7 @@ pub struct DbConn {
     transaction_open: AtomicBool,
     revision_transaction: std::sync::Mutex<Option<RevisionTransaction>>,
     /// That of the scheduled job which has this connection. Each transaction then checks it first.
-    lease: Option<Lease>,
+    lease: Option<Session>,
     #[cfg(mysql)]
     mysql: Option<MysqlTransactionMode>,
 }
@@ -276,6 +277,9 @@ pub struct DbPool {
     // This is an 'Option' so that we can drop the pool in a 'spawn_blocking'.
     pool: Option<Pool<DbConnManager>>,
     semaphore: Arc<Semaphore>,
+    /// That of the pool, for a connection outside of it
+    #[cfg_attr(not(postgresql), allow(dead_code, reason = "only the PostgreSQL job store takes one"))]
+    manager: DbConnManager,
     /// Passed on to each connection
     lease: Option<Lease>,
     #[cfg(mysql)]
@@ -286,6 +290,7 @@ impl Drop for DbConn {
     fn drop(&mut self) {
         let conn = Arc::clone(&self.conn);
         let permit = self.permit.take();
+        let session = self.lease.take();
         let transaction_open = self.transaction_open.load(Ordering::Acquire);
 
         // Since connection can't be on the stack in an async fn during an
@@ -300,6 +305,9 @@ impl Drop for DbConn {
                     if let Err(error) = conn.batch_execute("ROLLBACK") {
                         error!("Failed to roll back a cancelled database transaction: {error}");
                     }
+                }
+                if let Some(session) = session {
+                    session.end();
                 }
                 drop(conn);
             }
@@ -327,17 +335,19 @@ impl DbPool {
     /// the Tokio runtime, before the native libraries run their process exit handlers.
     #[cfg(all(test, postgresql))]
     pub(crate) fn job_fault_fixture(url: &str) -> Self {
+        let manager = DbConnManager::new(url);
         let pool = Pool::builder()
             .max_size(1)
             .min_idle(Some(0))
             .connection_timeout(Duration::from_secs(2))
-            .build(DbConnManager::new(url))
+            .build(manager.clone())
             .unwrap_or_else(|_| panic!("could not open the fault fixture pool"));
         // As `open` does. The errors of the driver are told apart by it.
         ACTIVE_DB_TYPE.set(DbConnType::Postgresql).ok();
         Self {
             pool: Some(pool),
             semaphore: Arc::new(Semaphore::new(1)),
+            manager,
             lease: None,
             #[cfg(mysql)]
             mysql: None,
@@ -425,7 +435,7 @@ impl DbPool {
     pub(crate) fn open_deployment(writer: &WriterUrl, deployment_id: &str) -> Result<Self, Error> {
         let limit = Duration::from_secs(u64::from(CONFIG.database_timeout()));
         let manager = DbConnManager {
-            database: Database::Deployment(writer.for_libpq(limit)),
+            database: Arc::new(Database::Deployment(writer.for_libpq(limit))),
         };
         Self::open_with(manager, Some(deployment_id.to_owned()))
     }
@@ -444,7 +454,7 @@ impl DbPool {
                     init_stmts: conn_type.get_init_stmts(),
                 },
             }))
-            .build(manager)
+            .build(manager.clone())
             .map_res("Failed to create pool")?;
 
         #[cfg(mysql)]
@@ -460,6 +470,7 @@ impl DbPool {
             mysql,
             pool: Some(pool),
             semaphore: Arc::new(Semaphore::new(max_conns as usize)),
+            manager,
             lease: None,
         })
     }
@@ -469,6 +480,12 @@ impl DbPool {
     pub(crate) fn with_lease(mut self, lease: Option<Lease>) -> Self {
         self.lease = lease;
         self
+    }
+
+    /// A connection that isn't from the pool, for what has to work while that is used up. Blocks.
+    #[cfg(postgresql)]
+    pub(crate) fn connect_outside(&self) -> Result<DbConnInner, diesel::r2d2::Error> {
+        self.manager.establish_connection()
     }
 
     // Get a connection from the pool
@@ -490,7 +507,7 @@ impl DbPool {
             permit: Some(permit),
             transaction_open: AtomicBool::new(false),
             revision_transaction: std::sync::Mutex::default(),
-            lease: self.lease.clone(),
+            lease: self.lease.as_ref().map(Lease::session),
             #[cfg(mysql)]
             mysql: self.mysql,
         })
@@ -664,7 +681,9 @@ impl DbConn {
             let value = result?;
             User::write_revisions(revisions, self).await?;
             let value = after_revisions(value).await?;
-            self.require_active_lease()?;
+            if self.lease.as_ref().is_some_and(|session| !tokio::task::block_in_place(|| session.commit())) {
+                return Err(Error::new_msg(LEASE_LOST));
+            }
             Ok(value)
         }
         .await;
@@ -701,27 +720,27 @@ impl DbConn {
     /// A job that isn't told so has to stop, and gives up its lease: then its run isn't completed, but done again.
     pub(crate) async fn may_continue(&self) -> bool {
         let is_held = self.leased(async || Ok(())).await.is_ok();
-        if !is_held && let Some(lease) = &self.lease {
-            lease.lose("the claim can't be checked");
+        if !is_held && let Some(session) = &self.lease {
+            session.lease().lose("the claim can't be checked");
         }
         is_held
     }
 
     fn require_active_lease(&self) -> Result<(), Error> {
         match &self.lease {
-            Some(lease) if !lease.is_active() => Err(Error::new_msg(LEASE_LOST)),
+            Some(session) if !session.lease().is_active() => Err(Error::new_msg(LEASE_LOST)),
             _ => Ok(()),
         }
     }
 
     /// Locks the claim of the scheduled job until the transaction ends, so that no other process can take it over before.
-    async fn hold_lease(&self, lease: &Lease) -> Result<(), Error> {
+    async fn hold_lease(&self, session: &Session) -> Result<(), Error> {
         let held =
-            self.run(|conn| jobs::hold(conn, lease)).await.map_res("Error checking the claim of a scheduled job")?;
+            self.run(|conn| jobs::hold(conn, session)).await.map_res("Error checking the claim of a scheduled job")?;
         if held {
             return Ok(());
         }
-        lease.lose("a write was rejected, as the claim has expired or was taken over");
+        session.lease().lose("a write was rejected, as the claim has expired or was taken over");
         Err(Error::new_msg(LEASE_LOST))
     }
 
@@ -739,8 +758,8 @@ impl DbConn {
         .map_res("Error starting database transaction")?;
         self.transaction_open.store(true, Ordering::Release);
         self.revision_transaction().get_or_insert_default();
-        if let Some(lease) = &self.lease {
-            self.hold_lease(lease).await?;
+        if let Some(session) = &self.lease {
+            self.hold_lease(session).await?;
         }
         Ok(())
     }

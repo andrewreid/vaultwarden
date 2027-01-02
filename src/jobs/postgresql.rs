@@ -9,7 +9,7 @@ use diesel::{
     pg::PgConnection,
     result::QueryResult,
     sql_query,
-    sql_types::{BigInt, Bool, Double, Nullable, Text, Timestamptz},
+    sql_types::{BigInt, Bool, Double, Integer, Nullable, Text, Timestamptz},
 };
 use job_scheduler_ng::Schedule;
 use rocket::http::Status;
@@ -17,13 +17,14 @@ use uuid::Uuid;
 
 use super::{
     Claim, Job, JobStore, JobStoreError, Lease, Run, ScheduledJob,
-    lease::{LeaseTimes, TIMES},
+    lease::{LeaseTimes, Session, TIMES, Transaction},
 };
 use crate::{
     Error,
     db::{
         DbConnInner, DbPool,
         bootstrap::{self, Incompatible, MigrationError, Turns},
+        run_blocking,
     },
     provider::{Capability, INSTANCE_ID},
 };
@@ -98,8 +99,9 @@ fn migrate_to(conn: &mut DbConnInner, migrations: &[Migration]) -> Result<(), Mi
 
 /// A worker that hangs or is gone between two statements keeps its locks, and with them its claim, its job's cursor or
 /// both. PostgreSQL then ends its session after this time, which is a part of what a takeover can take. Nothing in these
-/// transactions waits for anything else than the database.
-const IDLE_LIMIT: &str = "SET LOCAL idle_in_transaction_session_timeout = '10s'";
+/// transactions waits for anything else than the database. The same goes for one that waits for the lock of another session
+/// while its worker can't end it. Both settings end with the transaction.
+const LIMITS: &str = "SET LOCAL idle_in_transaction_session_timeout = '10s'; SET LOCAL lock_timeout = '10s'";
 
 #[derive(Clone)]
 pub(crate) struct PostgresJobStore {
@@ -188,7 +190,7 @@ impl PostgresJobStore {
         let (owner, run) = (self.owner, &claim.run);
         let held = self
             .transaction(move |conn| {
-                if !lock_held(conn, run, owner, claim.generation, "FOR NO KEY UPDATE")? {
+                if lock_held(conn, run, owner, claim.generation, "FOR NO KEY UPDATE")?.is_none() {
                     return Ok(false);
                 }
                 write(conn, run.job.key(), run.occurrence, run.partition.as_deref()).map(|rows| rows == 1)
@@ -217,7 +219,7 @@ impl PostgresJobStore {
             conn.build_transaction()
                 .read_committed()
                 .run(|conn| {
-                    conn.batch_execute(IDLE_LIMIT)?;
+                    conn.batch_execute(LIMITS)?;
                     let value = operation(conn)?;
                     reached_commit = true;
                     Ok::<_, diesel::result::Error>(value)
@@ -257,6 +259,44 @@ impl JobStore for PostgresJobStore {
 
     fn lease(&self, claim: &Claim, requested: Instant) -> Option<Lease> {
         Some(Lease::new(claim, self.owner, self.times, requested))
+    }
+
+    /// Has PostgreSQL close the sessions of the handler, which rolls back what they have open and lets go of the run. To
+    /// cancel their statement wouldn't do, as they can be between two. The pool may be what the handler or its renewals wait
+    /// for, so this takes a connection of its own.
+    async fn release(&self, lease: &Lease) -> Result<(), JobStoreError> {
+        let (pool, lease) = (self.pool.clone(), lease.clone());
+        run_blocking(move || {
+            let mut conn = None;
+            lease.release(|transaction| {
+                let conn = match &mut conn {
+                    Some(conn) => conn,
+                    None => conn.insert(pool.connect_outside().map_err(|_| JobStoreError::Unavailable)?),
+                };
+                #[cfg_attr(not(any(mysql, sqlite)), allow(irrefutable_let_patterns))]
+                let DbConnInner::Postgresql(conn) = conn else {
+                    return Err(JobStoreError::Failed);
+                };
+                // If the transaction has ended, its session may already do something else. The view has the last 32 bits.
+                let ended = sql_query(
+                    "SELECT pg_terminate_backend(pid) FROM pg_locks
+                      WHERE locktype = 'transactionid' AND granted AND pid = $1
+                        AND transactionid::text::bigint = $2 & 4294967295",
+                )
+                .bind::<Integer, _>(transaction.backend)
+                .bind::<BigInt, _>(transaction.id)
+                .execute(conn)
+                .map_err(classify)?;
+                if ended > 0 {
+                    warn!(
+                        "Ended the database session of scheduled job {:?}, which has lost its claim",
+                        lease.run().job
+                    );
+                }
+                Ok(())
+            })
+        })
+        .await
     }
 
     async fn renew(&self, claim: &Claim) -> Result<(), JobStoreError> {
@@ -337,30 +377,42 @@ fn classify(error: diesel::result::Error) -> JobStoreError {
 
 /// Lets a transaction of a handler write, if its claim is the current one and hasn't expired. The claim then can't be
 /// taken over before the transaction ends, so that what it writes is stored under this claim or not at all. The lock is
-/// one that doesn't get in the way of a renewal in the meantime.
-pub(crate) fn hold(conn: &mut DbConnInner, lease: &Lease) -> QueryResult<bool> {
+/// one that doesn't get in the way of a renewal in the meantime. `release` ends the transaction if the lease is lost.
+pub(crate) fn hold(conn: &mut DbConnInner, session: &Session) -> QueryResult<bool> {
     #[cfg_attr(not(any(mysql, sqlite)), allow(irrefutable_let_patterns))]
     let DbConnInner::Postgresql(conn) = conn else {
         return Ok(false);
     };
-    conn.batch_execute(IDLE_LIMIT)?;
-    lock_held(conn, lease.run(), lease.owner(), lease.generation(), "FOR KEY SHARE")
+    conn.batch_execute(LIMITS)?;
+    let lease = session.lease();
+    let held = lock_held(conn, lease.run(), lease.owner(), lease.generation(), "FOR KEY SHARE")?;
+    Ok(held.is_some_and(|transaction| session.begin(transaction)))
 }
 
-/// Locks the run of a claim, and tells whether this claim is the current one. The lock can take a while, so the clock is
+/// Locks the run of a claim, and returns the transaction if this claim is the current one. The lock can take a while, so the clock is
 /// read after it, outside of the query that gets it. This is what makes a claim valid, for whatever it is used.
-fn lock_held(conn: &mut PgConnection, run: &Run, owner: Uuid, generation: i64, lock: &str) -> QueryResult<bool> {
+fn lock_held(
+    conn: &mut PgConnection,
+    run: &Run,
+    owner: Uuid,
+    generation: i64,
+    lock: &str,
+) -> QueryResult<Option<Transaction>> {
     #[derive(QueryableByName)]
     struct Held {
         #[diesel(sql_type = Bool)]
         held: bool,
+        #[diesel(sql_type = Integer)]
+        backend: i32,
+        #[diesel(sql_type = BigInt)]
+        id: i64,
     }
     let held = sql_query(format!(
         "WITH claim AS MATERIALIZED (
              SELECT lease_expires_at FROM job_runs
               WHERE job = $1 AND occurrence = $2 AND partition IS NOT DISTINCT FROM $3
                 AND owner = $4::uuid AND generation = $5 AND outcome IS NULL {lock})
-         SELECT lease_expires_at > clock_timestamp() AS held FROM claim"
+         SELECT lease_expires_at > clock_timestamp() AS held, pg_backend_pid() AS backend, txid_current() AS id FROM claim"
     ))
     .bind::<Text, _>(run.job.key())
     .bind::<Timestamptz, _>(run.occurrence)
@@ -369,7 +421,10 @@ fn lock_held(conn: &mut PgConnection, run: &Run, owner: Uuid, generation: i64, l
     .bind::<BigInt, _>(generation)
     .get_result::<Held>(conn)
     .optional()?;
-    Ok(held.is_some_and(|row| row.held))
+    Ok(held.filter(|row| row.held).map(|row| Transaction {
+        backend: row.backend,
+        id: row.id,
+    }))
 }
 
 #[derive(QueryableByName)]

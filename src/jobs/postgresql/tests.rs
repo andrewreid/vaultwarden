@@ -98,6 +98,15 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_options(" -cstatement_timeout=2000 -clock_timeout=1500")
+    }
+
+    /// As in production, where nothing else limits how long a statement or a wait can take
+    fn without_limits() -> Self {
+        Self::with_options("")
+    }
+
+    fn with_options(options: &str) -> Self {
         let url = std::env::var("VW_JOB03_TEST_DATABASE_URL").expect("required disposable PostgreSQL test database");
         let mut admin = connection(&url);
         let schema = format!("job03_{}", Uuid::new_v4().simple());
@@ -113,10 +122,7 @@ impl Fixture {
             .unwrap();
         // Build the fixture before migration so its Drop cleans up after a broken migration too.
         let mut url = url::Url::parse(&url).expect("valid test PostgreSQL URL");
-        url.query_pairs_mut().append_pair(
-            "options",
-            &format!("-csearch_path={schema},pg_catalog -cstatement_timeout=2000 -clock_timeout=1500"),
-        );
+        url.query_pairs_mut().append_pair("options", &format!("-csearch_path={schema},pg_catalog{options}"));
         let pool = test_pool(&url.to_string().replace('+', "%20"));
         let mut fixture = Self {
             admin,
