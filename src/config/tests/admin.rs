@@ -31,6 +31,8 @@ fn standalone_admin_and_support_keep_the_existing_secret_display() {
         async || {
             let config = Config::load().await.unwrap();
             let support = config.get_support_json();
+            assert!(config.ha_diagnostics().is_none());
+            assert!(!support.as_object().unwrap().contains_key("ha"));
             assert_eq!(support["admin_token"], "***");
             assert_eq!(support["push_installation_key"], "***");
             assert_eq!(support["smtp_password"], Value::Null);
@@ -416,6 +418,145 @@ fn admin_sees_the_error_and_the_active_settings_after_a_failed_save() {
             assert!(body.contains("Unable to delete config: OpenDAL"), "{body}");
             assert!(settings_page().await == saved, "a failed reset changed the settings page");
             assert!(!CONFIG.signups_allowed());
+        },
+    );
+}
+
+#[cfg(postgresql)]
+#[test]
+fn managed_admin_blocks_edits_and_projects_release_metadata_without_secrets() {
+    use std::sync::{Arc, atomic::Ordering};
+
+    use rocket::{
+        http::{Accept, ContentType, Status},
+        local::asynchronous::Client,
+    };
+    use serde_json::json;
+
+    use crate::{
+        config::{FIELD_METADATA, release::effective_policy_fingerprint, schema::Sensitivity},
+        crypto::sha256_hex,
+        provider::OFFLINE_COMMAND,
+    };
+
+    let secret_fields = || FIELD_METADATA.iter().filter(|field| field.sensitivity == Sensitivity::Secret);
+    let canary = |name| format!("cfg05-secret-{name}-test");
+    let path = "data/config.json";
+
+    run_isolated(
+        |root, command| {
+            let mut release: Value = serde_json::from_slice(&super::release::fixture_bytes()).unwrap();
+            release["disable_admin_token"] = json!(true);
+            release["_enable_duo"] = json!(false);
+            release["_enable_smtp"] = json!(false);
+            release["_enable_yubico"] = json!(false);
+            release["http_request_block_regex"] = json!("derived-canary");
+            for field in secret_fields() {
+                let value = canary(field.name);
+                match field.name {
+                    "data_folder" => {
+                        fs::create_dir(root.join(&value)).unwrap();
+                        command.env("DATA_FOLDER", value);
+                    }
+                    "database_url" => {
+                        command.env("DATABASE_URL", format!("postgresql://user:{value}@127.0.0.1/db?sslmode=disable"));
+                    }
+                    "tmp_folder" => {
+                        command.env("TMP_FOLDER", value);
+                    }
+                    name => release[name] = json!(value),
+                }
+            }
+            let bytes = serde_json::to_vec(&release).unwrap();
+            fs::write(root.join(path), &bytes).unwrap();
+            command
+                .env("CONFIG_FILE", path)
+                .env("VW_HA_CONFIG_MODE", "managed")
+                .env("VW_HA_DEPLOYMENT_ID", "fixture")
+                .env("VW_HA_SITE_ID", "test-site")
+                .env("VW_HA_POLICY_REVISION", format!("sha256:{}", sha256_hex(&bytes)));
+        },
+        async || {
+            // Use real release verification and assembly without contacting a database.
+            OFFLINE_COMMAND.store(true, Ordering::Relaxed);
+            let bytes = fs::read(path).unwrap();
+            let revision = format!("sha256:{}", sha256_hex(&bytes));
+            let active = CONFIG.manager.active();
+            let unchanged = || {
+                assert!(Arc::ptr_eq(&active, &CONFIG.manager.active()));
+                assert!(fs::read(path).unwrap() == bytes, "the pinned release was modified");
+            };
+            let refusal = format!("Configuration is managed by release {revision}. Deploy a new release to change it.");
+            let fingerprint = effective_policy_fingerprint(&active.config);
+            let ha = CONFIG.ha_diagnostics().unwrap();
+            assert_eq!(
+                ha,
+                json!({
+                    "mode": "managed",
+                    "profile": "standalone",
+                    "deployment_id": "fixture",
+                    "site_id": "test-site",
+                    "intended_revision": revision,
+                    "applied_revision": revision,
+                    "policy_fingerprint": fingerprint,
+                    "providers": {"config": "json", "bus": "local", "jobs": "local", "availability": "standalone"},
+                    "local_settings": ["tmp_folder"]
+                })
+            );
+
+            let mut routes = crate::api::admin_routes();
+            routes.retain(|route| {
+                matches!(route.uri.path(), "/config" | "/config/delete" | "/diagnostics/config")
+                    || route.name.as_deref() == Some("admin_page")
+            });
+            let client = Client::tracked(rocket::build().mount("/admin", routes)).await.unwrap();
+            for (endpoint, body) in
+                [("/admin/config", r#"{"signups_allowed":true}"#), ("/admin/config", "{"), ("/admin/config/delete", "")]
+            {
+                let response = client.post(endpoint).header(ContentType::JSON).body(body).dispatch().await;
+                assert_eq!(response.status(), Status::Conflict, "{endpoint}");
+                let error: Value = response.into_json().await.unwrap();
+                assert_eq!(error["errorModel"]["message"], refusal, "{endpoint}");
+                let error_json = error.to_string();
+                assert!(!secret_fields().any(|field| error_json.contains(&canary(field.name))));
+                unchanged();
+            }
+
+            // Check the Config layer and then reach the store directly through the manager.
+            let update = || serde_json::from_str(r#"{"signups_allowed":true}"#).unwrap();
+            assert_eq!(CONFIG.update_config(update(), true).await.unwrap_err().message(), refusal);
+            assert_eq!(CONFIG.delete_user_config().await.unwrap_err().message(), refusal);
+            let refresh = || panic!("a refused store mutation triggered activation");
+            assert!(CONFIG.manager.save(update(), refresh).await.is_err());
+            unchanged();
+            assert!(CONFIG.manager.reset(refresh).await.is_err());
+            unchanged();
+
+            let settings = client.get("/admin").dispatch().await;
+            assert_eq!(settings.status(), Status::Ok);
+            let settings = settings.into_string().await.unwrap();
+            assert!(settings.contains("Deploy a new release to change shared settings"));
+            for visible in ["test-site", "fixture", &revision, &fingerprint] {
+                assert!(settings.contains(visible));
+            }
+            for control in ["id=\"config-form\"", "id=\"deleteConf\"", "type=\"submit\""] {
+                assert!(!settings.contains(control));
+            }
+
+            let diagnostics = client.get("/admin/diagnostics/config").header(Accept::JSON).dispatch().await;
+            assert_eq!(diagnostics.status(), Status::Ok);
+            let diagnostics = diagnostics.into_string().await.unwrap();
+            let support: Value = serde_json::from_str(&diagnostics).unwrap();
+            assert_eq!(support["http_request_block_regex"], "**************");
+            assert_eq!(support["smtp_username"], Value::Null);
+            let metadata = ha.to_string();
+            for field in secret_fields() {
+                let secret = canary(field.name);
+                for surface in [&settings, &diagnostics, &metadata] {
+                    assert!(!surface.contains(&secret), "{} is exposed", field.name);
+                }
+                assert_eq!(support[field.name], "***", "{}", field.name);
+            }
         },
     );
 }

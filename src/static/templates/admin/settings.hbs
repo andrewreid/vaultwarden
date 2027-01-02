@@ -1,3 +1,26 @@
+{{#if page_data.ha}}
+<main class="container-xxl">
+    <div id="managed-config" class="my-3 p-3 rounded shadow">
+        <h6 class="border-bottom pb-2 mb-2">Managed configuration</h6>
+        <p>Settings are read-only here. Deploy a new release to change shared settings. Update the local environment and restart to change local overrides.</p>
+        <dl class="row mb-0">
+            <dt class="col-sm-3">Deployment</dt>
+            <dd class="col-sm-9">{{page_data.ha.deployment_id}}</dd>
+            <dt class="col-sm-3">Site</dt>
+            <dd class="col-sm-9">{{page_data.ha.site_id}}</dd>
+            <dt class="col-sm-3">Applied release</dt>
+            <dd class="col-sm-9"><code class="text-break">{{page_data.ha.applied_revision}}</code></dd>
+            <dt class="col-sm-3">Policy fingerprint</dt>
+            <dd class="col-sm-9"><code class="text-break">{{page_data.ha.policy_fingerprint}}</code></dd>
+            <dt class="col-sm-3">Providers</dt>
+            <dd class="col-sm-9">
+                Configuration {{page_data.ha.providers.config}}, bus {{page_data.ha.providers.bus}},
+                jobs {{page_data.ha.providers.jobs}}, availability {{page_data.ha.providers.availability}}
+            </dd>
+        </dl>
+    </div>
+</main>
+{{else}}
 <main class="container-xxl">
     <div id="admin_token_warning" class="alert alert-warning alert-dismissible fade show d-none">
         <button type="button" class="btn-close" data-bs-target="admin_token_warning" data-bs-dismiss="alert" aria-label="Close"></button>
@@ -154,3 +177,4 @@
     }
 </style>
 <script src="{{urlpath}}/vw_static/admin_settings.js"></script>
+{{/if}}

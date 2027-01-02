@@ -43,7 +43,7 @@ pub fn routes() -> Vec<Route> {
         return routes![admin_disabled];
     }
 
-    routes![
+    let mut routes = routes![
         get_users_json,
         get_user_json,
         get_user_by_mail_json,
@@ -71,7 +71,13 @@ pub fn routes() -> Vec<Route> {
         get_diagnostics_config,
         resend_user_invite,
         get_diagnostics_http,
-    ]
+    ];
+    if CONFIG.managed_revision().is_some() {
+        // Select the refusal routes at mount time so the save handler never parses a managed request body.
+        routes.retain(|route| !matches!(route.name.as_deref(), Some("post_config" | "delete_config")));
+        routes.extend(routes![post_managed_config, delete_managed_config]);
+    }
+    routes
 }
 
 pub fn catchers() -> Vec<Catcher> {
@@ -277,10 +283,14 @@ impl AdminTemplateData {
 }
 
 fn render_admin_page() -> ApiResult<Html<String>> {
-    let settings_json = json!({
-        "config": CONFIG.prepare_json(),
-        "can_backup": *CAN_BACKUP,
-    });
+    let settings_json = if let Some(ha) = CONFIG.ha_diagnostics() {
+        json!({ "ha": ha })
+    } else {
+        json!({
+            "config": CONFIG.prepare_json(),
+            "can_backup": *CAN_BACKUP,
+        })
+    };
     let text = AdminTemplateData::new("admin/settings", settings_json).render()?;
     Ok(Html(text))
 }
@@ -834,7 +844,7 @@ async fn diagnostics(_token: AdminToken, ip_header: IpHeader, conn: DbConn) -> A
 
     let invalid_env_vars = crate::util::INVALID_ENV_VARS.lock().unwrap().join(", ");
 
-    let diagnostics_json = json!({
+    let mut diagnostics_json = json!({
         "dns_resolved": dns_resolved,
         "current_release": VERSION,
         "latest_release": latest_vw_release,
@@ -868,6 +878,9 @@ async fn diagnostics(_token: AdminToken, ip_header: IpHeader, conn: DbConn) -> A
         "ntp_time": get_ntp_time(has_http_access).await, // Run the ntp check as late as possible to minimize the time difference
     });
 
+    if let Some(ha) = CONFIG.ha_diagnostics() {
+        diagnostics_json["ha"] = ha;
+    }
     let text = AdminTemplateData::new("admin/diagnostics", diagnostics_json).render()?;
     Ok(Html(text))
 }
@@ -898,6 +911,17 @@ async fn delete_config(_token: AdminToken) -> EmptyResult {
         err!(format!("Unable to delete config: {e:?}"))
     }
     Ok(())
+}
+
+#[post("/config", format = "application/json")]
+fn post_managed_config(_token: AdminToken) -> EmptyResult {
+    let refusal = CONFIG.managed_edit_refusal().expect("this route is mounted only in managed mode");
+    Err(refusal.with_code(Status::Conflict.code))
+}
+
+#[post("/config/delete", format = "application/json")]
+fn delete_managed_config(token: AdminToken) -> EmptyResult {
+    post_managed_config(token)
 }
 
 #[post("/config/backup_db", format = "application/json")]
