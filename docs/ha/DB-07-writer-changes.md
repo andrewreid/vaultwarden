@@ -56,7 +56,7 @@ The bounds below distinguish rejection at checkout from the authority of an alre
 | Forced demotion with restart/stop | Same as clean switchover; checkout also rejects a live read-only server | A held COMMIT loses its connection. The uncommitted rows and revision roll back; the reply is ambiguous 503 and state is checked | `forced-demotion`, `ambiguous-commit-checked`, ledger comparison |
 | Standby promoted while the old primary stays reachable from applications | An unused old session expires after 5 s, provided the old server can run its timers. A newly opened connection obeys the virtual endpoint | **Unbounded.** Continued traffic can keep an old session active indefinitely. Both the checkout check and the transaction preflight see a writable primary. Authorization and writes can succeed against its obsolete history | Deliberate `unfenced-split-brain` finding; stale authorization success and an acknowledged write absent from the promoted history |
 | Previous writer returns as hot standby at the same endpoint | Checked before any authoritative read/write; recovery/read-only check refuses it | Real PostgreSQL re-entry as a standby requires a restart, which ended the former sessions. A newly checked-out handle cannot serve authoritative state from it | `old-standby-refused`, zero successful stale syncs, 503 mutation and later recovery |
-| Live read-only server, no restart | Rejected at next checkout; untouched sessions expire after 5 s of idle time | A transaction preflight refuses new transactions. A read or transaction already past validation has **no finite authority guarantee** without fencing. Read-only settings do not revoke an existing read snapshot | Live ping succeeds while both replicas' sync and writes are refused; held-handle preflight contract test |
+| Live read-only server, no restart | Rejected at next checkout; untouched sessions expire after 5 s of idle time | A transaction preflight refuses new transactions. A read or transaction already past validation has **no finite authority guarantee** without fencing. Read-only settings do not revoke an existing read snapshot | An intercepted sync already holding its connection completes with 200 after read-only is enabled (`held-read-without-fence`); subsequent sync/write checkouts return 503 while a ping succeeds |
 
 The idle bound is **5 seconds since the last statement**, not 5 seconds since authority loss. It does not apply while
 the postmaster/host is paused, while a statement is executing, or when an endpoint terminates TCP and retains a dead
@@ -111,7 +111,55 @@ fail the drill. The unsafe control records and compares **both histories before 
 new-authority comparison to fail with an acknowledged loss. Its expected detection is a test pass; the topology is a
 recorded failure of the deployment precondition.
 
-Measured results, validation commands and mutation-test outcomes are recorded below before publication.
+`writer-evidence.mjs` requires five complete, unique repetitions of every scenario and refuses incomplete evidence:
+
+```sh
+node tools/fault-environment/writer-evidence.mjs /tmp/db07-evidence docs/ha/evidence/DB-07
+```
+
+It preserves the raw off-system ledgers and timelines in a compressed JSON archive alongside the readable results.
+The archive excludes server logs. Decompress it with `gzip -dc docs/ha/evidence/DB-07/raw-ledgers-and-timelines.json.gz`.
+The dedicated CI job repeats all twenty drills and uploads the uncompressed evidence directory.
+
+## Mutation checks
+
+`writer-mutants.mjs` writes each production mutation, rebuilds, runs its killing test, then restores the exact source
+bytes and rebuilds the original executable. It first requires a passing baseline against its own disposable database.
+Run it in a checkout with no concurrent edits or builds:
+
+```sh
+VW_DB07_MUTANT_REPORT=/tmp/db07-mutants.json node tools/fault-environment/writer-mutants.mjs
+```
+
+**16 written, 15 killed, 1 survivor, 0 invalid builds.** The first physical-role run timed out because the test barrier
+matched the removed SQL clause; that result was unverified, not a kill. The barrier was decoupled and bounded, and the
+mutant was rerun. Its actual result was survival. The remaining current/default read-only checks rejected the tested
+stock PostgreSQL standby. The explicit recovery check remains defense in depth; no claim is made that these tests
+distinguish every server speaking the PostgreSQL protocol.
+
+| Production mutation | Result | Killing test |
+| --- | --- | --- |
+| Replace checkout validation with a ping | Killed | `writer_session_contract`, checkout on a retained read-only connection |
+| Ignore current transaction read-only state | Killed | `writer_session_contract`, `BEGIN READ ONLY` |
+| Ignore default transaction read-only state | Killed | `writer_session_contract`, explicit read/write transaction with a read-only default |
+| Accept either role | Killed | `writer_session_contract`, read-only refusals |
+| Refuse the writable role | Killed | `writer_session_contract`, initial connection |
+| Skip initial connection role check | Killed | `writer_session_contract`, initialization on a read-only connection |
+| Disable idle-session timeout | Killed | `writer_session_contract`, setting/retirement check |
+| Disable idle-transaction timeout | Killed | `writer_session_contract`, setting check |
+| Remove outer transaction preflight | Killed | `writer_session_contract`, closure must not run after a read-only transition |
+| Mark deployment handle standalone | Killed | `writer_session_contract`, same closure check |
+| Return 500 for unavailable writer | Killed | `deployment_checkout_has_a_five_second_ceiling` |
+| Increase acquisition ceiling to 50 s | Killed | `deployment_checkout_has_a_five_second_ceiling` |
+| Extend a configured 2 s wait to the 5 s ceiling | Killed | `DB-07 planned`, held validation must answer within the configured bound |
+| Keep the old 400 on lost COMMIT reply | Killed | `DB-07 planned`, before/after COMMIT cuts require the IAM-04 503 shape |
+| Use standalone checkout for deployment pool | Killed | `DB-07 planned`, stalled validation deadline |
+| Remove `pg_is_in_recovery` | Survived | No killing test; overlapping read-only evidence as described above |
+
+The live session contract also measures 100 empty outer transactions on the held deployment connection and 100 on a
+standalone connection, reporting p50/p95/p99. This isolates the added transaction preflight. It is a diagnostic local
+latency comparison, not the FND-02 steady-load latency test. The preflight adds one SQL exchange per outer transaction;
+a remote deployment therefore also pays its actual round-trip cost. No such query is added to standalone transactions.
 
 ## Compatibility
 
