@@ -291,8 +291,6 @@ impl JobStore for PostgresJobStore {
         self.finish(claim, "failed").await
     }
 
-    /// Takes over the run whose claim expired first. The lock skips a run that somebody else is taking over, and one
-    /// whose holder is in a transaction, which was let in before the claim expired.
     /// Takes a run that nobody works on any more, or else ends what still does. So an earlier holder can't keep a run for
     /// longer than its claim lasts, whatever state it is in.
     async fn recover(&self, job: Job) -> Result<Option<Claim>, JobStoreError> {

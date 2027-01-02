@@ -48,10 +48,11 @@ clock_timestamp()` on. There is no time at which both or neither hold.
 |---|---|---|
 | Handler, `hold` | `FOR KEY SHARE`, until its transaction ends | Keeps the run from being taken over before it has committed. Lets a renewal through |
 | `renew`, `complete`, `fail` | `FOR NO KEY UPDATE` | They change the row |
-| Takeover, `recover` | `FOR UPDATE SKIP LOCKED` | Conflicts with both, and skips the run instead of waiting |
+| Takeover of a run that nobody works on, `take_over` | `FOR UPDATE SKIP LOCKED` | Conflicts with both, and skips the run instead of waiting |
+| Takeover of one whose holder still has a transaction, `end_handlers` and then `take_over` | `FOR NO KEY UPDATE`, then `FOR UPDATE` | See [below](#ending-what-is-open) |
 
 So a transaction that began under a current claim can still commit shortly after the expiry. Nobody can have the run by
-then, and the takeover comes after it.
+then, and the takeover comes after it or ends it.
 
 Takeover raises the generation by one in the same statement that sets the new owner and expiry. The generation never goes
 down, also if the same process gets its own run back. The run that expired first is taken first.
@@ -81,30 +82,24 @@ They are [J0 of FND-02](FND-02-service-objectives.md#job-takeover), which is sti
 | A claim lasts | 60 s from when it is granted or renewed | The database |
 | It is renewed | 20 s after the last renewal that worked, and once more at 40 s if that failed | The process, steady |
 | The holder stops | 50 s after the last renewal that worked, counted from **before** it was asked for | The process, steady |
-| What a handler still has open in the database is ended | At that limit, or as soon as the claim is known to be lost. Tried again every second if it fails | The process, steady |
 | PostgreSQL ends a transaction of a job in which nothing happens | 10 s (`idle_in_transaction_session_timeout`, only for this transaction) | The database |
-| PostgreSQL ends a statement of a job that waits for a lock | 10 s (`lock_timeout`, only for this transaction) | The database |
+| PostgreSQL ends a statement of the store itself that waits for a lock | 10 s (`lock_timeout`, only for this transaction) | The database |
 
 The clock of the process can't be set, and never decides whether a claim is valid. It only makes the holder stop early.
 Two tries fit before the stop, and the stop leaves ten seconds before anybody else can start.
 
 #### How long a takeover can take
 
-A transaction of a handler keeps its run from being taken over, so each one has to end by itself:
+**90 s from the last renewal that worked, whatever the earlier holder does**: 60 s for the claim, and 30 s until the next poll
+of another process with this job. That poll ends what the handler still has open and takes the run, in one transaction. It
+makes no difference whether the worker is fine, frozen, gone or cut off, and whether its transaction runs a statement, waits
+for one lock or for several in a row, does nothing, or hangs in its `COMMIT`.
 
-| The worker | Its transaction ends |
-|---|---|
-| has lost its claim and reaches the database | At its own limit, about ten seconds **before** the claim expires, whatever the transaction does. This includes a statement that runs or waits for a lock. Only a `COMMIT` that is under way is left alone |
-| is frozen, gone or cut off, between two statements or while it waits for a lock | Ten seconds later at most, by PostgreSQL |
-| is frozen, gone or cut off while a statement does its work | When that statement is done, and ten seconds later at most. See [limits](#limits) |
+**100 s if the holder froze inside of a transaction of the store itself**, which is a renewal or the recording of the outcome.
+These aren't marked. They are short, and PostgreSQL ends them after 10 s. The poll that finds one waits for it that long.
 
-**If the worker reaches the database, its run is free before its claim expires, and a takeover takes at most 90 s** from the
-last renewal that worked: 60 s for the claim, and 30 s until the next poll of another process with this job.
-
-If it can't, PostgreSQL has to notice. A wait for a lock can end right before its ten seconds are over, and then the
-transaction has ten more in which nothing happens. A worker that freezes at its limit of 50 s, in such a wait, thus keeps
-its run until 70 s. **That is 100 s**, within the 120 s of J1. Each further lock that the same statement waits for adds up to
-ten seconds, and a statement that does its work adds the time that it still needs. That part has no fixed limit.
+Both are within the 120 s of J1. Each poll takes one run of a job, so if several runs of the same job are lost at once, each
+further one takes 30 s more.
 
 ### The scheduler
 
@@ -113,22 +108,56 @@ doesn't declare it and isn't asked. The renewals run in a task next to the handl
 
 ### Ending what is open
 
-`enforce` in `src/jobs/lease.rs` runs in a task next to the handler and the renewals, and waits for neither. When the lease is
-lost, it has the store close the database session of each transaction that the handler still has open, with
-`pg_terminate_backend`. To cancel the statement wouldn't do: the handler can be between two, and would go on with the next.
+A transaction of a handler locks its run, so it has to end before the run can be taken over. The process that takes over sees
+to that. It doesn't need the earlier holder for it, which may not be able to do anything.
 
-- PostgreSQL rolls the transaction back and lets go of the run. The handler gets an error, as with a lost connection.
-- This takes a connection of its own, outside of the pool. A pool that is used up is a likely reason for why the claim
-  wasn't renewed. For this moment the server has one connection more than `DATABASE_MAX_CONNS`.
-- It only closes a session that still has the same transaction, by process and transaction ID. A handler that is between two
-  transactions keeps its connection.
-- **A commit is never cut off.** The transaction is out of reach from right before its `COMMIT` on. Otherwise it could be stored
-  although the handler gets an error. `purge-trashed-ciphers` would then leave the files of a deleted cipher behind, as it
-  deletes them after the commit. So what is lost when a claim is lost is what [the table](#the-jobs) says, and no more.
-- A connection can't go back to the pool while this is under way. Once it is closed, the pool drops it, as it checks each one
-  before it hands it out.
+Each transaction of a handler is **marked** with its run, by an advisory lock that it shares and that ends with it
+(`MARK`). `recover` then does this in one transaction, if no expired run is free:
+
+1. It locks the run that expired first with `FOR NO KEY UPDATE`. That lets the transactions of handlers be, but waits for a
+   renewal that is under way and keeps out any other. So if the claim has expired now, it has for good.
+2. It looks for the sessions with the mark of this run in `pg_locks`, and closes them with `pg_terminate_backend`. To cancel the
+   statement wouldn't do: the handler can be between two, and would go on with the next.
+3. It takes the run with `FOR UPDATE`, which waits until these transactions are rolled back, and raises the generation.
+
+**No other session is closed**:
+
+- A mark is no process ID that somebody noted down. It is there exactly as long as the transaction, and only on the server that
+  has the transaction. So there is nothing that can be out of date, or mean another session on another writer.
+- Its class is the OID of the table and its number the `id` of the run, in this database. Another job, run, schema or database
+  has another one.
+- A holder that renews just before is seen in step 1, and keeps its run and its session.
+- A transaction can end between being found and being closed, and its connection would go back to the pool. So `DbConn` waits
+  for the lock of step 1 before it gives back a connection of a handler (`let_go`). By then the session is closed, or won't be.
+  If it can't wait, it closes its own session. The pool drops a closed one and opens another.
+
+PostgreSQL rolls back what it closes. The handler gets an error, as with a lost connection.
+
+**The worker doesn't cut off a commit.** It refuses to begin one after its limit of 50 s. One that is under way at the takeover
+has hung for ten seconds or more, for example because it waits for a synchronous standby, and is ended like anything else. It
+can be stored all the same, before the takeover, while the handler gets an error. [The table](#the-jobs) says what that means.
 
 The settings above are `SET LOCAL`, so they end with the transaction, and no request ever has them.
+
+#### Why it isn't done differently
+
+- **A limit for the whole transaction, set at the server.** `transaction_timeout` needs PostgreSQL 17, and JOB-03 supports older
+  ones. `statement_timeout` starts over with each statement. Both also end the work of a worker that is fine and renews its
+  claim: `event-cleanup` is one delete without a size limit. It would have to be split up, and each other job would need a
+  bound for its largest transaction. It would still be a guess, while the expiry of the claim is known.
+- **The holder ends its own transactions.** An earlier state of this package did that, at the limit of 50 s and over a connection
+  outside of the pool. It can't help if the process is frozen or cut off. If it can, it frees the run no sooner, as nobody can
+  take it before it expires. So it is gone, and with it the second way to close a session and the connection that didn't go
+  through the admission of CFG-05.
+
+#### The permission that it needs
+
+**All servers of a deployment have to connect with the same database role.** Then no grant is needed, and no superuser. With
+different roles, each needs to be a member of the others or of `pg_signal_backend`. The latter can close every session of the
+server that isn't one of a superuser.
+
+If it is missing, the takeover stores nothing and reports `JobStoreError::NotPermitted`, which the log shows. Unlike
+`Unavailable` this doesn't pass by itself. The run is then free when the transaction of the earlier holder ends on its own.
 
 ### With the pool of a deployment
 
@@ -139,10 +168,11 @@ The settings above are `SET LOCAL`, so they end with the transaction, and no req
 - **A connection that was closed isn't handed out again.** The check at the checkout fails on it, and the pool opens another.
 - **Retirement doesn't end a claim.** The pool only retires connections that are idle in it, so never one that a handler
   has. There is no `idle_in_transaction_session_timeout` in that pool but the one of the jobs, for their transactions.
-- **A session is only closed through the writer.** The connection that does it is checked as those of the pool are. Another
-  server would say that there is nothing to close. It is tried again each second until the writer answers. If the writer was
-  replaced meanwhile, the session is on the old one, which has to be fenced as DB-07 says, and the new one doesn't have its
-  lock.
+- **No connection is made outside of the pool.** So each one has passed the checks for the deployment and the writer, also the
+  one that closes sessions.
+- **If the writer is replaced**, the new one has the run with its expiry, and none of the sessions of the old one. So it is
+  taken over there as soon as it has expired, even if the job hangs in a statement on the old writer. That one has to be fenced,
+  as DB-07 says. If it comes back alone, it has the earlier generation and nothing of the transaction.
 - **A renewal waits for a connection for at most 5 s**, and not for `DATABASE_TIMEOUT`, so the second try is in time even if the
   pool is used up.
 - `migrate` returns `NotWriter` for a server that isn't the writer. That can pass, unlike `Unknown` and `Failed`.
@@ -152,8 +182,8 @@ The settings above are `SET LOCAL`, so they end with the transaction, and no req
 The holder learns it from a renewal or a write that is rejected, or because it couldn't renew in time. This is for good,
 even if a later answer says otherwise.
 
-- **The handler isn't killed**, but its open transaction is ended. Dropping the handler between two steps could leave a file
-  whose row is already gone, which no later run would find.
+- **The handler isn't killed.** Its open transaction is ended by the one that takes over. Dropping the handler between two
+  steps could leave a file whose row is already gone, which no later run would find.
 - It can't store anything any more: `DbConn` refuses each new transaction without asking, and doesn't commit one that is
   open. This holds while the database is unreachable too.
 - It doesn't start another mail or file deletion. One that it is already in ends normally. A mail is limited by
@@ -171,7 +201,8 @@ even if a later answer says otherwise.
 | Completion or failure | Logs a warning and leaves the claim, which expires |
 
 The store sorts errors with the rules of [IAM-04](IAM-04-outages-and-rejection.md): `Unavailable` for what can pass, and the
-new `Failed` for the rest, such as a missing table. Both mean that nothing was done. An error during the commit is still
+new `Failed` for the rest, such as a missing table. `NotPermitted` is for
+[a missing permission](#the-permission-that-it-needs). All three mean that nothing was done. An error during the commit is still
 `Ambiguous`. If that was a claim or a takeover that was stored after all, nobody runs it, and it is taken over when it
 expires.
 
@@ -182,7 +213,7 @@ All ten check their claim in each transaction that writes. What differs is what 
 | Job | Transactions | Outside of the database | If the run is repeated, or a worker is lost in between |
 |---|---|---|---|
 | `purge-sends` | One for each Send. Another for its event | Deletes the folder of the file **before** the row | The file can be deleted twice, which is harmless. A Send can be deleted **without its event** |
-| `purge-trashed-ciphers` | One for each cipher, with its attachment rows | Deletes the attachment files **after** the rows | No row twice. **A file can be left behind** if the process ends in between, as today |
+| `purge-trashed-ciphers` | One for each cipher, with its attachment rows | Deletes the attachment files **after** the rows | No row twice. **A file can be left behind** if the process ends in between, as today, or if the commit hung until the run was taken over and was stored after all |
 | `send-incomplete-2fa-notifications` | One for each login, after its mail | **Mail before** the row is deleted | **The mail is sent again** |
 | `emergency-request-timeout` | One for each request. Only from `RecoveryInitiated` | Two mails after it | Granted once. **One or both mails can be missing**, and are never sent twice |
 | `emergency-notification-reminder` | One for each request | Mail after it | The date keeps another run from sending it. **The reminder can be missing**. Overlapping occurrences can still each send one |
@@ -202,6 +233,7 @@ A second migration of the set from JOB-03, `2027-01-02-180000_lease_job_runs`:
 - Claims from before it get one lease from then on. They had no expiry, and their worker may still be at work.
 - A constraint requires an expiry for each run without an outcome.
 - A partial index finds the runs without an outcome, as finished ones are kept.
+- Each run gets an `id`, an integer, for its mark. Its key has a time and a text, which an advisory lock has no room for.
 
 `MIGRATIONS` is now a list, and `migrate` applies what is missing of it, in order and in the one transaction that
 [DB-03](DB-03-serialized-migrations.md) serializes. If one fails, none of them is stored. Servers that start together
@@ -227,15 +259,15 @@ SELECT job, occurrence, partition, generation, owner, outcome, claimed_at
 ```
 
 - `expired` is normal for up to a poll interval. `stuck` means that no process with this job turned on reaches the database,
-  or that a statement of a worker that is gone still runs.
+  or that it may not close the session of the earlier holder. The log has `NotPermitted` then.
 - The second query shows what was taken over. A generation that keeps rising is a run that ends its worker each time.
 
 | Log | Meaning |
 |---|---|
 | `Taking over scheduled job … of … from process … as generation …` | INFO. The earlier holder didn't end it |
 | `Scheduled job … of … has to stop as generation …: …` | WARN, once for each lost claim, with the reason. `a write was rejected` says that the database refused one |
-| `Ended the database session of scheduled job …, which has lost its claim` | WARN. Its handler had a transaction open. The errors of the handler that follow, such as a failed rollback, come from this |
-| `Could not end the transaction of scheduled job …` | WARN, for each try that failed. The run may not be free yet |
+| `Ended … database session(s) of scheduled job …, whose claim has expired` | WARN, by the process that takes over. The handler had a transaction open. The errors that it logs then come from this |
+| `Could not claim scheduled job …: NotPermitted` | WARN, at each poll. The role may not close the session of another server, see [the permission](#the-permission-that-it-needs) |
 | `Could not renew the claim of scheduled job …` | WARN, for each try that failed |
 | `Scheduled job … has lost its claim, so its outcome is not recorded` | WARN |
 
@@ -245,16 +277,14 @@ They have the job, its time, the process UUID and the generation, and neither ro
 
 - **A run needs a second connection to last longer than 50 s.** The handler keeps one, and each renewal takes another from
   the pool. If the pool is used up for that long, the handler stops and its run is repeated.
-- **A statement can outlive its worker.** If the process is frozen, gone or cut off while PostgreSQL works on a statement, the
-  lock stays until that statement is done. PostgreSQL doesn't look at the connection meanwhile. It ends by itself, as it
-  doesn't wait for anything, and mostly concerns the large delete of `event-cleanup`. A limit for it would also end long
-  statements of workers that are fine.
-- **A commit that hangs isn't ended**, such as one that waits for a synchronous standby. A takeover has to commit there too.
+- **A takeover has to commit too.** If commits hang because a synchronous standby is gone, so does that of the takeover.
 - **A large purge isn't limited by this** as long as its claim is renewed. If it isn't, such as with a pool that is used up, the
   statement is rolled back and the next generation starts over. All purges but those of events, SSO logins and Send codes
   have a transaction for each row, and keep what they have done.
-- **A handler that waits for a lock for more than ten seconds gets an error**, also while its claim is fine. What it didn't
-  do is due again at the next occurrence. A lower `lock_timeout` in `DATABASE_CONN_INIT` doesn't apply to these transactions.
+- **A handler can wait for a lock for as long as its claim is renewed**, as before. It has no `lock_timeout` of its own.
+- **Each server needs its own database sessions.** A pooler that gives the session of a transaction to another client right after
+  it would undo what `let_go` is for. BUS-03 excludes those already.
+- **No more than 2³¹ runs** in a database, for the `id`. That is enough for ten jobs in each second for six years.
 - **A stalled network can hold a thread of the process** in libpq for longer than the lease, as anywhere else in the server.
   The holder still stops, as its limit doesn't depend on the answer. `tcp_user_timeout` and keep-alives in the database URL
   limit it, and the pool of a deployment sets both by default.
@@ -280,6 +310,7 @@ a transaction that had an error can't go on.
   - `schedule_postgresql_jobs` is still untested as a production entry point. What JOB-03 asks for still holds.
   - `CAPABILITIES` now includes `Fenced`.
   - Refuse the start on `MigrationError::Unknown`, which is how an older build is kept away. Try again after `NotWriter`.
+  - Say that all servers have to use the same database role, or check it at the start.
   - Require at least two connections in the pool, and better more than there are jobs that can run at the same time.
 - **JOB-05**
   - Limit the attempts. `generation` counts them. Runs that failed aren't repeated so far.
@@ -307,35 +338,40 @@ VW_BASELINE_TEST_BIN=/path/to/vaultwarden-test node --test tools/fault-environme
 | Expiry and renewal by the time of the database | `job04_a_claim_lasts_until_its_expiry_by_the_database_clock`, to the microsecond, and `job04_a_renewal_lasts_a_full_lease_from_the_database_time`. The test sets the clock that the statements read |
 | Generations that only go up, and only the latest can write | `job04_only_the_latest_generation_can_write`, `job04_each_expired_run_goes_to_one_worker_oldest_first` with 12 workers |
 | A worker is paused past its expiry, its claim is transferred, and it is resumed | `job-04.test.mjs` with two processes, `SIGSTOP` and `SIGCONT`. Renewal, completion, failure, a single write, a transaction and the check before a mail are each rejected. One outcome is stored, under generation 2 |
-| The same inside of a transaction | `job-04.test.mjs`, `job04_a_transaction_of_a_handler_holds_its_claim_until_it_ends`, `job04_a_transaction_that_hangs_loses_its_claim` |
-| A holder that is stuck in a statement doesn't keep its run | `job04_an_active_statement_ends_with_the_lease`, with the real `execute`. A statement waits for the lock of another session, or runs for 30 s, and the pool is used up. The run is taken over within half a second of its expiry, nothing of the handler is stored, and the next ones to use the pool get clean connections. `lab_an_active_statement_ends_with_the_lease_of_production` is the same with 60 s and 50 s. `job04_a_wait_for_a_lock_ends_without_the_worker` is without its help. None of their connections has a limit from the fixture |
-| The same with the pool of a deployment | The first two of these tests run once with each pool. With the times of production, that pool looks for idle connections to retire while the statement runs, and the handler keeps its own until its limit. `job04_a_session_is_only_ended_through_the_writer_of_a_deployment` |
-| The end of a lease hits nothing else | `job04_a_commit_that_is_under_way_is_not_cut_off`, `job04_only_an_open_transaction_is_ended`, `job04_the_limits_end_with_the_transaction` |
+| The same inside of a transaction | `job-04.test.mjs`, `job04_a_transaction_of_a_handler_holds_its_claim_until_it_ends`, `job04_a_transaction_that_hangs_is_ended` |
+| A holder that can't act doesn't keep its run | `job-04.test.mjs` freezes a worker in a statement that runs for a minute, in one that waits for two locks in a row, and between two statements. The other process has each run at its next poll. `job04_a_holder_that_cannot_act_loses_its_run_at_once` has the same and a `COMMIT` that hangs, once with each kind of pool: a single poll takes less than a second, and nothing of the handler is stored. None of their connections has a limit from the fixture |
+| A worker that is stuck but not frozen | `job04_an_active_statement_ends_with_the_lease`, with the real `execute` and a pool that is used up. `lab_an_active_statement_ends_with_the_lease_of_production` is the same with 60 s and 50 s. Both run with each kind of pool |
+| No other session is closed | `job04_a_holder_that_cannot_act_loses_its_run_at_once`, next to sessions with almost the same lock: another class, run, form of key or database, a handler whose claim is fine, and one of another schema. `job04_a_connection_that_went_back_is_not_closed`, `job04_the_limits_end_with_the_transaction` |
+| A holder that renews just before it would be closed | `job04_a_renewal_and_a_takeover_wait_for_each_other`, in both orders |
+| A session that ends late | `job04_a_takeover_waits_for_a_session_that_ends_late` |
+| A missing permission | `job04_a_takeover_says_if_it_may_not_end_a_session`, with two roles that are no superusers |
+| The writer is replaced while a job is stuck | `job-04.test.mjs`. The holder is frozen in a transaction, the writer stops, and its standby is promoted. The other process takes the run there as generation 2. The old writer, started alone, has generation 1 and nothing of the transaction, and the holder is rejected once it resumes |
 | The writes of the real handlers | `lab_every_handler_writes_only_under_its_claim`. All ten, with a claim that was taken over before, in the first transaction, and during the first mail |
 | A worker that can't reach the database takes no work | `job-04.test.mjs`, with connections that are refused and with ones that stall. It stops before the other process starts, takes nothing while it is cut off, and takes runs again afterwards |
 | Connection loss | `job-04.test.mjs`. Before the write, before the commit and after it, for takeover, renewal and completion. The run is unchanged or changed as a whole, and the next worker gets it |
 | The migration list | `job04_the_second_migration_is_all_or_nothing_and_older_builds_refuse_it`, and the test of JOB-03 for servers that start together. A server that isn't the writer gets `NotWriter` |
 
-The drill with two processes uses a tenth of the times of production, apart from the 10 s for a transaction that hangs.
+The drill with two processes uses a tenth of the times of production, apart from the 10 s for a transaction of the store that hangs.
 
 ### Results
 
 | Suite | Passed | Failed | Skipped |
 |---|---:|---:|---:|
-| `job-04.test.mjs`, macOS arm64, PostgreSQL 18.7 | 10 | 0 | 0 |
+| `job-04.test.mjs`, macOS arm64, PostgreSQL 18.7 | 14 | 0 | 0 |
 | `job-03.test.mjs` | 5 | 0 | 0 |
 | `bus-03.test.mjs` | 11 | 0 | 0 |
 | `bus-04.test.mjs` | 19 | 0 | 2, which need Linux |
 | `writer-checkout.test.mjs` of DB-07 | 5 | 0 | 1, which needs Linux |
 | `writer-changes.test.mjs` of DB-07, each fault once | 4 | 0 | 0 |
+| `cfg-05.test.mjs` of CFG-05 | 15 | 0 | 0 |
 | Standalone baseline, SQLite | 114 | 0 | 32 |
 | Standalone baseline, MariaDB | 117 | 0 | 29 |
 | Standalone baseline, MySQL | 117 | 0 | 29 |
 | Standalone baseline, PostgreSQL | 298 | 0 | 24 |
 
-These are for the branch with `main` and DB-07 merged. In the first run of `bus-03.test.mjs` a command of the container runtime
-timed out on a busy machine, and three more complete runs passed. The baselines are those of `main`. The PostgreSQL run includes the schema comparison with the build of `main`, and
-`job-03.test.mjs` starts that build on a database that has both migrations of the jobs.
+These are for the branch with `main` merged, up to CFG-05 PR 4. The baselines are those of `main`. The PostgreSQL run
+includes the schema comparison with the build of `main`, and `job-03.test.mjs` starts that build on a database that has both
+migrations of the jobs.
 
 `cargo test` passed with each of the five feature sets of the CI and `-Dwarnings`, as did `cargo clippy` with all features.
 
@@ -344,20 +380,21 @@ On Linux arm64, in a container with 3 CPUs, 5 GiB and no added capabilities, nex
 | | Repeated | Failed |
 |---|---:|---:|
 | The nine points of connection loss | 50 times each | 0 |
-| The 15 tests against PostgreSQL | 30 times | 0 |
+| The 17 tests against PostgreSQL | 30 times | 0 |
 | The unit tests of the jobs | 40 times | 0 |
 
 ### Mutants
 
-95 mutants, each one change to the code or the migration, run against the unit tests and the tests against PostgreSQL, and
-where it concerns them the one of the ten handlers. All are killed in the end. 72 were run before the part that ends open
-transactions was added, 21 are for that part, and 2 for the pool of a deployment. Ten survived at first and showed gaps in the tests, which are closed:
+100 mutants, each one change to the code or the migration, run against the unit tests, the tests against PostgreSQL and the one
+of the ten handlers. The whole set was run again for the final code. All are killed in the end. Four survived that run, and the
+tests were extended for them:
 
-- the check without the partition, and the weaker lock of renewal and outcome
-- no look at the lease before a transaction, and the start on a claim that is too late
-- the delete after the mail about an incomplete login, and the question before the second mail of a timeout
-- to close a session whatever it does by now, and one that is back in the pool
-- each of the two limits for the whole session
+- a takeover that doesn't wait until the session it closed is gone, as it mostly is by then
+- one that looks at ended runs too, or at those of other jobs
+- a mark that stays with the connection after the transaction
+
+One change isn't in the set, as it makes no difference: to leave out `locktype = 'advisory'`. Only these locks have the three other
+values.
 
 | Mutants | Killed by |
 |---|---|
@@ -372,7 +409,8 @@ transactions was added, 21 are for that part, and 2 for the pool of a deployment
 | It waits for locks, or takes a weaker one | `job04_a_transaction_of_a_handler_holds_its_claim_until_it_ends` |
 | It keeps the expiry or the owner | `job04_a_claim_lasts_until_its_expiry_by_the_database_clock` |
 | A renewal changes nothing, adds to the old expiry, or goes by another clock. A claim gets half a lease | `job04_a_renewal_lasts_a_full_lease_from_the_database_time` |
-| No limit for a transaction that hangs, of a handler or of the store | `job04_a_transaction_that_hangs_loses_its_claim` |
+| No limit for a transaction that hangs, of a handler or of the store | `job04_a_transaction_that_hangs_is_ended` |
+| The store waits for a lock without a limit | `job04_the_store_waits_ten_seconds_for_a_lock`, which doesn't end |
 | Each error is an outage | `job03_failed_statement_or_commit_cannot_start_body_or_split_state` |
 | `transaction` or `leased` don't check | `job04_a_handler_that_was_told_to_stop_writes_nothing_more` |
 | A lost lease isn't looked at before the transaction or before its commit, and a rejected write isn't remembered | The same |
@@ -383,12 +421,15 @@ transactions was added, 21 are for that part, and 2 for the pool of a deployment
 | A late claim starts the handler, no renewals, renewals that go on after the handler, an outcome after the loss | `a_claim_that_arrives_too_late_starts_nothing`, `a_handler_that_blocks_its_thread_keeps_its_lease`, `a_run_that_loses_its_lease_goes_on_and_records_nothing` |
 | The scheduler never recovers, or asks every store | `only_a_fenced_store_is_asked_for_lost_runs` |
 | The list accepts unknown versions, applies one again, only one at a time, in reverse, or doesn't record it | `job04_the_second_migration_is_all_or_nothing_and_older_builds_refuse_it` |
-| Nothing ends the transaction of a lost lease, it isn't told of the loss, it waits longer, or it doesn't try again after a failure | `a_lost_lease_ends_what_the_handler_has_open_whatever_the_renewal_does`, `job04_an_active_statement_ends_with_the_lease` |
-| It cancels the statement, closes nothing, or takes its connection from the pool | `job04_an_active_statement_ends_with_the_lease` |
-| It closes a session whatever that does by now, or one that is back in the pool | `job04_only_an_open_transaction_is_ended` |
-| A connection from the pool of a deployment has no lease | `job04_an_active_statement_ends_with_the_lease`, `job04_a_session_is_only_ended_through_the_writer_of_a_deployment` |
-| A server that isn't the writer is asked to close the session | `job04_a_session_is_only_ended_through_the_writer_of_a_deployment` |
-| It cuts off a commit | `job04_a_commit_that_is_under_way_is_not_cut_off` |
-| A transaction isn't known to it, only the first one is, one is that began after the loss, or one is forgotten if the attempt fails | `job04_only_an_open_transaction_is_ended`, `only_a_transaction_that_is_open_is_ended` |
-| No `lock_timeout`, or one of the two limits for the whole session | `job04_a_wait_for_a_lock_ends_without_the_worker`, `job04_the_limits_end_with_the_transaction` |
-| Claims from before get no expiry, or one that never comes. No constraint | The same |
+| A takeover doesn't look for what is stuck, closes nothing, or only cancels the statement | `job04_a_holder_that_cannot_act_loses_its_run_at_once` |
+| A transaction isn't marked, or the mark has a fixed class | The same |
+| It closes the sessions of any class, run, form of key or database | The same |
+| It looks at ended runs, or at those of any job | The same |
+| It ignores the expiry, or goes by another clock | `job04_a_renewal_and_a_takeover_wait_for_each_other`, `job04_a_transaction_of_a_handler_holds_its_claim_until_it_ends` |
+| It doesn't lock the run before it looks, skips one that is being renewed, or waits for the handler | `job04_a_renewal_and_a_takeover_wait_for_each_other` |
+| It doesn't wait until the sessions have ended | `job04_a_takeover_waits_for_a_session_that_ends_late` |
+| A connection goes back without waiting for the takeover, or although it may still be closed. The lock of either side is too weak for that | `job04_a_connection_that_went_back_is_not_closed` |
+| The mark or one of the limits stays with the connection | `job04_the_limits_end_with_the_transaction` |
+| A missing permission is like any other error | `job04_a_takeover_says_if_it_may_not_end_a_session` |
+| A connection from the pool of a deployment has no lease | `job04_a_holder_that_cannot_act_loses_its_run_at_once`, `job04_an_active_statement_ends_with_the_lease` |
+| Claims from before get no expiry, or one that never comes. No constraint | `job04_the_second_migration_is_all_or_nothing_and_older_builds_refuse_it` |

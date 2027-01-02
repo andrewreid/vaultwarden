@@ -136,7 +136,7 @@ test("JOB-04 leases on two replicas", { timeout: 240_000 }, async (t) => {
 
     await t.test("lease contract against the writer", async () => {
         const { stdout } = await runTest([module + "job04_"], lab.db.url("contract"));
-        assert.match(stdout, /16 passed; 0 failed/);
+        assert.match(stdout, /17 passed; 0 failed/);
         lab.event("job-04-lease-contract", { passed: 16 });
     });
 

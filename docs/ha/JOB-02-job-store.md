@@ -118,6 +118,7 @@ locally. A store that retries does, so JOB-05 has to make those handlers return 
 |---|---|---|
 | `Unavailable` | Nothing was done, and it may work later | No new run. A claim lasts until the time that it had |
 | `Failed` | Nothing was done, and it isn't an outage. Added by [JOB-04](JOB-04-leases.md) | The same |
+| `NotPermitted` | Nothing was done. The database role may not end the session of an earlier holder. Added by [JOB-04](JOB-04-leases.md#the-permission-that-it-needs) | The same. It doesn't pass by itself |
 | `Stale` | The claim isn't current | Stop: no more durable work, and nothing sent |
 | `Ambiguous` | It may have been done or not | After `claim`: don't run. If it was granted, it expires and is recovered. After `renew`: count from the last renewal that is known to have worked. After `complete` or `fail`: leave it, as the run may be recovered and done again |
 

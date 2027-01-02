@@ -435,7 +435,8 @@ fn session_state(conn: &mut DbConnInner) -> (i32, String) {
     }
     let row: Row = sql_query(
         "SELECT pg_backend_pid() AS pid, concat_ws(' ', txid_current_if_assigned() IS NOT NULL,
-            current_setting('lock_timeout'), current_setting('idle_in_transaction_session_timeout')) AS state",
+            current_setting('lock_timeout'), current_setting('idle_in_transaction_session_timeout'),
+            (SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory')) AS state",
     )
     .get_result(conn)
     .unwrap();
@@ -548,12 +549,12 @@ async fn stuck_handlers(mut db: Fixture, times: LeaseTimes, cases: &[(Job, &'sta
         for conn in all {
             let (pid, state) = conn.run(session_state).await;
             assert_ne!(pid, killed);
-            assert_eq!(state, "f 0 0");
+            assert_eq!(state, "f 0 0 0");
         }
     }
 }
 
-/// The limits are only for the transactions of a job, whichever way they end
+/// The limits and the mark are only for the transactions of a job, whichever way they end
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL test database"]
 async fn job04_the_limits_end_with_the_transaction() {
@@ -561,7 +562,7 @@ async fn job04_the_limits_end_with_the_transaction() {
     db.store.pool = DbPool::job_fault_fixture(&db.url);
     let clean = async || {
         let conn = db.store.pool.get().await.unwrap();
-        assert_eq!(conn.run(session_state).await.1, "f 0 0");
+        assert_eq!(conn.run(session_state).await.1, "f 0 0 0");
     };
     let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
     clean().await;
@@ -570,7 +571,7 @@ async fn job04_the_limits_end_with_the_transaction() {
     for works in [true, false] {
         let conn = handler_conn(&db.store, &claim).await;
         let result = conn.transaction(RevisionScope::Users(Vec::new()), async || {
-            assert_eq!(conn.run(session_state).await.1, "t 0 10s");
+            assert_eq!(conn.run(session_state).await.1, "t 0 10s 1");
             if works {
                 Ok(())
             } else {
@@ -656,6 +657,14 @@ async fn job04_a_holder_that_cannot_act_loses_its_run_at_once() {
             holders.push((job, holder, backend.await.unwrap()));
         }
 
+        // An ended run of each job that would be the first to have expired
+        db.admin
+            .batch_execute(
+                "INSERT INTO job_runs (job, occurrence, owner, lease_expires_at, outcome, finished_at)
+                 SELECT job, occurrence + interval '1 s', owner, lease_expires_at - interval '1 min', 'completed', claimed_at
+                   FROM job_runs",
+            )
+            .unwrap();
         // All that looks like one of them, but isn't: the same locks with another class, object, form or database, and a
         // handler whose claim is fine
         let healthy = db
@@ -712,7 +721,11 @@ async fn job04_a_holder_that_cannot_act_loses_its_run_at_once() {
         let takeovers = async || {
             effect(&healthy, "healthy").await?;
             db.admin
-                .batch_execute("UPDATE job_runs SET lease_expires_at = '2026-06-15 11:00:00+00' WHERE occurrence < '2026-06-15 10:00:00+00'")
+                .batch_execute(
+                    "UPDATE job_runs SET lease_expires_at = '2026-06-15 11:00:00+00' WHERE occurrence < '2026-06-15 10:00:00+00';
+                     -- So the one that is asked for expired after those of the other jobs
+                     UPDATE job_runs SET lease_expires_at = lease_expires_at - id * interval '1 ms' WHERE outcome IS NULL",
+                )
                 .unwrap();
             db.set_clock(EXPIRED);
             for (job, holder, _) in holders {
@@ -784,19 +797,51 @@ async fn job04_a_connection_that_went_back_is_not_closed() {
         .expect("the run is still that of this claim");
         drop(conn);
         let pool = db.store.pool.clone();
-        let request = tokio::spawn(async move { pool.get().await.unwrap() });
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(request.is_finished(), !waits, "the only connection isn't back yet");
-        gate.batch_execute("COMMIT").unwrap();
-
+        let mut request = tokio::spawn(async move { pool.get().await.unwrap() });
+        let request = if waits {
+            db.until_it_waits("SELECT 1 FROM job_runs").await;
+            assert!(!request.is_finished(), "the only connection isn't back yet");
+            gate.batch_execute("COMMIT").unwrap();
+            request.await.unwrap()
+        } else {
+            let request = timeout(Duration::from_secs(10), &mut request).await.expect("it doesn't wait for the other");
+            gate.batch_execute("COMMIT").unwrap();
+            request.unwrap()
+        };
         assert_eq!(takeover.unwrap().await.unwrap().unwrap().unwrap().generation, 2);
-        let request = request.await.unwrap();
         let given = request.run(session_state).await.0;
         assert_ne!(given, found);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(request.run(session_state).await.0, given, "the request keeps it");
         assert_eq!(db.effects(), ["stored"]);
     }
+}
+
+/// A session doesn't have to be gone as soon as PostgreSQL was asked to close it
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job04_a_takeover_waits_for_a_session_that_ends_late() {
+    let mut db = Fixture::without_limits().and_effects();
+    db.admin
+        .batch_execute(
+            "CREATE FUNCTION pg_terminate_backend(pid INTEGER) RETURNS boolean LANGUAGE sql AS 'SELECT true'",
+        )
+        .unwrap();
+    let taker = db.peer();
+    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+    let conn = handler_conn(&db.store, &claim).await;
+    let result = conn.transaction(RevisionScope::Users(Vec::new()), async || {
+        effect(&conn, "open").await?;
+        let pid = conn.run(session_state).await.0;
+        db.set_clock(EXPIRED);
+        let takeover = tokio::spawn(async move { taker.recover(Job::PurgeSends).await });
+        db.until_it_waits("WITH expired").await;
+        db.admin.batch_execute(&format!("SELECT pg_catalog.pg_terminate_backend({pid})")).unwrap();
+        assert_eq!(takeover.await.unwrap().unwrap().unwrap().generation, 2);
+        Ok(())
+    });
+    assert!(result.await.is_err());
+    assert_eq!(db.effects(), [""; 0]);
 }
 
 /// A session can be closed by its own role, and else by one with `pg_signal_backend`
