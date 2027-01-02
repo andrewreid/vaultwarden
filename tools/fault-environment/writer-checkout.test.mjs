@@ -162,3 +162,26 @@ test("DB-07 COMMIT result itself is an outage", { timeout: 20000 }, async (t) =>
     assert.match(stdout, /1 passed; 0 failed/);
     lab.event("commit-result-contract", { outcome: "503", laterRead: false });
 });
+
+
+test("DB-07 migration rechecks writer after acquiring lock", { timeout: 20000 }, async (t) => {
+    const { lab, url } = await fixture(t);
+    const proxy = await PostgresProxy.start(url.href);
+    const guard = proxy.interrupt("hold", /pg_try_advisory_xact_lock/);
+    const attempt = exec(bin, ["--exact", "db::writer::tests::writer_migrate_once", "--ignored", "--nocapture"],
+        { timeout: 12000, env: { ...process.env, VW_DB07_DATABASE_URL: proxy.url, ENV_FILE: "/dev/null" } });
+    try {
+        await Promise.race([guard.held, delay(3000).then(() => { throw new Error("migration lock boundary not reached"); })]);
+        await lab.db.sql("ALTER SYSTEM SET default_transaction_read_only = on");
+        await lab.db.sql("SELECT pg_reload_conf()");
+        guard.release();
+        assert.match((await attempt).stdout, /migration-result=Err\(NotWriter/);
+        lab.event("migration-post-lock-role-change", { outcome: "NotWriter", stepRan: false });
+    } finally {
+        proxy.clear();
+        await lab.db.sql("ALTER SYSTEM SET default_transaction_read_only = off");
+        await lab.db.sql("SELECT pg_reload_conf()");
+        await attempt.catch(() => {});
+        await proxy.stop();
+    }
+});
