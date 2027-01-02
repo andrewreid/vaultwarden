@@ -515,8 +515,9 @@ macro_rules! make_config {
                         json.insert(String::from(stringify!($name)), make_config! { @supportstr $name, cfg.$name, $ty, $none_action });
                     )+)+
                     // Loop through all privacy sensitive keys and mask them
-                    for mask_key in PRIVACY_CONFIG {
-                        if let Some(value) = json.get_mut(*mask_key) && let Some(s) = value.as_str() {
+                    // Also mask every S3 location, since these can contain credentials
+                    for (key, value) in &mut json {
+                        if let Some(s) = value.as_str() && (PRIVACY_CONFIG.contains(&key.as_str()) || s.starts_with("s3://")) {
                             *value = privacy_mask(s).into();
                         }
                     }
