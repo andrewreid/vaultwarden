@@ -92,8 +92,8 @@ managed bootstrap contract. Inside each step transaction it verifies writer role
 acquiring the lock, including after a wait. A non-writer returns **`bootstrap::MigrationError::NotWriter`**: no migration
 or conversion step ran; remain unready and reconnect/retry within the managed startup budget. A failed role query
 returns `Unavailable`, not a terminal migration failure. `Incompatible::Warn` is standalone and executes no new SQL.
-CFG-05 PR 4 must map `NotWriter` to bounded waiting; whichever PR merges second must merge main and wire the exhaustive
-mapping. Current/pending schema on a real standby and read-only primary, plus promotion during a lock wait, are tested.
+CFG-05 PR 4 maps `NotWriter` to waiting unready, for as many attempts as it gives an unavailable database; see
+[its section 3](CFG-05-provider-selection.md#3-deployment-identity). Current/pending schema on a real standby and read-only primary, plus promotion during a lock wait, are tested.
 
 Only `WriterUrl::for_libpq` adds missing defaults: `tcp_user_timeout=5000` milliseconds, `keepalives=1`,
 `keepalives_idle=2`, `keepalives_interval=1`, `keepalives_count=3`. On Linux these bound an unacknowledged query or
@@ -430,7 +430,7 @@ Each run records three mutation windows. This is an observed sample, not a stati
 claim. A preliminary focused boundary-only series passed 20/20 per binary with zero initialization captures; omitting
 the file's concurrent work did not reproduce the failure. Occurrence on main establishes that the recorder could
 mistake background pool maintenance for an application statement. The correction excludes exactly `SET TIME ZONE 'UTC'`
-and `SET CLIENT_ENCODING TO 'UTF8'` from mutation fault targets; their diagnostic capture remains. It keeps every
+and `SET CLIENT_ENCODING TO 'UTF8'` from mutation fault targets. CFG-05 PR 4 removed the diagnostic capture of the comparison afterwards. It keeps every
 application data/revision statement and COMMIT as an interruption boundary.
 
 Independent existing tests ran on **both** freshly built executables: `defaults_of_the_pool`, `configured_pool` and
@@ -456,7 +456,7 @@ Standalone behavior remains unchanged: the existing pool manager, ping, configur
 semaphore/r2d2 waits, SQL statements, migration path, transaction error handling and model dispatch remain selected.
 The new boolean fields do not change its wire or logging behavior. SQLite, MySQL/MariaDB and standalone PostgreSQL
 do not get role checks, a shortened idle timeout or shortened waits. Deployment mode deliberately adds these checks and
-pool-idle retirement and returns IAM-04 503 on transaction outages. Startup still cannot select it without CFG-05 integration.
+pool-idle retirement and returns IAM-04 503 on transaction outages. Only a managed server selects it, since CFG-05 PR 4.
 
 The only listener compatibility extension is explicit `keepalives_count`: the existing PostgreSQL notification
 boundary now translates that libpq spelling to tokio-postgres' equivalent setting. Previously it refused that spelling.
@@ -472,7 +472,7 @@ for a real divergent database.
 
 | Owner | Required connection |
 | --- | --- |
-| CFG-05 PR 4 | Use `Turns(Incompatible::Refuse)` for serialized migrations and conversions; map `MigrationError::NotWriter` to waiting/unready and reconnect within the startup deadline. Then open exactly `DbPool::open_deployment(&WriterUrl, deployment_id)`. Do not call the standalone `DbPool::open`/`from_config` for admitted deployment traffic. Use the same writer endpoint and trust binding for all PostgreSQL extensions. Keep positive bootstrap connection limits. No production startup wiring is included here. |
+| CFG-05 PR 4 (done) | Use `Turns(Incompatible::Refuse)` for serialized migrations and conversions; map `MigrationError::NotWriter` to waiting/unready and reconnect within the startup deadline. Then open exactly `DbPool::open_deployment(&WriterUrl, deployment_id)`. Do not call the standalone `DbPool::open`/`from_config` for admitted deployment traffic. Use the same writer endpoint and trust binding for all PostgreSQL extensions. Keep positive bootstrap connection limits. |
 | CFG-05 / AVL-03 | CFG-05 owns `src/provider.rs` Writer capability declarations in PR 5/6. DB-07 supplies checkout/pre-transaction writable-role checks, bounded acquisition/transport defaults and pool-idle retirement; it does not establish fencing, election or synchronous-copy durability. Declare only with those external guarantees verified. BUS-05 remains blocked in release builds until the declaration is wired. Existing capability selection remains unchanged here; this package does not authorize activation by itself. |
 | AVL-03/04 | Fence authoritative sync and writes on isolated/lagging application replicas. Role/read-only success is insufficient for readiness and does not prove required WAL copies. A blocked commit or dead stream must withdraw admission without a fleet restart loop. |
 | IAM-05 | Repeat logout, disabled-user, membership and security-stamp portability at target load and with the supported client cohorts. This package proves only a security stamp set by direct SQL. Device/session removal, membership revocation, API keys and concurrent refresh races are not covered here; IAM-05 owns them. |

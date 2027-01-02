@@ -8,8 +8,20 @@ use std::{
     io::{self, Write},
     num::NonZeroU32,
     process::exit,
-    sync::{LazyLock, OnceLock},
+    string::FromUtf8Error,
+    sync::{LazyLock, OnceLock, atomic::AtomicBool},
     time::Duration,
+};
+
+use crate::{
+    api::LocalNotificationBus,
+    auth::state::SqlAuthenticationStateStore,
+    config::{JsonFileConfigStore, ManagedJsonRelease},
+    db::{
+        DbConnType,
+        bootstrap::{InputError, WriterUrl, check_libpq_environment},
+    },
+    jobs::LocalJobStore,
 };
 
 /// What an implementation guarantees, independent of its topology and health.
@@ -91,35 +103,24 @@ const INPUTS: [&str; 9] = [
     POLICY_REVISION,
 ];
 
-#[allow(dead_code, reason = "pending managed release integration")]
 pub(crate) const CONFIG_CONTRACT_VERSION: u16 = 1;
-#[allow(dead_code, reason = "pending managed release integration")]
 pub(crate) const DATABASE_CONTRACT_VERSION: u16 = 1;
-#[allow(dead_code, reason = "pending managed release integration")]
 pub(crate) const BUS_CONTRACT_VERSION: u16 = 1;
-#[allow(dead_code, reason = "pending managed release integration")]
 pub(crate) const JOBS_CONTRACT_VERSION: u16 = 1;
-#[allow(dead_code, reason = "pending managed release integration")]
 pub(crate) const AUTH_STATE_CONTRACT_VERSION: u16 = 1;
-#[allow(dead_code, reason = "pending managed release integration")]
 pub(crate) const AVAILABILITY_CONTRACT_VERSION: u16 = 1;
 
-#[derive(Eq, PartialEq)]
 pub(crate) struct Revision(String);
 
-#[allow(dead_code, reason = "pending managed startup")]
-#[derive(Eq, PartialEq)]
 pub(crate) struct Independent {
     pub deployment_id: String,
     pub site_id: String,
     pub policy_revision: Option<Revision>,
-    // PR 4 joins this locator to the WriterUrl validator from PR 3.
-    pub database: String,
+    pub database: WriterUrl,
     pub db_attempts: NonZeroU32,
     pub db_timeout: Duration,
 }
 
-#[derive(Eq, PartialEq)]
 pub(crate) struct Selection {
     pub profile: Profile,
     pub config_mode: ConfigMode,
@@ -147,13 +148,32 @@ pub(crate) struct Refusal {
 }
 
 impl Refusal {
-    fn config(reason: impl Into<String>) -> Self {
+    /// For an input or a database that has to change before the server can start.
+    pub(crate) fn config(reason: impl Into<String>) -> Self {
         Self {
             code: 12,
             reason: reason.into(),
         }
     }
+
+    /// For a dependency that failed, where the next start can succeed.
+    pub(crate) fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            code: 1,
+            reason: reason.into(),
+        }
+    }
 }
+
+impl From<InputError> for Refusal {
+    fn from(error: InputError) -> Self {
+        Self::config(format!("database: {error}"))
+    }
+}
+
+/// Set for a command that only prints or copies something. It loads the config, but never connects to the database of a
+/// deployment, let alone migrates it.
+pub(crate) static OFFLINE_COMMAND: AtomicBool = AtomicBool::new(false);
 
 static SELECTION: OnceLock<Result<Selection, Refusal>> = OnceLock::new();
 
@@ -174,9 +194,8 @@ pub(crate) fn resolve() -> Result<&'static Selection, Refusal> {
     SELECTION
         .get_or_init(|| {
             let selected = Selection::read(read_input)?;
-            if selected.config_mode == ConfigMode::Managed {
-                // Remove at the managed startup join in PR 4.
-                return Err(Refusal::config("ConfigStore managed is not implemented"));
+            if selected.independent.is_some() {
+                check_libpq_environment(env::vars_os().map(|(name, _)| name))?;
             }
             Ok(selected)
         })
@@ -184,9 +203,67 @@ pub(crate) fn resolve() -> Result<&'static Selection, Refusal> {
         .map_err(Refusal::clone)
 }
 
-#[allow(dead_code, reason = "pending provider integration")]
 pub(crate) fn selection() -> &'static Selection {
     SELECTION.get().and_then(|result| result.as_ref().ok()).expect("provider selection must resolve at startup")
+}
+
+/// What a managed server runs with, next to its selection.
+pub(crate) struct Report {
+    /// Identifies the effective shared policy, without its secrets. See docs/ha/CFG-05-provider-selection.md.
+    pub policy_fingerprint: String,
+    /// The names of the settings that this process takes from its environment
+    pub local_settings: Vec<&'static str>,
+}
+
+static REPORT: OnceLock<Report> = OnceLock::new();
+
+/// Called once, when the release is active.
+pub(crate) fn record(report: Report) {
+    assert!(REPORT.set(report).is_ok(), "a release is only activated once");
+}
+
+/// None if the server isn't managed.
+pub(crate) fn report() -> Option<&'static Report> {
+    REPORT.get()
+}
+
+/// Logs what a managed server runs with, once it is admitted and before it starts any work.
+pub(crate) fn announce() {
+    let (Some(report), Some(independent)) = (report(), &selection().independent) else {
+        return;
+    };
+    info!(
+        "Managed release {} active: deployment {}, site {}, policy {}, set locally: {}",
+        independent.policy_revision.as_ref().map_or("none", Revision::as_str),
+        independent.deployment_id,
+        independent.site_id,
+        report.policy_fingerprint,
+        if report.local_settings.is_empty() {
+            "nothing".to_owned()
+        } else {
+            report.local_settings.join(", ")
+        },
+    );
+    warn!("Managed mode isn't qualified for production yet, see REL-01");
+}
+
+/// What a message calls a path. On a managed server that is the name of its setting, as an `s3://` path can have
+/// credentials.
+pub(crate) fn path_label<'a>(setting: &'a str, path: &'a str) -> &'a str {
+    if report().is_some() {
+        setting
+    } else {
+        path
+    }
+}
+
+/// What a message says of an error that can have a path or a credential of a storage service too.
+pub(crate) fn error_label(error: &impl std::fmt::Debug) -> String {
+    if report().is_some() {
+        "The cause isn't shown on a managed server, as it can have a credential.".to_owned()
+    } else {
+        format!("{error:?}")
+    }
 }
 
 pub(crate) fn refuse(
@@ -248,6 +325,7 @@ impl Selection {
 
         // Only independent bootstrap has an explicit database binding and positive retry budget.
         let database = read("DATABASE_URL")?.ok_or_else(|| Refusal::config("database: DATABASE_URL is required"))?;
+        let database = WriterUrl::parse(&database)?;
         let db_attempts = read_positive(&read, "DB_CONNECTION_RETRIES", 15)?;
         let timeout = read_positive(&read, "DATABASE_TIMEOUT", 30)?;
         selected.independent = Some(Independent {
@@ -377,14 +455,13 @@ impl Adapter {
     }
 }
 
-// The local declarations match the extracted adapters. Replace these with their associated
-// constants when the later startup PRs connect the implementations to selection.
-const JSON_FILE: Adapter = Adapter::available("ConfigStore", "json", &[]);
-const MANAGED_JSON: Adapter = Adapter::available("ConfigStore", "managed", &[Capability::Managed]);
-const POSTGRESQL: Adapter = Adapter::available("Database", "postgresql", &[]);
-const LOCAL_BUS: Adapter = Adapter::available("Bus", "local", &[]);
-const LOCAL_JOBS: Adapter = Adapter::available("JobStore", "local", &[]);
-const SQL_AUTH_STATE: Adapter = Adapter::available("AuthState", "sql", &[]);
+const JSON_FILE: Adapter = Adapter::available("ConfigStore", "json", JsonFileConfigStore::CAPABILITIES);
+const MANAGED_JSON: Adapter = Adapter::available("ConfigStore", "managed", ManagedJsonRelease::CAPABILITIES);
+const POSTGRESQL: Adapter = Adapter::available("Database", "postgresql", DbConnType::CAPABILITIES);
+const LOCAL_BUS: Adapter = Adapter::available("Bus", "local", LocalNotificationBus::CAPABILITIES);
+const LOCAL_JOBS: Adapter = Adapter::available("JobStore", "local", LocalJobStore::CAPABILITIES);
+const SQL_AUTH_STATE: Adapter = Adapter::available("AuthState", "sql", SqlAuthenticationStateStore::CAPABILITIES);
+// What a server does without `src/availability.rs`, which only tests compile until AVL-03
 const STANDALONE_AVAILABILITY: Adapter = Adapter::available("Availability", "standalone", &[]);
 
 fn collect_inputs(
@@ -411,7 +488,6 @@ fn check_id(key: &str, value: Option<&str>) -> Result<(), Refusal> {
 }
 
 impl Revision {
-    #[allow(dead_code, reason = "pending managed release integration")]
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
@@ -452,28 +528,50 @@ fn read_positive(
     }
 }
 
+/// Whether the environment asks for a server that isn't standalone. While dotenv fails, that is what the process got and what
+/// the file has before the error. `resolve` reads the same input later, so this leaves alone what can only be read once.
+/// A mode that `resolve` will refuse isn't standalone either.
+pub(crate) fn asks_for_managed() -> bool {
+    let is_standalone = |mode: String| ConfigMode::parse(Some(mode)).is_ok_and(|mode| mode == ConfigMode::Standalone);
+    if let Some(mode) = env::var_os(ConfigMode::KEY) {
+        return !mode.into_string().is_ok_and(is_standalone);
+    }
+    env::var_os(format!("{}_FILE", ConfigMode::KEY)).is_some_and(|path| {
+        fs::metadata(&path).is_ok_and(|file| file.is_file())
+            && fs::read(path).is_ok_and(|content| !file_value(content).is_ok_and(is_standalone))
+    })
+}
+
 /// Reads an input from the variable `key` or from the file that `{key}_FILE` names.
 /// Unlike `util::get_env_str_value` this doesn't panic, nor does it take a value that isn't Unicode for a missing one.
 pub(crate) fn read_input(key: &str) -> Result<Option<String>, Refusal> {
+    match read_source(key)? {
+        Some((source, value)) if value.is_empty() => Err(Refusal::config(format!("{source} is empty"))),
+        input => Ok(input.map(|(_, value)| value)),
+    }
+}
+
+/// The same for an input that may be empty. Returns the name of the variable that has it too.
+pub(crate) fn read_source(key: &str) -> Result<Option<(String, String)>, Refusal> {
     let key_file = format!("{key}_FILE");
 
-    let (source, value) = match (env::var_os(key), env::var_os(&key_file)) {
-        (None, None) => return Ok(None),
-        (Some(_), Some(_)) => return Err(Refusal::config(format!("{key} and {key_file} are both set"))),
-        (Some(value), None) => (key, unicode(key, value)?),
+    match (env::var_os(key), env::var_os(&key_file)) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(Refusal::config(format!("{key} and {key_file} are both set"))),
+        (Some(value), None) => Ok(Some((key.to_owned(), unicode(key, value)?))),
         (None, Some(path)) => {
             let content = fs::read(unicode(&key_file, path)?)
                 .map_err(|e| Refusal::config(format!("{key_file} can't be read: {}", e.kind())))?;
-            let content = String::from_utf8(content)
-                .map_err(|_| Refusal::config(format!("{key_file} doesn't contain valid UTF-8")))?;
-            (key_file.as_str(), content.trim().to_owned())
+            let value =
+                file_value(content).map_err(|_| Refusal::config(format!("{key_file} doesn't contain valid UTF-8")))?;
+            Ok(Some((key_file, value)))
         }
-    };
-
-    if value.is_empty() {
-        return Err(Refusal::config(format!("{source} is empty")));
     }
-    Ok(Some(value))
+}
+
+/// The value that the content of a `_FILE` stands for.
+fn file_value(content: Vec<u8>) -> Result<String, FromUtf8Error> {
+    String::from_utf8(content).map(|content| content.trim().to_owned())
 }
 
 fn unicode(name: &str, value: OsString) -> Result<String, Refusal> {
@@ -493,8 +591,12 @@ mod tests {
                 assert!(INPUTS.contains(&key));
                 Ok(None)
             })
-            .is_ok_and(|selected| selected == DEFAULT)
+            .is_ok_and(|selected| is_default(&selected))
         );
+    }
+
+    fn is_default(selected: &Selection) -> bool {
+        selected.independent_trigger().is_none() && selected.independent.is_none()
     }
 
     #[test]
@@ -502,7 +604,7 @@ mod tests {
         const CHILD: &str = "VW_TEST_RESOLVE_ONCE_CHILD";
         if env::var_os(CHILD).is_some() {
             let initial = resolve().unwrap();
-            assert!(*initial == DEFAULT);
+            assert!(is_default(initial));
             dotenvy::from_read("VW_HA_PROFILE=active-active\n".as_bytes()).unwrap();
             assert!(Selection::read(read_input).is_err());
             assert!(std::ptr::eq(resolve().unwrap(), initial));
@@ -545,7 +647,7 @@ mod tests {
             (DEPLOYMENT_ID, independent.then_some("prod-1")),
             (SITE_ID, independent.then_some("site-1")),
             (POLICY_REVISION, (mode == "managed").then_some(PIN)),
-            ("DATABASE_URL", independent.then_some("locator-validated-at-admission")),
+            ("DATABASE_URL", independent.then_some("postgresql://user:secret@localhost/vault?sslmode=disable")),
         ];
 
         let selected = Selection::read(|key| {
@@ -594,11 +696,11 @@ mod tests {
                 assert_eq!(boot.deployment_id, "prod-1");
                 assert_eq!(boot.site_id, "site-1");
                 assert_eq!(boot.policy_revision.as_ref().map(Revision::as_str), Some(PIN));
-                assert_eq!(boot.database, "locator-validated-at-admission");
+                assert_eq!(boot.database.parts().database, "vault");
                 assert_eq!(boot.db_attempts.get(), 15);
                 assert_eq!(boot.db_timeout, Duration::from_secs(30));
             }
-            None => assert!(selected.is_ok_and(|selected| selected == DEFAULT), "{selectors:?}"),
+            None => assert!(selected.is_ok_and(|selected| is_default(&selected)), "{selectors:?}"),
         }
     }
 

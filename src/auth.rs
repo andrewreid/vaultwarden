@@ -44,6 +44,7 @@ use crate::{
         },
     },
     error::Error,
+    provider::Refusal,
     sso,
 };
 
@@ -77,6 +78,8 @@ pub static JWT_WEBAUTHN_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|
 static PRIVATE_RSA_KEY: OnceLock<EncodingKey> = OnceLock::new();
 static PUBLIC_RSA_KEY: OnceLock<DecodingKey> = OnceLock::new();
 static PRELOGIN_KDF_KEY: OnceLock<hmac::Key> = OnceLock::new();
+/// The key file of a managed server as `accept_signing_key` verified it. It isn't read again.
+static ACCEPTED_KEY: OnceLock<Vec<u8>> = OnceLock::new();
 
 pub async fn initialize_keys() -> Result<(), Error> {
     use std::io::Error as IoError;
@@ -86,14 +89,17 @@ pub async fn initialize_keys() -> Result<(), Error> {
 
     let operator = CONFIG.opendal_operator_for_path_type(&PathType::RsaKey).map_err(IoError::other)?;
 
-    let priv_key_buffer = match operator.read(&rsa_key_filename).await {
-        Ok(buffer) => Some(buffer),
-        Err(e) if e.kind() == opendal::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
+    let stored = if crate::provider::report().is_some() {
+        Some(ACCEPTED_KEY.get().expect("a managed server is only active with its key").clone())
+    } else {
+        match operator.read(&rsa_key_filename).await {
+            Ok(buffer) => Some(buffer.to_vec()),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        }
     };
 
-    let (priv_key, priv_key_buffer) = if let Some(priv_key_buffer) = priv_key_buffer {
-        let pem = priv_key_buffer.to_vec();
+    let (priv_key, priv_key_buffer) = if let Some(pem) = stored {
         (rsa_from_pem(&String::from_utf8_lossy(pem.as_slice()))?, pem)
     } else {
         let rsa_key = rsa_private_key()?;
@@ -118,6 +124,28 @@ pub async fn initialize_keys() -> Result<(), Error> {
         err!("PRELOGIN_KDF_KEY must only be initialized once")
     }
     Ok(())
+}
+
+/// A managed server only starts with the key that its release names, and never creates one. With another key it would refuse
+/// the tokens of its peers, and they would refuse those that it issues. Keeps the key for `initialize_keys`.
+pub fn accept_signing_key(pem: Option<Vec<u8>>, pinned: &str) -> Result<(), Refusal> {
+    let pem = check_signing_key(pem, pinned)?;
+    assert!(ACCEPTED_KEY.set(pem).is_ok(), "a release is only activated once");
+    Ok(())
+}
+
+fn check_signing_key(pem: Option<Vec<u8>>, pinned: &str) -> Result<Vec<u8>, Refusal> {
+    let refused = |reason| Err(Refusal::config(format!("signing key: {reason}")));
+    let Some(pem) = pem else {
+        return refused("no file at rsa_key_filename, and a managed server doesn't create one");
+    };
+    if format!("sha256:{}", crate::crypto::sha256_hex(&pem)) != pinned {
+        return refused("the file at rsa_key_filename isn't the one that the release names");
+    }
+    if rsa_from_pem(&String::from_utf8_lossy(&pem)).is_err() {
+        return Err(Refusal::unavailable("signing key: the file at rsa_key_filename isn't an RSA key"));
+    }
+    Ok(pem)
 }
 
 /// Returns an index in `0..len` derived from the email, the same for every request
@@ -1663,6 +1691,39 @@ mod tests {
 
     fn ip(s: &str) -> Option<IpAddr> {
         Some(s.parse().unwrap())
+    }
+
+    #[test]
+    fn a_managed_server_needs_the_signing_key_of_its_release() {
+        let digest = |pem: &[u8]| format!("sha256:{}", crate::crypto::sha256_hex(pem));
+        let refusal = |pem: Option<&[u8]>, pin: &str| {
+            let Refusal {
+                code,
+                reason,
+            } = check_signing_key(pem.map(<[u8]>::to_vec), pin).unwrap_err();
+            (code, reason)
+        };
+        let other = (12, "signing key: the file at rsa_key_filename isn't the one that the release names".to_owned());
+        let missing =
+            (12, "signing key: no file at rsa_key_filename, and a managed server doesn't create one".to_owned());
+        let invalid = (1, "signing key: the file at rsa_key_filename isn't an RSA key".to_owned());
+
+        let pem = rsa_priv_pem(&rsa_private_key().unwrap()).unwrap().into_bytes();
+        let pin = digest(&pem);
+        assert_eq!(check_signing_key(Some(pem.clone()), &pin).unwrap(), pem);
+        assert_eq!(refusal(None, &pin), missing);
+        assert_eq!(refusal(Some(&[&pem[..], b"\n"].concat()), &pin), other);
+        assert_eq!(refusal(Some(b""), &pin), other);
+        assert_eq!(refusal(Some(b"marker"), &digest(b"marker")), invalid);
+        // Every digit counts
+        for i in "sha256:".len()..pin.len() {
+            let digit = if pin.as_bytes()[i] == b'0' {
+                "1"
+            } else {
+                "0"
+            };
+            assert_eq!(refusal(Some(&pem), &[&pin[..i], digit, &pin[i + 1..]].concat()), other);
+        }
     }
 
     #[test]

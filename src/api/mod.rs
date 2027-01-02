@@ -15,6 +15,7 @@ pub use test_seeder::routes as test_seeder_routes;
 use rocket::serde::json::Json;
 use serde_json::Value;
 
+pub(crate) use crate::api::notifications::LocalNotificationBus;
 pub use crate::api::{
     admin::catchers as admin_catchers,
     admin::routes as admin_routes,

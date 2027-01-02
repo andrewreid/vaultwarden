@@ -373,14 +373,7 @@ impl DbPool {
     ) -> Result<Self, Error> {
         let db_url = CONFIG.database_url();
         let conn_type = DbConnType::from_url(&db_url)?;
-
-        // Only set the default instrumentation if the log level is specifically set to either warn, info or debug
-        if log_enabled!(target: "vaultwarden::db::query_logger", log::Level::Warn)
-            || log_enabled!(target: "vaultwarden::db::query_logger", log::Level::Info)
-            || log_enabled!(target: "vaultwarden::db::query_logger", log::Level::Debug)
-        {
-            drop(diesel::connection::set_default_instrumentation(query_logger::simple_logger));
-        }
+        install_query_logger();
 
         let mut turns = Turns::new(bootstrap::MIGRATION_WAIT, incompatible);
         // Each round has a connection of its own, which is closed before the next, and before the pool opens its own
@@ -426,6 +419,8 @@ impl DbPool {
                     return Err(Error::new("Failed to run DATABASE_CONN_INIT", e.to_string()));
                 }
                 Err(MigrationError::Unavailable(e)) => return Err(e.into()),
+                // Only `bootstrap::admit` asks for a deployment and for the writer
+                Err(MigrationError::Deployment(e)) => return Err(Error::new("Wrong deployment", e.to_string())),
                 Err(MigrationError::NotWriter) => return Err(writer::unavailable()),
             }
         }
@@ -440,8 +435,9 @@ impl DbPool {
     }
 
     /// The same for an independent bootstrap. Each new connection is only used if its database belongs to the deployment.
-    #[allow(dead_code, reason = "pending provider integration")]
+    /// The database was migrated by `bootstrap::admit`, before the config was there.
     pub(crate) fn open_deployment(writer: &WriterUrl, deployment_id: &str) -> Result<Self, Error> {
+        install_query_logger();
         let limit = Duration::from_secs(u64::from(CONFIG.database_timeout())).min(writer::ACQUIRE_LIMIT);
         let manager = DbConnManager {
             database: Arc::new(Database::Deployment(writer.for_libpq(limit))),
@@ -545,6 +541,16 @@ impl DbPool {
     }
 }
 
+/// Only set the default instrumentation if the log level is specifically set to either warn, info or debug
+fn install_query_logger() {
+    if log_enabled!(target: "vaultwarden::db::query_logger", log::Level::Warn)
+        || log_enabled!(target: "vaultwarden::db::query_logger", log::Level::Info)
+        || log_enabled!(target: "vaultwarden::db::query_logger", log::Level::Debug)
+    {
+        drop(diesel::connection::set_default_instrumentation(query_logger::simple_logger));
+    }
+}
+
 /// Diesel's MySQL connection only takes `mysql://` URLs
 #[cfg(mysql)]
 fn mysql_url(url: &str) -> String {
@@ -552,11 +558,9 @@ fn mysql_url(url: &str) -> String {
 }
 
 impl DbConnType {
-    /// A standalone server needs no guarantees from its database, so none are declared yet.
-    #[allow(dead_code, clippy::unused_self, reason = "pending provider integration")]
-    pub(crate) fn capabilities(&self) -> &'static [crate::provider::Capability] {
-        &[]
-    }
+    /// What PostgreSQL guarantees as the database of a deployment. A standalone server needs nothing of its database. DB-07
+    /// declares the writer here, and until then no HA profile and no PostgreSQL extension is admitted.
+    pub(crate) const CAPABILITIES: &'static [crate::provider::Capability] = &[];
 
     /// Whether servers that start together take turns to migrate the database, and convert its credentials as a part of
     /// that. With the others only one server may use the database, and it converts them once its jobs are scheduled.
