@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 
 import { encrypted, Hub, PASSWORD_HASH, Recorder, signUp, until } from "./lib.mjs";
 import { collectionsOf, createOrganization, join } from "./through-proxy.mjs";
+import { isVaultRecovery } from "./bus-recovery-hints.mjs";
 
 const ORG_KEYS = 6;
 const LOG_OUT = 11;
@@ -12,6 +13,20 @@ const PASSWORD_CHANGED = 1001;
 const USER_REMOVED = 1503;
 const NEW_PASSWORD = Buffer.from("another synthetic hash").toString("base64");
 const event = (message) => message[4][0];
+
+async function nextNotification(hub, user) {
+    const message=await hub.next();
+    if (user) assert.ok(!isVaultRecovery(message,user),"covered ordinary delivery must not trigger recovery");
+    return message;
+}
+
+async function onlyRecoveryPending(hub, user) {
+    while(hub.hasPendingFrame) {
+        const message=await hub.next();
+        if (user) assert.ok(!isVaultRecovery(message,user),"zero recovery allowance for covered/refused writes");
+        assert.fail("an extra notification");
+    }
+}
 
 // The statements that make the database refuse to insert, update or delete the rows with this value, and that undo it. An upsert
 // counts as an insert on all databases, also when it ends up updating the row. Saving an account that exists is no upsert
@@ -46,26 +61,28 @@ export function refusal(dialect, { table, operation, column = "uuid", value }) {
 
 // Writes on `origin`, with the sockets of the affected account on every one of `listeners`. `refuse` takes what `refusal`
 // does, and returns the function that ends it. The server has to log events.
-export async function exerciseCommitOrder(t, { origin, listeners, refuse }) {
+export async function exerciseCommitOrder(t, { origin, listeners, refuse, recoveryHints = false }) {
     const recorder = new Recorder(origin);
     const secret = { masterPasswordHash: PASSWORD_HASH };
     const eventRange = new URLSearchParams({ start: recorder.inOneWeek.toISOString().replace(/^\d+/, "2000"), end: recorder.inOneWeek.toISOString() });
     const revisionOf = (device) => device.ok("GET", "/api/accounts/revision-date");
 
-    async function connect(t, { token }) {
+    async function connect(t, device) {
+        const { token } = device;
+        const user = recoveryHints ? (await device.ok("GET", "/api/accounts/profile")).id : undefined;
         const hubs = await Promise.all(listeners.map(({ url }) =>
             Hub.connect(t, `${url}/notifications/hub?access_token=${token}`)));
         return {
             // The next notification, which has to be the same on all of them
             async next() {
-                const [first, ...others] = await Promise.all(hubs.map((hub) => hub.next()));
+                const [first, ...others] = await Promise.all(hubs.map((hub) => nextNotification(hub, user)));
                 for (const other of others) assert.deepEqual(other, first);
                 return event(first);
             },
             async quiet(duration = 300) {
                 const end = performance.now() + duration;
-                await until("the sockets stay quiet", () => {
-                    assert.ok(!hubs.some((hub) => hub.hasPendingFrame), "an extra notification");
+                await until("the sockets stay quiet", async () => {
+                    for (const hub of hubs) await onlyRecoveryPending(hub, user);
                     return performance.now() >= end;
                 });
             },
@@ -200,7 +217,7 @@ export async function exerciseCommitOrder(t, { origin, listeners, refuse }) {
 
 // A member can have access to an item directly, through a group and through both. Each connection gets one frame per
 // change all the same, and the revision of every one of them advances. The server has to have groups enabled.
-export async function exerciseOverlappingGrants(t, { origin, listeners }) {
+export async function exerciseOverlappingGrants(t, { origin, listeners, recoveryHints = false }) {
     const recorder = new Recorder(origin);
     const owner = await signUp(recorder, "grants-owner");
     const names = ["direct and group", "group", "direct", "no access"];
@@ -225,6 +242,7 @@ export async function exerciseOverlappingGrants(t, { origin, listeners }) {
     const observers = await Promise.all([["organization-wide and group", phone], ...names.map((name, i) => [name, members[i]])]
         .map(async ([name, device]) => ({
             name, device, told: device !== none,
+            user: recoveryHints ? (await device.ok("GET", "/api/accounts/profile")).id : undefined,
             hubs: await Promise.all(listeners.map(({ url }) =>
                 Hub.connect(t, `${url}/notifications/hub?access_token=${device.token}`))),
         })));
@@ -240,15 +258,15 @@ export async function exerciseOverlappingGrants(t, { origin, listeners }) {
     ]) {
         const before = await revisions();
         await run();
-        for (const { name, hubs, told } of observers) {
+        for (const { name, hubs, told, user } of observers) {
             for (const hub of told ? hubs : []) {
-                const update = event(await hub.next());
+                const update = event(await nextNotification(hub, user));
                 assert.deepEqual([update.Type, update.Payload.Id, update.ContextId], [type, id, owner.id], `${change}: ${name}`);
             }
         }
         await new Promise((resolve) => setTimeout(resolve, 300));
-        for (const { name, hubs } of observers) {
-            assert.ok(!hubs.some((hub) => hub.hasPendingFrame), `${change}: an extra notification for the member with access: ${name}`);
+        for (const { hubs, user } of observers) {
+            for (const hub of hubs) await onlyRecoveryPending(hub, user);
         }
         const after = await revisions();
         assert.deepEqual(after.map((revision, i) => revision > before[i]), observers.map(({ told }) => told), `${change}: the revisions`);

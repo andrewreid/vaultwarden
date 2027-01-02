@@ -1,8 +1,10 @@
 pub(crate) mod bootstrap;
+#[cfg(postgresql)]
+pub(crate) mod notification_edges;
 mod query_logger;
 #[cfg(test)]
 mod tests;
-mod writer;
+pub(crate) mod writer;
 
 use std::{
     sync::{
@@ -158,6 +160,8 @@ pub struct DbConn {
     permit: Option<OwnedSemaphorePermit>,
     transaction_open: AtomicBool,
     revision_transaction: std::sync::Mutex<Option<RevisionTransaction>>,
+    #[cfg(postgresql)]
+    pub(crate) notification_edges: notification_edges::Capture,
     account: RequestAccount,
     /// That of the scheduled job which has this connection. Each transaction then checks it first.
     lease: Option<Lease>,
@@ -546,6 +550,8 @@ impl DbPool {
             permit: Some(permit),
             transaction_open: AtomicBool::new(false),
             revision_transaction: std::sync::Mutex::default(),
+            #[cfg(postgresql)]
+            notification_edges: notification_edges::Capture::default(),
             account: RequestAccount::default(),
             lease: self.lease.clone(),
             #[cfg(mysql)]
@@ -788,6 +794,8 @@ impl DbConn {
             err!("Previous database transaction did not close")
         }
 
+        #[cfg(postgresql)]
+        self.notification_edges.discard();
         let result = async {
             self.prepare_transaction(&scope).await?;
             operation().await
@@ -805,6 +813,8 @@ impl DbConn {
         if result.is_ok() {
             let committed = self.run(|conn| conn.batch_execute("COMMIT")).await;
             if committed.is_ok() {
+                #[cfg(postgresql)]
+                self.notification_edges.commit();
                 self.transaction_open.store(false, Ordering::Release);
             } else {
                 drop(self.rollback_transaction().await);
@@ -914,6 +924,8 @@ impl DbConn {
     async fn rollback_transaction(&self) -> Result<(), Error> {
         self.run(|conn| conn.batch_execute("ROLLBACK")).await.map_res("Error rolling back database transaction")?;
         self.revision_transaction().take();
+        #[cfg(postgresql)]
+        self.notification_edges.discard();
         self.transaction_open.store(false, Ordering::Release);
         Ok(())
     }
@@ -1388,6 +1400,11 @@ impl<'r> FromRequest<'r> for DbConn {
             Some(p) => match p.get().await {
                 Ok(mut dbconn) => {
                     dbconn.account = Arc::clone(request.local_cache(RequestAccount::default));
+                    #[cfg(postgresql)]
+                    {
+                        dbconn.notification_edges.store =
+                            Arc::clone(request.local_cache(|| Arc::new(notification_edges::Store::default())));
+                    }
                     Outcome::Success(dbconn)
                 }
                 _ => Outcome::Error((Status::ServiceUnavailable, ())),
@@ -1543,6 +1560,8 @@ pub mod test_db {
                 permit: None,
                 transaction_open: AtomicBool::new(false),
                 revision_transaction: std::sync::Mutex::default(),
+                #[cfg(postgresql)]
+                notification_edges: super::notification_edges::Capture::default(),
                 account: super::RequestAccount::default(),
                 lease: None,
                 #[cfg(mysql)]

@@ -1,0 +1,31 @@
+{
+  "head": "4944ec2c4fb123e4009715412628860449aa5f6c",
+  "sourceTreeSha256": "1b3281df038fc04d2d35e0d5dbbd0629760ec34152c8bfba13c88a3627affc94",
+  "nativeProfile": "test opt2/debug0, j1, -Dwarnings",
+  "linuxProfile": "test opt0/debug0, j1, -Dwarnings; build container 2CPU/4GiB",
+  "rate": 60,
+  "runtimeSelection": "unchanged; lab only",
+  "sourceState": "BUS-05 working changes atop the recorded base; committed with this evidence bundle.",
+  "productionDiffSha256": "034051d1d5ab8f925add64e5fab7e60f5e206623259bb9d7d009b7e3a1e9c7fc",
+  "files": {
+    "src/api/core/accounts.rs": "7b2f227a7dd33f75e0346f9f85f8b8bba6eaa9f555af7961fe120dbbc76569c4",
+    "src/api/mod.rs": "b870217aec1f97e801f409694fb4d675f5446c9b87869981e3639ea9808bff1f",
+    "src/api/notifications.rs": "2097ff7632c8335f29aa0963d6268cc69cb036b3d0294e75ab248a051aaa4edd",
+    "src/api/notifications/local.rs": "43188998e15deb27b9fb559a5d0d9cd49818bee427e6b64d3382e07d62c136a0",
+    "src/api/notifications/postgres.rs": "6cc8e0445c37aee861e8bef9883e51407147d23677e09d94b93eaad87b3b155b",
+    "src/api/notifications/postgres/recovery.rs": "a2d497d2d1e93158506fd47dfc6b64d08b7f849950fdf15a839478d4b0037dbd",
+    "src/api/notifications/postgres/recovery/tests.rs": "a710ab57ba3f695741dca778dee54b7d5a5b8b97946bd925f47c55f5034af962",
+    "src/api/notifications/postgres/tests.rs": "82170eb51ddce104b28f9ddc92b1ff9fa0b5b22c0efc3ec63886936a40a561a9",
+    "src/api/notifications/postgres/wire.rs": "6f309bc8a400da91e588e49dcfbb7011919eb16b705b16fedd2659f8df3a19f1",
+    "src/api/notifications/tests.rs": "b3877d691c7da5f4519739f9ed6c05ee25952cb340a0d16389323419dd62e6ce",
+    "src/db/mod.rs": "5b3ba064adb0e3a861c4da18fa90db1f746410403b01829ed4afaded5f48cbd5",
+    "src/db/models/attachment.rs": "4176469385f9fdd692d17aa46c3053d96842d71edd9295d36c686d3a6edc03fb",
+    "src/db/models/send.rs": "5c8cca0a259822352ba04a08f2bb0081ac7d72fee3ef86ac591cc5dba3363654",
+    "src/db/models/user.rs": "909d5c05578ecaa9b28d49a873527ce5b02e72e7c64d80818ce5d2363a546196",
+    "src/db/notification_edges.rs": "56c104a679f2ec9f11f0548e3015eb8478e795a9a98be04e134f5843c0938f00",
+    "src/db/writer.rs": "119991f65a3a205f2a404b762a2e0f717703cd4454ba449ac3a403bc1e19f28b",
+    "src/jobs/postgresql/tests.rs": "c875c542513613868fe92edcd75fcb57eaa3998c285cd36845c9c14d739b1d34",
+    "src/jobs/postgresql/tests/job04.rs": "09c4d4985d79ee9ea60dbb08acaf4681cfc183f53228d504487148c5ab52baab",
+    "src/main.rs": "5a86790b77aff5f0edb7d4716a593168aed1ff23e76cdb615d052a9f8c4c2b96"
+  }
+}

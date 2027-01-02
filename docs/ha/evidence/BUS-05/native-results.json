@@ -1,0 +1,1205 @@
+{
+  "results": [
+    {
+      "run": "vw-fault-evidence-0s3cNe",
+      "event": "bus05-revision-types",
+      "utc": "2027-01-02T11:23:47.285Z",
+      "elapsedMs": 333104,
+      "convergedMs": 20090.857666000025,
+      "folder": true,
+      "send": true,
+      "organizationRecipient": true,
+      "publisherConnections": 0
+    },
+    {
+      "run": "vw-fault-evidence-0s3cNe",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:23:47.837Z",
+      "elapsedMs": 333656,
+      "offered": 10,
+      "recorded": 10,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 4,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 5,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 6,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 7,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 8,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 9,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 10,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-8Nlnad",
+      "event": "bus05-writer-result",
+      "utc": "2027-01-02T11:23:17.762Z",
+      "elapsedMs": 303581,
+      "roleDetectedMs": 3848.8343749999767,
+      "subscribedMs": 109.23170799994841,
+      "convergedMs": 825.0239580000052,
+      "oldStandbyRefused": true
+    },
+    {
+      "run": "vw-fault-evidence-8Nlnad",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:23:17.954Z",
+      "elapsedMs": 303774,
+      "offered": 3,
+      "recorded": 3,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-93ZSNf",
+      "event": "bus05-cost-result",
+      "utc": "2027-01-02T11:26:13.345Z",
+      "elapsedMs": 143255,
+      "connectedAccounts": 5000,
+      "sockets": 5000,
+      "connectedMs": 9841.638290999996,
+      "seconds": 60.00005837500001,
+      "connectionRevisionQueries": 5000,
+      "connectionDatabaseRoundTrips": 10020,
+      "revisionBatchQueries": 60,
+      "revisionBatchQueriesPerSecond": 0.9999990270842798,
+      "recordedDatabaseRoundTrips": 161,
+      "recordedDatabaseRoundTripsPerSecond": 2.6833307226761507,
+      "executedStatements": 135,
+      "clientSyncRequestsPerSecond": 0,
+      "clientRevisionRequestsPerSecond": 0,
+      "recoveryFrames": 0,
+      "clientRevisionRequests": 0,
+      "clientSyncRequests": 0,
+      "queryBatchMaximum": 256
+    },
+    {
+      "run": "vw-fault-evidence-93ZSNf",
+      "event": "bus05-cost-ledger-reconciled",
+      "utc": "2027-01-02T11:26:13.498Z",
+      "elapsedMs": 143408,
+      "cohort": {
+        "offered": 1,
+        "recorded": 1,
+        "results": [
+          {
+            "id": 1,
+            "replica": "operator",
+            "outcome": "acknowledged",
+            "status": 200,
+            "classification": "acknowledged-and-present"
+          }
+        ]
+      },
+      "setup": {
+        "offered": 2,
+        "recorded": 2,
+        "results": [
+          {
+            "id": 1,
+            "replica": "A",
+            "outcome": "acknowledged",
+            "status": 200,
+            "classification": "acknowledged-and-present"
+          },
+          {
+            "id": 2,
+            "replica": "A",
+            "outcome": "acknowledged",
+            "status": 200,
+            "classification": "acknowledged-and-present"
+          }
+        ]
+      }
+    },
+    {
+      "run": "vw-fault-evidence-Dk52hg",
+      "event": "bus05-undetectable-origin-loss",
+      "utc": "2027-01-02T11:19:59.171Z",
+      "elapsedMs": 104992,
+      "convergedMs": 23985.75275,
+      "listenerInterrupted": false,
+      "replayed": false
+    },
+    {
+      "run": "vw-fault-evidence-Dk52hg",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:19:59.334Z",
+      "elapsedMs": 105156,
+      "offered": 3,
+      "recorded": 3,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "A",
+          "outcome": "ambiguous-no-response",
+          "classification": "ambiguous-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-KM60Wp",
+      "event": "bus05-undetectable-origin-loss",
+      "utc": "2027-01-02T11:22:00.573Z",
+      "elapsedMs": 226393,
+      "convergedMs": 22297.563832999993,
+      "listenerInterrupted": false,
+      "replayed": false
+    },
+    {
+      "run": "vw-fault-evidence-KM60Wp",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:22:00.761Z",
+      "elapsedMs": 226581,
+      "offered": 3,
+      "recorded": 3,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "A",
+          "outcome": "ambiguous-no-response",
+          "classification": "ambiguous-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-KzO979",
+      "event": "bus05-writer-result",
+      "utc": "2027-01-02T11:20:15.592Z",
+      "elapsedMs": 121413,
+      "roleDetectedMs": 3893.884250000003,
+      "subscribedMs": 110.45845800000825,
+      "convergedMs": 1177.365208000003,
+      "oldStandbyRefused": true
+    },
+    {
+      "run": "vw-fault-evidence-KzO979",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:20:15.744Z",
+      "elapsedMs": 121565,
+      "offered": 3,
+      "recorded": 3,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-MKtqDL",
+      "event": "bus05-writer-result",
+      "utc": "2027-01-02T11:22:17.460Z",
+      "elapsedMs": 243280,
+      "roleDetectedMs": 3929.2504159999953,
+      "subscribedMs": 96.30462499998976,
+      "convergedMs": 1304.9340000000084,
+      "oldStandbyRefused": true
+    },
+    {
+      "run": "vw-fault-evidence-MKtqDL",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:22:17.602Z",
+      "elapsedMs": 243422,
+      "offered": 3,
+      "recorded": 3,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-QnCHwg",
+      "event": "bus05-undetectable-origin-loss",
+      "utc": "2027-01-02T11:21:00.711Z",
+      "elapsedMs": 166532,
+      "convergedMs": 24715.811875000014,
+      "listenerInterrupted": false,
+      "replayed": false
+    },
+    {
+      "run": "vw-fault-evidence-QnCHwg",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:21:00.929Z",
+      "elapsedMs": 166750,
+      "offered": 3,
+      "recorded": 3,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "A",
+          "outcome": "ambiguous-no-response",
+          "classification": "ambiguous-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-RDzBnx",
+      "event": "bus05-reset-result",
+      "utc": "2027-01-02T11:19:21.265Z",
+      "elapsedMs": 67087,
+      "detectedMs": 61.990499999999884,
+      "subscribedMs": 65.55812499999593,
+      "convergedMs": 1036.1813330000004,
+      "approvalMs": 1036.2377500000002,
+      "polls": [
+        {
+          "replica": "A",
+          "approved": true,
+          "elapsedMs": 3.0352080000011483
+        },
+        {
+          "replica": "B",
+          "approved": true,
+          "elapsedMs": 2.9581250000046566
+        }
+      ],
+      "socketStayedConnected": true
+    },
+    {
+      "run": "vw-fault-evidence-RDzBnx",
+      "event": "bus05-replaced-requester",
+      "utc": "2027-01-02T11:19:28.476Z",
+      "elapsedMs": 74298,
+      "approvalMs": 5010.257624999998,
+      "retrievedOnOtherReplica": true
+    },
+    {
+      "run": "vw-fault-evidence-RDzBnx",
+      "event": "bus05-clean-request-restart",
+      "utc": "2027-01-02T11:19:28.590Z",
+      "elapsedMs": 74412,
+      "approvalMs": 28.85891700000502,
+      "pendingListReadable": true
+    },
+    {
+      "run": "vw-fault-evidence-RDzBnx",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:19:29.158Z",
+      "elapsedMs": 74980,
+      "offered": 9,
+      "recorded": 9,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 4,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 5,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 6,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 7,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 8,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 9,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-TFiN6q",
+      "event": "bus05-undetectable-origin-loss",
+      "utc": "2027-01-02T11:22:58.350Z",
+      "elapsedMs": 284170,
+      "convergedMs": 21340.167749999964,
+      "listenerInterrupted": false,
+      "replayed": false
+    },
+    {
+      "run": "vw-fault-evidence-TFiN6q",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:22:58.537Z",
+      "elapsedMs": 284357,
+      "offered": 3,
+      "recorded": 3,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "A",
+          "outcome": "ambiguous-no-response",
+          "classification": "ambiguous-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-Vb2xO3",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:18:17.164Z",
+      "elapsedMs": 2986,
+      "offered": 2,
+      "recorded": 2,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-Wn6eHG",
+      "event": "bus05-writer-result",
+      "utc": "2027-01-02T11:19:13.468Z",
+      "elapsedMs": 59289,
+      "roleDetectedMs": 3786.1349160000027,
+      "subscribedMs": 118.18170800000371,
+      "convergedMs": 964.8056670000005,
+      "oldStandbyRefused": true
+    },
+    {
+      "run": "vw-fault-evidence-Wn6eHG",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:19:13.669Z",
+      "elapsedMs": 59491,
+      "offered": 3,
+      "recorded": 3,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-fHc7qS",
+      "event": "bus05-reset-result",
+      "utc": "2027-01-02T11:18:20.992Z",
+      "elapsedMs": 6814,
+      "detectedMs": 54.371374999999716,
+      "subscribedMs": 60.76683299999968,
+      "convergedMs": 634.5475829999996,
+      "approvalMs": 634.6872079999994,
+      "polls": [
+        {
+          "replica": "A",
+          "approved": true,
+          "elapsedMs": 2.3557500000006257
+        },
+        {
+          "replica": "B",
+          "approved": true,
+          "elapsedMs": 1.417500000000473
+        }
+      ],
+      "socketStayedConnected": true
+    },
+    {
+      "run": "vw-fault-evidence-fHc7qS",
+      "event": "bus05-replaced-requester",
+      "utc": "2027-01-02T11:18:28.190Z",
+      "elapsedMs": 14011,
+      "approvalMs": 4986.646333000001,
+      "retrievedOnOtherReplica": true
+    },
+    {
+      "run": "vw-fault-evidence-fHc7qS",
+      "event": "bus05-clean-request-restart",
+      "utc": "2027-01-02T11:18:28.310Z",
+      "elapsedMs": 14132,
+      "approvalMs": 28.813249999999243,
+      "pendingListReadable": true
+    },
+    {
+      "run": "vw-fault-evidence-fHc7qS",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:18:28.937Z",
+      "elapsedMs": 14759,
+      "offered": 9,
+      "recorded": 9,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 4,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 5,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 6,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 7,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 8,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 9,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-kBJiso",
+      "event": "bus05-reset-result",
+      "utc": "2027-01-02T11:22:24.245Z",
+      "elapsedMs": 250064,
+      "detectedMs": 56.70458299998427,
+      "subscribedMs": 59.82487499999115,
+      "convergedMs": 395.8325419999892,
+      "approvalMs": 395.8969170000055,
+      "polls": [
+        {
+          "replica": "A",
+          "approved": true,
+          "elapsedMs": 2.6672919999982696
+        },
+        {
+          "replica": "B",
+          "approved": true,
+          "elapsedMs": 1.6049169999896549
+        }
+      ],
+      "socketStayedConnected": true
+    },
+    {
+      "run": "vw-fault-evidence-kBJiso",
+      "event": "bus05-replaced-requester",
+      "utc": "2027-01-02T11:22:31.438Z",
+      "elapsedMs": 257258,
+      "approvalMs": 5008.700749999989,
+      "retrievedOnOtherReplica": true
+    },
+    {
+      "run": "vw-fault-evidence-kBJiso",
+      "event": "bus05-clean-request-restart",
+      "utc": "2027-01-02T11:22:31.549Z",
+      "elapsedMs": 257369,
+      "approvalMs": 27.68370799999684,
+      "pendingListReadable": true
+    },
+    {
+      "run": "vw-fault-evidence-kBJiso",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:22:32.122Z",
+      "elapsedMs": 257941,
+      "offered": 9,
+      "recorded": 9,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 4,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 5,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 6,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 7,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 8,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 9,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-kdEw4u",
+      "event": "bus05-reset-result",
+      "utc": "2027-01-02T11:21:25.386Z",
+      "elapsedMs": 191206,
+      "detectedMs": 46.21791599999415,
+      "subscribedMs": 75.71566700001131,
+      "convergedMs": 92.47212500000023,
+      "approvalMs": 92.5230000000156,
+      "polls": [
+        {
+          "replica": "A",
+          "approved": true,
+          "elapsedMs": 2.68687500001397
+        },
+        {
+          "replica": "B",
+          "approved": true,
+          "elapsedMs": 1.7969999999913853
+        }
+      ],
+      "socketStayedConnected": true
+    },
+    {
+      "run": "vw-fault-evidence-kdEw4u",
+      "event": "bus05-replaced-requester",
+      "utc": "2027-01-02T11:21:32.580Z",
+      "elapsedMs": 198400,
+      "approvalMs": 4988.323499999999,
+      "retrievedOnOtherReplica": true
+    },
+    {
+      "run": "vw-fault-evidence-kdEw4u",
+      "event": "bus05-clean-request-restart",
+      "utc": "2027-01-02T11:21:32.704Z",
+      "elapsedMs": 198524,
+      "approvalMs": 28.25091699999757,
+      "pendingListReadable": true
+    },
+    {
+      "run": "vw-fault-evidence-kdEw4u",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:21:33.354Z",
+      "elapsedMs": 199174,
+      "offered": 9,
+      "recorded": 9,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 4,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 5,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 6,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 7,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 8,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 9,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-mug9zM",
+      "event": "bus05-undetectable-origin-loss",
+      "utc": "2027-01-02T11:18:56.618Z",
+      "elapsedMs": 42440,
+      "convergedMs": 22937.014708000002,
+      "listenerInterrupted": false,
+      "replayed": false
+    },
+    {
+      "run": "vw-fault-evidence-mug9zM",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:18:56.796Z",
+      "elapsedMs": 42618,
+      "offered": 3,
+      "recorded": 3,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "A",
+          "outcome": "ambiguous-no-response",
+          "classification": "ambiguous-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-rAEW6K",
+      "event": "bus05-cost-result",
+      "utc": "2027-01-02T11:24:56.367Z",
+      "elapsedMs": 66278,
+      "connectedAccounts": 1000,
+      "sockets": 1000,
+      "connectedMs": 1983.6998329999997,
+      "seconds": 60.000591584000006,
+      "connectionRevisionQueries": 1000,
+      "connectionDatabaseRoundTrips": 2008,
+      "revisionBatchQueries": 8,
+      "revisionBatchQueriesPerSecond": 0.133332018715184,
+      "recordedDatabaseRoundTrips": 103,
+      "recordedDatabaseRoundTripsPerSecond": 1.716649740957994,
+      "executedStatements": 78,
+      "clientSyncRequestsPerSecond": 0,
+      "clientRevisionRequestsPerSecond": 0,
+      "recoveryFrames": 0,
+      "clientRevisionRequests": 0,
+      "clientSyncRequests": 0,
+      "queryBatchMaximum": 256
+    },
+    {
+      "run": "vw-fault-evidence-rAEW6K",
+      "event": "bus05-cost-ledger-reconciled",
+      "utc": "2027-01-02T11:24:56.540Z",
+      "elapsedMs": 66451,
+      "cohort": {
+        "offered": 1,
+        "recorded": 1,
+        "results": [
+          {
+            "id": 1,
+            "replica": "operator",
+            "outcome": "acknowledged",
+            "status": 200,
+            "classification": "acknowledged-and-present"
+          }
+        ]
+      },
+      "setup": {
+        "offered": 2,
+        "recorded": 2,
+        "results": [
+          {
+            "id": 1,
+            "replica": "A",
+            "outcome": "acknowledged",
+            "status": 200,
+            "classification": "acknowledged-and-present"
+          },
+          {
+            "id": 2,
+            "replica": "A",
+            "outcome": "acknowledged",
+            "status": 200,
+            "classification": "acknowledged-and-present"
+          }
+        ]
+      }
+    },
+    {
+      "run": "vw-fault-evidence-rpPboe",
+      "event": "bus05-writer-result",
+      "utc": "2027-01-02T11:21:20.028Z",
+      "elapsedMs": 185848,
+      "roleDetectedMs": 3991.0940830000036,
+      "subscribedMs": 118.58874999999534,
+      "convergedMs": 1285.6363750000019,
+      "oldStandbyRefused": true
+    },
+    {
+      "run": "vw-fault-evidence-rpPboe",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:21:20.169Z",
+      "elapsedMs": 185990,
+      "offered": 3,
+      "recorded": 3,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        }
+      ]
+    },
+    {
+      "run": "vw-fault-evidence-zjHDN8",
+      "event": "bus05-reset-result",
+      "utc": "2027-01-02T11:20:22.284Z",
+      "elapsedMs": 128105,
+      "detectedMs": 53.0958329999994,
+      "subscribedMs": 66.08770799999184,
+      "convergedMs": 373.6676249999873,
+      "approvalMs": 373.7390829999931,
+      "polls": [
+        {
+          "replica": "A",
+          "approved": true,
+          "elapsedMs": 2.0349999999889405
+        },
+        {
+          "replica": "B",
+          "approved": true,
+          "elapsedMs": 1.739000000001397
+        }
+      ],
+      "socketStayedConnected": true
+    },
+    {
+      "run": "vw-fault-evidence-zjHDN8",
+      "event": "bus05-replaced-requester",
+      "utc": "2027-01-02T11:20:29.471Z",
+      "elapsedMs": 135292,
+      "approvalMs": 4983.675208000015,
+      "retrievedOnOtherReplica": true
+    },
+    {
+      "run": "vw-fault-evidence-zjHDN8",
+      "event": "bus05-clean-request-restart",
+      "utc": "2027-01-02T11:20:29.583Z",
+      "elapsedMs": 135404,
+      "approvalMs": 28.6100420000148,
+      "pendingListReadable": true
+    },
+    {
+      "run": "vw-fault-evidence-zjHDN8",
+      "event": "bus05-ledger-reconciled",
+      "utc": "2027-01-02T11:20:30.165Z",
+      "elapsedMs": 135986,
+      "offered": 9,
+      "recorded": 9,
+      "results": [
+        {
+          "id": 1,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 2,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 3,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 4,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 5,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 6,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 7,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 8,
+          "replica": "B",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        },
+        {
+          "id": 9,
+          "replica": "A",
+          "outcome": "acknowledged",
+          "status": 200,
+          "classification": "acknowledged-and-present"
+        }
+      ]
+    }
+  ],
+  "recordCount": 952,
+  "uncompressedSha256": "c05dc535171f4783f6d4e99f85763f72cb722bbcbd38b8d123ff3af110f632c6"
+}

@@ -1573,6 +1573,9 @@ impl Replica {
 #[test]
 #[ignore = "launched explicitly by the JOB-04 fault harness"]
 fn lab_replica() {
+    if std::env::var_os("VW_BUS05_CAPTURE").is_some() {
+        crate::db::notification_edges::enable();
+    }
     rocket::execute(async {
         crate::crypto::install_rustls_crypto_provider();
         crate::init_logging().unwrap();

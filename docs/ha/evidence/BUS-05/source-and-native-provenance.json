@@ -1,0 +1,36 @@
+{
+  "base": "889185f60c2e4175cbbd41a7d5b93005f5018292",
+  "sources": {
+    ".github/workflows/fault-environment.yml": "bfabc654652ab876f1a7cf4f86f283486d4a4f99b4a2fcd7389eb4a31b51cd58",
+    "src/api/notifications/local.rs": "98cedcb3bb4a60517cba8c470b84e0fad1701f93642e3136f045dbd4aec9d275",
+    "src/api/notifications/postgres/recovery/tests.rs": "949320076a487f584bb7390e8f670026a76990141ca65fa1698b0d741d30dd77",
+    "src/api/notifications/postgres/recovery.rs": "8ab4512702a0aede3af0706fcdde4f92342ea3e9434582b7c1986db2c498459a",
+    "src/api/notifications/postgres/tests.rs": "e48d37140dbc3ca0822b6f6a7adb0873b4928aa240ccc5d373294565167d0b2c",
+    "src/api/notifications/postgres/wire.rs": "6c057ee670c5454b86fb4a627cdd0698a72e62ad6651685810111792931e6f3f",
+    "src/api/notifications/postgres.rs": "4225e911a126fb40d2b1b03e0a424d83bb4150f66de93a38ef1f4286b9d005c4",
+    "src/api/notifications/tests.rs": "7e9e918e6ceea6e05fd450be07272ba319b6f547e62fda224042629b72fdec44",
+    "src/api/notifications.rs": "4541406560bfd16d942e3379fa7b50abb6bbedbc06ce45a790286e0e2384d63f",
+    "src/db/mod.rs": "5248df03483d613280d9334fd3dc66d7329a8ceb903a942e56817016cfe9b82a",
+    "src/db/models/user.rs": "9a4fbb3ab043680e32cea3770cc4d2fe5d4d81246fd4170e0c66f301f52307ba",
+    "src/db/writer.rs": "8bae75e28b9ec343d68403b0095cc91e523e294e6edcda9fb4df69b31abfa29c",
+    "tools/fault-environment/bus-03.test.mjs": "788e867a77e2df08c0c78236284959dae14130a86f6926b21498e11dac06ae4d",
+    "tools/fault-environment/bus-04.test.mjs": "4a13d3fa0cbfc0d9b012eff9f56c32922e123c061574c5fbf24b6a44a16dfce5",
+    "tools/fault-environment/bus-05-cost.test.mjs": "7e884eb1ce7b707ab7f6cd132b7b27496c1f29645508af705743a83b67cbf2fb",
+    "tools/fault-environment/bus-05-mutants.mjs": "9b956e1ee3f00841145130875379eb3793acade6e58c4e0be449c6db044e436c",
+    "tools/fault-environment/bus-05-silent-linux.py": "037be4849e3ad76b9e24c6876d421b6aaf887b216f7d91f16e92b849b5a828a7",
+    "tools/fault-environment/bus-05.test.mjs": "7a94905535ed7911b8867b9606daf047ae57a468d1da3fc2a6562021a3a183af",
+    "tools/fault-environment/bus-lab.mjs": "60ac78245274f5452b22ed8be3d81451b02de282b215ee694a41c8b23d1f98b5",
+    "tools/standalone-baseline/bus-01-scenario.mjs": "d09d37a47518812d47a6121eca269708265380360121382bcc8804789b832e1c",
+    "tools/standalone-baseline/bus-04-scenario.mjs": "cc3a18085335ba6e5c2ec1d1d6a4bf6a7269a44b7f05db2caf1022186a259d6b",
+    "tools/standalone-baseline/bus-recovery-hints.mjs": "07cfa0f2675d23832100b463a43146decc6a7b0d115d24e5cb3e77e9ee6ade22",
+    "tools/standalone-baseline/bus-recovery-hints.test.mjs": "312686a6f76d5977e03054928b9a9b4bf40a975d918e2785c291460d29ed317e",
+    "tools/standalone-baseline/pg-proxy.mjs": "367e50978667199e5b0a0ac47bd4323aa7e031d1e6c3bea3283b3c751797e855",
+    "tools/standalone-baseline/pg-proxy.test.mjs": "cd675faac2f034eb873aaa9aaea81f907ec9c24de9936aa612a3449d645e1dd8"
+  },
+  "nativeTestBinary": {
+    "sha256": "f1e5ea72999265a0798bb8825900e3a6dc37231c4168af366b0907873b94ee2b"
+  },
+  "nativeApplication": {
+    "sha256": "832e87beb7e9af22f8058f16376d4b1aa34f709ff8fe310f9dbb72d0d3b79638"
+  }
+}

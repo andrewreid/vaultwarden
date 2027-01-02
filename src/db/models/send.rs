@@ -283,8 +283,10 @@ impl Send {
         };
         #[cfg(postgresql)]
         let pg_write = if conn.is_postgresql().await {
+            let edge_capture = conn.notification_edges.clone();
+            let edge_transaction = conn.transaction_open.load(std::sync::atomic::Ordering::Acquire);
             let rows: usize = db_run! { conn:
-                postgresql { User::write_with_revision(write(), owner, conn) }
+                postgresql { User::write_with_revision(write(), owner, conn, &edge_capture, edge_transaction) }
                 mysql, sqlite { let _ = conn; unreachable!() }
             }
             .map_res("Error registering Send access")?;

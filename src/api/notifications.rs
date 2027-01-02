@@ -40,7 +40,7 @@ mod tests;
 
 pub(crate) use local::LocalNotificationBus;
 
-const ENVELOPE_VERSION: u16 = 1;
+const ENVELOPE_VERSION: u16 = 2;
 
 /// Publishes a best-effort hint after the originating write commits, without waiting for subscribers.
 pub(crate) trait NotificationBus {
@@ -59,6 +59,8 @@ pub(crate) struct NotificationEnvelope<'a> {
     #[cfg_attr(not(postgresql), allow(dead_code, reason = "local delivery does not use transport metadata"))]
     origin: uuid::Uuid,
     event: NotificationEvent<'a>,
+    #[cfg(postgresql)]
+    edges: Vec<crate::db::notification_edges::Edge>,
 }
 
 impl<'a> NotificationEnvelope<'a> {
@@ -68,6 +70,8 @@ impl<'a> NotificationEnvelope<'a> {
             event_id: uuid::Uuid::new_v4(),
             origin: *INSTANCE_ID,
             event,
+            #[cfg(postgresql)]
+            edges: Vec::new(),
         }
     }
 
@@ -78,6 +82,8 @@ impl<'a> NotificationEnvelope<'a> {
             event_id,
             origin,
             event,
+            #[cfg(postgresql)]
+            edges: Vec::new(),
         }
     }
 }
@@ -152,7 +158,16 @@ static NOTIFICATIONS_DISABLED: LazyLock<bool> = LazyLock::new(|| !CONFIG.enable_
 
 pub fn routes() -> Vec<Route> {
     if CONFIG.enable_websocket() {
-        routes![websockets_hub, anonymous_websockets_hub]
+        let routes = routes![websockets_hub, anonymous_websockets_hub];
+        #[cfg(all(postgresql, test))]
+        let routes = {
+            let mut routes = routes;
+            if postgres::lab_bus().is_some() {
+                routes.extend(postgres::lab_routes());
+            }
+            routes
+        };
+        routes
     } else {
         info!("WebSocket are disabled, realtime sync functionality will not work!");
         routes![]
@@ -226,7 +241,11 @@ impl Drop for WSAnonymousEntryMapGuard {
 }
 
 #[get("/hub?<data..>")]
-fn websockets_hub(
+#[cfg_attr(
+    not(all(postgresql, test)),
+    allow(clippy::unused_async, reason = "only the lab selects the PostgreSQL bus until CFG-05")
+)]
+async fn websockets_hub(
     ws: WebSocket,
     data: WsAccessToken,
     ip: ClientIp,
@@ -246,6 +265,9 @@ fn websockets_hub(
         err_code!("Invalid token", 401)
     };
 
+    #[cfg(all(postgresql, test))]
+    let revision = postgres::lab_revision(&claims.sub).await?;
+
     let (rx, guard) = {
         let users = Arc::clone(&WS_USERS);
 
@@ -253,6 +275,10 @@ fn websockets_hub(
         let entry_uuid = uuid::Uuid::new_v4();
         let (tx, rx) = tokio::sync::mpsc::channel::<Message>(100);
         users.map.entry(claims.sub.to_string()).or_default().push((entry_uuid, tx));
+        #[cfg(all(postgresql, test))]
+        if let Some(revision) = revision {
+            postgres::lab_register(claims.sub.clone(), entry_uuid, revision);
+        }
 
         // Once the guard goes out of scope, the connection will have been closed and the entry will be deleted from the map
         (rx, WSEntryMapGuard::new(users, claims.sub, entry_uuid, ip.ip))
@@ -386,18 +412,31 @@ impl WebSocketUsers {
         update_type: UpdateType,
         context_id: Option<&DeviceId>,
         payload: UpdatePayload<'_>,
+        conn: &DbConn,
     ) {
+        let envelope = NotificationEnvelope::new(NotificationEvent::Users {
+            recipients,
+            update_type,
+            context_id,
+            payload: &payload,
+        });
+        #[cfg(postgresql)]
+        let envelope = {
+            let mut envelope = envelope;
+            if crate::db::notification_edges::enabled() {
+                envelope.edges =
+                    recipients.iter().filter_map(|user| conn.notification_edges.store.take(user)).collect();
+            }
+            envelope
+        };
+        #[cfg(not(postgresql))]
+        let _ = conn;
         publish_websocket(
             &LocalNotificationBus {
                 users: self,
                 anonymous: &WS_ANONYMOUS_SUBSCRIPTIONS,
             },
-            NotificationEnvelope::new(NotificationEvent::Users {
-                recipients,
-                update_type,
-                context_id,
-                payload: &payload,
-            }),
+            envelope,
         );
     }
 
@@ -417,6 +456,7 @@ impl WebSocketUsers {
                     date: user.updated_at,
                     reason: None,
                 },
+                conn,
             );
         }
 
@@ -451,6 +491,7 @@ impl WebSocketUsers {
                     date: user.updated_at,
                     reason,
                 },
+                conn,
             );
         }
 
@@ -474,6 +515,7 @@ impl WebSocketUsers {
                     user_id: &folder.user_uuid,
                     revision_date: folder.updated_at,
                 },
+                conn,
             );
         }
 
@@ -514,6 +556,7 @@ impl WebSocketUsers {
                     collection_ids: collection_uuids.as_deref(),
                     revision_date,
                 },
+                conn,
             );
         }
 
@@ -545,6 +588,7 @@ impl WebSocketUsers {
                     user_id: &send.user_uuid,
                     revision_date: send.revision_date,
                 },
+                conn,
             );
         }
         if CONFIG.push_enabled() && user_ids.len() == 1 {
@@ -566,6 +610,7 @@ impl WebSocketUsers {
                     user_id,
                     request_id: auth_request_uuid,
                 },
+                conn,
             );
         }
 
@@ -594,6 +639,7 @@ impl WebSocketUsers {
                     user_id,
                     request_id: auth_request_id,
                 },
+                conn,
             );
         }
 
@@ -695,7 +741,8 @@ pub enum UpdateType {
     AuthRequest = 15,
     AuthRequestResponse = 16,
 
-    // SyncOrganizations = 17, // Not supported
+    #[cfg(postgresql)]
+    SyncOrganizations = 17,
     // SyncOrganizationStatusChanged = 18, // Not supported
     // SyncOrganizationCollectionSettingChanged = 19, // Not supported
 
@@ -708,3 +755,26 @@ pub enum UpdateType {
 
 pub type Notify<'a> = &'a rocket::State<Arc<WebSocketUsers>>;
 pub type AnonymousNotify<'a> = &'a rocket::State<Arc<AnonymousWebSocketSubscriptions>>;
+
+#[cfg(postgresql)]
+pub(crate) struct CoverageFairing;
+#[cfg(postgresql)]
+#[rocket::async_trait]
+impl rocket::fairing::Fairing for CoverageFairing {
+    fn info(&self) -> rocket::fairing::Info {
+        rocket::fairing::Info {
+            name: "Notification revision coverage",
+            kind: rocket::fairing::Kind::Response,
+        }
+    }
+    async fn on_response<'r>(&self, request: &'r rocket::Request<'_>, response: &mut rocket::Response<'r>) {
+        if crate::db::notification_edges::enabled()
+            && CONFIG.enable_websocket()
+            && (response.status().class() == rocket::http::StatusClass::Success
+                || crate::db::notification_edges::mutant("coverage-error-response"))
+        {
+            let store = request.local_cache(|| Arc::new(crate::db::notification_edges::Store::default()));
+            postgres::cover_request(store);
+        }
+    }
+}

@@ -1239,6 +1239,8 @@ async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt:
     .await?;
     user.save(&conn).await?;
 
+    #[cfg(postgresql)]
+    conn.notification_edges.store.withhold(&user.uuid);
     nt.send_logout_with_reason(&user, None, Some(LogOutReason::KdfChange), &conn).await;
     nt.send_user_update(UpdateType::SyncSettings, &user, None, &conn).await;
 

@@ -39,16 +39,16 @@ export async function quiet(hub, duration) {
 
 // Starts the lab and stops it with the test. `client` is the client library of the baseline, which reads the binary to
 // run from the environment when it is loaded. `settings` are added to those of both replicas.
-export async function startBusLab(t, name, settings) {
+export async function startBusLab(t, name, settings, options = {}) {
     assert.ok(process.env.VW_BASELINE_TEST_BIN, "set VW_BASELINE_TEST_BIN to the PostgreSQL-feature vaultwarden test binary");
     const bin = resolve(process.env.VW_BASELINE_TEST_BIN);
     const scratch = mkdtempSync(join(tmpdir(), "vw-bus-"));
     const wrapper = join(scratch, "vaultwarden");
-    writeFileSync(wrapper, `#!/bin/sh\nexec ${shellArg(bin)} --exact ${replica} --ignored --nocapture\n`, { mode: 0o700 });
+    writeFileSync(wrapper, `#!/bin/sh\nexec ${shellArg(bin)} --exact ${options.entrypoint ?? replica} --ignored --nocapture\n`, { mode: 0o700 });
     process.env.VW_BASELINE_BIN = wrapper;
     const { Lab } = await import("./lab.mjs");
     const client = await import("../standalone-baseline/lib.mjs");
-    const lab = new Lab(settings);
+    const lab = new Lab({...settings,...(process.env.VW_BUS05_MUTANT && {VW_BUS05_MUTANT:process.env.VW_BUS05_MUTANT})}, options);
     let interrupted = false;
     const interrupt = (code) => {
         if (interrupted) return;

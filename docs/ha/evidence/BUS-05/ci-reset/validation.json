@@ -1,0 +1,54 @@
+{
+  "base": "3403167baecaa6f64bc2f52759ecb82d55b70cbc",
+  "originalCi": {
+    "run": 53327399550,
+    "job": 165149822183,
+    "failedRepetition": 4,
+    "wait": "revision forcing hint, before token refresh/sync",
+    "cause": "delayed publication race is likely, not proven; bus and frame diagnostics absent"
+  },
+  "deterministic": {
+    "passed": 1,
+    "forcingWaitTimeoutMs": 60000,
+    "ordinaryFrameType": 1,
+    "realSyncVerifiedR": true
+  },
+  "finalControls": {
+    "passed": 5,
+    "timeouts": 0,
+    "hinted": 5,
+    "ordinaryOnly": 0,
+    "neither": 0,
+    "publicationBarriers": 5,
+    "convergenceMs": [
+      2540.800292,
+      2192.9760829999977,
+      2425.300292,
+      2229.0233750000043,
+      2300.742624999999
+    ]
+  },
+  "earlierControls": {
+    "passed": 5,
+    "note": "CommandComplete barrier before ReadyForQuery was additionally required"
+  },
+  "qualification": {
+    "ciResetRepetitions": 40,
+    "state": "passed",
+    "nodeApplicationCpuAffinity": 2,
+    "postgresqlCpuLimit": 2,
+    "nativeControlsHardCpuQuota": false,
+    "url": "https://github.com/andrewreid/vaultwarden/actions/runs/53332153964/job/165165096275",
+    "passed": 40,
+    "failed": 0,
+    "evidence": "../ci-cost/job-excerpt.log"
+  },
+  "productionRustChanged": false,
+  "checks": [
+    "cargo fmt --all -- --check",
+    "node --check tools/fault-environment/bus-05.test.mjs",
+    "proxy tests3/3",
+    "deterministic regression1/1",
+    "final reset controls5/5"
+  ]
+}

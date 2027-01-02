@@ -1,0 +1,10 @@
+[
+  {
+    "backend": "sqlite",
+    "exit": 0
+  },
+  {
+    "backend": "postgresql",
+    "exit": 1
+  }
+]

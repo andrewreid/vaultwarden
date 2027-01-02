@@ -14,7 +14,7 @@ const contract = "api::notifications::tests::postgres_bus_satisfies_publish_cont
 const writerProbe = "api::notifications::postgres::tests::postgres_bus_writer_probe_rejects_read_only";
 const drainProbe = "api::notifications::postgres::tests::postgres_bus_shutdown_drains_healthy_publications";
 const cipher = (id) => (frame) => event(frame)?.Payload?.Id === id;
-const refresh = (frame) => event(frame)?.Type === 5;
+const refresh = (frame) => event(frame)?.Type === 17;
 
 async function nextEvent(hub, until) {
     let match;
@@ -38,7 +38,9 @@ test("BUS-03 PostgreSQL transport on two replicas", { timeout: 180_000 }, async 
         writeFileSync(passwordFile, `${writer.hostname}:${writer.port}:${writer.pathname.slice(1)}:${writer.username}:${writer.password}\n`, { mode: 0o600 });
         for (const name of [contract, writerProbe, drainProbe]) {
             const { stdout } = await exec(bin, ["--ignored", "--exact", name], {
-                timeout: 20_000, env: { ...process.env, PGPASSFILE: passwordFile, VW_BUS03_TEST_DATABASE_URL: writer.href },
+                timeout: 20_000, env: { ...process.env, ENV_FILE: "/dev/null", DATA_FOLDER: scratch,
+                    DATABASE_URL: writer.href, DATABASE_MIN_CONNS: "1", DATABASE_MAX_CONNS: "2",
+                    PGPASSFILE: passwordFile, VW_BUS03_TEST_DATABASE_URL: writer.href },
             });
             assert.match(stdout, /1 passed; 0 failed/);
         }
@@ -147,7 +149,7 @@ test("BUS-03 PostgreSQL transport on two replicas", { timeout: 180_000 }, async 
         }
     });
 
-    await t.test("B reconnects on a fresh listener and refreshes before receiving new hints", async (ctx) => {
+    await t.test("B reconnects on a fresh listener without refreshing an unchanged account", async (ctx) => {
         const onB = await hub("B", ctx);
         const request = randomUUID();
         const anonymous = await Hub.connect(ctx, `${lab.server("B").url}/notifications/anonymous-hub?token=${request}`);
@@ -158,13 +160,13 @@ test("BUS-03 PostgreSQL transport on two replicas", { timeout: 180_000 }, async 
             const after = await pid("B", "listen");
             return after && after !== before;
         });
-        assert.ok(refresh(await nextEvent(onB, until)), "a missed interval requests refresh even with no following writes");
-        const approval = JSON.stringify([1, randomUUID(), randomUUID(), { k: "a", d: [account.id, request] }]);
+        await quiet(onB,5_500);
+        const approval = JSON.stringify([2, randomUUID(), randomUUID(), { k: "a", d: [account.id, request] }]);
         await lab.db.sql(`SELECT pg_catalog.pg_notify('vaultwarden_bus', ${sqlLiteral(approval)})`);
         assert.equal(event(await nextEvent(anonymous, until)).Payload.Id, request, "pending approval socket survived reconnect");
         const item = expectStatus(await write("A"), 200);
         assert.ok(cipher(item.id)(await nextEvent(onB, until)));
-        lab.event("bus-03-reconnect", { refreshed: true });
+        lab.event("bus-03-reconnect", { refreshed: false, unchangedAccount: true });
     });
 
     await t.test("closing an idle publisher is quiet and the next write reaches B", async (ctx) => {
@@ -194,7 +196,7 @@ test("BUS-03 PostgreSQL transport on two replicas", { timeout: 180_000 }, async 
         assert.ok(refresh(await nextEvent(onB, until)), "a failed publication signals a gap to peers");
     });
 
-    await t.test("a stalled listener is detected, shutdown stays bounded, and B refreshes after recovery", async (ctx) => {
+    await t.test("a stalled listener is detected, shutdown stays bounded, and unchanged B stays quiet after recovery", async (ctx) => {
         const onB = await hub("B", ctx);
         const marker = "PostgreSQL notification subscription lost";
         const priorLosses = lab.server("B").log.split(marker).length;
@@ -212,7 +214,8 @@ test("BUS-03 PostgreSQL transport on two replicas", { timeout: 180_000 }, async 
         } finally {
             await lab.db.resume();
         }
-        assert.ok(refresh(await nextEvent(onB, until)), "B refreshes after recovering its subscription");
+        await until("B recovers its subscription",async()=>await pid("B","listen"));
+        await quiet(onB,5_500);
         await until("A's old bus sessions are gone", async () =>
             (await pid("A", "listen")) === undefined && (await pid("A", "publish")) === undefined);
     });

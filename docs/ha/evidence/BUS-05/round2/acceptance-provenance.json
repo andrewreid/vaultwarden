@@ -1,0 +1,12 @@
+{
+  "head": "e20936f89c05964ff49c74514c7410450f33f8d0",
+  "productionDiffSha256": "0aa4effb49f44de99a409045930c8e42b798053264c7f2133f746ca84426680f",
+  "binarySha256": "edf1a03a0508f57754c742c07bc3891a38a7c9ee80696d07d412fcc44fafbab0",
+  "profile": "test opt2, debug0, LTO off, codegen units256, -Dwarnings",
+  "cohorts": {
+    "1500": "vw-fault-evidence-bMpLf8",
+    "5000": "vw-fault-evidence-4aERD3"
+  },
+  "capPerSecond": 60,
+  "baseNote": "Before DB-06 merge; subsequent chain and route proofs cover its changes."
+}

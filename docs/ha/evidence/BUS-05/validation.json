@@ -1,0 +1,247 @@
+{
+  "base": "889185f6",
+  "rust": "1.100.1 (aarch64-unknown-linux-gnu)",
+  "profile": "dev/test, debug=0",
+  "buildLimits": {
+    "cpus": 4,
+    "memoryGiB": 6,
+    "jobs": 1
+  },
+  "featureChecks": [
+    {
+      "features": "sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode",
+      "commands": [
+        "cargo test --locked --features sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode -j 1",
+        "cargo clippy --locked --workspace --all-targets --features sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode -j 1 -- -D warnings"
+      ],
+      "testSummaries": [
+        "test result: ok. 297 passed; 0 failed; 35 ignored; 0 measured; 0 filtered out; finished in 8.22s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s",
+        "test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.60s",
+        "test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.98s"
+      ],
+      "clippy": "passed"
+    },
+    {
+      "features": "sqlite,mysql,postgresql",
+      "commands": [
+        "cargo test --locked --features sqlite,mysql,postgresql -j 1",
+        "cargo clippy --locked --workspace --all-targets --features sqlite,mysql,postgresql -j 1 -- -D warnings"
+      ],
+      "testSummaries": [
+        "test result: ok. 289 passed; 0 failed; 35 ignored; 0 measured; 0 filtered out; finished in 8.91s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.78s",
+        "test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.84s",
+        "test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.41s"
+      ],
+      "clippy": "passed"
+    },
+    {
+      "features": "sqlite",
+      "commands": [
+        "cargo test --locked --features sqlite -j 1",
+        "cargo clippy --locked --workspace --all-targets --features sqlite -j 1 -- -D warnings"
+      ],
+      "testSummaries": [
+        "test result: ok. 255 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 5.02s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.98s",
+        "test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.95s",
+        "test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.01s"
+      ],
+      "clippy": "pre-existing failures"
+    },
+    {
+      "features": "mysql",
+      "commands": [
+        "cargo test --locked --features mysql -j 1",
+        "cargo clippy --locked --workspace --all-targets --features mysql -j 1 -- -D warnings"
+      ],
+      "testSummaries": [
+        "test result: ok. 206 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 3.84s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.40s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.96s",
+        "test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.44s"
+      ],
+      "clippy": "pre-existing failures"
+    },
+    {
+      "features": "postgresql",
+      "commands": [
+        "cargo test --locked --features postgresql -j 1",
+        "cargo clippy --locked --workspace --all-targets --features postgresql -j 1 -- -D warnings"
+      ],
+      "testSummaries": [
+        "test result: ok. 236 passed; 0 failed; 34 ignored; 0 measured; 0 filtered out; finished in 3.27s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.14s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.67s",
+        "test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.47s"
+      ],
+      "clippy": "passed"
+    }
+  ],
+  "disclosures": [
+    "First full-feature cargo test with jobs=2 hit the unchanged six-GiB guest memory ceiling (one kernel OOM kill); jobs=1 passed.",
+    "SQLite-only and MySQL-only clippy warnings were reproduced from git archive 889185f6 with identical flags.",
+    "CI profile/MSRV validation is left to hosted CI.",
+    "No opt-in iam06 suite or real client application was run.",
+    "Initial origin-loss fixture barrier was after publication. Four assertions failed; run stopped by exact owned Node PID. Corrected to hold the actual COMMIT response. Initial and earlier attachment-barrier smoke measurements superseded and excluded; corrected smoke passed before clean five-repetition run.",
+    "The first BUS-03 direct Rust contract exited12 because its newly supplied pool initialized default SQLite configuration in a missing data directory. The subprocess now receives explicit scratch PostgreSQL settings; the complete BUS-03 rerun passed11/11. Original failed contract output retained separately, excluded from final timelines.",
+    "Initial BUS-04 exact-frame parity fixtures rejected added anonymous approval recovery repeats (two subtests). HA callers now explicitly opt into validating only an exact repeat of a previously verified anonymous approval and the own-account null-context SyncVault schema. Standalone defaults and expected snapshots remain strict and unchanged.",
+    "One intermediate HA observer iteration incorrectly skipped an expected import SyncVault and counted an incidental origin recovery refresh as an ordinary cipher. Three subtests failed; preserving expected type5 delivery and separating only validated incidental hints corrected the fixture. Final BUS-04:19passed/2Linux-onlypushskips."
+  ],
+  "logs": [
+    {
+      "file": "matrix-all-test-serial.log.gz",
+      "uncompressedSha256": "c9eee32632f72f9080a531994a406685b24a35d9d57618076cb024d83b1bf1bc"
+    },
+    {
+      "file": "matrix-all-clippy.log.gz",
+      "uncompressedSha256": "0eaa6cbd553454ff34cc0d1aa7e2a156d8b279d080b145fd609ba5c8d4befff7"
+    },
+    {
+      "file": "matrix-databases-test.log.gz",
+      "uncompressedSha256": "d735cd7d8c3631ecf46447d0d09ad416e8eb05fa0ce07813c6e0601feba876f7"
+    },
+    {
+      "file": "matrix-databases-clippy.log.gz",
+      "uncompressedSha256": "3a8abf7a7fd5e4c71f5a5c0f34e0dded2fe3c3da5fff70442994897844229bd0"
+    },
+    {
+      "file": "matrix-sqlite-test.log.gz",
+      "uncompressedSha256": "a5fb5085476ffd8b625f4dc966594b6842ffe79fa49d441352ce498307f289a3"
+    },
+    {
+      "file": "matrix-sqlite-clippy.log.gz",
+      "uncompressedSha256": "044b28af9043be56139d8a75912c2d5488beab8f943bcd3f040cd95e26b1a2a1"
+    },
+    {
+      "file": "matrix-mysql-test.log.gz",
+      "uncompressedSha256": "e3f8030cc31d0d2980f1c7f759e9907eac876091fe20aa9dc598859e676767bf"
+    },
+    {
+      "file": "matrix-mysql-clippy.log.gz",
+      "uncompressedSha256": "e47baf25a1e2f3e415c66a250e77e98018aa894713a358ff03e960a476f5b19c"
+    },
+    {
+      "file": "matrix-postgresql-test.log.gz",
+      "uncompressedSha256": "fe9023c19f6d7e6d1472f58d67db27ad6b20fea407a9ec5d548ea0dcfbd5ef27"
+    },
+    {
+      "file": "matrix-postgresql-clippy.log.gz",
+      "uncompressedSha256": "0ea4f230cf2c17ffa78c89e422339abd4dc897279c0deae058980d57913413ad"
+    },
+    {
+      "file": "main-sqlite-clippy.log.gz",
+      "uncompressedSha256": "1758de3b82741d36445bccde45850f50d872dcee118ec27e56c811bc982a4f71"
+    },
+    {
+      "file": "main-mysql-clippy.log.gz",
+      "uncompressedSha256": "4a8224b5ca9ba6a4adb2028c27a0047efafa6fb17581203554d80bd285fe1c97"
+    }
+  ],
+  "finalCorrection": "PostgreSQL-bearing feature sets rerun after absent-account baseline 401 handling; SQLite/MySQL exclude that module.",
+  "nativeBuilds": {
+    "application": {
+      "jobs": 1,
+      "maximumResidentSetBytes": 4297179136,
+      "profile": "dev/test, debug=0",
+      "completed": true
+    },
+    "tests": {
+      "jobs": 1,
+      "maximumResidentSetBytes": 3629432832,
+      "profile": "dev/test, debug=0",
+      "completed": true
+    }
+  },
+  "proxyRegression": {
+    "command": "node --test tools/standalone-baseline/pg-proxy.test.mjs",
+    "passed": 2,
+    "failed": 0,
+    "holdAfterCommit": "completed response withheld until explicit release; released bytes identical"
+  },
+  "recoveryFixtureTests": {
+    "command": "node --test tools/standalone-baseline/bus-recovery-hints.test.mjs",
+    "passed": 2,
+    "failed": 0,
+    "guards": [
+      "wrong account rejected",
+      "malformed date or extra payload fields rejected",
+      "ordinary updates, actor frames, approvals and pings remain strict"
+    ]
+  },
+  "linuxBuildContainer": {
+    "resources": {
+      "cpuOverhead": 1,
+      "cpus": 4,
+      "memoryInBytes": 6442450944
+    },
+    "capAdd": []
+  },
+  "mainAtFinalFetch": "4d3c647f (CFG-05 PR4 merged while standalone validation was running; this branch remains based on instructed DB-07 889185f6)",
+  "standaloneBaselines": [
+    {
+      "backend": "sqlite",
+      "command": "VW_BASELINE_BUS_SLOW=1 VW_NET01_SLOW=1 tools/standalone-baseline/run.sh sqlite",
+      "tests": 149,
+      "pass": 120,
+      "fail": 0,
+      "skipped": 29
+    },
+    {
+      "backend": "postgresql",
+      "command": "tools/standalone-baseline/run.sh postgresql",
+      "tests": 325,
+      "pass": 300,
+      "fail": 0,
+      "skipped": 25
+    },
+    {
+      "backend": "mariadb",
+      "command": "tools/standalone-baseline/run.sh mariadb",
+      "tests": 149,
+      "pass": 120,
+      "fail": 0,
+      "skipped": 29
+    },
+    {
+      "backend": "mysql",
+      "command": "tools/standalone-baseline/run.sh mysql",
+      "tests": 149,
+      "pass": 120,
+      "fail": 0,
+      "skipped": 29
+    }
+  ],
+  "nativeFaultSuite": {
+    "passed": 17,
+    "failed": 0,
+    "repetitionsPerMainFault": 5
+  },
+  "nativeCostSuite": {
+    "passed": 2,
+    "failed": 0,
+    "accounts": [
+      1000,
+      5000
+    ],
+    "windowSeconds": 60
+  },
+  "bus03Regression": {
+    "passed": 11,
+    "failed": 0
+  },
+  "bus04Regression": {
+    "passed": 19,
+    "failed": 0,
+    "skipped": 2,
+    "skipReason": "Linux-only process-local HTTPS push trust; native host is macOS"
+  },
+  "finalStaticChecks": [
+    "cargo fmt --all -- --check",
+    "git diff --check",
+    "node --check on changed fault/proxy/scenario scripts",
+    "Python AST parse",
+    "Ruby YAML parse"
+  ]
+}

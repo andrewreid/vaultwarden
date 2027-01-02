@@ -1,0 +1,82 @@
+{
+  "head": "b6bee4d1302c3187ac029ef4c4f260d3ae1bab6f",
+  "url": "https://github.com/andrewreid/vaultwarden/actions/runs/53332153964/job/165165096275",
+  "resetQualification": {
+    "passed": 40,
+    "failed": 0,
+    "repetitions": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40
+    ],
+    "perRepetitionCoveredOrHintedAssertion": true,
+    "nodeAndApplicationCpuAffinity": 2
+  },
+  "cost1500": "passed",
+  "cost5000": {
+    "failure": "outside maximum latency must be less than 1500ms",
+    "established": "at least one sample was >=1500ms",
+    "before": {
+      "maxMs": null,
+      "p99Ms": null
+    },
+    "during": {
+      "maxMs": null,
+      "p99Ms": null
+    },
+    "reasonUnavailable": "metrics persisted only to timeline on runner; fault-evidence upload skipped at job timeout; console contains no numeric latency summary",
+    "classification": "unknown: cannot distinguish small tail spike from several-second CPU starvation"
+  },
+  "artifacts": {
+    "total": 1,
+    "names": [
+      "writer-evidence"
+    ],
+    "faultEvidenceAvailable": false
+  },
+  "silentDrop": "two repetitions completed per console; remainder cancelled by job timeout",
+  "newGates": {
+    "1500AnyEnvironment": "max <1500ms",
+    "5000Local": "max <1500ms",
+    "5000CI": "each nonempty before/during phase p99 <5000ms; maximum recorded without a gate",
+    "everyCohort": "all 200, zero503, overlapping ordinary requests >=20, zero rejected refreshes, exact hint count, committed revision retrieval, bounded convergence, no repeated hint, reconciled ledgers; each HTTP call retains its existing15s deadline"
+  },
+  "validation": "pure latency guard unit test; syntax/fmt/diff; no build, container or local load test"
+}

@@ -120,12 +120,13 @@ export class PostgresProxy {
     // "ping" when the pool checks the connection that it hands out. The result is what PostgreSQL says it did, such as
     // "UPDATE 1". With `connections` there is also an entry of the kind "connect" and "disconnect" for each connection,
     // and all have the number of their `connection`, counted in the order that they start.
+    // action receives the live array so a caller can wait for durable completion before releasing a fault.
     async record(action, { connections = false, parameters = false } = {}) {
         const trips = (this.#trips = []);
         this.#recordsConnections = connections;
         this.#recordsParameters = parameters;
         try {
-            await action();
+            await action(trips);
         } finally {
             this.#trips = undefined;
             this.#recordsParameters = false;
@@ -139,16 +140,22 @@ export class PostgresProxy {
     //   then what PostgreSQL said that it did.
     // - "fail": PostgreSQL answers with an error, and the connection stays. With `always`, to all that match from then on.
     // - "hold": it waits until `release()` is called. `held` resolves once it waits.
+    // - "hold-after": PostgreSQL completes the statement, but its answer waits for `release()`; `held` and
+    //   `completed` establish that the effect is durable before the client can continue.
+    // - "hold-both": independently holds before forwarding and after durable completion.
     // Returns the fault. `fault.fired` tells whether it happened, `fault.at` at which statement. `clear()` takes it away, and releases it.
     interrupt(mode, sql, { skip = 0, always = false } = {}) {
         const fault = { mode, sql, skip, always, fired: false };
         fault.held = new Promise((resolve) => (fault.onHeld = resolve));
         fault.released = new Promise((resolve) => (fault.release = resolve));
+        fault.afterHeld = new Promise((resolve) => (fault.onAfterHeld = resolve));
+        fault.responseReleased = new Promise((resolve) => (fault.releaseResponse = resolve));
         return (this.#fault = fault);
     }
 
     clear() {
         this.#fault?.release();
+        this.#fault?.releaseResponse();
         this.#fault = undefined;
     }
 
@@ -188,7 +195,10 @@ export class PostgresProxy {
         // The statement that is under way, and the fault whose answer must not reach the client
         let current;
         let swallow;
+        let heldResponses = [];
         server.on("data", messageReader((type, bytes) => {
+            if (type === "E" && current) current.sqlState = textOf(bytes).find((field) => field.startsWith("C"))?.slice(1);
+            if (type === "Z" && current) current.elapsedMs=performance.now()-current.startedAt;
             const { query } = connection;
             if (query) {
                 if (type === "D") query.rows.push(columnsOf(bytes));
@@ -201,6 +211,20 @@ export class PostgresProxy {
             // It is done, and ready for the next
             if (type === "Z") connection.idle = String.fromCharCode(bytes[5]) === "I";
             if (!swallow) return client.write(bytes);
+            if (["hold-after", "hold-both"].includes(swallow.mode)) {
+                heldResponses.push(bytes);
+                if (type === "Z") {
+                    const fault = swallow;
+                    fault.completed = current.result;
+                    (fault.mode === "hold-both" ? fault.onAfterHeld : fault.onHeld)();
+                    void (fault.mode === "hold-both" ? fault.responseReleased : fault.released).then(() => {
+                        swallow = undefined;
+                        if (!client.destroyed) heldResponses.forEach((response) => client.write(response));
+                        heldResponses = [];
+                    });
+                }
+                return;
+            }
             if (type === "Z") {
                 swallow.completed = current.result;
                 cut();
@@ -218,7 +242,7 @@ export class PostgresProxy {
         const endTrip = async (kind) => {
             const buffer = Buffer.concat(trip);
             if (kind === "execute" && /^\s*SELECT 1\s*;?\s*$/.test(sql)) kind = "ping";
-            current = { kind, sql, summary: summary(sql), connection: number,
+            current = { kind, sql, summary: summary(sql), connection: number,startedAt:performance.now(),
                 ...(this.#recordsParameters && { parameters }) };
             parameters = [];
             connection.idle = false;
@@ -226,9 +250,9 @@ export class PostgresProxy {
             this.#trips?.push(current);
             const fault = this.#matchingFault(current);
             if (fault?.mode === "cut") return cut();
-            if (fault?.mode === "cut-after") swallow = fault;
+            if (["cut-after", "hold-after", "hold-both"].includes(fault?.mode)) swallow = fault;
             if (fault?.mode === "fail") return server.write(FAILING_QUERY);
-            if (fault?.mode === "hold") {
+            if (["hold", "hold-both"].includes(fault?.mode)) {
                 fault.onHeld();
                 await fault.released;
             }

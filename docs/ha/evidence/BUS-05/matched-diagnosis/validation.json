@@ -1,0 +1,145 @@
+{
+  "first": [
+    {
+      "event": "bus05-outside-wave",
+      "utc": "2027-01-02T18:57:49.626Z",
+      "elapsedMs": 222951,
+      "count": 1500,
+      "pool": 10,
+      "rate": 60,
+      "hints": 1500,
+      "rejectedRefreshes": 931,
+      "requests": 60,
+      "statuses": {
+        "200": 57,
+        "503": 3
+      },
+      "p99Ms": 4058.189990999992,
+      "maxMs": 4058.189990999992,
+      "phaseLatencies": {
+        "before": {
+          "requests": 48,
+          "p99Ms": 343.0328199999931,
+          "maxMs": 343.0328199999931
+        },
+        "during": {
+          "requests": 12,
+          "p99Ms": 4058.189990999992,
+          "maxMs": 4058.189990999992
+        }
+      },
+      "recordedTokenStatuses": {
+        "200": 1058,
+        "503": 442
+      }
+    },
+    {
+      "event": "bus05-outside-wave",
+      "utc": "2027-01-02T19:02:55.180Z",
+      "elapsedMs": 528505,
+      "count": 5000,
+      "pool": 10,
+      "rate": 60,
+      "hints": 5000,
+      "rejectedRefreshes": 3728,
+      "requests": 76,
+      "statuses": {
+        "200": 63,
+        "503": 13
+      },
+      "p99Ms": 4197.940650000004,
+      "maxMs": 4197.940650000004,
+      "phaseLatencies": {
+        "before": {
+          "requests": 44,
+          "p99Ms": 495.34851999999955,
+          "maxMs": 495.34851999999955
+        },
+        "during": {
+          "requests": 32,
+          "p99Ms": 4197.940650000004,
+          "maxMs": 4197.940650000004
+        }
+      },
+      "recordedTokenStatuses": {
+        "200": 3311,
+        "503": 1689
+      }
+    }
+  ],
+  "second": [
+    {
+      "event": "bus05-outside-wave",
+      "utc": "2027-01-02T19:48:57.748Z",
+      "elapsedMs": 516603,
+      "count": 5000,
+      "pool": 10,
+      "rate": 60,
+      "hints": 5000,
+      "rejectedRefreshes": 2695,
+      "requests": 80,
+      "statuses": {
+        "200": 72,
+        "503": 8
+      },
+      "p99Ms": 4123.036708,
+      "maxMs": 4123.036708,
+      "phaseLatencies": {
+        "before": {
+          "requests": 49,
+          "p99Ms": 420.3741779999691,
+          "maxMs": 420.3741779999691
+        },
+        "during": {
+          "requests": 31,
+          "p99Ms": 4123.036708,
+          "maxMs": 4123.036708
+        }
+      },
+      "recordedTokenStatuses": {
+        "200": 4097,
+        "503": 903
+      }
+    },
+    {
+      "event": "bus05-outside-wave",
+      "utc": "2027-01-02T19:44:05.800Z",
+      "elapsedMs": 224655,
+      "count": 1500,
+      "pool": 10,
+      "rate": 60,
+      "hints": 1500,
+      "rejectedRefreshes": 543,
+      "requests": 62,
+      "statuses": {
+        "200": 60,
+        "503": 2
+      },
+      "p99Ms": 4002.03542,
+      "maxMs": 4002.03542,
+      "phaseLatencies": {
+        "before": {
+          "requests": 48,
+          "p99Ms": 284.630834999989,
+          "maxMs": 284.630834999989
+        },
+        "during": {
+          "requests": 14,
+          "p99Ms": 4002.03542,
+          "maxMs": 4002.03542
+        }
+      },
+      "recordedTokenStatuses": {
+        "200": 1329,
+        "503": 171
+      }
+    }
+  ],
+  "matchedOpt2": "pending new head CI",
+  "productionRate": 60,
+  "limitations": [
+    "prior sync outcomes and CPU/ELU absent",
+    "prior checkout stage diagnostics discarded",
+    "native quiet acceptance opt2; both prior CI attempts opt0"
+  ]
+}

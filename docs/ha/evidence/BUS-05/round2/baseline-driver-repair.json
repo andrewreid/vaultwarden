@@ -1,0 +1,9 @@
+{
+  "exit": 0,
+  "features": [
+    "sqlite",
+    "postgresql"
+  ],
+  "profile": "test opt0/debug0,j1,-Dwarnings",
+  "testBinary": "/private/tmp/bus05-round2-target/debug/build/vaultwarden/6223106f7b65e55a/out/vaultwarden-6223106f7b65e55a"
+}

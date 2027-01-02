@@ -28,16 +28,23 @@ impl NotificationBus for LocalNotificationBus<'_> {
     }
 
     fn publish(&self, envelope: NotificationEnvelope<'_>) {
-        match envelope.event {
+        self.deliver(&envelope);
+    }
+}
+
+impl LocalNotificationBus<'_> {
+    pub(super) fn deliver(&self, envelope: &NotificationEnvelope<'_>) -> Vec<(UserId, Vec<uuid::Uuid>)> {
+        let mut accepted = Vec::new();
+        match &envelope.event {
             NotificationEvent::Users {
                 recipients,
                 update_type,
                 context_id,
                 payload,
             } => {
-                let data = create_update(encode_payload(*payload), update_type, context_id);
-                for user_id in recipients {
-                    self.users.send_update(user_id, &data);
+                let data = create_update(encode_payload(**payload), *update_type, *context_id);
+                for user_id in *recipients {
+                    accepted.push((user_id.clone(), self.users.send_update(user_id, &data)));
                 }
             }
             NotificationEvent::AnonymousApproval {
@@ -52,28 +59,45 @@ impl NotificationBus for LocalNotificationBus<'_> {
                 self.anonymous.send_update(request_id, &data);
             }
         }
+        accepted
     }
 }
 
 #[cfg(postgresql)]
 impl LocalNotificationBus<'_> {
-    /// A gap has no reliable recipient list. Each authenticated account gets only
-    /// its own sync hint. Pending anonymous approvals keep their existing sockets.
+    /// Recovery uses the existing frame, targeting one connection at a time to bound sync bursts.
     #[allow(dead_code, reason = "pending provider integration")]
-    pub(super) fn refresh(&self) {
-        let date = chrono::Utc::now().naive_utc();
-        let users: Vec<_> = self.users.map.iter().map(|entry| UserId::from(entry.key().clone())).collect();
-        for user_id in users {
-            let frame = create_update(
-                encode_payload(UpdatePayload::User {
-                    user_id: &user_id,
-                    date,
-                    reason: None,
-                }),
-                UpdateType::SyncVault,
-                None,
-            );
-            self.users.send_update(&user_id, &frame);
+    pub(super) fn refresh_connection(&self, user_id: &UserId, connection: uuid::Uuid, date: NaiveDateTime) -> bool {
+        let frame = create_update(
+            encode_payload(UpdatePayload::User {
+                user_id,
+                date,
+                reason: None,
+            }),
+            if crate::db::notification_edges::mutant("non-forcing") {
+                UpdateType::SyncVault
+            } else {
+                UpdateType::SyncOrganizations
+            },
+            None,
+        );
+        let sender = self
+            .users
+            .map
+            .get(user_id.as_ref())
+            .and_then(|senders| senders.iter().find(|(id, _)| *id == connection).map(|(_, sender)| sender.clone()));
+        let Some(sender) = sender else {
+            return false;
+        };
+        match sender.try_send(Message::binary(frame)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                if let Some(mut entry) = self.users.map.get_mut(user_id.as_ref()) {
+                    entry.retain(|(id, _)| *id != connection);
+                }
+                false
+            }
+            Err(TrySendError::Closed(_)) => false,
         }
     }
 }
@@ -236,30 +260,32 @@ fn create_anonymous_update(payload: Vec<(Value, Value)>, ut: UpdateType, user_id
 /// Returns the connections to drop. A full channel means the connection stopped reading: its task is stuck writing to
 /// the socket, and waiting for room would block the caller, which usually holds a database connection. Once all its
 /// senders are dropped, the connection ends as soon as its task can run again.
-fn queue_update(senders: &[UserSenders], data: &Bytes) -> Vec<uuid::Uuid> {
+fn queue_update(senders: &[UserSenders], data: &Bytes) -> (Vec<uuid::Uuid>, Vec<uuid::Uuid>) {
     let mut stalled = Vec::new();
+    let mut accepted = Vec::new();
     for (entry_uuid, sender) in senders {
         match sender.try_send(Message::binary(data.clone())) {
-            Ok(()) => {}
+            Ok(()) => accepted.push(*entry_uuid),
             Err(TrySendError::Full(_)) => stalled.push(*entry_uuid),
             Err(e) => error!(target: DELIVERY_LOG_TARGET, "Error sending WS update {e}"),
         }
     }
-    stalled
+    (stalled, accepted)
 }
 
 impl WebSocketUsers {
-    fn send_update(&self, user_id: &UserId, data: &Bytes) {
+    fn send_update(&self, user_id: &UserId, data: &Bytes) -> Vec<uuid::Uuid> {
         let Some(senders) = self.map.get(user_id.as_ref()).map(|v| v.clone()) else {
-            return;
+            return Vec::new();
         };
-        let stalled = queue_update(&senders, data);
+        let (stalled, accepted) = queue_update(&senders, data);
         if !stalled.is_empty() {
             warn!(target: DELIVERY_LOG_TARGET, "Dropping {} WS connection(s) of user {user_id} that stopped reading updates", stalled.len());
             if let Some(mut entry) = self.map.get_mut(user_id.as_ref()) {
                 entry.retain(|(uuid, _)| !stalled.contains(uuid));
             }
         }
+        accepted
     }
 }
 
@@ -267,7 +293,7 @@ impl AnonymousWebSocketSubscriptions {
     fn send_update(&self, token: &str, data: &Bytes) {
         // Clone the senders so the map isn't kept locked while sending.
         let senders = self.map.get(token).map_or_default(|v| v.clone());
-        let stalled = queue_update(&senders, data);
+        let (stalled, _) = queue_update(&senders, data);
         if !stalled.is_empty() {
             warn!(target: DELIVERY_LOG_TARGET, "Dropping {} anonymous WS connection(s) that stopped reading updates", stalled.len());
             if let Some(mut entry) = self.map.get_mut(token) {
