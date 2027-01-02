@@ -3,113 +3,242 @@
 [FIL-03](https://github.com/andrewreid/vaultwarden/wiki/HA-File-Storage#fil-03-specify-incomplete-upload-and-delete-recovery)
 specifies what an interrupted upload or deletion of an attachment or a file Send leaves behind, how that is recognized,
 and what repeating the operation does. It starts from `155207ec`, with [FIL-02](FIL-02-shared-storage.md) and
-[DB-06](DB-06-compound-mutations.md) merged.
+[DB-06](DB-06-compound-mutations.md) merged. Source lines refer to that commit.
 
-**Status:** specification. Behavior marked *after* is what this package implements. Results are added with the code.
+**Status:** specification, second revision. Nothing in it is implemented yet. [What changed](#changes-since-the-first-revision) since the first.
 
 **In short**
 
-- Rows are committed before the first byte of an upload, and removed before the first byte of a deletion. With that order,
-  the row and the object together identify almost every interrupted operation.
-- Five outcomes can't be recognized from the row and the object. Four exist today and one would come from deleting bytes
-  first. All five are **prevented** by how bytes are written and by the order of steps. None needs a record.
-- **No durable pending state and no deletion retry is added.** An object without a row is always garbage of a finished
-  deletion, so it is detectable as it is. [The case for an intent](#deletion-intents-considered-and-not-added) is set out below.
+- Rows are committed before the first byte of an upload, and removed before the first byte of a deletion. With that order the row and the
+  object together identify an interrupted operation, **provided that a removed row never returns**. Today a key rotation can bring one back.
+  [DB-05](#rows-that-return) closes that, and nothing may remove bytes automatically before it has landed.
+- In **HA mode** an object is published once, whole, and only if nothing is at its key. No later write can replace what was acknowledged.
+  A replica refuses to start on a storage that can't do that.
+- **Standalone keeps today's behavior**, except for two defects that one process can hit. They are [listed](#standalone).
+- **No durable pending state and no deletion intent is added.** What the records can't tell apart is stated, with the reason why it needs no state.
+
+**HA mode** means that the server runs with a provider selection other than the default, which is `selection().independent` in
+[provider.rs](../../src/provider.rs). Today that is `VW_HA_CONFIG_MODE=managed`. Two servers with default settings that share a folder are standalone
+servers here. That was never supported, and FIL-02's hazards remain for them.
 
 ## States
 
 A row is the `attachments` row, or the `sends` row with the file ID and size in `data`. The object is what is at the final key,
 `<cipher>/<attachment>` or `<send>/<file>`.
 
-| State | Row | Object | Meaning | Recognized by | Resolved by |
-| --- | --- | --- | --- | --- | --- |
-| **Valid** | Yes | Length equals the size in the row | Completed upload | Row and length | Nothing to do |
-| **Pending** | Yes | None | Reserved, not uploaded | No object at the key | Upload again with the same reservation, or delete it. A Send also ends at its deletion date |
-| **Mismatch** | Yes | Another length | Interrupted replacement with another size, or a file truncated by an earlier version | Length differs from the row | Attachment: upload again. Send: delete it |
-| **Unreferenced** | No | Any | Deletion committed, its bytes remain | No row for the key | Delete the object. FIL-04 quarantines it first |
-| **Staged** | Any | Unaffected | Bytes of an upload that wasn't published | A file in `.incomplete`, or an open multipart upload | Removed after 24 hours. Multipart: lifecycle rule |
-| **Gone** | No | None | Completed deletion, or never existed | Neither | Nothing to do |
+| State | Row | Object | Meaning | Resolved by |
+| --- | --- | --- | --- | --- |
+| **Valid** | Yes | Length equals the size in the row | Completed upload | Nothing to do |
+| **Absent** | Yes | None | Reserved and not uploaded. [Not only that](#what-an-absent-object-doesnt-tell) | Uploading to the same reservation, or deleting it. A Send also ends at its deletion date |
+| **Mismatch** | Yes | Another length | HA mode: the size correction after an upload is missing. Standalone: also a truncated file | Deleting it. In standalone an attachment can be uploaded again |
+| **Unreferenced** | No | Any | Deletion committed, its bytes remain | FIL-04, [under its preconditions](#before-anything-removes-bytes) |
+| **Staged** | Any | Unaffected | Bytes of an upload that wasn't published: a file in `.incomplete`, or an open multipart upload | FIL-04, and a lifecycle rule for multipart uploads |
+| **Gone** | No | None | Completed deletion, or never existed | Nothing to do |
 
-**Why an object without a row is unambiguous.** Each of these holds in the code after DB-06:
+An object without a row is the leftover of a deletion, because:
 
-1. Every upload commits its row before it writes: v2 attachments and Sends when they are reserved, the legacy upload in its own
-   transaction ([ciphers.rs:2013](../../src/api/core/ciphers.rs#L2013)).
-2. Every deletion commits the removal of the row before it touches the object. See [deletion](#deletion).
-3. An ID is never used again. Attachment IDs have 80 random bits below a cipher UUID, Send file IDs 256 below a Send UUID.
-4. Nothing recreates a row. Size corrections and key updates reload it under the parent's lock (DB-06, H3).
+1. Every upload commits its row before it writes: v2 attachments and Sends when they are reserved, the legacy upload in its own transaction
+   ([ciphers.rs:2114](../../src/api/core/ciphers.rs#L2114)).
+2. Every deletion commits the removal of the row before it touches the object, see [Deletion](#deletion).
+3. An ID is never issued twice. Attachment IDs have 80 random bits below a cipher UUID, Send file IDs 256 below a Send UUID.
+4. A removed row doesn't return. **This doesn't hold today.**
 
-So an upload that could still complete always has a row. The exception is a database that lost acknowledged commits, after an
-asynchronous failover or a restore. Then a valid object can have no row. That isn't an interruption of an operation, and it is why
-FIL-04 quarantines rather than deletes, and why FIL-05 pairs the database and object versions. No permission follows from an object.
+### Rows that return
 
-For a scan this gives an order that needs no grace period for orphans: **list objects first, then read the rows from the writer**. A listed
-object without a row at that later moment has been deleted. For missing bytes the order is rows first, then objects, and a missing object
-can still be an upload in progress.
+`rotate_account` reads all Sends of the account at [accounts.rs:1732](../../src/api/core/accounts.rs#L1732), and saves them at
+[:1860](../../src/api/core/accounts.rs#L1860) with an upsert ([send.rs:223](../../src/db/models/send.rs#L223)), without a transaction around both.
+A Send that is deleted in between comes back under the same key.
+
+| Deleted Send comes back | Then |
+| --- | --- |
+| Before its bytes are removed, or they stay | It is Valid again. The deletion was acknowledged, and the file can be downloaded |
+| After its bytes were removed | It is Absent, like a reservation that wasn't used |
+
+So an absent row isn't proof of a deletion. That undermines the read after an upload below, the same check in JOB-05 (`src/jobs/shared_handlers/effects.rs`),
+and every later cleanup.
+
+**Dependency: [DB-05](https://github.com/andrewreid/vaultwarden/pull/42).** What this package needs from it: a rotation writes only Sends and items that exist, and are
+still owned by the account, in the transaction that writes them. At `05c4d0a2` its `rotate_stored_data` already meets that. It locks the account, refuses with 409 if the account
+was revised since the request authenticated, and only then reads the rows that it writes. Every deletion of a Send revises the account in its own transaction. It still uses the
+upsert. A key-only update would make the same property hold by itself, without the lock.
+
+**Other paths** that save a model which was read earlier, checked at `155207ec`:
+
+| Path | Can a deleted row return? |
+| --- | --- |
+| Send: edit, remove password | No. Loaded with `Send::lock` in the transaction that saves it |
+| Cipher: rotation ([accounts.rs:1871](../../src/api/core/accounts.rs#L1871), [ciphers.rs:750](../../src/api/core/ciphers.rs#L750)) | **Yes, the item**, from the same kind of snapshot. Also closed by DB-05 |
+| Attachment: rotation, edit and share of its item | No. It is read after the item was written or locked in the same transaction ([ciphers.rs:755](../../src/api/core/ciphers.rs#L755)), and a deletion needs that lock. An item that returns comes back without its attachments |
+| Attachment: size correction | No, since DB-06. On PostgreSQL the insert also needs the cipher row |
+| Cipher: edit, share, move, trash, restore | No. `Cipher::lock` in the same transaction |
+| Test seeding (`unsafe_test_mode`) | It creates IDs that the request names, and refuses those that exist. Not in a release |
+
+### Before anything removes bytes
+
+This package removes bytes only in the request that deleted the row, and in an upload that finds its row deleted. Anything that finds bytes later and removes them, which is FIL-04,
+needs all of these:
+
+- DB-05 is merged, **and no server from before it can still write.** During a cutover an old version can bring rows back, and write bytes at any time.
+  Before DB-06, some paths also removed bytes before rows.
+- The database didn't lose acknowledged commits. After a restore, or a failover to a replica that was behind, a valid object can have no row.
+- The same database and store belong together, see [restores](#restores).
+- The absence is found again. A listing can miss or repeat an object, and a write that is still on its way can add one. So: list objects, read rows from the writer, and do both again
+  before anything is quarantined.
+
+Until then, Unreferenced is a finding to report.
+
+### What an absent object doesn't tell
+
+A row without an object can be one of these, and the records don't say which:
+
+| | Told apart? | Consequence |
+| --- | --- | --- |
+| An upload is under way | No | None. It completes or fails by itself |
+| The client gave up | No. A Send has a creation date, an attachment has none | It counts for the quota and is listed until it is deleted. Nobody but its owner knows whether it is still wanted |
+| The store lost the object | No. A versioned bucket can, as a key that was never written has no versions | FIL-05. The remedy is a backup, which a reservation doesn't have |
+| A Send that a rotation brought back | No | Closed by DB-05 |
+
+An interruption only causes the first two, and neither needs a repair. Telling the third apart would need a mark for a completed upload, such as the `Validated` of upstream. It
+would be a column in a table that standalone shares, for a failure that isn't an interruption of an operation. It isn't added, and the limit is handed to FIL-04 and FIL-05: **a scan can report a
+missing object, and never decide from it that data was lost, nor that it wasn't.**
+
+### Restores
+
+In HA mode a key gets one content, once. So a database and a store from different times can disagree about what exists, not about what is in it. Two cases are left where a restored
+object has the right length and other bytes: attachments that were replaced while the server was standalone, and a reservation that was uploaded, then lost in the store, then uploaded
+again with other content. The server stores no hash, and can't see it. A client does, when it decrypts.
+
+## Who retries an upload
+
+Whether a second upload to the same reservation may be refused depends on what clients do. Read on 2027-01-03, on `main` of each:
+
+| Client | One upload | After an error |
+| --- | --- | --- |
+| Web, extension, desktop, CLI (`clients` at `625c544e`) | One `POST` for a direct upload, no retry (`bitwarden-file-upload.service.ts`) | `FileUploadService.upload` calls `rollback`, which **deletes the attachment**. Sends do the same (`send-api.service.ts`) |
+| Android (`android` at `7cec4c3c`) | One `POST` (`CiphersServiceImpl.uploadAttachment`) | `CipherManagerImpl.uploadAttachmentAndCleanUp` removes the attachment |
+| iOS (`ios` at `52cb514f`) | One `POST` (`CipherService.saveAttachmentWithServer`) | The error is shown. The reservation stays |
+
+**Trying again is a new reservation in all of them.** The legacy upload gets a new ID with each request. Upstream's server writes again at the same key (`LocalAttachmentStorageService`
+uses `File.Create`), and no client depends on that. File Sends already refuse a second upload here, with the same client flow.
+
+What remains is an HTTP stack or a proxy that sends a `POST` again after a lost connection. If the first one was stored, the second gets 400, and the client deletes the reservation or shows
+an error. The user was never told that the upload succeeded, so nothing acknowledged is lost. Comparing the bytes and answering 200 would be correct too. It means reading up to 525 MB back from the store, for a
+case that ends consistently without it.
+
+So HA mode uses **create-only publication for attachments too**, and no new state. The alternative, a key per attempt with the winner recorded in SQL, would need a column or an
+extension table that every download, deletion and scan reads, and it would only preserve a replacement that no client performs.
 
 ## Upload
 
-The stages in the order of the code. A v2 attachment and a Send have two requests, **reserve** and **upload**. The legacy attachment upload
-does both in one.
+A v2 attachment and a Send have two requests, **reserve** and **upload**. The legacy attachment upload does both in one.
 
-| # | Stage | v2 attachment | Legacy attachment | File Send |
+| # | Stage in HA mode | v2 attachment | Legacy attachment | File Send |
 | --- | --- | --- | --- | --- |
-| U1 | Row committed, with the announced size | Reserve | Upload, with the actual size | Reserve |
-| U2 | Notification and event | Reserve: cipher update, event | At U8 | Event at reserve |
+| U1 | Row committed | Reserve, announced size | Upload, actual size | Reserve, announced size |
+| U2 | Event, and for attachments the cipher update | Reserve | At U8 | Reserve, event only |
 | U3 | Request buffered in `TMP_FOLDER`, local to the replica | Yes | Before U1 | Yes |
-| U4 | Checks | Access, quota, size ± 1 MiB, under the cipher's lock | Access, quota, name, key | Policy, name, ID, no object yet, exact size |
-| U5 | Size corrected and committed | If it differs | – | – |
-| U6 | Bytes written | Staged file or multipart parts | Same | Same |
-| U7 | Bytes published at the final key | Replaces | New key | Only if nothing is there |
-| U7a | *After:* row read again | Yes | Yes | Yes |
+| U4 | Checks. **First, outside any transaction: no object is at the key** | New. Then access, quota, size within 1 MiB | Access, quota, name, key. The key is new | As today |
+| U5 | Bytes written: a staged file, or multipart parts | Yes | Yes | Yes |
+| U6 | **Published, only if nothing is at the key**, and the folders synced | Yes | Yes | Yes |
+| U7 | **Row read again**, from the writer. Size corrected if it differs | Yes | Yes | Yes, without a correction |
 | U8 | Notification and answer | 200 | Cipher update, event, 200 | Owner revision, Send create, 200 |
 
-There is no hash. The server checks only the length, and the client authenticates the content when it decrypts it.
+Standalone has today's order: the size is corrected before the bytes are written, they are written to the final path, an attachment replaces what is there, and U7 doesn't exist.
 
-**Today** U6 and U7 are one step on a local filesystem: bytes go straight to the final path. On S3, a file of up to 5 MiB is one `PUT`, and a larger
-one appears with `CompleteMultipartUpload`. Attachments are written unconditionally, and Sends with `If-None-Match: *`.
+**The size is corrected after the publication**, because only one upload can publish. That one alone knows the length of the object, so a competing upload can't change the row of an
+acknowledged one. The correction locks the item and reloads the row, as DB-06 does. If the process dies before it, the row has the announced size, and the object is up to 1 MiB longer or shorter: Mismatch. Official clients
+announce the exact size. The quota was checked with the actual size at U4.
+
+### The publication
+
+| | Filesystem | S3 |
+| --- | --- | --- |
+| U5 | OpenDAL with `atomic_write_dir` at `<folder>/.incomplete`. The name is the file ID and 8 random characters, opened with `O_EXCL` | `PUT`, or parts from 5 MiB |
+| U6 | The file is synced, then `renameat2` with `RENAME_NOREPLACE` on Linux, or a hard link elsewhere. Then the item's folder and the attachments or Sends folder are synced, as either entry can be new | `If-None-Match: *` on the `PUT` or on `CompleteMultipartUpload` |
+| Something is there | `File has already been uploaded.` Nothing is replaced | 412, the same |
+| Conflict | – | 409. The outcome is unknown: 503. It isn't repeated, as AWS requires a new multipart upload after it |
+| Interrupted | The file stays in `.incomplete` | The parts stay. An aborted upload is tried once, and its failure is only logged |
+
+- An upload is acknowledged after the folders are synced. Without that, a power failure can undo the entry of an acknowledged file. Today a new file has that gap too.
+- There is **no fallback** in HA mode. If the storage answers `Unsupported`, or `EXDEV` because an item's folder is a mount of its own, the upload fails and nothing is at the final key.
+- A staged file is only removed by its own writer. There is no sweep by age in this package: a paused writer can be as old as an abandoned file. If FIL-04 removes one whose writer is alive, the
+  publication fails with `ENOENT` and isn't acknowledged. Removing one twice is harmless, as its name is used by one upload only.
+- No ETag is used as a condition anywhere, so an ETag that repeats has no meaning here.
+
+### The check at startup
+
+In HA mode the server tries the primitive on the attachments and the Sends folder before it serves:
+
+1. Publish a small object under `.incomplete/`, with a random name, only if nothing is there. It has to succeed.
+2. Publish at the same key again. It has to be refused, as something that exists.
+3. On S3, the same with a multipart upload of 5 MiB and one byte, as completion is a separate operation. AWS and Cloudflare R2 document the condition for both. **The review found it documented by MinIO for `PUT` and for the start of an upload
+   only, and could not confirm it for Ceph RGW, B2 and Garage.**
+4. On a filesystem, sync the folders. Then remove the object.
+
+| Result | Server |
+| --- | --- |
+| A write replaces what is there, or the operation isn't supported | Doesn't start. Exit code 12, naming the setting and the missing property |
+| The storage can't be reached | Starts. Files answer 503, and each upload tries the check again until it has passed once. An outage of the store shouldn't keep a vault from starting |
+| Passed | Not repeated until the next start |
+
+It costs 5 MiB and a few requests for each folder at each start. What it **can't** show: that two conditional writes at the same moment have one winner, that both replicas use the same storage, or that an item's folder isn't a mount. The first belongs to
+the qualification in LAB-01, the second to AVL-03. On Linux it refuses NFS, which doesn't support `RENAME_NOREPLACE`. NFS wasn't qualified by FIL-02 either. It also refuses Windows, where folders can't be synced.
+
+### The read at U7
+
+It is one query outside of any transaction. For an attachment by its ID and cipher, for a Send by its ID **without the owner**, with the file ID from `data`. It uses functions that return the SQL error.
+`Attachment::find_by_id` ([attachment.rs:226](../../src/db/models/attachment.rs#L226)) and `Send::find_by_uuid_and_user` ([send.rs:409](../../src/db/models/send.rs#L409)) turn an error into "no row", which here would delete the
+file of a row that exists.
+
+| Row | Publication | The object | Answer |
+| --- | --- | --- | --- |
+| Query failed | Any | **Untouched** | 503 |
+| There, same size | Done | Stays | 200 |
+| There, other size | Done | Stays. The size is corrected | 200, or 503 if that fails |
+| There | Refused, something exists | Stays | 400 `File has already been uploaded.` |
+| There | Failed temporarily, or 409 | Whatever the store made of it | 503 |
+| There | Failed for good | Nothing | 400, as today |
+| Confirmed absent | Any | Removed, outside of a transaction | 400 `Attachment doesn't exist`, or 404 for a Send |
+| Confirmed absent, and the removal fails temporarily | Any | Unreferenced | 503 |
+| Confirmed absent, and the removal is refused | Any | Unreferenced, and logged | 400 or 404 |
+
+- **Only the existence, the file and the size are compared.** An item that is shared during the upload keeps its ID and its file key. Its owner changes, and so can the name and the wrapped key of the attachment. The content is encrypted with the attachment key,
+  which stays the same, so the upload completes. Access was decided at U4 and isn't checked again, like today.
+- **Why it closes H2 while the uploader lives.** The uploader publishes (P), then reads the row (R). The deletion commits (D), then removes the object (X). If D precedes R, the uploader sees no row and removes its object. If R precedes D, then P precedes X, and the
+  deletion removes it. Both may remove it, which is harmless, as the key isn't used again. This needs DB-05 for Sends, a consistent store, and a read from the writer.
+- If nobody is left to read, the object is Unreferenced.
 
 ### Interruptions
 
-"Killed" includes a lost node. Where a stage is a database transaction, a lost connection before `COMMIT` rolls back.
+"Killed" includes a lost node. All in HA mode.
 
-| Interrupted at | Left behind | State | Retry by the client | Repeated cleanup |
+| Interrupted at | Left behind | State | The same upload again | Repeated cleanup |
 | --- | --- | --- | --- | --- |
 | U1, before commit, or a database error | Nothing | Gone | Reserves again | – |
-| U1, ambiguous commit | Maybe a row. The client has no ID for it | Gone or Pending | Reserves again. The first stays listed, counts for the quota and can be deleted | Deleting it twice: the second answers 400 or 404 |
-| Between U1 and U2 | Row, revision committed, no hint | Pending | Other devices see it with their next sync | As above |
-| U3, killed | Row, and a file in the `TMP_FOLDER` of that replica | Pending | Any replica accepts the same upload | LAB-01 empties `TMP_FOLDER` before a start |
-| U4, wrong size | Row removed, then the object as in a [deletion](#deletion) | Gone or Unreferenced | 400, then "doesn't exist" | As for a deletion |
-| U5, before commit, or a database error | Row with the announced size | Pending, or Valid if this was a replacement | Same upload again | – |
-| U5, committed or ambiguous, no bytes written | Row with the new size, and the earlier object if this was a replacement | Pending, or Mismatch | Same upload again makes it Valid. The earlier bytes stay whole and readable | – |
-| U6, killed, filesystem | **Today: a truncated file at the final path, which is served with 200** ([C2](#outcomes-that-the-records-cant-tell-apart)). *After:* a file in `.incomplete` | *After:* Pending or Valid as before, plus Staged | Today a Send refuses the retry. *After:* accepted | A later upload removes staged files older than 24 hours |
-| U6, killed, S3 | Open multipart upload | Pending or Valid as before, plus Staged | Accepted | `AbortIncompleteMultipartUpload` rule (H4) |
-| U6, storage error, process alive | Today as if killed. *After:* the staged file is removed, and the multipart upload aborted | Pending or Valid as before | Accepted | – |
-| U7, killed after the request was sent, S3 | The object appears or not, perhaps later | Pending, then Valid. **Today it can replace a later acknowledged upload** ([C3](#outcomes-that-the-records-cant-tell-apart)) | Attachment: accepted. Send: accepted, or 400 `File has already been uploaded.` if it did appear | – |
-| U7, error or timeout without an answer, S3 | Same | Pending or Valid | Same | – |
-| U7a to U8, killed | Row and object, no answer, no hint for a Send or legacy upload | Valid | Attachment: replaced with the same bytes. Send: 400 `File has already been uploaded.`, which is true | – |
-| U7a, database error | Row and object | Valid | *After:* 503. Retry as above | – |
+| U1, ambiguous commit | Maybe a row. The client has no ID for it | Gone or Absent | Reserves again. The first stays listed until it is deleted | The second deletion answers 400 or 404 |
+| Between U1 and U2, or U2 and U3 | Row, revision committed, no hint or no event | Absent | Accepted. Other devices see it with their next sync | As above |
+| U3, killed | Row, and a file in the `TMP_FOLDER` of that replica | Absent | Accepted by any replica | LAB-01 empties `TMP_FOLDER` before a start |
+| U4, wrong size | Row removed, then the object, as in a [deletion](#deletion) | Gone or Unreferenced | 400 or 404 | As for a deletion |
+| U5, killed | Staged file or open multipart upload | Absent, and Staged | Accepted | FIL-04, lifecycle rule |
+| U5, storage error | Nothing, or Staged if the abort failed too | Absent | Accepted | Same |
+| U6, killed or no answer | The object appears or not, perhaps later | Absent, then Valid | Accepted, or 400 if it did appear. **Whichever comes second is refused** | – |
+| U7, killed or the database fails | Row and object | Valid or Mismatch | 400 `File has already been uploaded.` | Deleting it removes both |
+| U8, killed | Row and object. No hint for a Send or a legacy upload | Valid | Same | – |
 
-A client that gives up deletes its reservation, which is the normal deletion below.
+### Two uploads to one reservation
 
-### A second replica at the same time
-
-| Race | Today | After |
-| --- | --- | --- |
-| Two uploads of one attachment, filesystem | Both 200, and the file can be the start of one and the end of the other ([C1](#outcomes-that-the-records-cant-tell-apart)) | Each replaces the whole file. The last one to publish is stored |
-| Two uploads of one attachment with different sizes | Both 200. Row and object can belong to different ones: Mismatch | The one that finds another size in the row at U7a answers 400. Mismatch is possible until the client uploads again, and only after it was told |
-| Two uploads of one Send | One 200, one 400 | Same |
-| Deletion before U4 | 400 or 404, nothing written | Same |
-| Deletion between U4 and U7 | S3: 200 and an Unreferenced object (H2). Filesystem: 200, and the file is gone | U7a finds no row, removes the object, and answers 400 `Attachment doesn't exist` or 404 |
-| Deletion after U7a | The deletion removes the bytes | Same |
-| Deletion while U7 was sent by a replica that is then killed | Unreferenced, later | Same. Nobody is left to check, so the scan of FIL-04 finds it |
-
-**Why U7a closes H2 while the uploader lives.** The uploader publishes (P) and then reads the row (R). The deletion commits (D) and then removes
-the object (X). If D precedes R, the uploader sees no row and removes its object. If R precedes D, then P precedes X, and the deletion removes it.
-Both may remove it, which is harmless. This needs a store that is consistent between replicas, which FIL-02 requires, and a read from the writer.
+| Race | Outcome |
+| --- | --- |
+| A is paused before it publishes. B publishes and gets 200. A continues | A is refused. The bytes and the size of B stay. It doesn't matter whether A lives to read the row |
+| The same with different sizes | Same, as A hasn't touched the row |
+| A is killed with its request on the way, B gets 200, then the store handles the one of A | 412 for A |
+| The request of A is handled first | B gets 400. What is stored is complete, and was never acknowledged. The client deletes it or reports the error |
+| B gets 200, the attachment is deleted, then the store handles the request of A | Unreferenced |
+| B announces a size outside the leeway after A is stored | 400 by the check at U4, and nothing is deleted. If both pass that check at once, the reservation is deleted as today, rows first |
 
 ## Deletion
 
-After DB-06 every path removes rows first. Checked at `155207ec`:
+Every path removes rows first. Checked at `155207ec`, and confirmed by the review:
 
 | Path | Transaction | Then bytes | If the bytes fail |
 | --- | --- | --- | --- |
@@ -121,148 +250,163 @@ After DB-06 every path removes rows first. Checked at `155207ec`:
 | Account deletion ([user.rs:621](../../src/db/models/user.rs#L621)) | One per Send and per cipher, then the rest | After each | Stops with an error. The account remains |
 | Send ([sends.rs:690](../../src/api/core/sends.rs#L690)) | Send, codes and revision | Folder of the Send | Hint and event, then the error |
 | Scheduled purge of Sends and trash | One per item, deadline checked again | After each | Logged. Coordinated jobs (JOB-05): an intent, retried |
-| Legacy attachment share | **Deletes the old attachment, then uploads the new one** ([C4](#outcomes-that-the-records-cant-tell-apart)) | – | Nothing is uploaded |
+| Legacy attachment share | **Deletes the old attachment, then uploads the new one** | – | Nothing is uploaded |
 
-### Row first, as the code does
-
-| Interrupted at | Left behind | State | Retry by the client | Repeated cleanup |
+| Interrupted at | Left behind | State | The same deletion again | Repeated cleanup |
 | --- | --- | --- | --- | --- |
-| Before commit, or a database error | Everything | Valid or Pending, as before | Accepted | – |
-| Ambiguous commit | Everything, or only the object. Cleanup doesn't start | As before, or Unreferenced | Accepted, or "doesn't exist" | – |
+| Before commit, or a database error | Everything | As before | Accepted | – |
+| Ambiguous commit | Everything, or only the object. Cleanup doesn't start | As before, or Unreferenced | Accepted, or 400 or 404 | – |
 | After commit, killed | Object | Unreferenced | 400 or 404: it doesn't exist | Removing the object twice: both succeed |
 | Storage error or timeout | Object, or nothing if the answer was lost | Unreferenced or Gone | Same | Same |
-| Folder of a Send partly removed | One file per Send, so nothing or the object | Unreferenced or Gone | Same | Same |
-| Cascade over several items | Items before it: gone. That item: Unreferenced. Items after it: single and bulk requests have removed their rows too, and try each object. Account and organization deletion have not reached them | Each item has one of the states above | Account or organization: the same request continues with what is left. The account still exists, so it is a detectable incomplete deletion | Same |
-| After the bytes, before the hint | Nothing | Gone | 400 or 404. Other devices see it with their next sync, as the revision was committed | Same |
-| Second replica deletes the same | One commits. The other finds no row, or repeats the removal of the bytes | Gone | – | Same |
+| Cascade over several items | Before it: gone. That item: Unreferenced. After it: single and bulk requests have removed the rows too, and try each object. Account and organization deletion have not reached them | Each item has one of the states | Account or organization: continues with what is left | Same |
+| After the bytes, before the hint | Nothing | Gone | 400 or 404. Other devices see it with their next sync, as the revision is committed | Same |
+| Power failure after the object was unlinked | The file can come back, as the folder isn't synced after a deletion | Unreferenced | Same | Same |
+| A second replica deletes the same | One commits. The other finds no row, or repeats the removal of the bytes | Gone | – | Same |
 
-New access ends at the commit. A link that was issued before works until it expires, 60 to 300 seconds, as long as the bytes are there.
+**An error after the commit says that bytes may remain, not that the item does.** In HA mode a temporary one is 503, and a client that follows `Retry-After` then gets 400 or 404, which is the truth.
 
-**When a deletion is reported as successful:** when the rows are committed and the object is gone. This is unchanged from DB-06. After a storage error the
-rows stay deleted, other devices are told, and the request reports the error. The error says that bytes may remain, not that the item does.
+**Bytes first** isn't done by any path. Interrupted, it would leave a row that is still offered for download, in the state of an unused reservation. A test reverses the order on purpose to show that.
 
-### Bytes first
+### What remains after a deletion
 
-No path does this. Interrupted after the bytes, it would leave a row without an object, which is the state of a reservation that was never used. Nobody could
-tell an interrupted deletion from a pending upload, and the item would still be offered for download. That is why the order is row first, and a test holds
-each path to it. A store that lost the object leaves the same state, and so does a replica from before DB-06 that deletes a Send during a rolling
-upgrade. Both are covered as a state: deleting it removes the row and succeeds on the missing object, and uploading again completes it.
+Limits for the owner to accept. No mechanism is added for them.
+
+- **A link that was issued works while the bytes are there.** Local links last 60 seconds for attachments and 120 for Sends, plus 30 seconds of leeway for the clock. S3 links last 60 and 300 seconds. A request that was authorized before the deletion committed can still
+  sign its link after it.
+- So if the removal of the bytes fails, a link keeps working until it expires. No new one is issued without a row.
+- After an outage or a crash, the encrypted bytes of a deleted file stay until FIL-04 removes them. Nothing retries before that, except for the purge jobs of JOB-05.
+- **On a versioned bucket a deletion only hides the object.** The older version stays, and an ordinary listing doesn't show it. FIL-05 and the lifecycle rules of the bucket decide how long.
+
+## Legacy attachment share
+
+`POST /ciphers/<id>/attachment/<attachment>/share` deletes the old attachment and then uploads the new one ([ciphers.rs:2241](../../src/api/core/ciphers.rs#L2241)). If the upload is refused or fails, the attachment is lost. That needs one process and one request: with the
+quota used up by other files, without a file name or a key, with a full disk, or with a restart in between. **No current official client calls it**: `clients` still declares it without a caller, Android's service has no caller in the app, and iOS doesn't have it.
+
+The new order, in every mode:
+
+| # | Step | Interrupted after it |
+| --- | --- | --- |
+| S1 | One transaction under the lock of the item: the old attachment exists and belongs to it, the user may **edit and delete** it, name and key are there, and the quota has room for the new one **beside the old one**. Then the new row is committed | Both rows. The new one is Absent |
+| S2 | The new bytes are stored as for any legacy upload, then cipher update and event | Both are Valid. Nothing says that they belong together |
+| S3 | A second transaction checks the right to delete again, and removes the old row. Its bytes follow, then cipher update and event | The old object is Unreferenced |
+
+- Checking both rights first keeps the present rule: today the right to delete ([cipher.rs:1182](../../src/db/models/cipher.rs#L1182)) is checked before anything else, and it isn't the same as the right to edit ([:1168](../../src/db/models/cipher.rs#L1168)).
+- **No quota is credited.** A credit could be used several times by concurrent requests. So the share needs room for both, where today the old one makes room. If it is refused, the old one is still there.
+- **It can't be resumed.** Repeating it after S1 or S2 creates another attachment. What remains is listed, and the user can delete it. An ID that ties both together would be new state for an endpoint without a client.
+- If another request deleted the old one in the meantime, S3 has nothing to do and the share succeeds. If the user lost the right to delete it, the answer is 400 and both remain.
+- **If S3 commits and its bytes can't be removed, the answer is 200** with the item, and the error is logged. The share is complete, and a retry with the old ID could only fail.
+
+## Standalone
+
+On a local filesystem and on S3 these stay as they are: where and how files are written, replacing an attachment, the order of the size correction, the number of queries of an upload, statuses, and the folder contents. Two things change, in
+every mode, since one process is enough to hit them:
+
+| Change | Who sees it | The defect, with one process |
+| --- | --- | --- |
+| The legacy share uploads before it deletes, as [above](#legacy-attachment-share). For a moment the item has both, the quota has to have room for both, and the order of the events is reversed | All databases and storages, callers of that endpoint | One request: the old attachment is deleted, then the quota check refuses the new one. The answer is an error, and the attachment is gone |
+| If a single attachment is deleted and its bytes can't be removed, the cipher update is sent and the event recorded before the error is returned. The error stays 400 | All, only after a storage error | One request: the row is gone and committed, the folder isn't writable. Other devices aren't told, and the organization's log doesn't have the deletion. DB-06 fixed the same for items and Sends |
+
+What a standalone server keeps, and why that is acceptable under "a valid object or a detectable incomplete operation":
+
+| Kept | With one process | Why |
+| --- | --- | --- |
+| H5, a truncated file | Killed or out of disk while it writes | Detectable: the length differs from the row. An attachment can be uploaded again. A Send has to be deleted, which clients do after an error |
+| H2, an object after a deletion | The upload passes its check, the deletion commits and removes nothing, then the file is created. On a filesystem that is a moment, on S3 the whole transfer | Detectable: no row. The 200 is true for the moment before the deletion |
+| H1, mixed bytes | Two uploads to one reservation at the same time | Not detectable. It takes a client that sends two different files to one reservation, and none does |
+| H6, a late write | A request to S3 outlives its process, and the client uploads again to the same reservation after the restart | Same: different files to one reservation |
+| 400 for a storage that is down | – | Web clients show both as an error, and nothing reads `Retry-After` for it. So 503 would be a difference without a use |
+
+**HA mode only**, with the reason: staging, create-only publication, syncing folders, the check at startup, the read at U7, the correction of the size after the publication, aborting multipart uploads, and 503 for temporary errors.
+
+Staging has side effects for the operator of an HA filesystem. A file is created in `.incomplete` and then moved, so a group or a default ACL that it would inherit comes from there, and not from the folder that it ends up in. The process has to
+be able to create `.incomplete` in both folders. A backup of the folder can copy what is in there, and may leave it out. It is encrypted content like the rest, and a restore doesn't need it.
+
+No migration, setting, dependency or protected file changes.
 
 ## Outcomes that the records can't tell apart
 
-| | Outcome | Why row and object don't show it | Proposal | New state |
+| | Outcome | HA mode | Standalone | New state |
 | --- | --- | --- | --- | --- |
-| **C1** | Two uploads of an attachment are mixed in one file (H1), filesystem | Right length, both acknowledged | Write to a staging file and rename it. An object is always the whole of one upload | None |
-| **C2** | A truncated file at the final path (H5), filesystem | The length shows that it is short. Nothing shows whether its writer is still at it, so a retry may neither replace nor trust it, and downloads serve it with 200 | Same as C1. The final path never holds a partial file | None |
-| **C3** | The write of a killed replica arrives after a later upload of the same attachment was acknowledged, and replaces it (H6), S3 | Complete object, right length, from an authorized upload. Just not the acknowledged one | Attachments are written with `If-None-Match: *`. If something is there, again with `If-Match` on what is there. A late write fails with 412 | None |
-| **C4** | A legacy share is interrupted, or refused for its size, between the deletion and the upload | Same as a completed deletion. The attachment is lost unless the client still has it | Upload the new one first, with the quota of the old one credited, then delete the old one. Interrupted, both exist and are Valid | None |
-| **C5** | Deletion with bytes first, interrupted | Same as Pending | Not produced. Keep row first | None |
+| **C1** | Two uploads are mixed in one file (H1) | Prevented: staged and published whole | Kept | None |
+| **C2** | A truncated file whose writer may still be at it (H5) | Prevented: the final key never has part of a file | Kept. The length shows it once no writer is left | None |
+| **C3** | A late write replaces an acknowledged upload (H6), or a paused replica does | Prevented: nothing is ever replaced | Kept | None |
+| **C4** | A legacy share is interrupted after the deletion, which looks like a plain deletion | Prevented: upload first | Prevented | None |
+| **C5** | A deletion with bytes first, which looks like a reservation | Not produced | Not produced | None |
+| **C6** | A deleted Send that a rotation brought back | DB-05 | DB-05 | None |
+| **C7** | An object that the store lost, which looks like a reservation | Not an interruption. Reported by FIL-04, recovered by FIL-05 | Same | None |
+| **C8** | A share that was interrupted between upload and deletion, which looks like two attachments | Both are valid and listed | Same | None |
 
-Two more outcomes look similar and are recognizable:
+### Deletion intents, considered and not added
 
-- **Acknowledged upload without a row** (H2). Unreferenced, so it is detectable. But it was acknowledged, and a live process can clean it up at once. Hence U7a.
-- **Row without an object because the store lost it.** An interruption can't cause this, as no path removes bytes before the row. The remedy is the same as for
-  Pending, except that an older version may exist. A versioned bucket answers that, since a key that was never written has no versions. FIL-04 and FIL-05 own it.
+[JOB-05](https://github.com/andrewreid/vaultwarden/pull/51) records an intent with each deletion by a purge job. API deletions could do the same, and its jobs would drain them. It isn't added: Unreferenced already identifies the case. An intent doesn't replace the scan, as a
+late write, a standalone server and the time before the upgrade leave objects without one. And it adds two writes to each deletion of a file, and makes the vault API depend on the job schema. The price is that bytes stay longer after a
+failure, as [stated](#what-remains-after-a-deletion).
 
-### Staged local writes (C1, C2)
-
-- Uploads to a local folder go through an OpenDAL operator with `atomic_write_dir` set to `<folder>/.incomplete`. Only uploads use it. Downloads, deletions and links
-  keep the present operator, so a read-only folder can still be read. Being inside the folder puts it on the same file system, also for a shared mount.
-- An attachment is published with a rename that replaces. A Send is published without replacing, with `RENAME_NOREPLACE` on Linux and a hard link elsewhere.
-- OpenDAL syncs the file before the rename. The directory is synced after it, as otherwise a power failure could undo an acknowledged rename, which writing in place didn't risk.
-- After an error the staged file is removed. What a killed process leaves is removed by a later upload to the same folder, if it wasn't modified for 24 hours. A replica that was
-  paused for longer then fails to publish, and answers with an error. Removing the same file twice, or from two replicas, is harmless.
-- A file system that can't do it, such as NFS for a Send or a union mount that puts both paths on different disks, makes OpenDAL answer `Unsupported` or `EXDEV`. The upload
-  is then written in place as today, and that process doesn't try again for that folder. C1 and C2 remain there, and such a folder isn't supported for
-  high availability. A truncated Send is a Mismatch, so it is detectable, and its owner has to delete it.
-
-### Conditional writes of attachments (C3)
-
-`If-None-Match: *` first. On 412 or 409, `HEAD`, then `If-Match` with that ETag, or `If-None-Match: *` if it is gone again. At most three writes, then 503.
-Replacing an attachment therefore still works, as it does today, and the last upload to be accepted is stored. A write that is still on its way from a dead process names
-a state that no longer exists.
-
-An ETag is derived from the content. If an attachment is replaced with bytes that it had before, a late write that named those can still take effect. This needs three uploads
-of two contents to one reservation with a crash in between. Clients upload to a reservation once, so it is accepted as a limit. A store that ignores `If-Match` behaves as today.
-
-## Deletion intents, considered and not added
-
-JOB-05 ([#51](https://github.com/andrewreid/vaultwarden/pull/51)) records an intent in `job_pending_effects` with each deletion by a purge job, and leaves files orphaned by API deletions to this package.
-The same could be done here: the deleting transaction inserts `('send-file', <send>, '')` or `('attachment-file', <cipher>, <attachment>)` when coordinated jobs are selected, the request removes it
-after the bytes, and the two purge jobs drain what is left. It would need no second mechanism and no change in standalone mode.
-
-It isn't added, for these reasons:
-
-1. **The records already tell the case apart.** Unreferenced has one meaning and one remedy. That is the criterion for adding state.
-2. **It wouldn't replace the scan.** An intent is drained when the object is absent. A write that arrives afterwards from a killed uploader is Unreferenced without an intent. So are the files from
-   before the upgrade and those of a standalone server. FIL-04 has to find them in any case, and finds these with them.
-3. **It has a cost.** Two more writes for each deleted file in the transactions that DB-06 and FND-02 are trying to keep short, and a dependency of the vault API on the job schema.
-
-What is given up: after a storage outage or a crash, the encrypted bytes of a deleted file stay until FIL-04 removes them, where an intent would remove them with the next purge. No new link can be issued for them.
-If that delay isn't acceptable for coordinated deployments, the above is the smallest addition, and it has to wait for JOB-05. Nothing here depends on that table.
-
-JOB-05's own intents are compatible: they are drained only if no row exists, and removing an absent object succeeds.
-
-## Errors
+## Errors in HA mode
 
 | Condition | Answer |
 | --- | --- |
-| The storage fails temporarily: connection, timeout, 5xx, throttling, full disk | 503 with `Retry-After: 5` and `{"error":"temporarily_unavailable"}`. Nothing is recorded about it |
+| The storage fails temporarily: connection, timeout, 5xx, throttling, 409 on publication, full disk. Also if it happens while bytes are removed | 503 with `Retry-After: 5` and `{"error":"temporarily_unavailable"}`. Nothing is recorded about it |
+| The database fails at U7 | 503, and the object isn't touched |
 | The storage refuses: credentials, permissions, missing bucket | 400, as today |
-| The row was deleted or changed during the upload | 400, or 404 for a Send |
-| The database fails at U7a | 503 |
+| The row was deleted during the upload, confirmed by a query that succeeded | 400, or 404 for a Send |
+| Something is at the key | 400 |
 
-OpenDAL decides which errors are temporary. No object is read or written inside a transaction.
-
-## Compatibility
-
-| Change | Who sees it | Reason |
-| --- | --- | --- |
-| Uploads are staged in `.incomplete` in the attachments and Sends folders. Final paths, names and contents are the same. Replacing a file creates a new one rather than rewriting it, and needs space for both | Local filesystem, all databases | C1, C2 |
-| An attachment or Send that is deleted or resized during its upload answers 400 or 404, rather than 200 | All, only in that race | H2 |
-| An upload reads its row once more: one more SQL round trip. If the database fails there, 503 rather than 200 | All | H2 |
-| Temporary storage errors of uploads and deletions answer 503 rather than 400 | All, only on failure | Failure contract |
-| A single attachment deletion whose bytes fail still sends the cipher update and records the event | All, only on failure | Same as DB-06 for ciphers and Sends |
-| The legacy share uploads before it deletes | All. Between both steps the item has both attachments. Events are in the other order | C4 |
-| Attachment writes have a condition. Replacing one costs a `HEAD` and a second upload | S3 | C3 |
-| A failed multipart upload is aborted | S3 | Leaves less behind |
-
-No migration, setting, dependency or protected file changes. SQL statements other than the additional read are the same.
+OpenDAL decides which errors are temporary, and 409 is added to them. No object is read or written inside a transaction.
 
 ## Test plan
 
-The interruptions run in two places. **`file-recovery`** is a new suite of the fault environment: two replicas and PostgreSQL, on a shared folder and on the S3 stub.
-**`fil-03.test.mjs`** runs in the standalone baseline: one process and SQLite, on a local folder and on the S3 fixture. Each drill ends by classifying row and object into one of the states above,
-repeating the operation through the other replica where there is one, and repeating the cleanup.
+**`file-recovery`** is a new suite of the fault environment: two replicas in HA mode and one PostgreSQL, on a shared folder and on the S3 stub. They start from a managed release, like those of `cfg-05.test.mjs`.
+**`fil-03.test.mjs`** runs in the standalone baseline: one process and SQLite, on a local folder and on the S3 fixture. It pins today's behavior, and the two changes. The `shared-storage` suite keeps running two standalone servers and keeps its hazards.
+Each drill ends by classifying row and object, repeating the operation, and repeating the cleanup.
 
-| Drill | Proves | Interrupted by |
+| Drill | Shows | Interrupted by |
 | --- | --- | --- |
-| `reservation: lost before and after commit` | U1 leaves Gone or Pending, and Pending can be completed or deleted | The PostgreSQL proxy cuts the connection before `COMMIT`, and after it |
-| `size correction: lost before and after commit` | U5 leaves the earlier bytes whole. Mismatch is recognized, and a retry makes it Valid | Same |
-| `killed while storing, each type and size` | C2: nothing at the final key, a link finds nothing, and the retry is accepted, also for a Send | Filesystem: `SIGSTOP` once the staged file has bytes, then `SIGKILL`. S3: request held at `PUT`, `PART` and `COMPLETE`, then `SIGKILL` |
-| `killed after storing, before the answer` | Valid, and what a retry answers | `SIGSTOP` and `SIGKILL` with the read at U7a held by the proxy |
-| `storage error while storing` | No staged file or multipart upload stays. 503 or 400 | The stub answers 500 and 403. Filesystem: permissions |
-| `two uploads of one attachment` | C1: the file is one of both, never a mix. Different sizes: the loser is told | One replica stopped with a partial staged file |
-| `late write of a killed replica` | C3: the acknowledged bytes stay, for `PUT` and `COMPLETE`, and for first writes and replacements | Request held, replica killed, retry on the other, request released |
-| `deleted during an upload` | H2: no object, no row, 400 or 404 on both storages, for attachment, cipher and Send deletion | Upload held at U7, deletion on the other replica |
-| `deletion: lost before and after commit, each path` | Row first: as before, or Unreferenced. Never a row without bytes | Proxy at `COMMIT`, for each deletion path in the table above |
-| `deletion: killed or failed at the object` | Unreferenced, hints and events sent if alive, no new link | `DELETE` and `LIST` held and the replica killed, or answered with 500 |
-| `bytes first` | The state is Pending. Deleting it twice and uploading again both work. No path produces it | Object removed from outside. Order observed while the `DELETE` is held |
-| `account and organization deletion continue` | An interrupted cascade continues with the same request | Storage error at one object, then repeated |
-| `repeated cleanup` | Removing each leftover twice, and from both replicas at once, succeeds and touches nothing else | Concurrent deletions |
-| `staged leftovers` | Older than 24 hours: removed by the next upload. Younger: kept. A paused writer whose file was removed answers with an error and publishes nothing | Modification time set back |
-| `legacy share` | C4: interrupted at each step, the old attachment or both are Valid. Quota at its limit still passes | Storage error and kill at the upload |
-| `file system without staging` | The upload is written in place and succeeds | `.incomplete` linked to another file system, Linux |
-| `scheduled purges` | As before, or Unreferenced, and a later run is harmless | Kill at the held `DELETE` |
+| `reservation`: before commit, after commit, before the hint, before the event | U1 and U2 | The PostgreSQL proxy cuts or holds the statement |
+| `killed while storing`, both types and sizes | U5: nothing at the key, and the same upload is accepted | `SIGSTOP` with a partial staged file, or a held `PUT` or `PART`, then `SIGKILL` |
+| `killed after publishing` | U7: Valid, or Mismatch before the correction. Retry refused, deletion complete | Kill with the query at U7 held |
+| `storage error`: 500, 403, 409, connection lost after the write | Status, state, nothing staged | Stub, folder permissions |
+| `the abort fails too` | Parts stay, the answer is the first error | Stub |
+| `a losing publication after an acknowledged one` | C3: paused, killed before and after U6, same and different sizes, `PUT` and `COMPLETE`. Bytes **and** row of the winner stay | `SIGSTOP`, held request, released after the other was acknowledged |
+| `the same content twice` | The ETag is the same, and the second is still refused. No request has `If-Match` | – |
+| `deleted during an upload`, by attachment, item and Send | H2 | Upload held at U6 |
+| `the query at U7 fails` | 503, and the object is still there | Proxy answers with an SQL error, and cuts the connection |
+| `the compensating removal fails` | 503 or 400, Unreferenced, then removed twice | Stub answers 500 and 403 to `DELETE` |
+| `shared during an upload` | 200, with the new owner and wrapped key, and the same bytes | Upload held at U6 |
+| `each deletion path`, before and after commit, and between bytes and hint | Row first. Never a row without bytes | Proxy at `COMMIT`, held `DELETE`, proxy after it |
+| `account and organization deletion continue` | The same request completes it | Storage error at one object |
+| `bytes first` | C5: a deletion in reversed order, in a test only, fails between the removal of the bytes and the commit. The state is Absent, and the normal deletion and a new upload both work | Unit test with an injected error |
+| `a deleted Send comes back` | C6. **Skipped with the reason until DB-05 is merged**, then it has to be refused or stay deleted | Rotation held between its read and its write |
+| `legacy share`: refused, and failed at the upload, at the commit of the old row and at its bytes. Edit without delete rights | C4, C8. Runs in both suites | Quota, proxy, stub |
+| `startup check` | Starts on both. Refuses a store that ignores the condition for `PUT` or only for completion, and a folder that can't publish. Starts during an outage, answers 503, and recovers | Stub modes |
+| `repeated cleanup` | Each leftover removed twice, and by both replicas at once | Concurrent deletions |
 
-Unit tests cover the decision between temporary and permanent errors, the fallback, the condition chosen after 412 and 409, and the removal of old staged files. The hazards H1, H2, H5 and H6 that `shared-storage` pins today turn into
-assertions that they don't occur. Mutants cover the order of steps, the conditions, the check at U7a and the age limit.
+Mutants cover the order of steps, the condition, the reactions in the table of U7, and the startup check.
+
+### Not verified by these
+
+- **Real stores.** The stub implements the conditions as AWS documents them. That a store has one winner for two writes at the same moment is only shown by that store. `real-store.sh` runs by hand against SeaweedFS and RustFS, and LAB-01 qualifies the one that is chosen.
+- **Network filesystems and Windows.** The suite runs on a local folder of one host, on Linux in CI and on macOS here. They use different primitives, and neither shows what another client of a network filesystem sees.
+- **Power failures.** The order of writing and syncing is checked, not that a disk keeps it.
+- **MySQL and MariaDB.** HA mode needs PostgreSQL. The standalone drills of this package run on SQLite, and the existing baseline covers the other databases without interruptions.
 
 ## Hand-offs
 
 | To | What |
 | --- | --- |
-| FIL-04 | Find and resolve Unreferenced, Mismatch and lost objects. Order of reading as in [States](#states). Skip `.incomplete`. Open multipart uploads (H4). Quarantine, as a database that lost commits also leaves objects without rows |
-| FIL-05 | Objects whose rows a restore removed or brought back. Versioned buckets, in which a deletion keeps the bytes |
-| AVL-01 | It expects a durable mapping from a download link to the exact version that it was issued for. This package guarantees that a link reads one complete upload, not which one if the attachment was replaced. Clients don't replace, so nothing is recorded for it |
-| LAB-01 | `TMP_FOLDER` leftovers, the lifecycle rule, `If-Match` in the qualification of a store, and file systems without staged writes |
+| DB-05 | The property under [Rows that return](#rows-that-return), and the skipped drill |
+| FIL-04 | Find and report Unreferenced, Mismatch and Absent, then quarantine under [these preconditions](#before-anything-removes-bytes). Skip `.incomplete`, and clean it with open multipart uploads (H4) |
+| FIL-05 | Versioned buckets, lost objects, restores |
+| AVL-01 | It expects immutable versions for download links. In HA mode a key has one content, once, so a link names one version. Attachments that were replaced in standalone before are the exception |
+| AVL-03 | Both replicas use the same storage |
+| LAB-01 | Concurrent conditional writes of the chosen store, the lifecycle rule, and `TMP_FOLDER` leftovers. At cutover, the standalone server is stopped before the first replica starts, as it replaces files |
+
+## Changes since the first revision
+
+- The claim that nothing recreates a row was wrong. See [Rows that return](#rows-that-return).
+- Attachments are no longer replaced. `If-Match` on an ETag left a gap in which a paused upload replaced an acknowledged one.
+- The size is corrected after the publication, by the upload that published.
+- The legacy share checks both rights first, gets no quota credit, and its outcome after each step is defined.
+- A startup check, and no fallback in HA mode. No sweep by age.
+- The read after an upload distinguishes an error from an absent row.
+- All of that is HA mode only. Six standalone differences became two.
