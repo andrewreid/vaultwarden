@@ -23,12 +23,12 @@ use crate::{
     },
     crypto,
     db::{
-        DbConn, DbPool,
+        DbConn, DbPool, RevisionScope,
         models::{
-            AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceType, DeviceWithAuthRequest,
-            EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation, KeyId, Membership,
-            MembershipId, OrgPolicy, OrgPolicyType, Organization, OrganizationId, Send, SendId, SignatureAlgorithm,
-            SsoUser, User, UserId, UserKdfType, UserSignatureKeyPair, WebauthnCredential,
+            Attachment, AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceType,
+            DeviceWithAuthRequest, EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation, KeyId,
+            LockedAccount, Membership, MembershipId, OrgPolicy, OrgPolicyType, Organization, OrganizationId, Send,
+            SendId, SignatureAlgorithm, SsoUser, User, UserId, UserKdfType, UserSignatureKeyPair, WebauthnCredential,
         },
     },
     error::Error,
@@ -37,7 +37,7 @@ use crate::{
 };
 
 use super::{
-    ciphers::{CipherData, rotate_cipher_data, validate_rotated_cipher},
+    ciphers::{CipherData, rotate_cipher, validate_rotated_cipher},
     sends::SendData,
 };
 
@@ -436,7 +436,8 @@ impl ValidatedAccountKeys {
             return Ok(());
         };
 
-        let mut key_pair = match UserSignatureKeyPair::find_by_user(user_id, conn).await {
+        let existing = UserSignatureKeyPair::try_find_by_user(user_id, conn).await.map_err(Error::auth_storage)?;
+        let mut key_pair = match existing {
             Some(mut key_pair) => {
                 key_pair.signature_algorithm = v2.signature_algorithm as i32;
                 key_pair.signing_key.clone_from(&v2.signing_key);
@@ -1049,8 +1050,6 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
         err!("Invalid password")
     }
 
-    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-
     let (new_master_password_hash, new_key) =
         if let (Some(unlock_data), Some(authentication_data)) = (data.unlock_data, data.authentication_data) {
             if authentication_data.kdf != unlock_data.kdf {
@@ -1079,7 +1078,7 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
     user.set_password(
         &new_master_password_hash,
         Some(new_key),
-        true,
+        false,
         Some(vec![
             String::from("post_rotatekey"),
             String::from("get_contacts"),
@@ -1090,7 +1089,9 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
     )
     .await?;
 
-    user.save(&conn).await?;
+    save_and_end_sessions(&mut user, &conn).await?;
+
+    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
@@ -1098,6 +1099,18 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
     nt.send_logout(&user, Some(&headers.device), &conn).await;
 
     Ok(())
+}
+
+/// Saves a change of the user that ends all sessions. Either both happen or nothing. Tell the sessions afterwards.
+async fn save_and_end_sessions(user: &mut User, conn: &DbConn) -> EmptyResult {
+    let scope = RevisionScope::user(&user.uuid);
+    conn.transaction(scope, async || {
+        User::lock(&user.uuid, conn).await?;
+        user.reset_security_stamp(conn).await?;
+        user.save(conn).await
+    })
+    .await
+    .map_err(Error::auth_storage)
 }
 
 fn set_kdf_data(user: &mut User, data: &KDFData) -> EmptyResult {
@@ -1402,7 +1415,8 @@ async fn validate_rotation_account_keys(keys: &ValidatedAccountKeys, user: &User
         return Ok(());
     }
 
-    let Some(key_pair) = UserSignatureKeyPair::find_by_user(&user.uuid, conn).await else {
+    let key_pair = UserSignatureKeyPair::try_find_by_user(&user.uuid, conn).await.map_err(Error::auth_storage)?;
+    let Some(key_pair) = key_pair else {
         err!("The account is missing its signature key pair")
     };
     if key_pair.verifying_key != v2.verifying_key {
@@ -1717,20 +1731,95 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
     .await
 }
 
-/// Both rotation endpoints: every check first, then the re-encrypted data and the new keys are saved.
-async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
-    let user_id = &headers.user.uuid;
-    let mut existing_ciphers = Cipher::find_owned_by_user(user_id, &conn).await;
-    let existing_devices = Device::find_by_user(user_id, &conn).await;
-    let mut existing_folders = Folder::find_by_user(user_id, &conn).await;
-    let mut existing_emergency_access = EmergencyAccess::find_all_confirmed_by_grantor_uuid(user_id, &conn).await;
+/// Both rotation endpoints. The checks, the re-encrypted data and the new keys are one transaction, and the other sessions
+/// only hear about it once that is committed.
+async fn rotate_account(mut data: RotateData, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+    let mut user = headers.user;
+    // An upgrade keeps the sessions; for an account already on v2 the token means nothing and is dropped
+    let is_upgrade = data.unlock_data.v2_upgrade_token.is_some() && !user.is_v2();
+    let end_sessions = match data.new_password.take() {
+        Some((new_password_hash, new_password_hint)) => {
+            // Hashing takes long, so it is done before anything is locked
+            user.password_hint = new_password_hint;
+            user.set_password(&new_password_hash, None, false, None, &conn).await?;
+            // A password change ends every session, as `/accounts/password` does
+            EndSessions::Now
+        }
+        None if is_upgrade => EndSessions::No,
+        None => EndSessions::OnRefresh,
+    };
+
+    let user_id = user.uuid.clone();
+    let ((), revision) = conn
+        .transaction_with_revision(&user_id, async || {
+            rotate_stored_data(data, &mut user, is_upgrade, end_sessions, &conn).await
+        })
+        .await
+        .map_err(Error::auth_storage)?;
+    user.updated_at = revision;
+
+    // Prevent logging out the client where the user requested this endpoint from.
+    // If you do logout the user it will causes issues at the client side.
+    // Adding the device uuid will prevent this.
+    // On an upgrade, which leaves a token, the reason lets clients sync instead
+    let reason = user.v2_upgrade_token.is_some().then_some(LogOutReason::KeyRotation);
+    nt.send_logout_with_reason(&user, Some(&headers.device), reason, &conn).await;
+
+    Ok(())
+}
+
+/// What a rotation does with the sessions of the user.
+enum EndSessions {
+    No,
+    /// Access tokens run out, and can't be refreshed.
+    OnRefresh,
+    Now,
+}
+
+/// The transaction of [`rotate_account`]. `user` is the account as the request authenticated, and as it is stored after.
+async fn rotate_stored_data(
+    data: RotateData,
+    user: &mut User,
+    is_upgrade: bool,
+    end_sessions: EndSessions,
+    conn: &DbConn,
+) -> EmptyResult {
+    let stored = User::lock_for_rotation(&user.uuid, conn).await?;
+
+    // The same request again, as the client didn't get the answer to the first: there is nothing left to do but to tell
+    // the other sessions. Encrypting gives another result every time, so no other rotation has these keys. Items aren't
+    // compared, as they may have been changed since, with the new key.
+    let is_same_private_key = stored.private_key.as_ref() == Some(&data.account_keys.private_key);
+    if is_same_private_key && stored.akey == data.wrapped_user_key {
+        if !is_rotation_stored(&data, &user.uuid, &stored, conn).await? {
+            return Err(User::stale_key_error());
+        }
+        user.v2_upgrade_token = stored.v2_upgrade_token;
+        return Ok(());
+    }
+    // Everything that was checked about the account so far still holds if nobody has revised it. Each change of a personal
+    // item revises it too, so the client may have read those before such a change.
+    if stored.updated_at != user.updated_at {
+        return Err(User::stale_key_error());
+    }
+
+    let user_id = &user.uuid;
+    let mut existing_ciphers = Cipher::try_find_owned_by_user(user_id, conn).await.map_err(Error::auth_storage)?;
+    let existing_devices = Device::try_find_by_user(user_id, conn).await.map_err(Error::auth_storage)?;
+    let mut existing_folders = Folder::try_find_by_user(user_id, conn).await.map_err(Error::auth_storage)?;
+    let mut existing_emergency_access =
+        EmergencyAccess::try_find_all_confirmed_by_grantor_uuid(user_id, conn).await.map_err(Error::auth_storage)?;
     // Like upstream, only the ones with a key take part
     existing_emergency_access.retain(|ea| ea.key_encrypted.is_some());
-    let mut existing_memberships = Membership::find_by_user(user_id, &conn).await;
+    let mut existing_memberships = Membership::try_find_by_user(user_id, conn).await.map_err(Error::auth_storage)?;
     // We only rotate the reset password key if it is set.
     existing_memberships.retain(|m| m.reset_password_key.is_some());
-    let mut existing_sends = Send::find_by_user(user_id, &conn).await;
-    let existing_passkeys = WebauthnCredential::find_by_user(user_id, &conn).await;
+    let mut existing_sends = Send::try_find_by_user(user_id, conn).await.map_err(Error::auth_storage)?;
+    let existing_passkeys = WebauthnCredential::try_find_by_user(user_id, conn).await.map_err(Error::auth_storage)?;
+    let mut existing_attachments: HashMap<CipherId, Vec<Attachment>> = HashMap::new();
+    for attachment in Attachment::try_find_owned_by_user(user_id, conn).await.map_err(Error::auth_storage)? {
+        existing_attachments.entry(attachment.cipher_uuid.clone()).or_default().push(attachment);
+    }
 
     validate_rotation_data(
         &data,
@@ -1744,16 +1833,18 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
 
     // Like upstream, a client that rotates a user key that was already replaced has to sync first
     // Ref: <https://github.com/bitwarden/server/blob/15c94ac58bf361a162381749c146d254a21b2098/src/Core/KeyManagement/UserKey/Models/Data/BaseRotateUserAccountKeysData.cs#L34-L46>
-    if let (Some(current), Some(old)) = (&headers.user.key_id, &data.old_user_key_id)
+    if let (Some(current), Some(old)) = (&user.key_id, &data.old_user_key_id)
         && current != old
     {
         err_code!("The user key being rotated is not the current user key. Sync and try again.", Status::Conflict.code)
     }
 
-    validate_rotation_account_keys(&data.account_keys, &headers.user, &conn).await?;
+    validate_rotation_account_keys(&data.account_keys, user, conn).await?;
+    // It can't be under the new user key then. Requests that still have the previous one are recognized by it as well.
+    if is_same_private_key {
+        err!("The account private key must be encrypted again during key rotation")
+    }
 
-    // An upgrade keeps the sessions; for an account already on v2 the token means nothing and is dropped
-    let is_upgrade = data.unlock_data.v2_upgrade_token.is_some() && !headers.user.is_v2();
     let upgrade_token = match &data.unlock_data.v2_upgrade_token {
         Some(token) if is_upgrade => Some(serde_json::to_string(token)?),
         _ => None,
@@ -1793,14 +1884,15 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
     let rotated_passkeys =
         super::webauthn_login::validate_rotation(existing_passkeys, &data.unlock_data.passkey_unlock_data)?;
 
-    // Saving's own checks, so that they can't fail halfway
     for cipher_data in data.account_data.ciphers.iter().filter(|c| c.organization_id.is_none()) {
         if let Some(cipher) = existing_ciphers.iter().find(|c| cipher_data.id.as_ref() == Some(&c.uuid)) {
-            validate_rotated_cipher(cipher, cipher_data, &headers, &conn).await?;
+            let attachments = existing_attachments.get(&cipher.uuid).map_or(&[][..], Vec::as_slice);
+            validate_rotated_cipher(cipher, cipher_data, attachments)?;
         }
     }
 
-    // TODO: Ideally we'd do everything after this point in a single transaction.
+    // From here on everything is an update of what is encrypted in a row that the user still has. A save of a whole row would
+    // bring one back that has been deleted since it was read. The locks don't let that happen, and this doesn't depend on them.
 
     // Update folder data, ignoring ids that aren't the user's, like upstream
     for folder_data in data.account_data.folders {
@@ -1808,7 +1900,7 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
         // See: https://github.com/bitwarden/clients/issues/8453
         if let Some(saved_folder) = folder_data.id.and_then(|id| existing_folders.iter_mut().find(|f| f.uuid == id)) {
             saved_folder.name = folder_data.name;
-            saved_folder.save(&conn).await?;
+            saved_folder.rotate_name(conn).await?;
         }
     }
 
@@ -1818,7 +1910,7 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
             data.unlock_data.emergency_access_unlock_data.iter().find(|ea| ea.id == saved_emergency_access.uuid)
         {
             saved_emergency_access.key_encrypted.clone_from(&emergency_access_data.key_encrypted);
-            saved_emergency_access.save(&conn).await?;
+            saved_emergency_access.save_key(conn).await?;
         }
     }
 
@@ -1833,12 +1925,32 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
                 membership.reset_password_key.clone_from(&reset_password_data.reset_password_key);
             }
             membership.v2_upgrade_token.clone_from(&upgrade_token);
-            membership.save(&conn).await?;
+            membership.save_recovery_key(conn).await?;
         }
     }
 
     for (passkey, encrypted_user_key, encrypted_public_key) in rotated_passkeys {
-        passkey.rotate_keys(encrypted_user_key, encrypted_public_key, &conn).await?;
+        passkey.rotate_keys(encrypted_user_key, encrypted_public_key, conn).await?;
+    }
+
+    // Update send data
+    for send_data in data.account_data.sends {
+        if let Some(send) = send_data.id.as_ref().and_then(|id| existing_sends.iter_mut().find(|s| &s.uuid == id)) {
+            // Like upstream, only the key changes on rotation
+            send.akey = send_data.key;
+            send.rotate_key(conn).await?;
+        }
+    }
+
+    // Update cipher data. No cipher pushes: the other sessions still hold the old user key
+    for cipher_data in data.account_data.ciphers {
+        if cipher_data.organization_id.is_none()
+            && let Some(saved_cipher) =
+                cipher_data.id.as_ref().and_then(|id| existing_ciphers.iter_mut().find(|c| &c.uuid == id))
+        {
+            let attachments = existing_attachments.get_mut(&saved_cipher.uuid).map_or(&mut [][..], Vec::as_mut_slice);
+            rotate_cipher(saved_cipher, cipher_data, attachments, conn).await?;
+        }
     }
 
     // Update device
@@ -1848,62 +1960,55 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
         if let Some(update) = device_updates.remove(&device.uuid) {
             device.encrypted_public_key = Some(update.encrypted_public_key);
             device.encrypted_user_key = Some(update.encrypted_user_key);
-            device.save(true, &conn).await?;
-        }
-    }
-
-    // Update send data
-    for send_data in data.account_data.sends {
-        if let Some(send) = send_data.id.as_ref().and_then(|id| existing_sends.iter_mut().find(|s| &s.uuid == id)) {
-            // Like upstream, only the key changes on rotation
-            send.akey = send_data.key;
-            send.save(&conn).await?;
-        }
-    }
-
-    // Update cipher data
-    for cipher_data in data.account_data.ciphers {
-        if cipher_data.organization_id.is_none()
-            && let Some(saved_cipher) =
-                cipher_data.id.as_ref().and_then(|id| existing_ciphers.iter_mut().find(|c| &c.uuid == id))
-        {
-            // No cipher pushes: the other sessions still hold the old user key
-            rotate_cipher_data(saved_cipher, cipher_data, &headers, &conn, &nt).await?;
+            device.save_trust(conn).await?;
         }
     }
 
     // Update user data
-    let mut user = headers.user;
     user.v2_upgrade_token = upgrade_token;
-
-    data.account_keys.apply(&mut user)?;
+    let previous_private_key = user.private_key.take();
+    data.account_keys.apply(user)?;
     // The old id names a key that no longer exists, so it is replaced even when the new key has none.
     user.key_id = data.new_user_key_id;
-
     user.akey = data.wrapped_user_key;
-    if let Some((new_password_hash, new_password_hint)) = data.new_password {
-        // A password change ends every session, as `/accounts/password` does
-        user.password_hint = new_password_hint;
-        user.set_password(&new_password_hash, None, true, None, &conn).await?;
-    } else if !is_upgrade {
-        // An upgrade keeps the sessions alive, see `is_upgrade` above
-        user.reset_security_stamp_after_key_rotation(&conn).await?;
+    match end_sessions {
+        EndSessions::No => (),
+        EndSessions::OnRefresh => user.reset_security_stamp_after_key_rotation(conn).await?,
+        EndSessions::Now => user.reset_security_stamp(conn).await?,
     }
+    data.account_keys.save_signature_key_pair(&user.uuid, conn).await?;
+    user.save_rotated(previous_private_key, conn).await
+}
 
-    // The key pair first, so that a v2 account is never saved without one. The data above is already re-encrypted by
-    // now, and for an account that was already v2 so is the signing key saved here, so a failure in either save
-    // leaves them under a key that isn't stored (see the TODO before the first write).
-    data.account_keys.save_signature_key_pair(&user.uuid, &conn).await?;
-    user.save(&conn).await?;
-
-    // Prevent logging out the client where the user requested this endpoint from.
-    // If you do logout the user it will causes issues at the client side.
-    // Adding the device uuid will prevent this.
-    // On an upgrade, the reason lets clients sync instead
-    let reason = is_upgrade.then_some(LogOutReason::KeyRotation);
-    nt.send_logout_with_reason(&user, Some(&headers.device), reason, &conn).await;
-
-    Ok(())
+/// Whether the account has all the keys of this rotation, and not only the two that identify it.
+async fn is_rotation_stored(
+    data: &RotateData,
+    user_id: &UserId,
+    stored: &LockedAccount,
+    conn: &DbConn,
+) -> ApiResult<bool> {
+    let upgrade_token = data.unlock_data.v2_upgrade_token.as_ref().map(serde_json::to_string).transpose()?;
+    // A rotation of an account on v2 drops the token
+    if stored.v2_upgrade_token.is_some() && stored.v2_upgrade_token != upgrade_token {
+        return Ok(false);
+    }
+    let keys = &data.account_keys;
+    let v2 = keys.v2.as_ref();
+    // A client that sends no key id can have reported it since
+    let is_account_stored = (data.new_user_key_id.is_none() || stored.key_id == data.new_user_key_id)
+        && stored.public_key.as_ref() == Some(&keys.public_key)
+        && stored.signed_public_key.as_ref() == v2.map(|v2| &v2.signed_public_key)
+        && stored.security_state.as_ref() == v2.map(|v2| &v2.security_state)
+        && stored.security_version == v2.map(|v2| v2.security_version);
+    let (true, Some(v2)) = (is_account_stored, v2) else {
+        return Ok(is_account_stored);
+    };
+    let key_pair = UserSignatureKeyPair::try_find_by_user(user_id, conn).await.map_err(Error::auth_storage)?;
+    Ok(key_pair.is_some_and(|key_pair| {
+        key_pair.signature_algorithm == v2.signature_algorithm as i32
+            && key_pair.signing_key == v2.signing_key
+            && key_pair.verifying_key == v2.verifying_key
+    }))
 }
 
 /// Rotates the keys without changing the master password; like upstream, the session is the only proof.
@@ -1994,8 +2099,7 @@ async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
 
     data.validate(&mut user, &conn).await?;
 
-    user.reset_security_stamp(&conn).await?;
-    user.save(&conn).await?;
+    save_and_end_sessions(&mut user, &conn).await?;
 
     nt.send_logout(&user, None, &conn).await;
 
@@ -2118,9 +2222,8 @@ async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn,
     user.email_new = None;
     user.email_new_token = None;
 
-    user.set_password(&data.new_master_password_hash, Some(data.key), true, None, &conn).await?;
-
-    user.save(&conn).await?;
+    user.set_password(&data.new_master_password_hash, Some(data.key), false, None, &conn).await?;
+    save_and_end_sessions(&mut user, &conn).await?;
 
     nt.send_logout(&user, None, &conn).await;
 
@@ -2505,7 +2608,7 @@ async fn post_device_lost_trust(headers: Headers, conn: DbConn) -> EmptyResult {
 
     // Still ensure that it's the case.
     if device.lost_trust() {
-        device.save(true, &conn).await?;
+        User::replace_key_copy(&headers.user.uuid, &conn, async || device.save_trust(&conn).await).await?;
     }
 
     Ok(())
@@ -2520,11 +2623,17 @@ struct DevicesUntrusted {
 #[post("/devices/untrust", data = "<data>")]
 async fn post_devices_untrust(headers: Headers, data: Json<DevicesUntrusted>, conn: DbConn) -> EmptyResult {
     let untrusted = data.into_inner();
-    if !untrusted.devices.is_empty() {
+    if untrusted.devices.is_empty() {
+        return Ok(());
+    }
+
+    // A key rotation at the same time would otherwise save the keys again that it has read before
+    User::replace_key_copy(&headers.user.uuid, &conn, async || {
         for device_id in untrusted.devices {
-            if let Some(mut device) = Device::find_by_uuid_and_user(&device_id, &headers.user.uuid, &conn).await {
+            let device = Device::try_find_by_uuid_and_user(&device_id, &headers.user.uuid, &conn).await;
+            if let Some(mut device) = device.map_err(Error::auth_storage)? {
                 if device.lost_trust() {
-                    device.save(true, &conn).await?;
+                    device.save_trust(&conn).await?;
                 }
             } else {
                 warn!(
@@ -2534,9 +2643,9 @@ async fn post_devices_untrust(headers: Headers, data: Json<DevicesUntrusted>, co
                 );
             }
         }
-    }
-
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[get("/devices/identifier/<device_id>")]
@@ -2639,7 +2748,8 @@ async fn put_device_keys(
     device.encrypted_user_key = Some(data.encrypted_user_key);
     device.encrypted_public_key = Some(data.encrypted_public_key);
     device.encrypted_private_key = Some(data.encrypted_private_key);
-    device.save(true, &conn).await?;
+    let user_id = device.user_uuid.clone();
+    User::replace_key_copy(&user_id, &conn, async || device.save_trust(&conn).await).await?;
 
     Ok(Json(device.to_json()))
 }
@@ -2767,7 +2877,12 @@ async fn put_auth_request(
         auth_request.enc_key = Some(data.key);
         auth_request.master_password_hash = data.master_password_hash;
         auth_request.response_device_id = Some(data.device_identifier.clone());
-        if !store.approve_auth_request(&auth_request).await? {
+        // The key is the user key, for the device that asks
+        let is_stored =
+            User::with_current_key(&headers.user.uuid, &conn, async || store.approve_auth_request(&auth_request).await)
+                .await
+                .map_err(Error::auth_storage)?;
+        if !is_stored {
             err!(answered_before)
         }
 
@@ -2910,5 +3025,140 @@ mod tests {
         assert_eq!(data.compat.key(), "key");
         assert_eq!(data.compat.kdf().kdf_iterations, 600_000);
         assert!(data.keys.is_some());
+    }
+
+    // The locks of a rotation keep others from deleting most of what it has read. This is what it writes without them.
+    #[cfg(sqlite)]
+    #[test]
+    fn rotation_only_updates_rows_that_are_still_owned() {
+        use crate::db::{
+            models::{MembershipStatus, SendAuthType, SendType},
+            test_db,
+        };
+        use diesel::{connection::SimpleConnection, dsl::sql, prelude::*, sql_types::BigInt};
+
+        // Each table, with who owns a row and something that is under the user key
+        const ROTATED: [[&str; 3]; 8] = [
+            ["folders", "user_uuid", "name"],
+            ["sends", "user_uuid", "akey"],
+            ["ciphers", "user_uuid", "name"],
+            ["attachments", "cipher_uuid", "akey"],
+            ["emergency_access", "grantor_uuid", "key_encrypted"],
+            ["users_organizations", "user_uuid", "reset_password_key"],
+            ["webauthn_credentials", "user_uuid", "encrypted_user_key"],
+            ["devices", "user_uuid", "encrypted_user_key"],
+        ];
+
+        test_db::run(async |db| {
+            let conn = db.conn();
+            // Only the rows themselves matter here
+            conn.run(|c| c.batch_execute("PRAGMA foreign_keys = OFF")).await.unwrap();
+
+            for meanwhile in ["nothing", "deleted", "somebody else's"] {
+                let mut user = User::new(&format!("{}@example.com", crate::util::get_uuid()), None);
+                user.save(&conn).await.unwrap();
+                let id = user.uuid.clone();
+
+                let mut folder = Folder::new(id.clone(), "old".into());
+                folder.save(&conn).await.unwrap();
+                let mut send = Send::new(
+                    SendType::Text,
+                    SendAuthType::None,
+                    id.clone(),
+                    "name".into(),
+                    None,
+                    "{}".into(),
+                    "old".into(),
+                    None,
+                    None,
+                    None,
+                    Utc::now().naive_utc() + chrono::TimeDelta::days(1),
+                    false,
+                    false,
+                );
+                send.save(&conn).await.unwrap();
+                let mut cipher = Cipher::new(1);
+                cipher.name = "old".into();
+                cipher.user_uuid = Some(id.clone());
+                cipher.save_row(&conn).await.unwrap();
+                let mut attachment = Attachment::new(
+                    crypto::generate_attachment_id(),
+                    cipher.uuid.clone(),
+                    "file".into(),
+                    1,
+                    Some("old".into()),
+                );
+                attachment.save(&conn).await.unwrap();
+                let mut contact = EmergencyAccess::new(id.clone(), "contact@example.com".into(), 2, 1, 7);
+                contact.key_encrypted = Some("old".into());
+                contact.save_with_key(&conn).await.unwrap();
+                let mut membership = Membership::new(id.clone(), OrganizationId::from(crate::util::get_uuid()), None);
+                membership.status = MembershipStatus::Confirmed as i32;
+                membership.reset_password_key = Some("old".into());
+                membership.save_with_recovery_key(&conn).await.unwrap();
+                let mut device = Device::new(crate::util::get_uuid().into(), id.clone(), "device".into(), 9);
+                device.save(true, &conn).await.unwrap();
+                conn.run(|c| {
+                    c.batch_execute(&format!(
+                        "INSERT INTO webauthn_credentials VALUES ('{}', '{id}', 'passkey', 'id', '{{}}', TRUE, 'old', 'old',
+                         'old', NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                        crate::util::get_uuid()
+                    ))
+                })
+                .await
+                .unwrap();
+                let [passkey] =
+                    WebauthnCredential::try_find_by_user(&id, &conn).await.unwrap().try_into().ok().unwrap();
+
+                let count = async |condition: &str| {
+                    let tables = ROTATED.map(|[table, _, sealed]| {
+                        format!("(SELECT COUNT(*) FROM {table} WHERE {})", condition.replace("sealed", sealed))
+                    });
+                    let query = tables.join(" + ");
+                    conn.run(move |c| diesel::select(sql::<BigInt>(&query)).get_result::<i64>(c)).await.unwrap()
+                };
+                assert_eq!(count("TRUE").await, 8);
+                let change = ROTATED.map(|[table, owner, _]| match meanwhile {
+                    "deleted" => format!("DELETE FROM {table};"),
+                    "nothing" => String::new(),
+                    _ => format!("UPDATE {table} SET {owner} = 'somebody else';"),
+                });
+                conn.run(move |c| c.batch_execute(&change.concat())).await.unwrap();
+
+                folder.name = "new".into();
+                folder.rotate_name(&conn).await.unwrap();
+                send.akey = "new".into();
+                send.rotate_key(&conn).await.unwrap();
+                cipher.name = "new".into();
+                cipher.rotate_content(&conn).await.unwrap();
+                attachment.akey = Some("new".into());
+                attachment.rotate_key(&conn).await.unwrap();
+                contact.key_encrypted = Some("new".into());
+                contact.save_key(&conn).await.unwrap();
+                membership.reset_password_key = Some("new".into());
+                membership.save_recovery_key(&conn).await.unwrap();
+                passkey.rotate_keys("new".into(), "new".into(), &conn).await.unwrap();
+                device.encrypted_user_key = Some("new".into());
+                device.save_trust(&conn).await.unwrap();
+
+                let expected = match meanwhile {
+                    "deleted" => (0, 0),
+                    "nothing" => (8, 8),
+                    _ => (8, 0),
+                };
+                assert_eq!((count("TRUE").await, count("sealed = 'new'").await), expected, "{meanwhile}");
+
+                // An item that was shared with an organization is no longer under the key of the user
+                if meanwhile == "nothing" {
+                    let share = "UPDATE ciphers SET organization_uuid = 'organization'";
+                    conn.run(move |c| c.batch_execute(share)).await.unwrap();
+                    cipher.name = "newer".into();
+                    cipher.rotate_content(&conn).await.unwrap();
+                    assert_eq!(count("sealed = 'newer'").await, 0);
+                }
+                let clear = ROTATED.map(|[table, ..]| format!("DELETE FROM {table};")).concat();
+                conn.run(move |c| c.batch_execute(&clear)).await.unwrap();
+            }
+        });
     }
 }

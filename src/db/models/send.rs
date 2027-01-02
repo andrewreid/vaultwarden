@@ -223,21 +223,6 @@ impl Send {
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
         self.revision_date = Utc::now().naive_utc();
         let send = &*self;
-        #[cfg(postgresql)]
-        if conn.is_postgresql().await {
-            return db_run! { conn:
-                postgresql {
-                    let write = diesel::insert_into(sends::table)
-                        .values(send)
-                        .on_conflict(sends::uuid)
-                        .do_update()
-                        .set(send);
-                    User::write_with_revision(write, &send.user_uuid, conn).map_res("Error saving send")
-                }
-                mysql, sqlite { let _ = conn; unreachable!() }
-            };
-        }
-
         conn.transaction(RevisionScope::user(&send.user_uuid), async || {
             User::try_update_uuid_revision(&send.user_uuid, conn).await?;
             let saved: EmptyResult = db_run! { conn:
@@ -250,7 +235,7 @@ impl Send {
                         .execute(conn)
                         .map_res("Error saving send")
                 }
-                sqlite {
+                postgresql, sqlite {
                     diesel::insert_into(sends::table)
                         .values(send)
                         .on_conflict(sends::uuid)
@@ -259,9 +244,21 @@ impl Send {
                         .execute(conn)
                         .map_res("Error saving send")
                 }
-                postgresql { let _ = conn; unreachable!() }
             };
             saved
+        })
+        .await
+    }
+
+    /// Only the key, in the transaction of a key rotation. Nothing happens if the user has no such Send anymore: it must not
+    /// come back, as its file may be gone.
+    pub async fn rotate_key(&self, conn: &DbConn) -> EmptyResult {
+        let now = Utc::now().naive_utc();
+        conn.run(|conn| {
+            diesel::update(sends::table.find(&self.uuid).filter(sends::user_uuid.eq(&self.user_uuid)))
+                .set((sends::akey.eq(&self.akey), sends::revision_date.eq(now)))
+                .execute(conn)
+                .map_res("Error saving send")
         })
         .await
     }

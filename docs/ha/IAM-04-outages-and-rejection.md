@@ -120,7 +120,7 @@ The OIDC fixture exercises a 502 carrying a misleading OAuth body, a request dea
 - **IAM-05** owns simultaneous revocation and refresh, coordination of provider rotation, and portable continuation. A Duo context is consumed before the provider health check and exchange, so a later outage requires a new Duo flow. A provider `server_error` recorded on the OIDC authorization state keeps that attempt failed until the state expires.
 - **CFG-09** owns the HTML admin error experience. Admin pages can currently display the JSON 503 response.
 - **DB-06** owns registration and email-change writes when an account lookup cannot establish that an address is free.
-- **DB-05** owns taking emergency access to an account when organization membership cannot be read or removed.
+- The follow-up to [DB-05](DB-05-atomic-key-rotation.md#for-other-packages) for organization recovery and emergency takeover owns taking emergency access to an account when organization membership cannot be read or removed.
 - **IAM-06** owns stock-client offline unlock qualification.
 
 ## Evidence commands
