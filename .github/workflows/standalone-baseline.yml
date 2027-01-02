@@ -86,8 +86,11 @@ jobs:
         if: ${{ !cancelled() }}
         run: tools/standalone-baseline/run.sh mysql
 
+      # Runs the most tests by far, and took more than 480 seconds on a slow runner
       - name: "PostgreSQL"
         if: ${{ !cancelled() }}
+        env:
+          VW_BASELINE_DEADLINE_SECONDS: "900"
         run: tools/standalone-baseline/run.sh postgresql
 
       - name: "InnoDB with statement-based binary logging"

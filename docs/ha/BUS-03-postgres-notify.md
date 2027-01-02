@@ -56,12 +56,12 @@ The cap is **strictly less than 8,000 encoded bytes**. The adapter bounds recipi
 
 The producer contract requires publication after the write commits. The provider offers each hint to a 64-entry queue with `try_reserve` and sends local frames through the existing registry. The worker executes parameterized `pg_notify` in a separate autocommit statement. A transport failure can lose a committed hint without failing the durable write. The adapter trusts the caller to observe the commit boundary.
 
-Some legacy routes publish even when persistence fails, or publish before attempting the write. These are pre-existing caller defects, now visible on every replica when the provider is enabled. BUS-04 owns the caller audit and fixes.
+Some legacy routes publish even when persistence fails, or publish before attempting the write. These are pre-existing caller defects, now visible on every replica when the provider is enabled. [BUS-04](BUS-04-forward-committed-events.md#producers) audited the callers and fixed those below.
 
-| Existing behavior | Source |
+| Behavior before BUS-04 | Source |
 | --- | --- |
-| Can publish after an unsuccessful save | [Password change](../../src/api/core/accounts.rs#L1094), [security-stamp reset](../../src/api/core/accounts.rs#L1996), [email change](../../src/api/core/accounts.rs#L2123), [admin user disable](../../src/api/admin.rs#L532), [organization key refresh](../../src/api/core/organizations.rs#L1790) |
-| Publishes before the write | [Admin user operation](../../src/api/admin.rs#L507), [organization membership operation](../../src/api/core/organizations.rs#L2040) |
+| Can publish after an unsuccessful save | [Password change](../../src/api/core/accounts.rs), [security-stamp reset](../../src/api/core/accounts.rs), [email change](../../src/api/core/accounts.rs), [admin user disable](../../src/api/admin.rs), [organization key refresh](../../src/api/core/organizations.rs) |
+| Publishes before the write | [Admin user operation](../../src/api/admin.rs), [organization membership operation](../../src/api/core/organizations.rs) |
 
 Each connect or transport SQL step has a two-second client deadline. The producer path does not wait for the network or queue capacity. A full outbound queue or failed in-flight publication requests a coalesced gap. An idle publisher disconnect simply drops the connection. The next event opens a new one. A timed-out NOTIFY may already have committed, so the worker retries a gap signal instead of the individual event. Publisher gap broadcasts run at most once per second under load. Each receiver coalesces all refresh sources to one refresh per second, with one trailing refresh for any requests during the cooldown.
 

@@ -87,9 +87,10 @@ again:
 
 ### Password, address and security stamp
 
-`post_password`, `post_email` and `post_sstamp` replaced the refresh tokens first and saved the account after, and announced
-the logout even when that failed. Both writes are now one transaction that locks the account first, and the logout follows
-the commit. DB-01 proposed this for DB-05 and DB-04 assigned it. The KDF change was one write already.
+`post_password`, `post_email` and `post_sstamp` replaced the refresh tokens first and saved the account after. Both writes
+are now one transaction that locks the account first. The logout follows the commit, and there is none when it fails, as
+[BUS-04](BUS-04-forward-committed-events.md#producers) has it. DB-01 proposed this for DB-05 and DB-04 assigned it. The KDF
+change was one write already.
 
 ## Evidence
 
@@ -206,7 +207,8 @@ Standalone servers answer as before, other than in these cases:
 - **Repeating a stored rotation answers 200** and writes nothing.
 - **An outage during a rotation, or a change of the password, the address or the stamp, is a 503** with the body of
   [IAM-04](IAM-04-outages-and-rejection.md). It was a 400. Other errors of the database are a 500.
-- **These changes no longer announce a logout when they fail.**
+- **A change of the password, the address or the stamp that fails keeps the sessions.** Their refresh tokens were replaced
+  before.
 - On MySQL and MariaDB a new account with an address that another one has is an error, as on the other databases. Saving an
   account was an upsert there that matched any unique key. It is an update or an insert now, as an upsert can't have a
   condition.

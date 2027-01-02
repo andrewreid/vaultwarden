@@ -580,8 +580,9 @@ to cut. The sequences are those of the same code, so the gaps between the writes
 - **DB-02** Nothing here runs before the pool exists. A connection costs a check at each use and its prepared
   statements when it is new. A separate one for the bootstrap must not come out of the pool of the requests, most of
   which take one more than once.
-- **DB-03** Servers that start together on an empty database run the same migrations, and some of them can fail.
-  See [below](#servers-that-start-together). These tests therefore start one server by itself first.
+- **DB-03** Servers that started together on an empty database ran the same migrations, and some of them failed.
+  See [below](#servers-that-start-together). [DB-03](DB-03-serialized-migrations.md) lets them take turns. These tests
+  still start one server by itself first, so that they don't see its migrations.
 - **DB-04** Write the revision in the same transaction as the data, in one statement for all users in a stable order,
   and return its error. Take its time **as late as possible**: clients compare it with their own clock at the start of
   their last sync, so a revision that was taken before another device synced, and committed after, is still missed. The
@@ -605,13 +606,16 @@ to cut. The sequences are those of the same code, so the gaps between the writes
   deleting a Send and deleting an attachment. Neither order is right by itself. A reserved attachment and a complete one
   have the same row. Flip one line.
 - **BUS-04** What is sent before its write, or although it failed: removing and confirming a member, a password change,
-  a recovery by an organization, a reserved attachment.
+  a recovery by an organization, a reserved attachment. [Done](BUS-04-forward-committed-events.md#producers) for the
+  notifications. The events and mails of these operations are DB-06's.
 - **AVL-01** Writes by operation are in the tables above, and the `GET` routes that write [with the
   logins](#login-refresh-and-sync). Most reads need no write, but the list of emergency contacts can make some, a
   refresh needs two, and a new session one or two. Access to a Send is a write. A server that can only read can answer a
   sync, and can't keep a session alive.
 
 #### Servers that start together
+
+This is how it was before [DB-03](DB-03-serialized-migrations.md). Now one migrates while the others wait.
 
 Five servers that start at the same time on an empty PostgreSQL database, in 13 tries: between one and all five became
 ready. The others panic in `db/mod.rs:630`, and the process ends. How it fails depends on how far the others are:

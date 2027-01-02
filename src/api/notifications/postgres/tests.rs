@@ -54,6 +54,7 @@ fn publisher() -> (PostgresPublisher, mpsc::Receiver<String>) {
         origin,
         outbound,
         overflow: Arc::new(Notify::new()),
+        lost: Arc::default(),
     };
     (sender, incoming)
 }
@@ -70,6 +71,7 @@ async fn postgres_bus_overflow_coalesces_without_waiting_for_capacity() {
         }));
     }
     assert_eq!(incoming.len(), PUBLISH_CAPACITY);
+    assert_eq!(sender.lost.load(Ordering::Relaxed), PUBLISH_CAPACITY as u64, "every hint without a slot is counted");
     let draining = Notify::new();
     let (gap, is_gap) =
         next_publication(sender.origin, &mut incoming, &sender.overflow, Instant::now(), &draining).await.unwrap();
@@ -79,6 +81,29 @@ async fn postgres_bus_overflow_coalesces_without_waiting_for_capacity() {
     assert!(gap.ends_with(r#",{"k":"g"}]"#));
     assert!(next.contains(r#"{"k":"a","d":["#));
     assert_eq!(incoming.len(), PUBLISH_CAPACITY - 1);
+}
+
+#[test]
+fn postgres_bus_counts_hints_after_it_stopped() {
+    let (sender, mut incoming) = publisher();
+    let user_id = UserId::from(Uuid::new_v4().to_string());
+    let request_id = AuthRequestId::from(Uuid::new_v4().to_string());
+    let (tx, socket) = mpsc::channel(4);
+    sender.anonymous.map.insert(request_id.to_string(), vec![(Uuid::new_v4(), tx)]);
+    let publish = || {
+        sender.publish(NotificationEnvelope::new(NotificationEvent::AnonymousApproval {
+            user_id: &user_id,
+            request_id: &request_id,
+        }));
+    };
+    publish();
+    assert_eq!(sender.lost.load(Ordering::Relaxed), 0);
+    incoming.close();
+    publish();
+    publish();
+    assert_eq!(sender.lost.load(Ordering::Relaxed), 2, "every hint after the publisher stopped is counted");
+    assert_eq!(incoming.len(), 1, "what was queued before can still be drained");
+    assert_eq!(socket.len(), 3, "the clients of the origin still get every hint");
 }
 
 #[test]
