@@ -204,3 +204,10 @@ test("steps without the config", { skip: options.skip || (!TEST_BIN && "needs VW
     const { stdout } = await promisify(execFile)(TEST_BIN, args, { env: { ...process.env, ...env, ...database } });
     assert.match(stdout, /1 passed; 0 failed/);
 });
+
+test("pool of a deployment", { skip: postgresql.skip || (!TEST_BIN && "needs VW_BASELINE_TEST_BIN") }, async (t) => {
+    const args = ["--ignored", "--exact", "db::tests::pool_of_a_deployment::each_new_connection_is_checked"];
+    const env = { ...process.env, VW_BASELINE_DATABASE_URL: await emptyDatabase(t) };
+    const { stdout } = await promisify(execFile)(TEST_BIN, args, { env });
+    assert.match(stdout, /1 passed; 0 failed/);
+});
