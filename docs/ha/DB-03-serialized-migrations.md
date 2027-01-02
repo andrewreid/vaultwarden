@@ -14,8 +14,14 @@ on top of the steps of [DB-02](DB-02-database-bootstrap.md) and under the rules 
   that is only compatible with PostgreSQL and has no advisory locks.
 - SQLite, MySQL and MariaDB have no lock. They stay limited to one server, and start with the same statements as before.
 
-This makes the **start** of several servers safe. It doesn't make it safe to run several standalone servers on one
-database, nor to keep an old version running while a new one migrates, see [Upgrades](#upgrades).
+**This covers the migrations of the schema and the conversions of credentials, and nothing else of a start.** In
+particular it doesn't give servers a common RSA key for signing. Each loads its key, or creates one if there is none,
+before it connects to the database (`auth::initialize_keys`, which [`src/main.rs`](../../src/main.rs) calls first).
+Servers that share a database need **identical keys, provisioned before the first of them starts**. Otherwise one
+doesn't accept the tokens of another. A managed start is left to [CFG-05](#left-to-others).
+
+Nor does it make it safe to run several standalone servers on one database, or to keep an old version running while a new
+one migrates, see [Upgrades](#upgrades).
 
 ## Mechanism
 
@@ -36,7 +42,7 @@ opens, the scheduler starts, and then Rocket. If several servers start together,
 | No step runs twice | Each reads what is left after it got the lock. The isolation level matters for that: with the stricter ones, which a database can have as its default, it would see what was there before it asked |
 | A step is either stored with all it did, or not at all | It is one transaction. No migration for PostgreSQL asks to run outside of one. A test fails if one ever does, as that would need another way |
 | The lock never stays behind | It ends with the transaction, however that ends: commit, rollback, or a lost connection |
-| A server that is gone or hangs loses it within half a minute | PostgreSQL ends the session if it is 30 seconds in a step without sending anything (`idle_in_transaction_session_timeout`). A step has no such breaks, as all that it does in between is parse a few rows. During a long statement the TCP keep-alives take over, after a minute |
+| A server that is gone or hangs **between two statements** loses it within half a minute | If its connection closes, at once. Otherwise PostgreSQL ends the session once it is 30 seconds in a step without sending anything (`idle_in_transaction_session_timeout`). A step has no such breaks, as all that it does in between is parse a few rows. **During a statement there is no limit**, see [Waiting](#waiting) |
 | Waiting holds nothing up | It asks again instead of blocking in PostgreSQL. A blocked statement keeps a snapshot, which for example `CREATE INDEX CONCURRENTLY` waits for, and a connection of the pooler |
 
 The key is `8536411918178607476`, the bytes `vwmigrat`. The alternatives were:
@@ -52,6 +58,20 @@ The key is `8536411918178607476`, the bytes `vwmigrat`. The alternatives were:
 **A server waits without an end, and unready.** FND-05 asks for that:
 [another migrator holds the lock: stay alive and unadmitted](FND-05-provider-rules.md). An exit would only make the
 orchestrator restart it in a loop, for as long as the migration takes.
+
+**How long it can take** if the server with the lock is in trouble depends on what PostgreSQL does for it at that moment:
+
+| The server with the lock | The lock is free |
+|---|---|
+| Its process ends or its connection is dropped, between two statements | At once |
+| Its host vanishes, or it hangs, between two statements (`idle in transaction`) | Within 30 seconds |
+| The same while a statement runs | **Not before the statement ends**, and after that within the same time as above. There is no limit for it |
+
+PostgreSQL doesn't look at the connection while it runs a statement, not even if the client is dead, and the idle timeout
+doesn't count then. The TCP keep-alives don't change that, and the kernel or the pooler of a server that only hangs still
+answers them. This is not limited by a `statement_timeout`, as that would end a migration that only takes long. If the
+statement is long or waits for something else, an operator has to
+[end the session](#a-server-that-waits-for-long).
 
 The lock is for one step, so a server waits for the step of another and not for its whole start. If a single step takes
 longer than 30 seconds (`MIGRATION_WAIT`), a warning names the PostgreSQL process that has the lock, and the server starts
@@ -126,6 +146,8 @@ Three differences come with this, the second on every database:
 - A conversion to a passkey keeps the `uuid` and `last_used` of its row. It was a new row.
 - On PostgreSQL the conversions have left the pool, but keep its settings: `DATABASE_CONN_INIT` runs on their connection
   too, after the migrations, which never had it. If it fails, that counts as a failed connection, as it does for the pool.
+  **The error has another text**: "Failed to run DATABASE_CONN_INIT", where it was "Failed to create pool". As before the
+  server tries again, and exits with 1 in the end.
 
 ### Security keys
 
@@ -175,8 +197,8 @@ On PostgreSQL. "Unready" means: no job, no listener.
 |---|---|---|
 | A migration fails | Panic, exit 101 (134 in a release build), as before. Earlier migrations stay, the failed one is rolled back | Take their turn, fail the same way, stop |
 | A conversion fails | The same. All conversions are rolled back, and the migrations stay | The same |
-| It is killed, or loses its connection, during a step | It ends, and PostgreSQL rolls the step back. A lost connection shows as the error of that step | The next one does that step |
-| It hangs, or its host vanishes, during a step | If it comes back, the step fails as with a lost connection | Wait for half a minute longer, or for a minute if that happened during a statement |
+| It is killed, or loses its connection, during a step | It ends, and PostgreSQL rolls the step back, after the statement that runs. A lost connection shows as the error of that step | The next one does that step |
+| It hangs, or its host vanishes, during a step | If it comes back, the step fails as with a lost connection | Wait for half a minute longer, and [without a limit](#waiting) while a statement runs |
 | The database isn't reachable | Retries, then exit 1, as before | The same |
 | The schema has migrations that this version doesn't know | **Warns which, and starts**, as before | A newer one runs |
 | The database has no advisory locks | **Warns, and migrates without a lock**, as before | Nothing keeps them apart, see [below](#databases-without-advisory-locks) |
@@ -331,7 +353,8 @@ WHERE l.locktype = 'advisory' AND l.classid = 1987538281 AND l.objid = 173554930
   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database());
 ```
 
-- `state` is `active` and nothing blocks it: a long migration. Wait.
+- `state` is `active` and nothing blocks it: a long migration. Wait. But if its server is gone or hangs, PostgreSQL still
+  goes on with the statement, and nothing ends that by itself. End the session.
 - `blocked_by` has a process: an open transaction of another client, often an old server or a tool. End that one.
 - `idle in transaction`: its server is gone or hangs. PostgreSQL ends it by itself within 30 seconds.
 
@@ -417,8 +440,9 @@ workflow does. `T` are the unit tests in [`two_factor.rs`](../../src/db/models/t
 
 To run M: `tools/standalone-baseline/run.sh postgresql --test-name-pattern="…"`, or with all others without a pattern.
 
-Not tested: a host that vanishes during a statement (the settings are checked, and not the minute), a managed service,
-and versions of PostgreSQL other than 18.7.
+Tried by hand: if `psql` is killed during a statement the lock stays until that ends. If it is stopped, the session is
+`idle in transaction` after that, where the 30 seconds begin. Not tested: a host that vanishes, a managed service, and
+versions of PostgreSQL other than 18.7.
 
 #### Behind a pooler
 
@@ -492,6 +516,9 @@ Each of these changes of the source was made alone, and makes the named tests fa
     exit 12, `Failed` to exit 1, without the text of the driver, and `Held` to waiting unready.
   - Decide before a migration whether servers of an older version still run, and refuse or fence them. Nothing does yet.
   - A limit on each attempt to connect, which still has none.
+  - **The RSA key of a managed start** (PR 4). The keys are loaded or created before the database bootstrap, and nothing
+    here makes servers agree on one. A managed server needs the same key as the others, provisioned before its start, and
+    must not create its own.
 - **JOB-03** Its tables are not for the default schema. FND-05 wants a migration set of its own that is opted into. Run
   each of its migrations inside `exclusively`, after the core migrations, and read what is missing in there. If it records
   in the same table, `run_next` has to count the versions of **every** set of the build as known.
