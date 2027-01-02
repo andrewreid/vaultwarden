@@ -21,7 +21,7 @@ const CHUNK: usize = 256 * 1024;
 pub(crate) const ALREADY_UPLOADED: &str = "File has already been uploaded.";
 
 /// The operator for the attachments and the file Sends in HA mode, which stages on a local folder.
-pub(crate) fn operator(folder: &str) -> Result<Operator, Error> {
+pub(crate) fn operator(folder: &str) -> opendal::Result<Operator> {
     static STAGING_OPERATORS: LazyLock<DashMap<String, Operator>> = LazyLock::new(DashMap::new);
 
     if folder.starts_with("s3://") {
@@ -36,16 +36,72 @@ pub(crate) fn operator(folder: &str) -> Result<Operator, Error> {
     Ok(operator)
 }
 
-/// Whether the storage can be expected to do later what it failed to do now
-pub(super) fn is_temporary(error: &opendal::Error) -> bool {
-    error.is_temporary()
-        // OpenDAL only repeats a conflict of a single `PutObject`. Here the client does, with a new upload
-        || error.kind() == ErrorKind::Conflict
-        // OpenDAL calls each failure of the final rename permanent
-        || error
-            .source()
-            .and_then(|source| source.downcast_ref::<io::Error>())
-            .is_some_and(|source| matches!(source.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded))
+/// What an error of the storage says about the operation that failed
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Failure {
+    /// The storage evaluated the condition of a create-only write: something is at the key
+    Exists,
+    /// The storage can't do it at all
+    Unsupported,
+    /// The storage is set up so that it won't do it, now or later
+    Refused,
+    /// An outage, or nothing that is known. It may have been done, and may work later.
+    Unavailable,
+}
+
+impl Failure {
+    /// Only what proves a refusal is one. OpenDAL's own "permanent" doesn't: it also says so for each failure of the final
+    /// rename, and for a 409, which means that the store did not decide.
+    pub(super) fn of(error: &opendal::Error) -> Self {
+        if error.is_temporary() {
+            return Self::Unavailable;
+        }
+        match error.kind() {
+            // 412, or the file exists. OpenDAL has this kind only for the condition of the caller, never for a 409
+            ErrorKind::ConditionNotMatch => Self::Exists,
+            ErrorKind::Unsupported => Self::Unsupported,
+            // OpenDAL reports this after the file was published, if only the staged name of it is left
+            _ if error.to_string().contains("service_operation: RemoveStagedFile") => Self::Unavailable,
+            ErrorKind::PermissionDenied
+            | ErrorKind::NotFound
+            | ErrorKind::ConfigInvalid
+            | ErrorKind::IsADirectory
+            | ErrorKind::NotADirectory => Self::Refused,
+            ErrorKind::Unexpected if is_refused_by_system(error) || is_refused_by_server(error) => Self::Refused,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+fn is_refused_by_system(error: &opendal::Error) -> bool {
+    error.source().and_then(|source| source.downcast_ref::<io::Error>()).is_some_and(is_refusal)
+}
+
+/// Whether an error of the system is about the folder or its file system, and not about its state
+pub(super) fn is_refusal(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::AlreadyExists
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::IsADirectory
+            | io::ErrorKind::CrossesDevices
+            | io::ErrorKind::TooManyLinks
+            | io::ErrorKind::InvalidFilename
+            | io::ErrorKind::FileTooLarge
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::Unsupported
+    )
+}
+
+/// Whether an S3 server answered with a status that says that it won't take the request. 401, 403 and 404 have a kind of
+/// their own. OpenDAL has the status only in the text of the error.
+fn is_refused_by_server(error: &opendal::Error) -> bool {
+    error
+        .to_string()
+        .split_once("response: Parts { status: ")
+        .and_then(|(_, rest)| rest.get(..3))
+        .is_some_and(|status| matches!(status, "301" | "400" | "405" | "411" | "413" | "501"))
 }
 
 /// In HA mode a storage that is unavailable answers like any other dependency. Standalone it stays a 400.
@@ -54,7 +110,7 @@ pub(crate) fn file_error(error: opendal::Error) -> Error {
 }
 
 fn classify(error: opendal::Error, ha_mode: bool) -> Error {
-    let is_outage = ha_mode && is_temporary(&error);
+    let is_outage = ha_mode && Failure::of(&error) == Failure::Unavailable;
     let error = Error::from(error);
     if is_outage {
         error.with_code(Status::ServiceUnavailable.code)
@@ -127,13 +183,15 @@ impl Publication {
 
 /// An error says nothing about what is at the key: this upload may be there, or another one.
 async fn publish(folder: &str, name: &str, file: &TempFile<'_>) -> EmptyResult {
-    let mut publication = Publication::open(&operator(folder)?, folder, name).await.map_err(file_error)?;
+    let operator = operator(folder).map_err(file_error)?;
+    let mut publication = Publication::open(&operator, folder, name).await.map_err(publication_error)?;
+    let unavailable = |error: io::Error| Error::from(error).with_code(Status::ServiceUnavailable.code);
     let published = async {
-        let mut source = file.open().await?;
+        let mut source = file.open().await.map_err(unavailable)?;
         let mut buffer = BytesMut::new();
         loop {
             buffer.reserve(CHUNK);
-            if source.read_buf(&mut buffer).await? == 0 {
+            if source.read_buf(&mut buffer).await.map_err(unavailable)? == 0 {
                 break;
             }
             publication.write(buffer.split().freeze()).await.map_err(publication_error)?;
@@ -147,11 +205,11 @@ async fn publish(folder: &str, name: &str, file: &TempFile<'_>) -> EmptyResult {
         }
         return Err(error);
     }
-    publication.sync_folders().await.map_err(|error| Error::from(error).with_code(Status::ServiceUnavailable.code))
+    publication.sync_folders().await.map_err(unavailable)
 }
 
 fn publication_error(error: opendal::Error) -> Error {
-    if error.kind() == ErrorKind::ConditionNotMatch {
+    if Failure::of(&error) == Failure::Exists {
         error!("{ALREADY_UPLOADED}");
         return Error::new_msg(ALREADY_UPLOADED);
     }

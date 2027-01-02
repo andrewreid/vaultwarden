@@ -1811,9 +1811,9 @@ impl Config {
     pub fn opendal_operator_for_path_type(&self, path_type: &PathType) -> Result<opendal::Operator, Error> {
         let path = self.storage_path(path_type)?;
         if matches!(path_type, PathType::Attachments | PathType::Sends) && storage::ha_mode() {
-            storage::upload::operator(&path)
+            storage::upload::operator(&path).map_err(storage::upload::file_error)
         } else {
-            storage::operator_for_path(&path)
+            storage::operator_for_path(&path).map_err(Into::into)
         }
     }
 

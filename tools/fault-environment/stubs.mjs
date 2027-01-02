@@ -209,7 +209,9 @@ function forward(endpoint, request, body, response) {
 // `unconditional` (ignores If-None-Match), `unconditional-complete` (ignores it when a multipart upload is completed) and
 // `replace` (answers 412 and replaces the object anyway) are stores that lie, to prove that the checks notice.
 // How a held request can be refused, without an effect
-const OUTCOMES = { error: [500, "InternalError"], denied: [403, "AccessDenied"], conflict: [409, "ConditionalRequestConflict"] };
+const OUTCOMES = { error: [500, "InternalError"], denied: [403, "AccessDenied"], conflict: [409, "ConditionalRequestConflict"],
+    // As other stores answer it, with a code that the client library doesn't know
+    contended: [409, "Conflict"], unsupported: [501, "NotImplemented"] };
 
 export async function s3Stub(upstream) {
     const real = upstream && new ObjectStore(upstream);

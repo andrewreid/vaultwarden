@@ -117,26 +117,94 @@ async fn an_upload_whose_folder_cannot_be_synced_is_not_acknowledged() {
     assert_eq!(std::fs::read(item.join("file")).unwrap(), b"first", "it may be there after a restart");
 }
 
-#[test]
-fn only_an_outage_is_unavailable_and_only_in_ha_mode() {
+/// As OpenDAL reports an answer of S3 that it has no kind for
+fn answer(status: &str) -> opendal::Error {
+    opendal::Error::new(ErrorKind::Unexpected, "S3Error { code: \"Other\" }")
+        .with_context("uri", "http://localhost/bucket/item/file")
+        .with_context("response", format!("Parts {{ status: {status}, version: HTTP/1.1, headers: {{}} }}"))
+}
+
+/// As OpenDAL reports an error of the system that it has no kind for
+fn caused_by(kind: io::ErrorKind) -> opendal::Error {
+    opendal::Error::new(ErrorKind::Unexpected, kind.to_string()).set_source(io::Error::from(kind))
+}
+
+/// Each error that a publication can end with, see docs/ha/FIL-03-upload-delete-recovery.md#failures
+pub(in crate::storage) fn failures() -> Vec<(&'static str, opendal::Error, Failure)> {
+    use Failure::{Exists, Refused, Unavailable, Unsupported};
+
     let error = |kind| opendal::Error::new(kind, "");
-    let caused_by = |kind: io::ErrorKind| error(ErrorKind::Unexpected).set_source(io::Error::from(kind));
-    for (name, error, code) in [
-        ("temporary", error(ErrorKind::Unexpected).set_temporary(), 503),
-        ("rate limited", error(ErrorKind::RateLimited).set_temporary(), 503),
-        ("409 of a multipart completion, which OpenDAL calls permanent", error(ErrorKind::Conflict), 503),
-        ("full disk at the final rename", caused_by(io::ErrorKind::StorageFull).set_permanent(), 503),
-        ("quota at the final rename", caused_by(io::ErrorKind::QuotaExceeded).set_permanent(), 503),
-        ("another file system", caused_by(io::ErrorKind::CrossesDevices), 400),
-        ("denied", error(ErrorKind::PermissionDenied), 400),
-        ("no bucket", error(ErrorKind::ConfigInvalid), 400),
-        ("no conditional rename", error(ErrorKind::Unsupported), 400),
-        ("not found", error(ErrorKind::NotFound), 400),
-    ] {
-        assert_eq!(classify(error, true).get_code(), code, "{name}");
+    vec![
+        // The kinds of OpenDAL
+        ("temporary", error(ErrorKind::Unexpected).set_temporary(), Unavailable),
+        ("temporary, whatever its kind", error(ErrorKind::ConfigInvalid).set_temporary(), Unavailable),
+        ("temporary, and repeated in vain", error(ErrorKind::Unexpected).set_persistent(), Unavailable),
+        ("rate limited", error(ErrorKind::RateLimited), Unavailable),
+        ("the condition is false", error(ErrorKind::ConditionNotMatch), Exists),
+        ("409 that OpenDAL knows", error(ErrorKind::Conflict), Unavailable),
+        ("no conditional rename", error(ErrorKind::Unsupported), Unsupported),
+        ("denied", error(ErrorKind::PermissionDenied), Refused),
+        ("no bucket", error(ErrorKind::ConfigInvalid), Refused),
+        ("not found", error(ErrorKind::NotFound), Refused),
+        ("a folder is a file", error(ErrorKind::NotADirectory), Refused),
+        ("a file is a folder", error(ErrorKind::IsADirectory), Refused),
+        ("damaged on its way", error(ErrorKind::ChecksumMismatch), Unavailable),
+        ("something exists, but not by the condition", error(ErrorKind::AlreadyExists), Unavailable),
+        ("the same file", error(ErrorKind::IsSameFile), Unavailable),
+        ("a wrong range", error(ErrorKind::RangeNotSatisfied), Unavailable),
+        ("nothing that is known, such as no credentials", error(ErrorKind::Unexpected), Unavailable),
+        (
+            "published, and the staged name stays",
+            error(ErrorKind::PermissionDenied).with_context("service_operation", "RemoveStagedFile"),
+            Unavailable,
+        ),
+        // Answers of S3 without a kind
+        ("409 with another code", answer("409"), Unavailable),
+        ("412 with another code", answer("412"), Unavailable),
+        ("the multipart upload is gone, perhaps completed", answer("404"), Unavailable),
+        ("another region", answer("301"), Refused),
+        ("an invalid request", answer("400"), Refused),
+        ("no such method", answer("405"), Refused),
+        ("no length", answer("411"), Refused),
+        ("too large for the server", answer("413"), Refused),
+        ("not implemented", answer("501"), Refused),
+        ("a status that is not known", answer("418"), Unavailable),
+        // Errors of the system: of the final rename, which are all permanent, and of a folder that is created
+        ("timeout", caused_by(io::ErrorKind::TimedOut), Unavailable),
+        ("interrupted", caused_by(io::ErrorKind::Interrupted), Unavailable),
+        ("full disk", caused_by(io::ErrorKind::StorageFull), Unavailable),
+        ("quota", caused_by(io::ErrorKind::QuotaExceeded), Unavailable),
+        ("read-only, as after an error of the disk", caused_by(io::ErrorKind::ReadOnlyFilesystem), Unavailable),
+        ("stale handle", caused_by(io::ErrorKind::StaleNetworkFileHandle), Unavailable),
+        ("error of the disk", caused_by(io::ErrorKind::Other), Unavailable),
+        ("the parent was removed", caused_by(io::ErrorKind::NotFound), Unavailable),
+        ("another file system", caused_by(io::ErrorKind::CrossesDevices), Refused),
+        ("folder is denied", caused_by(io::ErrorKind::PermissionDenied), Refused),
+        ("folder below a file", caused_by(io::ErrorKind::NotADirectory), Refused),
+        ("folder is a file", caused_by(io::ErrorKind::AlreadyExists), Refused),
+        ("a folder is there", caused_by(io::ErrorKind::IsADirectory), Refused),
+        ("too many links", caused_by(io::ErrorKind::TooManyLinks), Refused),
+        ("name is too long", caused_by(io::ErrorKind::InvalidFilename), Refused),
+        ("file is too large", caused_by(io::ErrorKind::FileTooLarge), Refused),
+        ("invalid path", caused_by(io::ErrorKind::InvalidInput), Refused),
+        ("not supported by the system", caused_by(io::ErrorKind::Unsupported), Refused),
+    ]
+}
+
+#[test]
+fn only_what_proves_a_refusal_is_one() {
+    for (name, error, failure) in failures() {
+        assert_eq!(Failure::of(&error), failure, "{name}");
+        let (answer, code) = match failure {
+            Failure::Exists => (publication_error(error), 400),
+            Failure::Unavailable => (classify(error, true), 503),
+            Failure::Refused | Failure::Unsupported => (classify(error, true), 400),
+        };
+        assert_eq!(answer.get_code(), code, "{name}");
+        assert_eq!(answer.message() == ALREADY_UPLOADED, failure == Failure::Exists, "{name}");
     }
-    for error in [error(ErrorKind::Unexpected).set_temporary(), error(ErrorKind::Conflict)] {
-        assert_eq!(classify(error, false).get_code(), 400);
+    for (name, error, _) in failures() {
+        assert_eq!(classify(error, false).get_code(), 400, "{name}, standalone");
     }
 }
 

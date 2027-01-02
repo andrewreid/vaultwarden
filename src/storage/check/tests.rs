@@ -1,7 +1,9 @@
-use std::io;
+use std::pin::pin;
+
+use futures::poll;
 
 use super::{
-    upload::tests::{Folder, entries, without_sync},
+    upload::tests::{Folder, entries, failures, without_sync},
     *,
 };
 
@@ -72,19 +74,53 @@ async fn a_folder_that_cannot_be_synced_is_incapable() {
     assert!(is_clean(&folder));
 }
 
+/// The time limit can end the check while it writes, before both are staged.
+#[tokio::test]
+async fn an_upload_that_is_interrupted_while_it_is_written_is_removed() {
+    let folder = Folder::new();
+    let operator = upload::operator(folder.path()).unwrap();
+    let mut probe = Probe::new(&operator, folder.path(), format!("{PROBE_FOLDER}/run/put"), 64 * 1024 * 1024);
+    let has_written = || {
+        let staged = std::fs::read_dir(folder.0.join(".incomplete")).unwrap();
+        staged.flatten().any(|file| file.metadata().is_ok_and(|file| file.len() > 0))
+    };
+    {
+        let mut stage = pin!(probe.stage());
+        while !has_written() {
+            assert!(poll!(&mut stage).is_pending());
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(folder.staged() > 0);
+    assert_eq!(probe.remove().await, Verdict::Capable);
+    assert_eq!(folder.staged(), 0);
+}
+
+/// OpenDAL creates the folders that are missing when it is set up.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_cannot_be_set_up_is_incapable_only_if_that_is_a_refusal() {
+    let parent = Folder::new();
+    std::fs::write(parent.0.join("file"), "").unwrap();
+    let verdict = check(parent.0.join("file/attachments").to_str().unwrap()).await;
+    assert_eq!(verdict, Verdict::Incapable(REFUSED), "below a file");
+
+    // An error that says nothing about the storage, like a full disk but without having to fill one
+    let folder = parent.0.join("attachments");
+    std::os::unix::fs::symlink(&folder, &folder).unwrap();
+    assert_eq!(check(folder.to_str().unwrap()).await, Verdict::Unreachable);
+    std::fs::remove_file(&folder).unwrap();
+    assert_eq!(check(folder.to_str().unwrap()).await, Verdict::Capable, "a repeated check sets it up again");
+}
+
 #[test]
 fn tells_an_outage_from_a_storage_that_cannot_do_it() {
-    let error = |kind| opendal::Error::new(kind, "");
-    let full = error(ErrorKind::Unexpected).set_source(io::Error::from(io::ErrorKind::StorageFull));
-    for (error, verdict) in [
-        (error(ErrorKind::Unexpected).set_temporary(), Verdict::Unreachable),
-        (error(ErrorKind::Conflict), Verdict::Unreachable),
-        (full, Verdict::Unreachable),
-        (error(ErrorKind::Unsupported), Verdict::Incapable(UNSUPPORTED)),
-        (error(ErrorKind::PermissionDenied), Verdict::Incapable(REFUSED)),
-        (error(ErrorKind::ConfigInvalid), Verdict::Incapable(REFUSED)),
-        (error(ErrorKind::ConditionNotMatch), Verdict::Incapable(REFUSED)),
-    ] {
-        assert_eq!(Verdict::of(&error), verdict, "{error}");
+    for (name, error, failure) in failures() {
+        let verdict = match failure {
+            Failure::Unavailable => Verdict::Unreachable,
+            Failure::Unsupported => Verdict::Incapable(UNSUPPORTED),
+            Failure::Exists | Failure::Refused => Verdict::Incapable(REFUSED),
+        };
+        assert_eq!(Verdict::of(&error), verdict, "{name}");
     }
 }

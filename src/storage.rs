@@ -59,7 +59,7 @@ pub(crate) fn is_fs_operator(operator: &opendal::Operator) -> bool {
     operator.info().scheme() == opendal::services::FS_SCHEME
 }
 
-pub(crate) fn operator_for_path(path: &str) -> Result<opendal::Operator, crate::Error> {
+pub(crate) fn operator_for_path(path: &str) -> opendal::Result<opendal::Operator> {
     // Cache of previously built operators by path
     static OPERATORS_BY_PATH: LazyLock<dashmap::DashMap<String, opendal::Operator>> =
         LazyLock::new(dashmap::DashMap::new);
@@ -70,7 +70,7 @@ pub(crate) fn operator_for_path(path: &str) -> Result<opendal::Operator, crate::
 
     let operator = if path.starts_with("s3://") {
         #[cfg(not(s3))]
-        return Err(opendal::Error::new(opendal::ErrorKind::ConfigInvalid, "S3 support is not enabled").into());
+        return Err(opendal::Error::new(opendal::ErrorKind::ConfigInvalid, "S3 support is not enabled"));
 
         #[cfg(s3)]
         s3::operator_for_path(path)?
@@ -90,8 +90,6 @@ mod s3 {
 
     use opendal_http_transport_reqwest::ReqwestTransport;
     use reqwest::Url;
-
-    use crate::error::Error;
 
     static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         // Storage endpoints are administrator-configured and may be private.
@@ -167,7 +165,7 @@ mod s3 {
         }
     }
 
-    pub(super) fn operator_for_path(path: &str) -> Result<opendal::Operator, Error> {
+    pub(super) fn operator_for_path(path: &str) -> opendal::Result<opendal::Operator> {
         use crate::http_client::aws::AwsReqwestConnector;
         use aws_config::{default_provider::credentials::DefaultCredentialsChain, provider_config::ProviderConfig};
         use opendal::Configurator;

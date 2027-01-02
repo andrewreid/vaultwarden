@@ -890,6 +890,10 @@ pub async fn seed_cipher(
     let is_blob = data.is_blob();
     data.validate_content(is_blob)?;
     data.validate_type_data(is_blob)?;
+    if storage::ha_mode() && data.attachments.as_ref().and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        // It would write to the final key whatever is there, and save a size that nothing has checked
+        err!("Attachments can't be seeded in high-availability mode. Upload them instead")
+    }
 
     let mut cipher = Cipher::new(data.r#type);
     cipher.user_uuid = Some(user_id.clone());

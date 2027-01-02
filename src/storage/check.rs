@@ -9,7 +9,10 @@ use opendal::{ErrorKind, Operator};
 use rocket::http::Status;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use super::{ha_mode, is_fs_operator, upload, upload::Publication};
+use super::{
+    ha_mode, is_fs_operator, upload,
+    upload::{Failure, Publication},
+};
 use crate::{CONFIG, api::EmptyResult, config::PathType, crypto, error::Error};
 
 const PROBE_FOLDER: &str = ".probe";
@@ -44,12 +47,10 @@ enum Verdict {
 
 impl Verdict {
     fn of(error: &opendal::Error) -> Self {
-        if error.kind() == ErrorKind::Unsupported {
-            Self::Incapable(UNSUPPORTED)
-        } else if upload::is_temporary(error) {
-            Self::Unreachable
-        } else {
-            Self::Incapable(REFUSED)
+        match Failure::of(error) {
+            Failure::Unsupported => Self::Incapable(UNSUPPORTED),
+            Failure::Exists | Failure::Refused => Self::Incapable(REFUSED),
+            Failure::Unavailable => Self::Unreachable,
         }
     }
 }
@@ -174,8 +175,10 @@ pub(crate) fn states() -> serde_json::Value {
 }
 
 async fn check(folder: &str) -> Verdict {
-    let Ok(operator) = upload::operator(folder) else {
-        return Verdict::Incapable(REFUSED);
+    // Creates the folders that are missing, which a full disk can prevent
+    let operator = match upload::operator(folder) {
+        Ok(operator) => operator,
+        Err(error) => return Verdict::of(&error),
     };
     let is_local = is_fs_operator(&operator);
     // For this run only: what is left of an earlier one, such as a write that arrives late, says nothing about the storage
@@ -229,10 +232,9 @@ impl<'a> Probe<'a> {
     /// is only opened after the other was closed would say nothing about the rename that protects the file.
     async fn stage(&mut self) -> opendal::Result<()> {
         for content in &self.contents {
-            let mut writer = Publication::open(self.operator, self.folder, &self.key).await?;
-            let written = writer.write(content.clone()).await;
-            self.writers.push(writer);
-            written?;
+            // `remove()` has to find it even if the time limit ends this while it writes
+            self.writers.push(Publication::open(self.operator, self.folder, &self.key).await?);
+            self.writers.last_mut().expect("it was just added").write(content.clone()).await?;
         }
         Ok(())
     }
@@ -256,8 +258,12 @@ impl<'a> Probe<'a> {
         if self.operator.read(&self.key).await?.to_bytes() != self.contents[0] {
             return Ok(Verdict::Incapable(replaced));
         }
-        if first.sync_folders().await.is_err() {
-            return Ok(Verdict::Incapable(NOT_SYNCED));
+        if let Err(error) = first.sync_folders().await {
+            return Ok(if upload::is_refusal(&error) {
+                Verdict::Incapable(NOT_SYNCED)
+            } else {
+                Verdict::Unreachable
+            });
         }
         Ok(Verdict::Capable)
     }

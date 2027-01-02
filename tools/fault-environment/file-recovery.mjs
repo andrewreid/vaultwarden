@@ -790,7 +790,7 @@ test("interrupted uploads and deletions on two managed replicas", { timeout: 300
                 const target = await reserve[kind](user.A, { size });
                 const line = await row(target);
                 for (const [outcome, operations, status] of [["error", ["HEAD"], 503], ["error", [operation], 503], ["conflict", [operation], 503],
-                    ["denied", [operation], 400]]) {
+                    ["contended", [operation], 503], ["unsupported", [operation], 400], ["denied", [operation], 400]]) {
                     const answer = await refusing(outcome, operations, () => upload(user.A, target, fill("f", size)));
                     if (status === 503) unavailable(answer, `${kind} ${operation} ${outcome}`);
                     else ok(answer, status);
