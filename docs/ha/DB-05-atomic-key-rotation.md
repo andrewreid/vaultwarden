@@ -140,14 +140,15 @@ after that was corrected. The count is of both runs. The databases ran in Apple 
 another database, Linux or an opt-in.
 
 The push relay needs a server that trusts a certificate for the length of a test, which works on Linux. On macOS the
-suite reports that it ran without push, so that part is verified in CI.
+suite reports that it ran without push. The interrupted rotations were also run there on each database with a build that
+accepts a relay over HTTP, and CI runs them as they are.
 
 `consistency.test.mjs` has its three lines for this package at `TARGET`: *rotation, interrupted*, *rotation, item added
 meanwhile* and *password change, interrupted*.
 
 ### Mutants
 
-29 changes of the production code, each built and tested by itself. All are killed.
+30 changes of the production code, each built and tested by itself. All are killed.
 
 | # | Mutant | Killed by |
 |---:|---|---|
@@ -180,6 +181,7 @@ meanwhile* and *password change, interrupted*.
 | 27 | The signature key pair isn't saved | each step |
 | 28 | The upgrade token isn't stored on the membership | each step |
 | 29 | The account is saved over any key, MySQL | changes the profile |
+| 30 | Only the push of the logout is sent before the transaction | each step, and the answer to the commit is lost |
 
 The second and third survived at first. The trigger that refuses a write lost its count when the statement was undone, so
 every later write failed too and hid the ignored error. It keeps its count now.
@@ -222,6 +224,8 @@ transaction. DB-06 is changing where that happens for all transactions. Nothing 
   sends `encryptedByKeyId` and the account has a key id. With a new password the old tokens end with the rotation.
 - **Organization recovery and emergency takeover** still change the account in several steps, hazard 9 of DB-01. They don't
   rotate the user key. DB-01 has DB-05 as their owner *to confirm*, and that is still open.
+- **The push of a logout is an attempt.** After the commit the server asks the database whether the user has a device to
+  push to. If that fails it pushes nothing, as before, and the rotation still answers 200. The sockets don't depend on it.
 - **Folders have no revision in the request.** A folder that was renamed after the client's sync and before the request gets
   the name that the client had.
 - **The comparison of the account is strict.** Any revision between authentication and the lock refuses the rotation, such as

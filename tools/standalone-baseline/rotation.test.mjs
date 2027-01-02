@@ -126,7 +126,7 @@ async function listeners(t, vault, relay) {
     const { data } = await other.ok("GET", "/api/folders");
     const [{ id, name }] = data;
     if (!relay) t.diagnostic(`without push: ${pushSkip}`);
-    const pushed = () => (relay?.submissions ?? [])
+    const pushed = () => (relay ? relay.submissions : [])
         .filter(({ body }) => body.userId === vault.id)
         .map(({ body }) => body.type);
     let seen = 0;
@@ -143,6 +143,8 @@ async function listeners(t, vault, relay) {
             seen = pushed().length;
             return { sockets: events.map(({ Type }) => Type), pushes };
         },
+        // What was pushed since then, without a wait for more
+        unheardPushes: () => pushed().slice(seen),
         async pushedLogOut() {
             if (relay) await until("the relay has the logout", () => pushed().slice(seen).includes(LOG_OUT));
             seen = pushed().length;
@@ -154,8 +156,9 @@ const SILENCE = { sockets: [], pushes: [] };
 const UNAVAILABLE = { error: "temporarily_unavailable" };
 const COMMIT = /^COMMIT/;
 // Other than what a new connection starts with, as the pool replaces one that is lost in the background, and how the pool
-// finds out that one is lost
-const STATEMENT = /^(?!SET (?!TRANSACTION)|SELECT 1$)/;
+// finds out that one is lost. After the commit the server looks for a device to push to, and if that fails it pushes
+// nothing. The rotation is stored by then, so that isn't an interruption of it.
+const STATEMENT = /^(?!SET (?!TRANSACTION)|SELECT 1$|SELECT COUNT\(\*\) FROM .devices. .*push_token)/;
 
 const ROTATIONS = {
     "with a new password": { prepare: (vault) => vault.passwordRotation(), access: 401, refresh: 400 },
@@ -261,6 +264,7 @@ describe("a key rotation that is interrupted", { ...ownServer, concurrency: BACK
             const stored = rotated(previous, rotation);
             assert.deepEqual(await vault.snapshot([password, rotation.password]), stored);
             assert.equal(session.hub.hasPendingFrame, false, "nobody was told about what may not have happened");
+            assert.deepEqual(session.unheardPushes(), [], "nobody was sent a push either");
 
             const again = await rotation.send();
             // The session of the client itself ended with a new password. It logs in with that, and has the new key.

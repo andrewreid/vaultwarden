@@ -69,6 +69,7 @@ export async function startRelay(t) {
     return {
         directory,
         registrations,
+        submissions,
         config: (label) => ({
             PUSH_ENABLED: "true",
             PUSH_INSTALLATION_ID: label,
