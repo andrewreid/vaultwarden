@@ -86,6 +86,7 @@ They are [J0 of FND-02](FND-02-service-objectives.md#job-takeover), which is sti
 | It is renewed | 20 s after the last renewal that worked, and once more at 40 s if that failed | The process, steady |
 | The holder stops | 50 s after the last renewal that worked, counted from **before** it was asked for | The process, steady |
 | PostgreSQL ends a transaction of a job in which nothing happens | 10 s (`idle_in_transaction_session_timeout`, only for this transaction) | The database |
+| PostgreSQL ends a handler transaction's lock wait (`DbConn::transaction`, DB-06) | 5 s (`lock_timeout`, only for this transaction) | The database |
 | PostgreSQL ends a statement of the store itself that waits for a lock | 10 s (`lock_timeout`, only for this transaction) | The database |
 
 The clock of the process can't be set, and never decides whether a claim is valid. It only makes the holder stop early.
@@ -154,7 +155,9 @@ PostgreSQL rolls back what it closes. The handler gets an error, as with a lost 
 has hung for ten seconds or more, for example because it waits for a synchronous standby, and is ended like anything else. It
 can be stored all the same, before the takeover, while the handler gets an error. [The table](#the-jobs) says what that means.
 
-The settings above are `SET LOCAL`, so they end with the transaction, and no request ever has them.
+The settings above are `SET LOCAL`, so they end with the transaction and do not leak onto pooled connections.
+The five-second lock timeout also applies to ordinary request transactions through `DbConn::transaction`; the
+ten-second idle timeout and run mark apply only to leased handler transactions.
 
 #### Why it isn't done differently
 
@@ -300,7 +303,9 @@ They have the job, its time, the process UUID and the generation, and neither ro
 - **A large purge isn't limited by this** as long as its claim is renewed. If it isn't, such as with a pool that is used up, the
   statement is rolled back and the next generation starts over. All purges but those of events, SSO logins and Send codes
   have a transaction for each row, and keep what they have done.
-- **A handler can wait for a lock for as long as its claim is renewed**, as before. It has no `lock_timeout` of its own.
+- **Handler transactions through `DbConn::transaction` have DB-06's five-second lock timeout.** A timed-out item
+  transaction rolls back; handlers such as Send purge log the failure and continue with later items. JOB-05 owns retry.
+  The job store's own statements retain their ten-second lock timeout. Renewing a claim does not extend a lock wait.
 - **Each server needs its own database sessions.** A pooler that gives the session of a transaction to another client right after
   it would undo what `let_go` is for. BUS-03 excludes those already.
 - **No more than 2³¹ runs** in a database, for the `id`. That is enough for ten jobs in each second for six years.

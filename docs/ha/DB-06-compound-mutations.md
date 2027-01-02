@@ -131,6 +131,9 @@ SQLite retains DB-04's `BEGIN IMMEDIATE` writer lock. InnoDB retains its ordered
 mutation read. `RevisionScope::Ciphers` resolves the union of owners, organization members and actor for mixed-item
 batches rather than extending the lock set item by item. PostgreSQL transactions batch `BEGIN` and
 `SET LOCAL lock_timeout = '5s'` in one round trip. The setting expires at commit/rollback, including pooled reuse.
+This includes leased job handler transactions: a timed-out item rolls back, and handlers such as Send purge log
+and continue to later items; JOB-05 owns retry. The job store's separate transactions keep their own ten-second
+lock timeout. JOB-04's ten-second idle timeout and run mark remain specific to leased handler transactions.
 This is a per-lock acquisition deadline, not a statement or HTTP deadline. A request may wait for several distinct
 locks. Other unconverted routes listed in the hand-offs can make multiple transactions; bulk collection access
 updates now use one outer transaction for all collections and assignments. `DbPool::get` also has a configured `DATABASE_TIMEOUT` for waiting on its permit and for native pool
@@ -1082,3 +1085,25 @@ DB-06 subset was repeated after this merge, as requested. Full baselines and fea
 
 The post-JOB-04 PostgreSQL rerun passed **100**, skipped **1** (SQLite/S3 cleanup prerequisite), failed **0**,
 in 117.6 seconds. Application and matching test executable hashes are retained in the round-three evidence.
+
+
+### JOB-04 handler timeout expectation correction
+
+CI on `28121268` exposed a stale JOB-04 test expectation: a leased handler transaction expected no lock timeout,
+but DB-06 sets `SET LOCAL lock_timeout = '5s'` before JOB-04 adds its ten-second idle timeout. Production behavior
+is unchanged. The assertion now requires `t 5s 10s 1`; both commit and rollback still require the pooled session to
+return to `f 0 0 0`. The job store's separate Diesel transactions retain their ten-second lock timeout, including
+recovery; takeover does not depend on an unlimited handler lock wait. The JOB-04 timing and limits text now agrees.
+
+Built application/test executables with CI's `--features postgresql,s3`, four build jobs and debug info disabled.
+Ran the entire PostgreSQL provider-contract step on macOS / Apple containers, sequentially, with two CPU / 2 GiB:
+`VW_BASELINE_TEST_BIN=<postgresql,s3-test-bin> node --test --test-concurrency=1
+ tools/fault-environment/bus-03.test.mjs tools/fault-environment/job-03.test.mjs tools/fault-environment/job-04.test.mjs`.
+Result: **29 runner passes, zero skips/failures** in 100.3 s, including the JOB-03 store contract, all 20 JOB-04 lease
+contract tests, real-handler audit and takeover tests. Platform-specific Linux push behavior remains with CI.
+
+The first `^DB-06` PostgreSQL run passed 99, skipped one, but could not find the pool-reuse Rust capsule in the
+PostgreSQL-only test executable: that capsule is gated by both SQLite and PostgreSQL. Rebuilt only the capsule
+carrier with `sqlite,postgresql,s3` and repeated the full `run.sh postgresql --test-name-pattern=^DB-06` command
+against the unchanged PostgreSQL application. Result: **100 passed, one cleanup prerequisite skip, zero failures**
+in 119.4 s, including the commit/rollback/pool-reuse capsule. Formatting, spelling and diff checks passed.
