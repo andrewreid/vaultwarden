@@ -160,7 +160,7 @@ impl PostgresNotificationBus {
     }
 
     pub(super) fn is_ready(&self) -> bool {
-        !self.worker.is_finished() && *self.readiness.borrow()
+        !self.worker.is_finished() && !self.recovery.is_finished() && *self.readiness.borrow()
     }
 
     /// Read before inserting the socket in the local registry, then register its baseline immediately
@@ -229,6 +229,9 @@ impl PostgresPublisher {
     }
     #[allow(dead_code, reason = "selected by the lab until CFG-05")]
     fn cover_store(&self, store: &crate::db::notification_edges::Store) {
+        if crate::db::notification_edges::mutant("coverage-never-sent") {
+            return;
+        }
         let edges: Vec<_> = store.users().iter().filter_map(|user| store.take(user)).collect();
         for payload in WireEnvelope::covered(self.origin, &edges) {
             self.enqueue(payload);
@@ -246,13 +249,34 @@ impl PostgresPublisher {
 
     fn deliver(&self, mut envelope: NotificationEnvelope<'_>) {
         let edges = std::mem::take(&mut envelope.edges);
-        let accepted = self.local().deliver(envelope);
+        let registered = if crate::db::notification_edges::mutant("cover-rejected-queue") {
+            self.users
+                .map
+                .iter()
+                .map(|entry| {
+                    (
+                        crate::db::models::UserId::from(entry.key().clone()),
+                        entry.value().iter().map(|(id, _)| *id).collect(),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let delivered = self.local().deliver(&envelope);
+        let accepted = if crate::db::notification_edges::mutant("cover-rejected-queue") {
+            registered
+        } else {
+            delivered
+        };
+        if crate::db::notification_edges::mutant("edge-ignore") {
+            return;
+        }
+        let accepted: std::collections::HashMap<_, _> = accepted.into_iter().collect();
         let mut refreshes = self.refreshes.lock().unwrap();
         for edge in edges {
-            for (user, ids) in &accepted {
-                if *user == edge.user {
-                    refreshes.cover(user, ids, edge.previous, edge.committed);
-                }
+            if let Some(ids) = accepted.get(&edge.user) {
+                refreshes.cover(&edge.user, ids, edge.previous, edge.committed);
             }
         }
     }
@@ -361,6 +385,11 @@ impl Writer {
         let mut config = self.config.clone();
         let name = format!("{}-{suffix}", config.get_application_name().unwrap_or("vaultwarden"));
         config.application_name(&name);
+        if suffix == "bus-revisions" {
+            let options =
+                format!("{} -c statement_timeout=2000 -c lock_timeout=2000", config.get_options().unwrap_or(""));
+            config.options(options);
+        }
         timeout(IO_TIMEOUT, config.connect(self.tls.clone())).await.map_err(|_| ())?.map_err(|_| ())
     }
 }
@@ -377,7 +406,9 @@ async fn listen(writer: &Writer, delivery: &PostgresPublisher, ready: &watch::Se
                 check_writer(&client, true).await?;
                 subscribed = Some(Instant::now());
                 if resubscribing {
-                    refresh.notify_one();
+                    if !crate::db::notification_edges::mutant("no-restore-comparison") {
+                        refresh.notify_one();
+                    }
                     info!("PostgreSQL notification subscription restored; requested refresh");
                 }
                 ready.send_replace(true);
@@ -430,7 +461,11 @@ fn deliver_received(payload: &str, delivery: &PostgresPublisher, refresh: &Notif
     match WireEnvelope::decode(payload) {
         Some(event) if event.2 != delivery.origin => event.deliver(delivery, refresh),
         Some(_) => (),
-        None => refresh.notify_one(),
+        None => {
+            if !crate::db::notification_edges::mutant("malformed-ignore") {
+                refresh.notify_one();
+            }
+        }
     }
 }
 
@@ -446,7 +481,14 @@ async fn recover_approvals(client: &Client, delivery: &PostgresPublisher) -> Res
     if requests.is_empty() {
         return Ok(());
     }
-    let rows = client.query(APPROVALS, &[&requests]).await.map_err(|_| ())?;
+    let query = if crate::db::notification_edges::mutant("approval-unapproved") {
+        APPROVALS.replace("AND approved = true ", "")
+    } else if crate::db::notification_edges::mutant("approval-consumed") {
+        APPROVALS.replace("AND authentication_date IS NULL", "")
+    } else {
+        APPROVALS.to_owned()
+    };
+    let rows = client.query(&query, &[&requests]).await.map_err(|_| ())?;
     for row in rows {
         // Identifiers only, exactly the ordinary anonymous frame. Retrieval still checks the independent
         // access code, device type and client IP. Never read keys or proof material into the transport.
@@ -461,6 +503,9 @@ async fn recover_approvals(client: &Client, delivery: &PostgresPublisher) -> Res
 // Keep admission evidence for both sessions here. CFG-05 will also verify the
 // deployment identity on each new session before LISTEN or NOTIFY.
 async fn check_writer(client: &Client, subscribed: bool) -> Result<(), ()> {
+    if crate::db::notification_edges::mutant("writer-check-skipped") {
+        return Ok(());
+    }
     timeout(IO_TIMEOUT, async {
         if !client.query_one(crate::db::writer::WRITER_QUERY, &[]).await.map_err(|_| ())?.get::<_, bool>(0) {
             return Err(());
@@ -576,7 +621,7 @@ async fn next_publication(
 }
 
 #[cfg(test)]
-pub(super) use tests::{lab_bus, lab_register, lab_revision};
+pub(super) use tests::{lab_bus, lab_register, lab_revision, lab_routes};
 
 #[allow(dead_code, reason = "CFG-05 will attach the selected bus to the response fairing")]
 pub(super) fn cover_request(store: &crate::db::notification_edges::Store) {

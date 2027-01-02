@@ -1,0 +1,27 @@
+{
+  "utc": "2027-01-02T16:30:22.073303+00:00",
+  "kernel": "6.18.62",
+  "binarySha256": "ab1abe00bdc95b4a7350c5ca13cabf0220734bc44f430cbeca317772db7e5b20",
+  "visibleCpus": 3,
+  "memoryTotalKiB": 3120140,
+  "results": [
+    {
+      "repetition": 1,
+      "faultUtc": "2027-01-02T16:30:12.332620+00:00",
+      "droppedListenerTuples": 2,
+      "dropDirections": 2,
+      "keepalives": false,
+      "lostEvents": 2,
+      "detectedMs": 6624.943961999999,
+      "subscribedMs": 6471.070128000001,
+      "recoveryHintMs": 9280.131130000002,
+      "committedRevision": "2027-01-02 16:30:12.604831",
+      "delivered": [
+        1,
+        1
+      ],
+      "recoveredRevision": "2027-01-02 16:30:12.604831",
+      "postgresql": "18.7 (Debian 18.7-1.pgdg13+5)"
+    }
+  ]
+}

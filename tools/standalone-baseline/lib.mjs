@@ -389,6 +389,7 @@ export async function signUp(recorder, name) {
 export class Hub {
     #messages = [];
     #socket;
+    #waiters = [];
 
     // It is closed at the end of the test `t`, whether that passes or not.
     static async connect(t, url) {
@@ -397,7 +398,10 @@ export class Hub {
         hub.#socket = socket;
         t.after(() => socket.close());
         socket.binaryType = "arraybuffer";
-        socket.onmessage = ({ data }) => hub.#messages.push(data);
+        socket.onmessage = ({ data }) => {
+            const waiting=hub.#waiters.shift();
+            if(waiting)waiting.deliver(data);else hub.#messages.push(data);
+        };
         const name = url.split("?")[0];
         await within(`connecting to ${name}`, new Promise((resolve, reject) => {
             socket.onopen = resolve;
@@ -417,7 +421,15 @@ export class Hub {
     }
 
     async nextFrame(description = "the hub sends a message", timeout) {
-        const frame = await until(description, () => this.#messages.shift(), timeout);
+        // Thousands of independent clients must not poll on the SQL proxy's event loop every 25 ms.
+        const frame = this.#messages.length ? this.#messages.shift() : await new Promise((resolve,reject)=>{
+            const waiting={deliver:(data)=>{clearTimeout(timer);resolve(data);}};
+            const timer=setTimeout(()=>{
+                this.#waiters=this.#waiters.filter((entry)=>entry!==waiting);
+                reject(new Error(`Timed out waiting until ${description}`));
+            },timeout??TIMEOUT_MS);
+            this.#waiters.push(waiting);
+        });
         if (!(frame instanceof ArrayBuffer)) throw new Error("Expected a binary WebSocket frame");
         return Buffer.from(frame);
     }

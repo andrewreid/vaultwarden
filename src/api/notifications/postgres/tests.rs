@@ -462,7 +462,7 @@ async fn postgres_bus_revision_edges_form_one_chain() {
     .await;
     let initial = User::revision_date(&user.uuid, &conn).await.unwrap();
     let mut tasks = Vec::new();
-    for kind in 0..6 {
+    for kind in 0..8 {
         let pool = pool.clone();
         let owner = user.uuid.clone();
         let other = peer.uuid.clone();
@@ -470,7 +470,7 @@ async fn postgres_bus_revision_edges_form_one_chain() {
             let conn = pool.get().await.unwrap();
             let mut captured = Vec::new();
             for _ in 0..20 {
-                match kind % 3 {
+                match kind % 4 {
                     0 => conn
                         .transaction(RevisionScope::user(&owner), async || {
                             User::try_update_uuid_revision(&owner, &conn).await
@@ -483,7 +483,7 @@ async fn postgres_bus_revision_edges_form_one_chain() {
                         })
                         .await
                         .unwrap(),
-                    _ => {
+                    2 => {
                         let mut send = VaultSend::new(
                             SendType::Text,
                             SendAuthType::Password,
@@ -501,6 +501,7 @@ async fn postgres_bus_revision_edges_form_one_chain() {
                         );
                         send.save(&conn).await.unwrap();
                     }
+                    _ => User::try_update_uuid_revision(&owner, &conn).await.unwrap(),
                 }
                 captured.extend(conn.notification_edges.drain_committed());
             }
@@ -512,7 +513,7 @@ async fn postgres_bus_revision_edges_form_one_chain() {
         edges.extend(task.await.unwrap().into_iter().filter(|edge| edge.user == user.uuid));
     }
     edges.sort_unstable_by_key(|edge| edge.committed);
-    assert_eq!(edges.len(), 120);
+    assert_eq!(edges.len(), 160);
     let mut mark = initial;
     for edge in edges {
         assert_eq!(edge.previous, mark, "no fork, missing edge, duplicate, or stale lock snapshot");
@@ -534,4 +535,21 @@ async fn malformed_envelope_requests_comparison_but_own_echo_does_not() {
     assert!(timeout(Duration::from_millis(20), refresh.notified()).await.is_ok());
     deliver_received(&WireEnvelope::gap(publisher.origin), &publisher, &refresh);
     assert!(timeout(Duration::from_millis(20), refresh.notified()).await.is_err());
+}
+
+/// Only mounted by the selected-bus lab: exercise response coverage without changing a real API's semantics.
+#[post("/__bus05/coverage/<user>?<status>")]
+async fn coverage_probe(
+    user: UserId,
+    status: u16,
+    conn: crate::db::DbConn,
+) -> Result<rocket::http::Status, crate::Error> {
+    conn.transaction(crate::db::RevisionScope::user(&user), async || {
+        crate::db::models::User::try_update_uuid_revision(&user, &conn).await
+    })
+    .await?;
+    Ok(rocket::http::Status::new(status))
+}
+pub(in crate::api::notifications) fn lab_routes() -> Vec<rocket::Route> {
+    routes![coverage_probe]
 }

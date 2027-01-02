@@ -1,0 +1,956 @@
+[
+  {
+    "file": "vw-fault-evidence-3Z3gxS/capacity-fixture.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "1adcb33f83d3b1e0ac49eb57efabfe674f30acf5ad5443a014b1bbf7a2107412",
+    "bytes": 1249
+  },
+  {
+    "file": "vw-fault-evidence-3Z3gxS/capacity-http.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "f3d1510871d5665f26f6dee84310a8aacb4f56adae8bb2fc37148ca65b2779de",
+    "bytes": 1164
+  },
+  {
+    "file": "vw-fault-evidence-3Z3gxS/capacity-refresh.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "9a712e9b4e90b80d42a66773d9f5e2b6ad98400cd73b38a7d38f5417d969c199",
+    "bytes": 7953
+  },
+  {
+    "file": "vw-fault-evidence-3Z3gxS/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "9c85ec1165794da2fad2864b66c4c2aba07201ed49aa06c2bbd7688f188eb107",
+    "bytes": 711
+  },
+  {
+    "file": "vw-fault-evidence-3wS5SP/capacity-fixture.ndjson",
+    "role": "investigative capacity-worker-measured.log",
+    "sha256": "beaa01481c745011ecc654c2ca2651c77bbe4551c5a227bfdf3eec511a8a8648",
+    "bytes": 1249
+  },
+  {
+    "file": "vw-fault-evidence-3wS5SP/capacity-http.ndjson",
+    "role": "investigative capacity-worker-measured.log",
+    "sha256": "2702fd59a70618d59466f9573cc9a1cae5619d2f3b794e8df9efb3ad175ff520",
+    "bytes": 1246
+  },
+  {
+    "file": "vw-fault-evidence-3wS5SP/capacity-refresh.ndjson",
+    "role": "investigative capacity-worker-measured.log",
+    "sha256": "087a8dfd4a08b5f33f91cfa79d88ea821758d99b2eb4c8ad9bbd1e62a709d3f3",
+    "bytes": 591656
+  },
+  {
+    "file": "vw-fault-evidence-3wS5SP/timeline.ndjson",
+    "role": "investigative capacity-worker-measured.log",
+    "sha256": "4ab2a98908c48df849c59fdb8f9e07d3f296ad78ef92ffb53f89c6b67eb71d20",
+    "bytes": 161105
+  },
+  {
+    "file": "vw-fault-evidence-4aERD3/cohort.ndjson",
+    "role": "acceptance-60-final.log",
+    "sha256": "96ede023712322c38070a568c861403d2ab547895a0e15f0dd21fad2c007a46a",
+    "bytes": 1297
+  },
+  {
+    "file": "vw-fault-evidence-4aERD3/cost-changing.ndjson",
+    "role": "acceptance-60-final.log",
+    "sha256": "726fe5853464760bf684349e52f9375ca7b550815d86908bb496b9e5f31f38e4",
+    "bytes": 208931
+  },
+  {
+    "file": "vw-fault-evidence-4aERD3/cost-ordinary.ndjson",
+    "role": "acceptance-60-final.log",
+    "sha256": "a6865e405f8f7586990388a70e1b170d498424494439856b336304f5b2f64e2b",
+    "bytes": 86701
+  },
+  {
+    "file": "vw-fault-evidence-4aERD3/cost-setup.ndjson",
+    "role": "acceptance-60-final.log",
+    "sha256": "128c8a86d376011a6cd1c79c8b064ef7c87190a48f69ddbca15a3f82aaea62ff",
+    "bytes": 1947868
+  },
+  {
+    "file": "vw-fault-evidence-4aERD3/timeline.ndjson",
+    "role": "acceptance-60-final.log",
+    "sha256": "fda1eeb46ea9473cb80e242676584ec8b5ff56b31f13be28ce2a347233d42709",
+    "bytes": 615431
+  },
+  {
+    "file": "vw-fault-evidence-4aERD3/uncovered.ndjson",
+    "role": "acceptance-60-final.log",
+    "sha256": "d97d581d2987db7e8d5dd480434367fb899f38a34bd352785746f53cce2f6d39",
+    "bytes": 653
+  },
+  {
+    "file": "vw-fault-evidence-5Jf0zK/cohort.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "5a5e84e33fb22b1c97d3a48879aa6333401d65e0aea023d4a9810d6806198289",
+    "bytes": 1277
+  },
+  {
+    "file": "vw-fault-evidence-5Jf0zK/cost-changing.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "7a5b1cd0c2c6f72c8cc8452ee591fe09197b45f407b879e6b9700afccad12c72",
+    "bytes": 208580
+  },
+  {
+    "file": "vw-fault-evidence-5Jf0zK/cost-setup.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "c9675ede62e2af9c8682d3a1619e189b3c58c7fa99619884cf81c80fb2bc0616",
+    "bytes": 95700
+  },
+  {
+    "file": "vw-fault-evidence-5Jf0zK/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "81f417c038ab33b907881b3239e81ab5ce20ee79e9b2a820b3fff005e91676a8",
+    "bytes": 1043
+  },
+  {
+    "file": "vw-fault-evidence-5Jf0zK/uncovered.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "111a2a4d19483d6d3ccb13948b7b00a649872fe95c427f6a8247404405c32428",
+    "bytes": 653
+  },
+  {
+    "file": "vw-fault-evidence-8mV3R6/bus05-reset.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "129638c854e7f337e995c16564de1ac498470d25c3c7bfac09c57a7fbd290280",
+    "bytes": 3845
+  },
+  {
+    "file": "vw-fault-evidence-8mV3R6/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "39f59d0d01cdb2d3ce90d43bb6c76938f2e5fd14f3c0ccdef8598f170120824f",
+    "bytes": 2719
+  },
+  {
+    "file": "vw-fault-evidence-9iWL6X/bus05-read-failure.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "90d2f15e88ce96346eb88b31ce49d3440102cc01ca87fb60579d5d34c2a85da6",
+    "bytes": 844
+  },
+  {
+    "file": "vw-fault-evidence-9iWL6X/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "059916ce80f92e82f7b663f0d322ff778cec16842e6833ffb913b9c26bb2411a",
+    "bytes": 1181
+  },
+  {
+    "file": "vw-fault-evidence-AWgDzs/bus05-origin.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "a9215697541d10e9d2b4b056c4a62ae6f581d500bd23934a45d94192b58ec4db",
+    "bytes": 1470
+  },
+  {
+    "file": "vw-fault-evidence-AWgDzs/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "ce167dd07aa902ba207f89d110efdeddd8eeaec27155c866160135e78dc6f3e7",
+    "bytes": 863
+  },
+  {
+    "file": "vw-fault-evidence-AenWCp/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "9474799263922946dede9f6d922c944b7e587eb1efbd8d6fa6a8a84175c3d508",
+    "bytes": 1196
+  },
+  {
+    "file": "vw-fault-evidence-BhTkzv/bus05-approval-negative.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "78ba3b526c043cc2154d5aa4f82d672c29b2907cfc0f238ac7fc21314f5b65dc",
+    "bytes": 2342
+  },
+  {
+    "file": "vw-fault-evidence-BhTkzv/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "75d88a7ab9dccfe36350a361f172d6365020399af044bfaad8cb278e019ce9b9",
+    "bytes": 875
+  },
+  {
+    "file": "vw-fault-evidence-DJichm/cohort.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "4572a709284e6710c9fccf7def647b5c24dbba7963d0e7688af493e9e3f68495",
+    "bytes": 1277
+  },
+  {
+    "file": "vw-fault-evidence-DJichm/cost-changing.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "7c60e5b3ea1014becd698615fa80b08246caf131945ff440cf0cdfe2092fd091",
+    "bytes": 208574
+  },
+  {
+    "file": "vw-fault-evidence-DJichm/cost-setup.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "5a0bd5b53e57a1251119f6c0c4ed706a630285c7d0bd276a53328cab9cfb806f",
+    "bytes": 147508
+  },
+  {
+    "file": "vw-fault-evidence-DJichm/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "736c8400e280ed2456d5a15bb533af380e85f8cd5d88fde8fdc6bec7f52cb67f",
+    "bytes": 1048
+  },
+  {
+    "file": "vw-fault-evidence-DJichm/uncovered.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "f8a2dd6e906cf362bc837233d452ae868e9c0cd649e3b9d55024f0837bb9acbb",
+    "bytes": 653
+  },
+  {
+    "file": "vw-fault-evidence-EjwdOR/bus05-registration.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "8d26045d06fbf542b81442731faba76b2b6183253c856e8a5762c3628195a7cf",
+    "bytes": 1587
+  },
+  {
+    "file": "vw-fault-evidence-EjwdOR/timeline.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "eb9e95751e01941209ab60c630c12d551888cd1cf5f3b443ec90c218becb98c0",
+    "bytes": 1366
+  },
+  {
+    "file": "vw-fault-evidence-GRqF8l/bus05-approval-negative.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "385a200ec8f10c6cb2bcd2a17898730fe175986a62b0f9f82ebdc43be96ad10b",
+    "bytes": 1494
+  },
+  {
+    "file": "vw-fault-evidence-GRqF8l/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "490aff0b8260f12d5e6890e20fba85a6bda4bf24f5c9f1187ad41275aba60bf9",
+    "bytes": 707
+  },
+  {
+    "file": "vw-fault-evidence-HLV9jb/timeline.ndjson",
+    "role": "job-04-db06-final.log",
+    "sha256": "de3e577beb94ae49f8964372cd2b97a6713c510db2cdca4d55bb8b8df210f805",
+    "bytes": 1905
+  },
+  {
+    "file": "vw-fault-evidence-HdJ3Tn/cohort.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "12dba91cf5775ec2e3920acf635e48992b5941c93895fd96b17093ef499387ef",
+    "bytes": 1277
+  },
+  {
+    "file": "vw-fault-evidence-HdJ3Tn/cost-changing.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "2bbd07ecd42fc12194475753c7cb4bc24014fe841361a9ff8c584e5144bb0b20",
+    "bytes": 208436
+  },
+  {
+    "file": "vw-fault-evidence-HdJ3Tn/cost-setup.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "dda0825e8a95f8a00cb8ce4af098959cb7d034a9b9b2c4dc99618c304b5842c2",
+    "bytes": 582850
+  },
+  {
+    "file": "vw-fault-evidence-HdJ3Tn/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "2dab8cfffdbef35fbf22d7317281a1b4466bce4367e919e0ec4fcc502a1b7ba5",
+    "bytes": 214496
+  },
+  {
+    "file": "vw-fault-evidence-HdJ3Tn/uncovered.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "e71da999c073039594162c7654334c06eb321a7c67e0fb948b0fe2f21842327d",
+    "bytes": 653
+  },
+  {
+    "file": "vw-fault-evidence-JCh3Gd/timeline.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "fc0036a8d6b4622933514e21d8d4cf1fe6a527d632636b94e16feb2ab04a63d1",
+    "bytes": 1225
+  },
+  {
+    "file": "vw-fault-evidence-K6vpRa/audience-fixture.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "816c9e3e488be1fb3d432d8f693ac3d81ef93150b4c00475cb9eb9d3a587c946",
+    "bytes": 863
+  },
+  {
+    "file": "vw-fault-evidence-K6vpRa/audience-http.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "41165691eb6239aa80fb6ffe217a37d5083d786b9eb8ebf0bbb152d6137a14b1",
+    "bytes": 1123
+  },
+  {
+    "file": "vw-fault-evidence-K6vpRa/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "2102e25c50dd39a5a9ae2c1d0928fe3fdf09bdab8df254679d1e64d9b2fbf0e6",
+    "bytes": 711
+  },
+  {
+    "file": "vw-fault-evidence-M06XQL/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "3d184de13d77304fe30ed276a36186fd426b351f5526d115afd738fbf69bd195",
+    "bytes": 1222
+  },
+  {
+    "file": "vw-fault-evidence-MYjZGa/bus05-response-coverage.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "44cc09f8c2404e1e012d0e5774a701a06c45f7506f7e733d5411625d9f52453b",
+    "bytes": 1694
+  },
+  {
+    "file": "vw-fault-evidence-MYjZGa/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "e480058de3df446518c8c4babbed033b0ec46ef7afc8b54050d6bc6719d1b290",
+    "bytes": 711
+  },
+  {
+    "file": "vw-fault-evidence-N6PlMM/bus-03-enrollment.ndjson",
+    "role": "bus-03-db06-final.log",
+    "sha256": "d5e80eeb3e3b9462f89266c8b2e7db2167b08483ee4f5f3014635032730dae51",
+    "bytes": 828
+  },
+  {
+    "file": "vw-fault-evidence-N6PlMM/bus-03-organization.ndjson",
+    "role": "bus-03-db06-final.log",
+    "sha256": "5aefcd54bee754a7ca8e6daa7d177787d7dcc608552054b472592e0dae40a4fb",
+    "bytes": 411
+  },
+  {
+    "file": "vw-fault-evidence-N6PlMM/bus-03-writes.ndjson",
+    "role": "bus-03-db06-final.log",
+    "sha256": "536736344cd254c5e36ac343b7fb979e7d88e0e14329822734e72413fe813293",
+    "bytes": 3738
+  },
+  {
+    "file": "vw-fault-evidence-N6PlMM/timeline.ndjson",
+    "role": "bus-03-db06-final.log",
+    "sha256": "81d0d0dc11e0c078026d6ff224be2b8b9a5f043f78f1c71b4bc07aa17b76f906",
+    "bytes": 1877
+  },
+  {
+    "file": "vw-fault-evidence-NqCvNc/capacity-fixture.ndjson",
+    "role": "investigative capacity-refined.log",
+    "sha256": "48484dd611c9f0a677d808edfd9241e1d85ee7637e487fa894f17820f8e1a82c",
+    "bytes": 1249
+  },
+  {
+    "file": "vw-fault-evidence-NqCvNc/capacity-http.ndjson",
+    "role": "investigative capacity-refined.log",
+    "sha256": "e5d8b3f484919ea719ff29d4648832e487989f23b96cb8f0be1bff2ae617e57c",
+    "bytes": 1246
+  },
+  {
+    "file": "vw-fault-evidence-NqCvNc/capacity-refresh.ndjson",
+    "role": "investigative capacity-refined.log",
+    "sha256": "7b3401227dd7162aa0afb274a522a2578a17bea15332cd155271f03d0efa84b8",
+    "bytes": 1228121
+  },
+  {
+    "file": "vw-fault-evidence-NqCvNc/timeline.ndjson",
+    "role": "investigative capacity-refined.log",
+    "sha256": "56ac9533c1403f4bff5b85524058455b6ca1f1e77c1d937b28458dd963056373",
+    "bytes": 327905
+  },
+  {
+    "file": "vw-fault-evidence-Nt6TgD/timeline.ndjson",
+    "role": "job-04-db06-final.log",
+    "sha256": "4b04dfeff0a283b82ad96dc0b54eef36bad65027fc917e9365b61376d3c954a2",
+    "bytes": 4410
+  },
+  {
+    "file": "vw-fault-evidence-NukXzU/capacity-fixture.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "e8a04adea84cb9cc051d9e8a52f052e115b548939467b73f31511bbcaf6cc86a",
+    "bytes": 1249
+  },
+  {
+    "file": "vw-fault-evidence-NukXzU/capacity-http.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "cca7b1c08406854c5108cfbbff1e63ea9c694ccf8e67b6dcb919ebc5e8cae247",
+    "bytes": 1164
+  },
+  {
+    "file": "vw-fault-evidence-NukXzU/capacity-refresh.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "79594d60764992c7ddebe2aa8e2be6ddf190726c7457fef94ca22b8505dbe1e2",
+    "bytes": 7953
+  },
+  {
+    "file": "vw-fault-evidence-NukXzU/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "3df644d5c18576ed5b963b8ca19147ce9033dd22a2b129076ac2ba9a39d77757",
+    "bytes": 715
+  },
+  {
+    "file": "vw-fault-evidence-PJnLGr/cohort.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "f72c4ff7c361b6c5f48d366dc1a90e38d0b04530a70cdade5ec66df7e5ad93af",
+    "bytes": 1277
+  },
+  {
+    "file": "vw-fault-evidence-PJnLGr/cost-changing.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "d179e47b09c780fd53bdf75e58e9a854cc26fd6efc7754ff91a5b933460559f6",
+    "bytes": 208424
+  },
+  {
+    "file": "vw-fault-evidence-PJnLGr/cost-setup.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "a45063bfc8da4e4bdd230bb334fccdf2c66ece0f7c8d62920d8d06c7f17eb6b6",
+    "bytes": 120856
+  },
+  {
+    "file": "vw-fault-evidence-PJnLGr/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "93b5480931aaadf19dcbe73c4d2162f1c28a0cd914c11f7fe6507316c8748b99",
+    "bytes": 1035
+  },
+  {
+    "file": "vw-fault-evidence-PJnLGr/uncovered.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "748b4b634555eb9a9910c47418e0cc9bd266aad81d1537ab41833d14812e607d",
+    "bytes": 653
+  },
+  {
+    "file": "vw-fault-evidence-PVRLv6/capacity-fixture.ndjson",
+    "role": "investigative capacity-worker-measured.log",
+    "sha256": "22a6e1e5b1a79977730db3f30849d8725e5f5107607ad8996e838edb4d6bf774",
+    "bytes": 1259
+  },
+  {
+    "file": "vw-fault-evidence-PVRLv6/capacity-http.ndjson",
+    "role": "investigative capacity-worker-measured.log",
+    "sha256": "e7252a5d346eed503eae3248e91a12344ec0c4acb9b99b9478ced108249e840a",
+    "bytes": 1255
+  },
+  {
+    "file": "vw-fault-evidence-PVRLv6/capacity-refresh.ndjson",
+    "role": "investigative capacity-worker-measured.log",
+    "sha256": "5a5f01d32b90d57f5ffaad3a7463830b5e416d18e4571da8091ba6c8af3970d6",
+    "bytes": 592444
+  },
+  {
+    "file": "vw-fault-evidence-PVRLv6/timeline.ndjson",
+    "role": "investigative capacity-worker-measured.log",
+    "sha256": "4d616866ba1a3aa27890841ec4375ff6f29b388ed73e4593d8b460bf15dcf56c",
+    "bytes": 161145
+  },
+  {
+    "file": "vw-fault-evidence-SKsEym/timeline.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "0421967277be934c62938c42d9e8b03f2be4f299039f31a43a27f70b083a69b8",
+    "bytes": 715
+  },
+  {
+    "file": "vw-fault-evidence-SrYs9e/bus05-origin.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "6a8ec69ba11f30aa1f2e89e62911a47908ce4fa1730d404f35a4b4e393bb2780",
+    "bytes": 1939
+  },
+  {
+    "file": "vw-fault-evidence-SrYs9e/timeline.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "897015ae8d49d563ab94fc4e211b2012eff3373cedaec7cad82a1db3d89bad66",
+    "bytes": 1684
+  },
+  {
+    "file": "vw-fault-evidence-U7lI7h/bus05-writer.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "792750a650502b220565f1f0c2de038698c1cd5979c6a16fee7559ccf69a3ded",
+    "bytes": 1581
+  },
+  {
+    "file": "vw-fault-evidence-U7lI7h/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "6fafe8fbaba2f7a4072e72c071df6dd038247c33038ab903ae9992f47f6bc7eb",
+    "bytes": 2384
+  },
+  {
+    "file": "vw-fault-evidence-UNbuhs/bus05-read-isolation.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "e7a66170b007ea9e1b98f9e4f6064346f1375557b4bfefc5fe910a388a5b5e89",
+    "bytes": 1602
+  },
+  {
+    "file": "vw-fault-evidence-UNbuhs/timeline.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "872528f6056e0a73a4943303076fccb37521e9dd169ce740227e18a6b436f8fd",
+    "bytes": 1620
+  },
+  {
+    "file": "vw-fault-evidence-VAkMAh/bus05-read-failure.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "fbdc7a274e705c787e86ceb51c60f99d7e95ca4c7246b736de8eebf56ec8c87d",
+    "bytes": 844
+  },
+  {
+    "file": "vw-fault-evidence-VAkMAh/timeline.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "e7573687fd9f285e82cd64d75da013c4d7ffa665c2b7d8da36a1655043aea951",
+    "bytes": 1181
+  },
+  {
+    "file": "vw-fault-evidence-VaqcPM/capacity-fixture.ndjson",
+    "role": "investigative capacity-cpu-measured.log",
+    "sha256": "b8fe75b13927845c1852b5680d34200d799c7a1a4b62e0e8d5f80df91ccadc00",
+    "bytes": 1269
+  },
+  {
+    "file": "vw-fault-evidence-VaqcPM/capacity-http.ndjson",
+    "role": "investigative capacity-cpu-measured.log",
+    "sha256": "8a5aaa470e59950e3386101c6f0d3a2e7aad074eac7a48a17ed6e5048e9d7863",
+    "bytes": 1265
+  },
+  {
+    "file": "vw-fault-evidence-VaqcPM/capacity-refresh.ndjson",
+    "role": "investigative capacity-cpu-measured.log",
+    "sha256": "ba446f9c830a7a4da0b9b55c037fd56386dfbaaf970bf2dad2560947875ac80e",
+    "bytes": 1894757
+  },
+  {
+    "file": "vw-fault-evidence-VaqcPM/timeline.ndjson",
+    "role": "investigative capacity-cpu-measured.log",
+    "sha256": "777b46224582ae3a08d40a90d34ec22dcc862f61129aac2fc541456c8f377bd1",
+    "bytes": 505760
+  },
+  {
+    "file": "vw-fault-evidence-WNAdwb/bus05-read-isolation.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "13a473b6ca736a30d5b177734294f77cb7058520e08a92bb30f0933ed9fd9efa",
+    "bytes": 1602
+  },
+  {
+    "file": "vw-fault-evidence-WNAdwb/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "bd3a499250632bdc1f875de1005cb82227d3f8ec2a9919adf9f8e0ae4d0dc86c",
+    "bytes": 1617
+  },
+  {
+    "file": "vw-fault-evidence-Yw6Cn1/bus05-absent-account.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "47732196b8b8a17f4a678a4a767a557bc134a5732d64cc914ab11be5d4ee7b94",
+    "bytes": 839
+  },
+  {
+    "file": "vw-fault-evidence-Yw6Cn1/timeline.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "98802da810749ba5be88851d76afdb4cbe5af32281bf97df612de6ad41c9edd9",
+    "bytes": 1055
+  },
+  {
+    "file": "vw-fault-evidence-Z33dLG/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "505829a280ec0d9eaec100613e5a42a14741e6b058d7c1c443d0ba75456beff9",
+    "bytes": 710
+  },
+  {
+    "file": "vw-fault-evidence-ZwiRgt/audience-fixture.ndjson",
+    "role": "bus-05-audience-db06-final.log",
+    "sha256": "da7c66e1832dcec1425c08ed9d9d0b4f135e7d6accab001e1098c6b47ac3f09b",
+    "bytes": 863
+  },
+  {
+    "file": "vw-fault-evidence-ZwiRgt/audience-http.ndjson",
+    "role": "bus-05-audience-db06-final.log",
+    "sha256": "3954c0620afe5027be672b4c07855dcc9413d2183c1fac78c5ba0c2097654c0f",
+    "bytes": 9831
+  },
+  {
+    "file": "vw-fault-evidence-ZwiRgt/timeline.ndjson",
+    "role": "bus-05-audience-db06-final.log",
+    "sha256": "9429ff73750d7bd0f748f15827d15fa0663d9305c45c44107b7fa1069a821478",
+    "bytes": 3927
+  },
+  {
+    "file": "vw-fault-evidence-bMpLf8/cohort.ndjson",
+    "role": "acceptance-60-final.log",
+    "sha256": "9f60a36b7a92f9a79cfb337286d8fc6e75ee91ace02cafdd5c172e773a47fb92",
+    "bytes": 1277
+  },
+  {
+    "file": "vw-fault-evidence-bMpLf8/cost-changing.ndjson",
+    "role": "acceptance-60-final.log",
+    "sha256": "730f35f4489acacea91327f440882d58ddcf729795ed1935f98336e04f0b6201",
+    "bytes": 208401
+  },
+  {
+    "file": "vw-fault-evidence-bMpLf8/cost-ordinary.ndjson",
+    "role": "acceptance-60-final.log",
+    "sha256": "98d6ca44f8d3c4117a5047cb6f8848317ee1bde197b84872e659526d2a3ba14b",
+    "bytes": 41161
+  },
+  {
+    "file": "vw-fault-evidence-bMpLf8/cost-setup.ndjson",
+    "role": "acceptance-60-final.log",
+    "sha256": "51d84f40fafda3488db28bb26dd36049e8fc1e40de9e553ffbb7bee56bde49fb",
+    "bytes": 582850
+  },
+  {
+    "file": "vw-fault-evidence-bMpLf8/timeline.ndjson",
+    "role": "acceptance-60-final.log",
+    "sha256": "0e7c324922afb54c35536ac666db9b5773c21383210ea943d720149291cdf252",
+    "bytes": 225609
+  },
+  {
+    "file": "vw-fault-evidence-bMpLf8/uncovered.ndjson",
+    "role": "acceptance-60-final.log",
+    "sha256": "3cc0c04ae29d30c1efe83e82949d039e2afbca982a6e3a9737e52433cafdf18d",
+    "bytes": 653
+  },
+  {
+    "file": "vw-fault-evidence-bsRgKf/bus05-response-coverage.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "92b6416f75175c8b08dea496624ece66541f889fed02f6fefca974ff49533621",
+    "bytes": 2269
+  },
+  {
+    "file": "vw-fault-evidence-bsRgKf/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "7978a7690520148a41931f14c0de1af0a0c171fb27d1eb158470d22d5cbb2e91",
+    "bytes": 1682
+  },
+  {
+    "file": "vw-fault-evidence-dNAfMh/bus05-approval-negative.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "98aa084bfdb848258acc7e1cb7f1f5a8dad263329c18c787e0dfa46b84352e01",
+    "bytes": 1977
+  },
+  {
+    "file": "vw-fault-evidence-dNAfMh/consumed.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "fb04c663995e3f0771a7d05924ed9a25ca97f8dbccaa1ff1ebf879db5cda6a0f",
+    "bytes": 466
+  },
+  {
+    "file": "vw-fault-evidence-dNAfMh/timeline.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "fa770c566a7d31041b1c398a9cbcccb9dfbec2b7bd85dc3d09510c396dca4003",
+    "bytes": 1769
+  },
+  {
+    "file": "vw-fault-evidence-duBoRM/bus05-writer.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "2824cc9490d71aada0db451efea6dd27ee19f800307e1d7534fcb5a9945de73e",
+    "bytes": 2342
+  },
+  {
+    "file": "vw-fault-evidence-duBoRM/timeline.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "09456dec6e6eabf54b2b214f7b64a61fe66f60e9cf403735caf9eba6049d3174",
+    "bytes": 2593
+  },
+  {
+    "file": "vw-fault-evidence-dvjviI/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "8087ca1538323cebc4ccf57a0de2e67d81daaa38c1755a10441aa4cfd3517a1a",
+    "bytes": 1225
+  },
+  {
+    "file": "vw-fault-evidence-eQgIC4/capacity-fixture.ndjson",
+    "role": "investigative capacity-measured.log",
+    "sha256": "da87f28a810253f859a8163f57055656df5e3fb366790cfc8bcfad4d2c41c470",
+    "bytes": 1259
+  },
+  {
+    "file": "vw-fault-evidence-eQgIC4/capacity-http.ndjson",
+    "role": "investigative capacity-measured.log",
+    "sha256": "ed04c4f402513f65e154409384678dcae8feb7dd793b524ea4db7917d4624c0b",
+    "bytes": 1256
+  },
+  {
+    "file": "vw-fault-evidence-eQgIC4/capacity-refresh.ndjson",
+    "role": "investigative capacity-measured.log",
+    "sha256": "7c213ae6a8956fcb9719acf6fc8a7fd5f0ff14002b939d77850103564b4a1529",
+    "bytes": 1019777
+  },
+  {
+    "file": "vw-fault-evidence-eQgIC4/timeline.ndjson",
+    "role": "investigative capacity-measured.log",
+    "sha256": "04240c8be88b62a459b8f0a52baf7f130ce136d44bfe89a28665a47cbc6ac893",
+    "bytes": 273812
+  },
+  {
+    "file": "vw-fault-evidence-f9pC3K/bus-04-writes.ndjson",
+    "role": "bus-04-db06-final.log",
+    "sha256": "3e54914aaf3abd3ac29a5a9a45801a2779fc933d51121f013166fd1f7c9aad75",
+    "bytes": 59611
+  },
+  {
+    "file": "vw-fault-evidence-f9pC3K/timeline.ndjson",
+    "role": "bus-04-db06-final.log",
+    "sha256": "eea5cba0960e0a6c7bcc869749d14e92f7b5be69c7aecb48ef4e9eb4fa8a3c73",
+    "bytes": 952
+  },
+  {
+    "file": "vw-fault-evidence-fl7ZL8/bus05-approval-negative.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "5a0fbc227bfaaed93a5ef1ce7c214bc766e3b87cb9f64c9e5dfb56afaf9822c7",
+    "bytes": 1864
+  },
+  {
+    "file": "vw-fault-evidence-fl7ZL8/consumed.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "4596672e302415f5642f3ae521f67439c8826a439a60cf09f31ea8fdf6521596",
+    "bytes": 458
+  },
+  {
+    "file": "vw-fault-evidence-fl7ZL8/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "e5d10c392367d92f49cec420b16524d360d213f742ce55283bc21fa392cacd2b",
+    "bytes": 708
+  },
+  {
+    "file": "vw-fault-evidence-gd0tFA/bus05-response-coverage.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "086d2f653b91a95210307e43462e1842761c88eb5529c6c9d0a4345ea4652f97",
+    "bytes": 2253
+  },
+  {
+    "file": "vw-fault-evidence-gd0tFA/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "75c120853abee4526b8e9a1ead1d71a741f348652bd9ace4097a77e74e4f5125",
+    "bytes": 1669
+  },
+  {
+    "file": "vw-fault-evidence-hQvgKG/bus05-origin.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "7d135c883c97df65ca978c4280328471a917b517732f9883a5577d7a494849d1",
+    "bytes": 1939
+  },
+  {
+    "file": "vw-fault-evidence-hQvgKG/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "e84771e7f512977dcd980d3994001281a7e0e7ef8c3afebdc976323ed4b889a4",
+    "bytes": 1684
+  },
+  {
+    "file": "vw-fault-evidence-hbw2Fw/bus05-response-coverage.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "35d0eb3f40836b3c6a6a893cf72c9286470cbd36ab699b1974442b215834a379",
+    "bytes": 2269
+  },
+  {
+    "file": "vw-fault-evidence-hbw2Fw/timeline.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "ed47fe6319bd916d4671cdba599ba400ec416bea8b2426aab6aae7fc1e153f34",
+    "bytes": 1682
+  },
+  {
+    "file": "vw-fault-evidence-iRZ5Nd/bus05-read-isolation.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "644dc3d953a720a7c9d53176e973af0ec8599325bb1c853aa575983ca12d0298",
+    "bytes": 1583
+  },
+  {
+    "file": "vw-fault-evidence-iRZ5Nd/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "2c2950d227812ecb3c0b77e65b946e5c002268173db3635ef551fb83173121d0",
+    "bytes": 1601
+  },
+  {
+    "file": "vw-fault-evidence-kh4BTt/bus05-absent-account.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "56b3ee38a707be1b353a1b7b719e6ff55d9fd84c0bf2dea4a1a05a56d75826fd",
+    "bytes": 832
+  },
+  {
+    "file": "vw-fault-evidence-kh4BTt/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "053bdbe6a7e0f1ba026d5134cb3cc040c2740dc2df8bbb11b5d7de8f18237999",
+    "bytes": 1048
+  },
+  {
+    "file": "vw-fault-evidence-kmdGJc/bus05-read-failure.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "0751ef7f0b6e642a7f52aa6a06a2613a4cbb23e671673fbf39d4e4bb919733b1",
+    "bytes": 837
+  },
+  {
+    "file": "vw-fault-evidence-kmdGJc/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "842576999ca6ec140f078666755185e258491b6a94d64e39a95733e3c52a284b",
+    "bytes": 1170
+  },
+  {
+    "file": "vw-fault-evidence-lsnJJY/bus05-types.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "0b711cb253db9fac3baf96cb975b360fc46eb68ab0ccb266d544652c5cfa0538",
+    "bytes": 3954
+  },
+  {
+    "file": "vw-fault-evidence-lsnJJY/timeline.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "b1e25c12262ab1213a91d60a3ce565003af0666416e6006812ebc1863f009ef7",
+    "bytes": 2409
+  },
+  {
+    "file": "vw-fault-evidence-lyJL1W/capacity-fixture.ndjson",
+    "role": "investigative capacity-measured.log",
+    "sha256": "9d6c32f0eacd7e4ed5159cd2257ab865d754acba31a866cec4492afbc725e395",
+    "bytes": 1249
+  },
+  {
+    "file": "vw-fault-evidence-lyJL1W/capacity-http.ndjson",
+    "role": "investigative capacity-measured.log",
+    "sha256": "aa0d3b8d0e80c5c7ade5303ae74ef720be3dd9a73b8e388899a998dec484ea1d",
+    "bytes": 1246
+  },
+  {
+    "file": "vw-fault-evidence-lyJL1W/capacity-refresh.ndjson",
+    "role": "investigative capacity-measured.log",
+    "sha256": "253cff3d44da1c559e66f4328c27a96876310f78af92cba3a0d192023e9e1259",
+    "bytes": 824470
+  },
+  {
+    "file": "vw-fault-evidence-lyJL1W/timeline.ndjson",
+    "role": "investigative capacity-measured.log",
+    "sha256": "ffd616e30b6a779db5e1e7b5c0c70b400e49f8976f4053dc18329e2bfe963650",
+    "bytes": 224137
+  },
+  {
+    "file": "vw-fault-evidence-mbOOPv/bus05-approval-negative.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "cc01ac9032f8a5d487f0e0a39816a8d3c8b18d6b1dc658bad26fb0833f054bdb",
+    "bytes": 1977
+  },
+  {
+    "file": "vw-fault-evidence-mbOOPv/consumed.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "5bd4abd9173a0e1fd1ad51f39b3ac34e3ee43664d2748a19ba94441c6f78272c",
+    "bytes": 466
+  },
+  {
+    "file": "vw-fault-evidence-mbOOPv/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "2e5e52f14ff6905b9f435f5db12f8baf4c37ae9d98d26926743357b763cce026",
+    "bytes": 1769
+  },
+  {
+    "file": "vw-fault-evidence-nBov1X/bus05-reset.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "aaf385781161ed42fb735d05f8a7f7cf7907beec56d0594997c12e5294627c65",
+    "bytes": 3448
+  },
+  {
+    "file": "vw-fault-evidence-nBov1X/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "b5ad4cd0ad286af63e3e59cafd0ed64ea6e89d81886e49d497322891289149c0",
+    "bytes": 2591
+  },
+  {
+    "file": "vw-fault-evidence-rJSIxt/bus05-reset.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "5faa4001963868f162f7da2d31940ea29586881bf359b5bf75a997b8fb140d05",
+    "bytes": 3845
+  },
+  {
+    "file": "vw-fault-evidence-rJSIxt/timeline.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "486918b89286aa97b37ddfd9123247cef39bae5049561b89c6569f7abe004207",
+    "bytes": 2720
+  },
+  {
+    "file": "vw-fault-evidence-sSOmmV/bus05-legacy-parity.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "6bd7be0a9df809a7e602a8f75449d5e5a622a92ddf9f64d734b31c1c57f62e6a",
+    "bytes": 4041
+  },
+  {
+    "file": "vw-fault-evidence-sSOmmV/timeline.ndjson",
+    "role": "bus05-db06-final.log",
+    "sha256": "05a49eadda9dea1881143ea3d8da997a7ad3fda551753136a314582786a48124",
+    "bytes": 2092
+  },
+  {
+    "file": "vw-fault-evidence-su8Zy0/bus05-origin.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "17245b78bcacfe2f0052b8551c747b1433ff2d2d9c450536fbdb3ccef1aa8e6e",
+    "bytes": 1189
+  },
+  {
+    "file": "vw-fault-evidence-su8Zy0/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "db0340358c660d4f9d9d782a97ed647b5cb691c2815fd88fcc7e783d88a8ac7f",
+    "bytes": 1468
+  },
+  {
+    "file": "vw-fault-evidence-suhssL/bus-04-writes.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "e8f873226a0bcc433580070d497aa0f0cce4a896971baaca7e99c8c6fd7e6c3d",
+    "bytes": 59611
+  },
+  {
+    "file": "vw-fault-evidence-suhssL/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "c6775920989fa7a071896950b295ef5e25f3504351961c61d12b7656bb55477b",
+    "bytes": 950
+  },
+  {
+    "file": "vw-fault-evidence-uPX3HT/capacity-fixture.ndjson",
+    "role": "investigative capacity-cpu-measured.log",
+    "sha256": "d594ab38694a18c1f661aaa8b84bc12775051ca218c9a0d5126b75457c413e20",
+    "bytes": 1249
+  },
+  {
+    "file": "vw-fault-evidence-uPX3HT/capacity-http.ndjson",
+    "role": "investigative capacity-cpu-measured.log",
+    "sha256": "eb6be060342121de48c32c523fe9855498150b2d0421669cc1c605dc170a6bdf",
+    "bytes": 1246
+  },
+  {
+    "file": "vw-fault-evidence-uPX3HT/capacity-refresh.ndjson",
+    "role": "investigative capacity-cpu-measured.log",
+    "sha256": "f0dac600e9311d41b7a5d521033a99092474edde52c8be1eec49175c8fa24332",
+    "bytes": 1880059
+  },
+  {
+    "file": "vw-fault-evidence-uPX3HT/timeline.ndjson",
+    "role": "investigative capacity-cpu-measured.log",
+    "sha256": "dd65a8ec83db7dc4a05a12761c46aedf4606c2b2eadfb588fe41d4f4571820f9",
+    "bytes": 505890
+  },
+  {
+    "file": "vw-fault-evidence-vtLgOQ/bus05-reset.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "ee7fa68c618ef2a76cb7f7789c67229168c2125b218a2a7befa473f3e9915825",
+    "bytes": 2622
+  },
+  {
+    "file": "vw-fault-evidence-vtLgOQ/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "f7faba6748034f26e336a58e35d0b74275c8692276a2a3310a18c16664c663f6",
+    "bytes": 710
+  },
+  {
+    "file": "vw-fault-evidence-wKSZ3V/bus-03-enrollment.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "5248d69a195071b8b0e18f92fbb22f84a47c65cf199626f9e91306b1cced421b",
+    "bytes": 828
+  },
+  {
+    "file": "vw-fault-evidence-wKSZ3V/bus-03-organization.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "3283190247402f65f1ea73459dfeb44b15e020c364221a6b87c4f7d7933184f1",
+    "bytes": 411
+  },
+  {
+    "file": "vw-fault-evidence-wKSZ3V/bus-03-writes.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "c88fb513e2fdd7dabe701b8a003f99771d1c0ba7a949bac21f6d90a0dc83c2ad",
+    "bytes": 3272
+  },
+  {
+    "file": "vw-fault-evidence-wKSZ3V/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "1d7b0873a874e60493894211bbade24250a01cfe618e453b4bc39103ea825694",
+    "bytes": 1755
+  },
+  {
+    "file": "vw-fault-evidence-zs8RQm/bus05-types.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "504db2aa165a7df1d22d65ca5290ba0926c8e631cdf5dd2af818d8593bb5a1a0",
+    "bytes": 3954
+  },
+  {
+    "file": "vw-fault-evidence-zs8RQm/timeline.ndjson",
+    "role": "historical diagnostic or mutant; not final acceptance",
+    "sha256": "13fa0b31958aa2a86730e884313a98396ecd31fa18ecb294bbe8cd5b261ef681",
+    "bytes": 2395
+  }
+]

@@ -214,7 +214,7 @@ def run(repetition):
         shutil.rmtree(folder)
 
 results = []
-for repetition in range(1,6):
+for repetition in range(1, int(os.environ.get('VW_BUS05_REPETITIONS', '5'))+1):
     results.append(run(repetition))
     print(json.dumps(results[-1]),flush=True)
     Path(OUTPUT).write_text(json.dumps({'utc':datetime.now(timezone.utc).isoformat(),'kernel':os.uname().release,

@@ -3,7 +3,7 @@ use super::{
     Duration, GAP_INTERVAL, IO_TIMEOUT, Instant, LocalNotificationBus, MissedTickBehavior, Notify, PostgresPublisher,
     Uuid, interval, timeout,
 };
-use crate::db::models::UserId;
+use crate::db::{models::UserId, notification_edges::mutant};
 use chrono::NaiveDateTime;
 use std::collections::{HashMap, HashSet};
 
@@ -11,7 +11,9 @@ const PERIOD: Duration = Duration::from_secs(18);
 const PERIOD_JITTER_MS: u64 = 5_000;
 const GAP_JITTER_MS: u64 = 1_000;
 const TICK: Duration = Duration::from_millis(100);
-const BATCH: usize = 20; // <=200 frames/s/replica, never catch up missed ticks
+// The reference lab sustains 60 refresh+/sync pairs/s with low application and database CPU;
+// the true server ceiling remains a release-gate measurement (the durable load generator saturates first).
+const BATCH: usize = 6; // <=60 frames/s/replica, never catch up missed ticks
 const QUERY_BATCH: usize = 256;
 
 struct Connection {
@@ -59,7 +61,7 @@ impl Refreshes {
         revisions: &HashMap<UserId, NaiveDateTime>,
         queried: &HashSet<UserId>,
         now: Instant,
-        _gap: bool,
+        gap: bool,
     ) {
         for state in self.connections.values_mut() {
             // A newly registered user outside this read snapshot has not been checked yet.
@@ -69,14 +71,51 @@ impl Refreshes {
             // A removed account still needs a hint: the normal HTTP guard verifies revocation/deletion.
             let current = revisions.get(&state.user).copied().unwrap_or_else(|| chrono::Utc::now().naive_utc());
             state.missing = !revisions.contains_key(&state.user);
-            if state.missing || current > state.observed {
-                let due = now + Duration::from_secs(2) + Duration::from_millis(rand::random_range(0..=GAP_JITTER_MS));
+            if (state.missing && !mutant("missing-clock")) || current > state.observed || (gap && mutant("gap-blanket"))
+            {
+                let grace = if mutant("no-grace") {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(2)
+                };
+                let due = now + grace + Duration::from_millis(rand::random_range(0..=GAP_JITTER_MS));
                 let due = state.last_refresh.map_or(due, |last| due.max(last + GAP_INTERVAL));
                 state.pending = Some(match state.pending {
-                    Some((queued, prior)) => (queued.min(due), prior.max(current)),
+                    Some((queued, prior)) => (
+                        if mutant("postpone-target") {
+                            due
+                        } else {
+                            queued.min(due)
+                        },
+                        if mutant("stale-target") {
+                            prior
+                        } else {
+                            prior.max(current)
+                        },
+                    ),
                     None => (due, current.max(state.observed)),
                 });
             }
+        }
+    }
+
+    fn reconcile(
+        &mut self,
+        result: Result<HashMap<UserId, NaiveDateTime>, ()>,
+        users: &HashSet<UserId>,
+        now: Instant,
+        gap: bool,
+    ) -> bool {
+        let result = if result.is_err() && mutant("failed-read-empty") {
+            Ok(HashMap::new())
+        } else {
+            result
+        };
+        if let Ok(revisions) = result {
+            self.observe(&revisions, users, now, gap);
+            true
+        } else {
+            false
         }
     }
 
@@ -97,7 +136,11 @@ impl Refreshes {
             .filter_map(|(id, state)| state.pending.filter(|(due, _)| *due <= now).map(|(due, _)| (due, *id)))
             .collect();
         due.sort_unstable();
-        for (_, id) in due.into_iter().take(BATCH) {
+        for (_, id) in due.into_iter().take(if mutant("no-cap") {
+            usize::MAX
+        } else {
+            BATCH
+        }) {
             let state = self.connections.get_mut(&id).expect("selected live connection");
             let (_, revision) = state.pending.expect("selected pending revision");
             if local.refresh_connection(&state.user, id, revision) {
@@ -105,7 +148,9 @@ impl Refreshes {
                 state.observed = state.observed.max(revision);
                 state.pending = None;
                 state.last_refresh = Some(now);
-                state.apply_stash();
+                if !mutant("dispatch-stash-no-retry") {
+                    state.apply_stash();
+                }
             } else {
                 // Full/closed/missing sockets cannot recover on this queue. Do not let them starve healthy clients.
                 self.connections.remove(&id);
@@ -119,14 +164,21 @@ impl Connection {
         if committed <= self.observed {
             return;
         }
-        if previous <= self.observed {
+        if previous <= self.observed || mutant("scalar-cover") {
             self.observed = committed;
-            self.apply_stash();
+            if !mutant("stash-no-retry") {
+                self.apply_stash();
+            }
         } else {
-            if self.stash.len() == 8 {
+            if self.stash.len() == 8 && !mutant("stash-unbounded") {
+                if mutant("stash-drop-newest") {
+                    return;
+                }
                 self.stash.remove(0);
             }
-            self.stash.push((previous, committed));
+            if !mutant("stash-ignore") {
+                self.stash.push((previous, committed));
+            }
         }
     }
     fn apply_stash(&mut self) {
@@ -144,18 +196,22 @@ impl Connection {
                 break;
             }
         }
-        if !self.missing && self.pending.is_some_and(|(_, target)| target <= self.observed) {
+        if !mutant("cancel-noop") && !self.missing && self.pending.is_some_and(|(_, target)| target <= self.observed) {
             self.pending = None;
         }
     }
 }
 
 fn periodic_delay() -> Duration {
-    // N2 allocates 25s between reads, 1s jitter and 25s/5,000 sockets; 9s remain for read windows and sync.
+    // Keep the read cadence independent of fleet size. Dispatch capacity is a separate availability budget.
     PERIOD + Duration::from_millis(rand::random_range(0..=PERIOD_JITTER_MS))
 }
 
 pub(super) async fn run(writer: &super::Writer, delivery: &PostgresPublisher, refresh: &Notify) {
+    #[cfg(test)]
+    if std::env::var_os("VW_BUS05_CAPACITY").is_some() {
+        eprintln!("BUS05 recovery_rate={}", BATCH * 10);
+    }
     let local = delivery.local();
     let mut next_check = Instant::now() + periodic_delay();
     let mut next_gap_check = Instant::now();
@@ -172,18 +228,12 @@ pub(super) async fn run(writer: &super::Writer, delivery: &PostgresPublisher, re
         if gap || now >= next_check {
             let users = delivery.refreshes.lock().unwrap().users(&local);
             let result = read_revisions(writer, &users).await;
-            let result_ok = result.is_ok();
-            if let Ok(revisions) = result {
-                delivery.refreshes.lock().unwrap().observe(
-                    &revisions,
-                    &users.into_iter().collect(),
-                    Instant::now(),
-                    gap,
-                );
+            let result_ok =
+                delivery.refreshes.lock().unwrap().reconcile(result, &users.into_iter().collect(), Instant::now(), gap);
+            if result_ok {
                 gap_pending = false;
             } else {
-                warn!("PostgreSQL notification revision reconciliation unavailable; refresh pending");
-                // Keep the gap pending across a failed authoritative read, with bounded retry spacing.
+                warn!("PostgreSQL notification revision reconciliation unavailable; comparison retry pending");
                 next_check = Instant::now() + Duration::from_secs(1);
             }
             next_gap_check = Instant::now() + GAP_INTERVAL;
@@ -206,20 +256,28 @@ async fn read_revisions(writer: &super::Writer, users: &[UserId]) -> Result<Hash
     timeout(IO_TIMEOUT, async {
         let (client, connection) = writer.connect("bus-revisions").await?;
         let read = async {
-            super::check_writer(&client,false).await?;
+            super::check_writer(&client, false).await?;
             let mut revisions = HashMap::new();
+            let statement = client
+                .prepare(
+                    "SELECT uuid, (extract(epoch FROM updated_at) * 1000000)::bigint FROM users WHERE uuid = ANY($1)",
+                )
+                .await
+                .map_err(|_| ())?;
             for batch in users.chunks(QUERY_BATCH) {
                 let ids: Vec<_> = batch.iter().map(ToString::to_string).collect();
-                let rows = client.query("SELECT uuid, (extract(epoch FROM updated_at) * 1000000)::bigint FROM users WHERE uuid = ANY($1)", &[&ids]).await.map_err(|_| ())?;
+                let rows = client.query(&statement, &[&ids]).await.map_err(|_| ())?;
                 for row in rows {
-                    let date = chrono::DateTime::from_timestamp_micros(row.get::<_,i64>(1)).ok_or(())?.naive_utc();
-                    revisions.insert(UserId::from(row.get::<_,String>(0)), date);
+                    let date = chrono::DateTime::from_timestamp_micros(row.get::<_, i64>(1)).ok_or(())?.naive_utc();
+                    revisions.insert(UserId::from(row.get::<_, String>(0)), date);
                 }
             }
             Ok(revisions)
         };
         tokio::select! { result = read => result, _ = connection => Err(()) }
-    }).await.map_err(|_| ())?
+    })
+    .await
+    .map_err(|_| ())?
 }
 
 #[cfg(test)]

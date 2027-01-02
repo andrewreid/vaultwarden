@@ -1,0 +1,122 @@
+{
+  "schema": 1,
+  "base": "4944ec2c4fb123e4009715412628860449aa5f6c",
+  "mergedMain": "155207ec",
+  "ratePerReplicaPerSecond": 60,
+  "local": {
+    "singleBackendBuilds": [
+      "sqlite",
+      "mysql",
+      "postgresql"
+    ],
+    "clippy": "CI feature union, all targets, -D warnings",
+    "notifications": {
+      "passed": 44,
+      "ignored": 7
+    },
+    "pinnedClientMethods": 2,
+    "harness": 9,
+    "BUS03": 11,
+    "BUS04": {
+      "passed": 19,
+      "skipped": 2,
+      "skipReason": "macOS local TLS push tests"
+    },
+    "BUS05": 13,
+    "audience": 1,
+    "JOB04CaptureEnabled": 14,
+    "mutants": {
+      "written": 33,
+      "killed": 33,
+      "survived": 0
+    },
+    "linuxSilentDrop": "One final repetition; adapter queue hints and authoritative SQL revision verification, no HTTP client in this Linux driver.",
+    "standaloneBaselines": {
+      "sqlite": {
+        "passed": 132,
+        "skipped": 75,
+        "failed": 0
+      },
+      "postgresqlFullRun": {
+        "passed": 380,
+        "skipped": 27,
+        "failed": 2,
+        "failure": "Both exact unit drivers require explicit sqlite,postgresql; supplied driver lacked SQLite. Both passed on the targeted rerun with the correct feature pair."
+      },
+      "postgresqlDriverRerun": {
+        "exit": 0,
+        "actualTestsPassed": 2,
+        "nodeReportedPass": 27,
+        "note": "Other unmatched module files are counted by Node as passing empty files; only two named tests were executed."
+      },
+      "conclusion": "SQLite full run passed. All 382 selected PostgreSQL checks passed across the full run and repaired two-driver invocation; the first full invocation exit1 is preserved, not rewritten as a zero-exit full rerun."
+    }
+  },
+  "fleet": {
+    "provenance": "acceptance-provenance.json",
+    "1500": {
+      "convergenceMs": 49699.7045,
+      "n2Met": true
+    },
+    "5000": {
+      "convergenceMs": 104186.245,
+      "n2Met": false
+    },
+    "fixture": "one seed cipher/account; 480 accounts receive a second cipher; synthetic socket clients; real HTTP token refresh and sync"
+  },
+  "pendingExternal": [
+    "final-head five CI feature-set tests",
+    "final-head four-database standalone matrix",
+    "running official clients/mobile push qualification",
+    "realistic production-size vault capacity"
+  ],
+  "disclosures": [
+    "Acceptance predates DB-06; final chain/route and fault suites include it.",
+    "Earlier synchronous ledger and unpaced load runs are harness-limited diagnostics.",
+    "Initial audience proxy setup and old BUS03 blanket-refresh expectations corrected.",
+    "First parallel Linux build killed inside configured 4GiB; serial final builds passed.",
+    "Linux reports three visible CPUs under a configured two-CPU container; not proof of a hard quota.",
+    "No opt-in iam06 or real client profiles."
+  ],
+  "artifacts": [
+    "acceptance-60-final.log.gz",
+    "acceptance-host.log.gz",
+    "acceptance-provenance.json",
+    "audience-job-db06-final.json",
+    "audience-preproxy-failure.log.gz",
+    "baseline-driver-repair.json",
+    "baseline-drivers-build.log.gz",
+    "baseline-postgresql-db06-final.log.gz",
+    "baseline-postgresql-driver-repair.log.gz",
+    "baseline-sqlite-db06-final.log.gz",
+    "baselines-db06-final.json",
+    "build-mysql-db06-final.log.gz",
+    "build-postgresql-db06-final.log.gz",
+    "build-sqlite-db06-final.log.gz",
+    "bus-03-db06-final.log.gz",
+    "bus-04-db06-final.log.gz",
+    "bus-05-audience-db06-final.log.gz",
+    "bus05-db06-final.log.gz",
+    "capacity-cpu-measured.log.gz",
+    "capacity-measured.log.gz",
+    "capacity-refined.log.gz",
+    "capacity-worker-measured.log.gz",
+    "client-sync-db06-final.log.gz",
+    "clippy-db06-final.log.gz",
+    "db06-final-build.log.gz",
+    "final-js-harness.log.gz",
+    "final-source-provenance.json",
+    "harness-db06-final.log.gz",
+    "job-04-db06-final.log.gz",
+    "linux-build-final.log.gz",
+    "linux-db06-final-build.log.gz",
+    "linux-silent-final.json",
+    "linux-silent-final.log.gz",
+    "mutants-complete-final.json",
+    "mutants-complete-final.log.gz",
+    "notifications-db06-final.log.gz",
+    "single-feature-builds-db06-final.json",
+    "timeline-manifest.json",
+    "timelines-and-ledgers.ndjson.gz"
+  ]
+}

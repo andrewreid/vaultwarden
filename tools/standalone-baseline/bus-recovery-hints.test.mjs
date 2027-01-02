@@ -3,7 +3,7 @@ import test from "node:test";
 import { isVaultRecovery } from "./bus-recovery-hints.mjs";
 
 const frame = (user = "account") => [1, {}, null, "ReceiveMessage", [{
-    ContextId: null, Type: 5, Payload: { UserId: user, Date: "2027-01-02T00:00:00.000000Z" },
+    ContextId: null, Type: 17, Payload: { UserId: user, Date: "2027-01-02T00:00:00.000000Z" },
 }]];
 
 test("HA fixture admits only the existing refresh schema for its own account", () => {
@@ -19,7 +19,7 @@ test("HA fixture admits only the existing refresh schema for its own account", (
 });
 
 test("HA fixture keeps ordinary updates, actor frames, approvals and pings strict", () => {
-    for (const type of [0, 1, 2, 7, 10, 11, 15, 16]) {
+    for (const type of [0, 1, 2, 5, 7, 10, 11, 15, 16]) {
         const ordinary = frame();
         ordinary[4][0].Type = type;
         assert.equal(isVaultRecovery(ordinary, "account"), false);

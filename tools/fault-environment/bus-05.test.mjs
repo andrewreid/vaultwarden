@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { event, expectStatus, sqlLiteral, startBusLab } from './bus-lab.mjs';
-import { reconcile } from './ledger.mjs';
+import { Ledger, reconcile } from './ledger.mjs';
 
 const options = { postgresPair: true, entrypoint: 'api::notifications::postgres::tests::postgres_bus_recovery_lab_replica' };
 const settings = { JOB_POLL_INTERVAL_MS: '0', DATABASE_MAX_CONNS: '4', DATABASE_MIN_CONNS: '2' };
@@ -43,7 +43,10 @@ async function setup(t, name) {
         const end = performance.now() + timeout;
         while (performance.now() < end) {
             const frame = await socket.next(end - performance.now());
-            if (event(frame)?.Type === 17) return event(frame);
+            if ([5,17].includes(event(frame)?.Type) && event(frame).ContextId === null) {
+                assert.equal(event(frame).Type,17,'recovery must force the pinned client sync');
+                return event(frame);
+            }
         }
         assert.fail('refresh deadline');
     };
@@ -52,6 +55,11 @@ async function setup(t, name) {
         assert.equal(hint.ContextId, null);
         assert.equal(hint.Payload.UserId, editor.account.id ?? expectStatus(await lab.call(replica, 'GET', '/api/accounts/profile', auth), 200).id);
         assert.equal(hint.Type,17,'the pinned socket clients force fullSync(true), independent of lastSync');
+        const refreshed=expectStatus(await lab.call(replica,'POST','/identity/connect/token',{
+            form:{grant_type:'refresh_token',client_id:'web',refresh_token:editor.refreshToken}
+        },{ledger,effect:{kind:'device',device:editor.id}}),200);
+        editor.refreshToken=refreshed.refresh_token;
+        auth.token=refreshed.access_token;
         const sync = expectStatus(await lab.call(replica, 'GET', '/api/sync', auth), 200);
         const item = sync.ciphers.find((item) => item.id === id);
         assert.ok(item, 'client holds the missed item after its recovery hint');
@@ -66,6 +74,11 @@ async function setup(t, name) {
             if (effect.kind === 'user') return (await lab.db.sql(`SELECT count(*) FROM users WHERE email=${sqlLiteral(effect.email)}`)) === '1' ? 'present' : 'absent';
             if (effect.kind === 'device') return (await lab.db.sql(`SELECT count(*) FROM devices WHERE uuid=${sqlLiteral(effect.device)}`)) === '1' ? 'present' : 'absent';
             if (effect.kind === 'request') return (await lab.db.sql(`SELECT count(*) FROM auth_requests WHERE uuid=${sqlLiteral(witness?.id ?? effect.id)}`)) === '1' ? 'present' : 'absent';
+            if (effect.kind === 'revision') {
+                const revision=Number(await lab.db.sql(`SELECT floor(extract(epoch FROM updated_at)*1000)::bigint FROM users WHERE uuid=${sqlLiteral(effect.user)}`));
+                return revision>=effect.minimum?'present':'absent';
+            }
+            if (effect.kind === 'consumed') return (await lab.db.sql(`SELECT authentication_date IS NOT NULL FROM auth_requests WHERE uuid=${sqlLiteral(effect.id)}`))==='t'?'present':'absent';
             if (effect.kind === 'approval') {
                 return (await lab.db.sql(`SELECT approved FROM auth_requests WHERE uuid=${sqlLiteral(effect.id)}`)) === 't' ? 'present' : 'absent';
             }
@@ -86,7 +99,28 @@ test('BUS-05 production revision edges form one chain under contention', {timeou
             VW_BUS03_TEST_DATABASE_URL:url.href,DATABASE_MIN_CONNS:'1',DATABASE_MAX_CONNS:'4'}
     });
     assert.match(stdout,/1 passed; 0 failed/);
-    lab.event('bus05-production-chain',{paths:['single-user flush','multi-user flush','Send autocommit CTE'],transactions:120,futureRevision:true,stdout});
+    lab.event('bus05-production-chain',{paths:['single-user flush','multi-user flush','Send autocommit CTE','autocommit revision bridge'],transactions:160,futureRevision:true,stdout});
+});
+
+test('BUS-05 writer admission refuses an unregistered or demoted listener',{timeout:60_000},async(t)=>{
+    const {lab,bin}=await startBusLab(t,'bus05-writer-probe',settings,options);
+    const url=new URL(lab.db.url('probe'));url.searchParams.set('sslmode','disable');
+    const {stdout}=await promisify(execFile)(bin,['--exact','api::notifications::postgres::tests::postgres_bus_writer_probe_rejects_read_only','--ignored','--nocapture'],{
+        timeout:20_000,env:{...process.env,ENV_FILE:'/dev/null',VW_BUS03_TEST_DATABASE_URL:url.href},
+    });
+    assert.match(stdout,/1 passed; 0 failed/);
+});
+
+test('BUS-05 a frame between baseline read and registration stays uncovered',{timeout:60_000},async(t)=>{
+    const e=await setup(t,'bus05-registration');const {lab}=e;
+    const hold=lab.proxies.A.interrupt('hold-after',/^SELECT "users"\."uuid", "users"\."updated_at"/);
+    const connecting=e.Hub.connect(t,`${lab.server('A').url}/notifications/hub?access_token=${e.editor.token}`);
+    await reached(hold);
+    const written=expectStatus(await e.write('B'),200);
+    await delay(100);lab.proxies.A.clear();
+    const socket=await connecting;await compareNow(lab);
+    const start=performance.now();await e.converge(socket,'A',written.id,written.revisionDate,start);
+    lab.event('bus05-registration-gap',{recovered:true});await e.finish();
 });
 
 const repetitions = Number(process.env.VW_BUS05_REPETITIONS ?? 5);
@@ -148,6 +182,7 @@ test(`BUS-05 reset gap preserves sockets, recovers missed revision and anonymous
     }, 60_000);
     assert.equal(approval.Payload.Id, pending.id);
     assert.deepEqual(Object.keys(approval.Payload).sort(), ['Id', 'UserId']);
+    assert.ok(convergedMs<8_000,'restoration requests a comparison immediately, before the periodic backstop');
     lab.event('bus05-reset-result', { detectedMs, subscribedMs, convergedMs, approvalMs: performance.now() - usable, polls, socketStayedConnected: true });
     await lab.replicaFault('A', 'restart');
     const restartAt = performance.now();
@@ -216,6 +251,10 @@ test(`BUS-05 periodic revision comparison repairs an origin killed after commit 
     assert.ok(!trips.some(({ sql }) => /pg_notify/.test(sql)), 'no NOTIFY was attempted before the origin stopped');
     assert.equal(outcome.outcome, 'ambiguous-no-response', 'lost HTTP reply is not replayed');
     assert.ok(!lab.server('B').log.includes(lost), 'B has no listener fault to reveal the missing event');
+    const later=expectStatus(await e.write('B'),200);
+    oldState.ciphers.push(later);
+    assert.ok(!oldState.ciphers.some((item)=>item.id===id),'the client knows the later edit but still lacks the earlier one');
+    const laterFrame=event(await socket.next());assert.equal(laterFrame.Payload.Id,later.id);
     const convergedMs = await e.converge(socket, 'B', id, revision, start);
     lab.event('bus05-undetectable-origin-loss', { convergedMs, listenerInterrupted: false, replayed: false });
     await e.finish();
@@ -227,6 +266,8 @@ test(`BUS-05 writer change leaves a live read-only old listener and subscribes o
     const { WriterPair } = await import('./writer-pair.mjs');
     const pair = new WriterPair(lab.db);
     const [a, b] = await Promise.all([e.sockets('A', t), e.sockets('B', t)]);
+    const unchanged=await e.client.signUp(new e.Enrollment(lab.server('A')),'unchanged-writer-control');
+    const control=await e.Hub.connect(t,`${lab.server('A').url}/notifications/hub?access_token=${unchanged.token}`);
     await pair.seed();
     const oldListeners = await pair.sql(5432, "SELECT count(*) FROM pg_stat_activity WHERE application_name LIKE 'vw-_-bus-listen'");
     assert.equal(oldListeners, '2');
@@ -239,15 +280,17 @@ test(`BUS-05 writer change leaves a live read-only old listener and subscribes o
     const roleDetectedMs = performance.now() - demotedAt;
     assert.equal(await pair.sql(5432, 'SELECT 1'), '1');
     assert.equal(await e.client.upgradeStatus(`${lab.server('A').url}/notifications/hub?access_token=${e.editor.token}`), 503, 'an unverified baseline fails retryably, not as a credential rejection');
-    const blocks = ['A', 'B'].map((replica) => lab.proxies[replica].interrupt('hold', /^LISTEN vaultwarden_bus$/, { always: true }));
+    const blocks = [lab.proxies.A.interrupt('hold', /^LISTEN vaultwarden_bus$/, {always:true})];
     await pair.stopPrimary();
     await pair.promote();
     await pair.returnAsStandby();
     await Promise.all(blocks.map(reached));
+    const publication=lab.proxies.B.interrupt('hold-after',/^SELECT pg_catalog.pg_notify/);
     const item = expectStatus(await e.write('B'), 200);
+    await reached(publication);
     const usable = performance.now();
-    lab.proxies.A.clear();
     lab.proxies.B.clear();
+    lab.proxies.A.clear();
     for (const replica of ['A', 'B']) {
         await until(`${replica} LISTEN on new writer`, async () =>
             (await pair.sql(5433, `SELECT count(*) FROM pg_stat_activity WHERE application_name='vw-${replica}-bus-listen'`)) === '1' && lab.server(replica).log.includes(restored), 30_000);
@@ -257,7 +300,12 @@ test(`BUS-05 writer change leaves a live read-only old listener and subscribes o
         assert.equal(await e.client.upgradeStatus(`${lab.server(replica).url}/notifications/hub?access_token=${e.editor.token}`), 101);
         assert.equal(await e.client.upgradeStatus(`${lab.server(replica).url}/notifications/anonymous-hub?token=${randomUUID()}`), 101);
     }
-    const converged = await Promise.all([e.converge(a, 'A', item.id, item.revisionDate, usable), e.converge(b, 'B', item.id, item.revisionDate, usable)]);
+    const ordinary=event(await b.next());assert.equal(ordinary.Payload.Id,item.id);
+    assert.equal(expectStatus(await lab.call('B','GET',`/api/ciphers/${item.id}`,e.auth),200).revisionDate,item.revisionDate);
+    const converged=[await e.converge(a,'A',item.id,item.revisionDate,usable)];
+    await delay(1_100);
+    assert.ok(!b.hasPendingFrame,'the origin covered its own frame and needs no recovery');
+    assert.ok(!control.hasPendingFrame,'the unchanged account on the interrupted replica needs no recovery');
     // Route new sessions to a live demoted node while existing writer listeners remain; then terminate them.
     await lab.db.routeWriter(5432);
     await pair.sql(5433, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name LIKE 'vw-_-bus-listen'");
@@ -333,4 +381,117 @@ test('BUS-05 revision backstop covers folders, Sends and organization recipients
         return (await lab.db.sql(`SELECT count(*) FROM ciphers WHERE name=${sqlLiteral(encrypted(effect.marker))}`)) === '1' ? 'present' : 'absent';
     });
     lab.event('bus05-ledger-reconciled', report);
+});
+
+const compareNow = (lab) => lab.db.sql(`SELECT pg_notify('vaultwarden_bus',${sqlLiteral(JSON.stringify([2,randomUUID(),randomUUID(),{k:'g'}]))})`);
+async function noRecovery(hub,duration) {
+    const end=performance.now()+duration;
+    while(performance.now()<end) {
+        try {const frame=await hub.next(end-performance.now());assert.notEqual(event(frame)?.Type,17,'no uncaused recovery');}
+        catch(error){if(error.message==='Timed out waiting until the hub sends a message')break;throw error;}
+    }
+}
+test('BUS-05 a held or failed comparison cannot stop delivery, listener recovery or graceful shutdown',{timeout:100_000},async(t)=>{
+    const e=await setup(t,'bus05-read-isolation');const {lab,until}=e;
+    const [a,b]=await Promise.all([e.sockets('A',t),e.sockets('B',t)]);
+    const hold=lab.proxies.A.interrupt('hold',/^SELECT uuid, \(extract\(epoch FROM updated_at\)/,{always:true});
+    await Promise.race([hold.held,delay(30_000).then(()=>{throw Error('revision query not reached');})]);
+    await delay(2_100);
+    const received=async(socket,id)=>{const end=performance.now()+1_500;for(;;){const frame=await socket.next(end-performance.now());if(event(frame)?.Payload?.Id===id)return;}};
+    let start=performance.now();const fromB=expectStatus(await e.write('B'),200);await received(a,fromB.id);const bToA=performance.now()-start;
+    start=performance.now();const fromA=expectStatus(await e.write('A'),200);await received(b,fromA.id);const aToB=performance.now()-start;
+    const previous=await e.pid('A','listen');const losses=lab.server('A').log.split(lost).length;
+    await lab.db.sql(`SELECT pg_terminate_backend(${previous})`);
+    await until('listener loss remains observable',()=>lab.server('A').log.split(lost).length>losses,3_000);
+    await until('listener resubscribes independently',async()=>{const pid=await e.pid('A','listen');return pid&&pid!==previous;},5_000);
+    const stopping=performance.now();const outcome=await lab.replicaFault('A','stop');const shutdownMs=performance.now()-stopping;
+    assert.deepEqual(outcome,{exitCode:0,signal:null},'SIGTERM must be graceful, never the harness SIGKILL');
+    assert.ok(shutdownMs<5_000,'shutdown does not wait for the held read');
+    lab.proxies.A.clear();lab.event('bus05-held-read',{bToA,aToB,shutdownMs,callerDeadlineMs:2_000,graceful:true});
+    await e.finish();
+});
+test('BUS-05 one failed periodic query produces no blanket refresh',{timeout:60_000},async(t)=>{
+    const e=await setup(t,'bus05-read-failure');const a=await e.sockets('A',t);
+    const fault=e.lab.proxies.A.interrupt('fail',/^SELECT uuid, \(extract\(epoch FROM updated_at\)/);
+    await e.until('the real comparison query fails',()=>fault.fired,30_000);
+    await noRecovery(a,5_000);e.lab.proxies.A.clear();
+    e.lab.event('bus05-failed-read',{failedQueries:1,recoveryFrames:0});await e.finish();
+});
+test('BUS-05 response coverage excludes errors and a cancelled origin',{timeout:100_000},async(t)=>{
+    const e=await setup(t,'bus05-response-coverage');const {lab}=e;
+    const user=expectStatus(await lab.call('A','GET','/api/accounts/profile',e.auth),200).id;
+    const [a,b]=await Promise.all([e.sockets('A',t),e.sockets('B',t)]);
+    const probe=async(status)=>{const prior=expectStatus(await lab.call('B','GET','/api/accounts/revision-date',e.auth),200);
+        return lab.call('A','POST',`/notifications/__bus05/coverage/${user}?status=${status}`,{},
+            {ledger:e.ledger,effect:{object:`revision-${user}`,kind:'revision',user,minimum:prior+1,expectedRejection:status===500}});};
+    expectStatus(await probe(200),200);await compareNow(lab);await Promise.all([noRecovery(a,4_000),noRecovery(b,4_000)]);
+    expectStatus(await probe(500),500);await compareNow(lab);await Promise.all([e.nextRefresh(a,10_000),e.nextRefresh(b,10_000)]);
+    const hold=lab.proxies.A.interrupt('hold-after',/^COMMIT$/);const pending=probe(200);await reached(hold);
+    await lab.replicaFault('A','kill');lab.proxies.A.clear();assert.equal((await pending).outcome,'ambiguous-no-response');
+    await e.nextRefresh(b,30_000);lab.event('bus05-response-coverage',{successHints:0,errorHints:2,cancelledOriginHints:1});await e.finish();
+});
+test('BUS-05 never announces unapproved or consumed anonymous requests',{timeout:70_000},async(t)=>{
+    const e=await setup(t,'bus05-approval-negative');const {lab,editor,Hub}=e;
+    const requester=new e.Enrollment(lab.server('A')).device(editor.account,'approval-negative-requester');expectStatus(await requester.login(),200);
+    const pending=expectStatus(await lab.call('A','POST','/api/auth-requests',{json:{email:editor.account.email,deviceIdentifier:requester.id,publicKey:'a2V5',accessCode:'negative-code'}},
+        {ledger:e.ledger,effect:{kind:'request'},witness:({id})=>({id})}),200);
+    const socket=await Hub.connect(t,`${lab.server('A').url}/notifications/anonymous-hub?token=${pending.id}`);
+    const silent=async()=>{const trips=await lab.proxies.A.record(()=>noRecoveryOrApproval(socket,6_500));
+        assert.ok(trips.some(({kind,sql,result})=>kind==='execute'&&/^SELECT uuid, user_uuid FROM auth_requests/.test(sql)&&result==='SELECT 0'),'negative filter was actually queried');};
+    await silent();
+    expectStatus(await lab.call('B','PUT',`/api/auth-requests/${pending.id}`,{...e.auth,json:{deviceIdentifier:editor.id,key:e.encrypted('approved'),masterPasswordHash:null,requestApproved:true}},
+        {ledger:e.ledger,effect:{kind:'approval',id:pending.id}}),200);
+    const frame=event(await socket.next(5_000));assert.equal(frame.Type,16);
+    const consumed=new Ledger(join(lab.evidence,'consumed.ndjson'));
+    await consumed.attempt('operator',{kind:'consumed',id:pending.id},async()=>({status:200,body:await lab.db.sql(`UPDATE auth_requests SET authentication_date=clock_timestamp() WHERE uuid=${sqlLiteral(pending.id)}`)}));
+    consumed.seal(1);
+    await delay(2_100);while(socket.hasPendingFrame)await socket.next();await silent();
+    const consumedReport=await reconcile(consumed.path,async()=>(await lab.db.sql(`SELECT authentication_date IS NOT NULL FROM auth_requests WHERE uuid=${sqlLiteral(pending.id)}`))==='t'?'present':'absent');
+    lab.event('bus05-consumed-ledger',consumedReport);
+    lab.event('bus05-approval-negative',{unapprovedHints:0,consumedHints:0,approvedPositiveControl:true});await e.finish();
+});
+async function noRecoveryOrApproval(socket,duration) {
+    const end=performance.now()+duration;
+    while(performance.now()<end){try{const frame=await socket.next(end-performance.now());assert.ok(![16,17].includes(event(frame)?.Type),'unapproved/consumed requests must not be announced');}
+        catch(error){if(error.message==='Timed out waiting until the hub sends a message')break;throw error;}}
+}
+
+test('BUS-05 unchanged-date item hints preserve healthy standalone parity and recover a lost publication',{timeout:100_000},async(t)=>{
+    const e=await setup(t,'bus05-legacy-parity');const {lab}=e;
+    const user=expectStatus(await lab.call('A','GET','/api/accounts/profile',e.auth),200).id;
+    const change=async(method,path,json)=>{
+        const prior=expectStatus(await lab.call('A','GET','/api/accounts/revision-date',e.auth),200);
+        return expectStatus(await lab.call('A',method,path,{...e.auth,json},
+            {ledger:e.ledger,effect:{kind:'revision',user,minimum:prior+1}}),200);
+    };
+    const folder=await change('POST','/api/folders',{name:e.encrypted('legacy folder')});
+    const cipher=expectStatus(await e.write('A'),200);
+    await delay(150);
+    const socket=await e.sockets('B',t);
+    await noRecovery(socket,500);
+    const ordinary=async(method,path,json)=>{
+        const result=await change(method,path,json);
+        const update=event(await socket.next());assert.equal(update.Type,0);assert.equal(update.Payload.Id,cipher.id);
+        assert.equal(update.Payload.RevisionDate,cipher.revisionDate,'ordinary bytes retain the unchanged cipher date');
+        await compareNow(lab);await noRecovery(socket,3_500);return result;
+    };
+    await ordinary('POST','/api/ciphers/move',{ids:[cipher.id],folderId:folder.id});
+    await ordinary('PUT',`/api/ciphers/${cipher.id}/archive`);
+    await ordinary('PUT',`/api/ciphers/${cipher.id}/unarchive`);
+    const attachment=await ordinary('POST',`/api/ciphers/${cipher.id}/attachment/v2`,{
+        fileName:e.encrypted('file'),fileSize:3,key:e.encrypted('attachment key'),adminRequest:false,
+    });
+    await ordinary('DELETE',`/api/ciphers/${cipher.id}/attachment/${attachment.attachmentId}`);
+    const before=lab.server('A').log.split('notification publication failed; refresh pending').length;
+    await e.withStalledNotify(async()=>{
+        await change('POST','/api/ciphers/move',{ids:[cipher.id],folderId:null});
+        await e.until('the unchanged-date publication is lost',()=>
+            lab.server('A').log.split('notification publication failed; refresh pending').length>before,6_000);
+    });
+    await e.nextRefresh(socket,15_000);
+    const sync=expectStatus(await lab.call('B','GET','/api/sync',e.auth),200);
+    assert.equal(sync.ciphers.find(({id})=>id===cipher.id).folderId,null);
+    await noRecovery(socket,3_500);
+    lab.event('bus05-legacy-parity',{healthyOperations:5,healthyRecoveryFrames:0,lostPublicationHints:1,ordinaryDatesUnchanged:true});
+    await e.finish();
 });

@@ -1,0 +1,14 @@
+[
+  {
+    "feature": "sqlite",
+    "exit": 0
+  },
+  {
+    "feature": "mysql",
+    "exit": 0
+  },
+  {
+    "feature": "postgresql",
+    "exit": 0
+  }
+]

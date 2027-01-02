@@ -195,6 +195,8 @@ export class PostgresProxy {
         let swallow;
         let heldResponses = [];
         server.on("data", messageReader((type, bytes) => {
+            if (type === "E" && current) current.sqlState = textOf(bytes).find((field) => field.startsWith("C"))?.slice(1);
+            if (type === "Z" && current) current.elapsedMs=performance.now()-current.startedAt;
             const { query } = connection;
             if (query) {
                 if (type === "D") query.rows.push(columnsOf(bytes));
@@ -238,7 +240,7 @@ export class PostgresProxy {
         const endTrip = async (kind) => {
             const buffer = Buffer.concat(trip);
             if (kind === "execute" && /^\s*SELECT 1\s*;?\s*$/.test(sql)) kind = "ping";
-            current = { kind, sql, summary: summary(sql), connection: number,
+            current = { kind, sql, summary: summary(sql), connection: number,startedAt:performance.now(),
                 ...(this.#recordsParameters && { parameters }) };
             parameters = [];
             connection.idle = false;

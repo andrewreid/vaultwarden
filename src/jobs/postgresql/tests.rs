@@ -108,6 +108,9 @@ impl Fixture {
     }
 
     fn with_options(options: &str) -> Self {
+        if std::env::var_os("VW_BUS05_CAPTURE").is_some() {
+            crate::db::notification_edges::enable();
+        }
         let url = std::env::var("VW_JOB03_TEST_DATABASE_URL").expect("required disposable PostgreSQL test database");
         Self::at(&url, options)
     }

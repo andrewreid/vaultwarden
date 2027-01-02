@@ -6,10 +6,10 @@ import { drain, event, expectStatus, quiet, sqlLiteral, startBusLab } from "./bu
 import { reconcile } from "./ledger.mjs";
 import { isVaultRecoveryUpdate } from "../standalone-baseline/bus-recovery-hints.mjs";
 
-const VAULT = 5;
+const VAULT = 17;
 const other = { A: "B", B: "A" };
 
-test("BUS-04 committed events reach the clients of both replicas", { timeout: 240_000 }, async (t) => {
+test("BUS-04 committed events reach the clients of both replicas", { timeout: 600_000 }, async (t) => {
     // Without mail, an invited account has accepted right away, as the standalone fixtures expect
     const { lab, client, pushEnabled, pid, withStalledNotify } = await startBusLab(t, "BUS-04", { _ENABLE_SMTP: "false", ORG_EVENTS_ENABLED: "true", ORG_GROUPS_ENABLED: "true" });
     const { Hub, PASSWORD_HASH, Recorder, encrypted, signUp, until } = client;
@@ -26,7 +26,8 @@ test("BUS-04 committed events reach the clients of both replicas", { timeout: 24
     // members with and without access, with the acting device, on the authenticated and on the anonymous hub.
     for (const origin of ["A", "B"]) {
         await t.test(`writes on ${origin} give both replicas the frames of a single node`, (t) =>
-            exercise(t, lab.server(origin), undefined, { listeners: [lab.server(origin), lab.server(other[origin])], recoveryHints: true }));
+            exercise(t, lab.server(origin), undefined, { listeners: [lab.server(origin), lab.server(other[origin])], recoveryHints: true,paceWritesMs:origin==="A"?2_500:0,
+                requestComparison:()=>lab.db.sql(`SELECT pg_notify('vaultwarden_bus',${sqlLiteral(JSON.stringify([2,randomUUID(),randomUUID(),{k:'g'}]))})`) }));
     }
 
     for (const origin of ["A", "B"]) {
@@ -118,8 +119,10 @@ test("BUS-04 committed events reach the clients of both replicas", { timeout: 24
         assert.equal(new Set(events.map(([, id]) => id)).size, 6, "every event has an identifier of its own");
         const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
         const origins = new Map();
-        for (const [version, id, origin, { k: kind, d: [recipients, type, actor, payload] }] of events) {
-            assert.deepEqual([version, kind, type, actor, payload.k], [1, "u", 1, editor.id, "c"]);
+        for (const [version, id, origin, { k: kind, d: [recipients, type, actor, payload, edges] }] of events) {
+            assert.deepEqual([version, kind, type, actor, payload.k], [2, "u", 1, editor.id, "c"]);
+            assert.equal(edges.length,recipients.length);
+            assert.ok(edges.every((edge)=>edge===null || (edge.length===2 && edge.every(Number.isSafeInteger))));
             const [cipher, owner, organization, collections, revision] = payload.d;
             assert.deepEqual([recipients, organization, collections], [[owner], null, null]);
             for (const value of [id, origin, cipher, owner]) assert.match(value, uuid);

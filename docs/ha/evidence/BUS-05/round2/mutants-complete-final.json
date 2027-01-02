@@ -1,0 +1,239 @@
+[
+  {
+    "mutant": "capture-missing",
+    "test": "db::notification_edges::tests::coverage_is_commit_scoped_once_and_never_bridges_missing_steps",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "before-commit",
+    "test": "db::notification_edges::tests::coverage_is_commit_scoped_once_and_never_bridges_missing_steps",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "retain-pending",
+    "test": "db::notification_edges::tests::coverage_is_commit_scoped_once_and_never_bridges_missing_steps",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "consume-twice",
+    "test": "db::notification_edges::tests::coverage_is_commit_scoped_once_and_never_bridges_missing_steps",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "merge-missing-step",
+    "test": "db::notification_edges::tests::coverage_is_commit_scoped_once_and_never_bridges_missing_steps",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "scalar-cover",
+    "test": "api::notifications::postgres::recovery::tests::recovery_edges_cannot_hide_an_earlier_loss_and_grace_cancels_covered_work",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "stash-no-retry",
+    "test": "api::notifications::postgres::recovery::tests::recovery_edges_cannot_hide_an_earlier_loss_and_grace_cancels_covered_work",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "stash-ignore",
+    "test": "api::notifications::postgres::recovery::tests::recovery_edges_cannot_hide_an_earlier_loss_and_grace_cancels_covered_work",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "cancel-noop",
+    "test": "api::notifications::postgres::recovery::tests::recovery_edges_cannot_hide_an_earlier_loss_and_grace_cancels_covered_work",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "edge-ignore",
+    "test": "api::notifications::postgres::recovery::tests::only_connections_accepting_the_certified_frame_advance",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "wire-edge-detached",
+    "test": "api::notifications::postgres::recovery::tests::only_connections_accepting_the_certified_frame_advance",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "cover-rejected-queue",
+    "test": "api::notifications::postgres::recovery::tests::only_connections_accepting_the_certified_frame_advance",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "stale-target",
+    "test": "api::notifications::postgres::recovery::tests::recovery_pending_target_coalesces_and_cooldown_survives_another_change",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "postpone-target",
+    "test": "api::notifications::postgres::recovery::tests::grace_and_coalescing_do_not_postpone_existing_work",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "no-grace",
+    "test": "api::notifications::postgres::recovery::tests::grace_and_coalescing_do_not_postpone_existing_work",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "no-cap",
+    "test": "api::notifications::postgres::recovery::tests::recovery_spreads_caps_coalesces_and_prunes_connections",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "missing-clock",
+    "test": "api::notifications::postgres::recovery::tests::recovery_missing_account_is_changed_even_with_a_future_baseline",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "failed-read-empty",
+    "test": "api::notifications::postgres::recovery::tests::failed_read_is_neither_an_empty_snapshot_nor_a_gap",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "gap-blanket",
+    "test": "api::notifications::postgres::recovery::tests::unchanged_listener_gap_never_refreshes_the_fleet",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "stash-unbounded",
+    "test": "api::notifications::postgres::recovery::tests::stash_overflow_falls_back_to_exactly_one_hint",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "stash-drop-newest",
+    "test": "api::notifications::postgres::recovery::tests::stash_overflow_falls_back_to_exactly_one_hint",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "dispatch-stash-no-retry",
+    "test": "api::notifications::postgres::recovery::tests::dispatch_retries_stashed_edges_newer_than_its_read_snapshot",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "coverage-never-sent",
+    "test": "api::notifications::postgres::recovery::tests::covered_steps_are_sent_and_apply_on_receivers_without_a_client_frame",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "received-covered-ignored",
+    "test": "api::notifications::postgres::recovery::tests::covered_steps_are_sent_and_apply_on_receivers_without_a_client_frame",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "audience-no-split",
+    "test": "api::notifications::postgres::wire::coverage_tests::large_audience_edges_stay_inside_their_ordinary_frames",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "audience-fixed-chunks",
+    "test": "api::notifications::postgres::wire::fallback_tests::a_large_payload_requires_smaller_audience_chunks_without_losing_edges",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "malformed-ignore",
+    "test": "api::notifications::postgres::tests::malformed_envelope_requests_comparison_but_own_echo_does_not",
+    "killed": true,
+    "status": 101,
+    "signal": null
+  },
+  {
+    "mutant": "non-forcing",
+    "test": "periodic revision comparison repairs",
+    "killed": true,
+    "status": 1,
+    "signal": null,
+    "failure": "AssertionError [ERR_ASSERTION]: recovery must force the pinned client sync"
+  },
+  {
+    "mutant": "coverage-error-response",
+    "test": "response coverage excludes",
+    "killed": true,
+    "status": 1,
+    "signal": null,
+    "failure": "Timed out waiting until the hub sends a message"
+  },
+  {
+    "mutant": "approval-unapproved",
+    "test": "never announces unapproved",
+    "killed": true,
+    "status": 1,
+    "signal": null,
+    "failure": "AssertionError [ERR_ASSERTION]: unapproved/consumed requests must not be announced"
+  },
+  {
+    "mutant": "approval-consumed",
+    "test": "never announces unapproved",
+    "killed": true,
+    "status": 1,
+    "signal": null,
+    "failure": "AssertionError [ERR_ASSERTION]: unapproved/consumed requests must not be announced"
+  },
+  {
+    "mutant": "writer-check-skipped",
+    "test": "writer admission refuses",
+    "killed": true,
+    "status": 1,
+    "signal": null,
+    "failure": "an unregistered listener is unready"
+  },
+  {
+    "mutant": "no-restore-comparison",
+    "test": "reset gap preserves",
+    "killed": true,
+    "status": 1,
+    "signal": null,
+    "failure": "AssertionError [ERR_ASSERTION]: restoration comparison must beat the periodic backstop"
+  }
+]

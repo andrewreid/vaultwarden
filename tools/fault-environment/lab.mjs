@@ -10,6 +10,7 @@ import { createDatabase, selectRuntime, tcpReady, withReadinessLogs } from "../s
 import { databases, readSettings } from "../standalone-baseline/database-service.mjs";
 import { Recorder, Server, until } from "../standalone-baseline/lib.mjs";
 import { Ledger } from "./ledger.mjs";
+import { WorkerLedger } from "./worker-ledger.mjs";
 import { databaseEndpoint, pushStub, s3Stub, smtpStub } from "./stubs.mjs";
 
 const exec = promisify(execFile);
@@ -322,14 +323,14 @@ export class Lab {
         appendFileSync(join(this.evidence, "timeline.ndjson"), JSON.stringify(row) + "\n", { mode: 0o600 });
     }
 
-    ledger(name) {
-        const ledger = new Ledger(join(this.evidence, `${name}.ndjson`));
+    ledger(name, {worker=false} = {}) {
+        const ledger = new (worker?WorkerLedger:Ledger)(join(this.evidence, `${name}.ndjson`));
         this.#offered.set(ledger, 0);
         return ledger;
     }
 
     seal(ledger) {
-        ledger.seal(this.#offered.get(ledger));
+        return ledger.seal(this.#offered.get(ledger));
     }
 
     // An explicit, ledgered operator mutation in a drill (for example a synthetic revocation).
@@ -553,6 +554,7 @@ export class Lab {
             }
         }));
         results.push(...await Promise.allSettled([this.db.close(), ...this.#services.map((service) => service.close())]));
+        results.push(...await Promise.allSettled([...this.#offered.keys()].map((ledger)=>ledger.close?.())));
         // Each on its own: a mount that fails doesn't keep the others from being removed.
         results.push(...await Promise.allSettled([...new Set([this.dir, this.files.A, this.files.B])].map(async (folder) =>
             rmSync(folder, { recursive: true, force: true, maxRetries: 3 }))));

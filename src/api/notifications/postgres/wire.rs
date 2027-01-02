@@ -71,6 +71,9 @@ impl From<ActorId> for String {
 
 impl WireEnvelope {
     pub(super) fn encode_all(envelope: &NotificationEnvelope<'_>) -> Vec<String> {
+        if crate::db::notification_edges::mutant("audience-no-split") {
+            return vec![Self::encode(envelope)];
+        }
         if let NotificationEvent::Users {
             recipients,
             update_type,
@@ -97,8 +100,11 @@ impl WireEnvelope {
                     );
                     part.edges = envelope.edges.iter().filter(|edge| audience.contains(&edge.user)).cloned().collect();
                     let body = Self::encode(&part);
-                    if count > 1 && matches!(Self::decode(&body), Some(Self(_, _, _, Event::RefreshVault | Event::Gap)))
-                    {
+                    let fallback = matches!(Self::decode(&body), Some(Self(_, _, _, Event::RefreshVault | Event::Gap)));
+                    if count == 1 && fallback {
+                        return vec![body];
+                    }
+                    if count > 1 && fallback && !crate::db::notification_edges::mutant("audience-fixed-chunks") {
                         count /= 2;
                     } else {
                         encoded.push(body);
@@ -203,6 +209,9 @@ impl WireEnvelope {
                             .filter_map(|(user, edge)| edge.map(|(p, n)| (id(user).expect("decoded recipient"), p, n)))
                             .collect(),
                     );
+                    if crate::db::notification_edges::mutant("wire-edge-detached") {
+                        envelope.edges.clear();
+                    }
                     delivery.deliver(envelope);
                 });
             }
@@ -216,6 +225,9 @@ impl WireEnvelope {
                 },
             )),
             Event::Covered(edges) => {
+                if crate::db::notification_edges::mutant("received-covered-ignored") {
+                    return;
+                }
                 let mut state = delivery.refreshes.lock().unwrap();
                 for edge in decode_edges(edges) {
                     let ids = local
@@ -644,5 +656,71 @@ mod coverage_tests {
             delivered.extend(users);
         }
         assert_eq!(delivered, recipients.iter().map(|u| id(u).unwrap()).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    #[test]
+    fn unrepresentable_actor_requests_one_comparison_for_the_entire_audience() {
+        let recipients: Vec<_> = (0..251).map(|_| UserId::from(Uuid::new_v4().to_string())).collect();
+        let actor = DeviceId::from("legacy-opaque-device".to_owned());
+        let payload = UpdatePayload::User {
+            user_id: &recipients[0],
+            date: chrono::Utc::now().naive_utc(),
+            reason: None,
+        };
+        let envelope = NotificationEnvelope::new(NotificationEvent::Users {
+            recipients: &recipients,
+            update_type: UpdateType::SyncVault,
+            context_id: Some(&actor),
+            payload: &payload,
+        });
+        let encoded = WireEnvelope::encode_all(&envelope);
+        assert_eq!(encoded.len(), 1);
+        assert!(matches!(WireEnvelope::decode(&encoded[0]), Some(WireEnvelope(_, _, _, Event::RefreshVault))));
+    }
+    #[test]
+    fn a_large_payload_requires_smaller_audience_chunks_without_losing_edges() {
+        let recipients: Vec<_> = (0..251).map(|_| UserId::from(Uuid::new_v4().to_string())).collect();
+        let collections = vec![CollectionId::from(Uuid::new_v4().to_string()); 150];
+        let date = chrono::Utc::now().naive_utc();
+        let item = Uuid::new_v4().to_string();
+        let payload = UpdatePayload::Cipher {
+            id: &item,
+            user_id: None,
+            organization_id: None,
+            collection_ids: Some(&collections),
+            revision_date: date,
+        };
+        let mut envelope = NotificationEnvelope::new(NotificationEvent::Users {
+            recipients: &recipients,
+            update_type: UpdateType::SyncCipherUpdate,
+            context_id: None,
+            payload: &payload,
+        });
+        envelope.edges = recipients
+            .iter()
+            .map(|user| crate::db::notification_edges::Edge {
+                user: user.clone(),
+                previous: date,
+                committed: date + chrono::TimeDelta::milliseconds(1),
+            })
+            .collect();
+        let encoded = WireEnvelope::encode_all(&envelope);
+        assert!(encoded.len() > 3);
+        let mut total = 0;
+        for body in encoded {
+            assert!(body.len() < PAYLOAD_LIMIT);
+            let WireEnvelope(_, _, _, Event::Users(users, _, _, _, edges)) = WireEnvelope::decode(&body).unwrap()
+            else {
+                panic!("must split further, never degrade")
+            };
+            total += users.len();
+            assert_eq!(users.len(), edges.len());
+            assert!(edges.iter().all(Option::is_some));
+        }
+        assert_eq!(total, 251);
     }
 }

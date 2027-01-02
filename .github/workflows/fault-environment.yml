@@ -52,7 +52,7 @@ jobs:
       - name: Check runner
         run: |
           shellcheck tools/fault-environment/run.sh tools/fault-environment/real-store.sh
-          node --test tools/fault-environment/ledger.test.mjs tools/fault-environment/qualify-object-store.test.mjs tools/standalone-baseline/pg-proxy.test.mjs tools/standalone-baseline/bus-recovery-hints.test.mjs
+          node --test tools/fault-environment/ledger.test.mjs tools/fault-environment/worker-ledger.test.mjs tools/fault-environment/qualify-object-store.test.mjs tools/standalone-baseline/checks/hub.test.mjs tools/standalone-baseline/pg-proxy.test.mjs tools/standalone-baseline/bus-recovery-hints.test.mjs
 
       - name: Build PostgreSQL and S3 binary
         id: build
@@ -121,6 +121,7 @@ jobs:
         if: ${{ !cancelled() && env.VW_BASELINE_TEST_BIN != '' }}
         run: |
           node --test tools/fault-environment/bus-05.test.mjs
+          node --test tools/fault-environment/bus-05-audience.test.mjs tools/fault-environment/bus-05-client-sync.test.mjs
           node --test tools/fault-environment/bus-05-cost.test.mjs
 
       - name: Silent notification peers on Linux

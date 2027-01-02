@@ -14,17 +14,17 @@ const NEW_PASSWORD = Buffer.from("another synthetic hash").toString("base64");
 const event = (message) => message[4][0];
 
 async function nextNotification(hub, user) {
-    if (!user) return hub.next();
-    const deadline = performance.now() + 15_000;
-    for (;;) {
-        const message = await hub.next(deadline - performance.now());
-        if (!isVaultRecovery(message, user)) return message;
-    }
+    const message=await hub.next();
+    if (user) assert.ok(!isVaultRecovery(message,user),"covered ordinary delivery must not trigger recovery");
+    return message;
 }
 
 async function onlyRecoveryPending(hub, user) {
-    if (!user) assert.equal(hub.hasPendingFrame, false, "an extra notification");
-    else while (hub.hasPendingFrame) assert.ok(isVaultRecovery(await hub.next(), user), "an extra ordinary notification");
+    while(hub.hasPendingFrame) {
+        const message=await hub.next();
+        if (user) assert.ok(!isVaultRecovery(message,user),"zero recovery allowance for covered/refused writes");
+        assert.fail("an extra notification");
+    }
 }
 
 // The statements that make the database refuse to insert or delete the rows with this value, and that undo it. An upsert

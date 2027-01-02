@@ -158,7 +158,16 @@ static NOTIFICATIONS_DISABLED: LazyLock<bool> = LazyLock::new(|| !CONFIG.enable_
 
 pub fn routes() -> Vec<Route> {
     if CONFIG.enable_websocket() {
-        routes![websockets_hub, anonymous_websockets_hub]
+        let routes = routes![websockets_hub, anonymous_websockets_hub];
+        #[cfg(all(postgresql, test))]
+        let routes = {
+            let mut routes = routes;
+            if postgres::lab_bus().is_some() {
+                routes.extend(postgres::lab_routes());
+            }
+            routes
+        };
+        routes
     } else {
         info!("WebSocket are disabled, realtime sync functionality will not work!");
         routes![]
@@ -732,6 +741,7 @@ pub enum UpdateType {
     AuthRequest = 15,
     AuthRequestResponse = 16,
 
+    #[cfg(postgresql)]
     SyncOrganizations = 17,
     // SyncOrganizationStatusChanged = 18, // Not supported
     // SyncOrganizationCollectionSettingChanged = 19, // Not supported
@@ -758,7 +768,11 @@ impl rocket::fairing::Fairing for CoverageFairing {
         }
     }
     async fn on_response<'r>(&self, request: &'r rocket::Request<'_>, response: &mut rocket::Response<'r>) {
-        if crate::db::notification_edges::enabled() && response.status().class() == rocket::http::StatusClass::Success {
+        if crate::db::notification_edges::enabled()
+            && CONFIG.enable_websocket()
+            && (response.status().class() == rocket::http::StatusClass::Success
+                || crate::db::notification_edges::mutant("coverage-error-response"))
+        {
             let store = request.local_cache(|| Arc::new(crate::db::notification_edges::Store::default()));
             postgres::cover_request(store);
         }

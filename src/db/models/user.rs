@@ -765,6 +765,22 @@ impl User {
     }
 
     pub(crate) async fn write_revisions(uuids: Vec<UserId>, conn: &DbConn) -> EmptyResult {
+        if uuids.is_empty() {
+            return Ok(());
+        }
+        #[cfg(postgresql)]
+        if crate::db::notification_edges::enabled()
+            && conn.is_postgresql().await
+            && !conn.transaction_open.load(std::sync::atomic::Ordering::Acquire)
+        {
+            // Box only this HA autocommit bridge: the transaction's flush calls write_revisions again.
+            return Box::pin(conn.transaction(RevisionScope::Users(uuids.clone()), async || {
+                let queued = conn.defer_revisions(&uuids)?;
+                assert!(queued, "revision transaction must own its queue");
+                Ok(())
+            }))
+            .await;
+        }
         Self::write_revisions_at(uuids, Utc::now().naive_utc(), conn).await
     }
 

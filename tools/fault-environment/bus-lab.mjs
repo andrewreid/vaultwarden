@@ -48,7 +48,7 @@ export async function startBusLab(t, name, settings, options = {}) {
     process.env.VW_BASELINE_BIN = wrapper;
     const { Lab } = await import("./lab.mjs");
     const client = await import("../standalone-baseline/lib.mjs");
-    const lab = new Lab(settings, options);
+    const lab = new Lab({...settings,...(process.env.VW_BUS05_MUTANT && {VW_BUS05_MUTANT:process.env.VW_BUS05_MUTANT})}, options);
     let interrupted = false;
     const interrupt = (code) => {
         if (interrupted) return;

@@ -12,12 +12,28 @@ Failed comparisons preserve existing marks and retry; they never certify an empt
 A missing account row counts as changed independently of the server clock.
 
 A revision ahead of the covered mark schedules a hint after a two-second grace plus 0–1 second jitter. Coverage arriving
-during the grace cancels the hint. Dispatch uses the 100 ms ticker, 20 frames per tick without catch-up bursts. This is a
-200/s ceiling per replica, not a cluster-wide limiter. Unchanged covered accounts receive no recovery frame.
-The sizing budget is 23 seconds to the next comparison + 3 seconds grace/jitter + 25 seconds for 5,000 sockets = 51 seconds,
-leaving nine seconds for surrounding read windows and successful client retrieval. FND-02 N2 remains a proposed
-≤30-second resubscription / ≤60-second convergence target, conditional on available SQL and functioning clients.
-Measured rates and margins for the revised executable are pending the evidence runs below.
+during the grace cancels the hint. Dispatch uses the 100 ms ticker, six frames per tick without catch-up bursts. This is a
+60/s ceiling per replica, independent of pool size, not a cluster-wide limiter. Unchanged covered accounts receive no
+recovery frame. At 1,500 sockets the sizing budget is 23 seconds to the next comparison + 3 seconds grace/jitter + 25
+seconds dispatch = 51 seconds, leaving nine seconds for read windows and successful client retrieval. At 5,000 sockets,
+dispatch alone needs about 83.4 seconds; the corresponding 109.4-second sizing budget already exceeds N2's proposed
+60-second target. **N2 is not qualified for a worst-case all-dirty 5,000-socket fleet.** Both budgets depend on available
+SQL and successful clients; the observed client times are recorded below.
+
+The fixed rate follows the capacity investigation, rather than assuming that a larger pool means a faster server.
+Pool four sustained 60 forced token-refresh-plus-sync pairs/s with p99 78 ms; pool ten sustained 60/s with p99 92 ms,
+zero 503s and low application/database CPU. The initial synchronous ledger shared the SQL proxy event loop and became
+the bottleneck. Moving the unchanged durable ledger into a worker kept the proxy event loop free, but that journal
+worker itself backlogged at 80/s, with the application still near 32% of one core. The true server ceiling is therefore
+unmeasured. No pool scaling or feedback controller is justified by those data, and no new runtime setting is added.
+REL's P0 production-scale load gate owns the true ceiling and the 5,000-socket convergence bound. This cap is a tested
+reference-workload budget, not a reservation that can guarantee availability under arbitrary concurrent traffic.
+
+| Pool size | Dispatch ceiling | 1,500-socket drain | 5,000-socket drain |
+|---|---:|---:|---:|
+| 4 | 60/s | 25 s | 83.4 s |
+| 10 (default) | 60/s | 25 s | 83.4 s |
+| FND-02's 5,000-socket pool | Not specified by FND-02; no larger pool is assumed | Same fixed rate | Same fixed rate |
 
 Recovery queues the existing `SyncOrganizations` notification (type 17), `UserId`/`Date` payload and null actor context.
 The pinned web, extension and desktop clients call `fullSync(true)` without reconnecting their socket. This bypasses the
@@ -31,7 +47,7 @@ both values with its write. An edge travels in the ordinary envelope it certifie
 The mark advances only when previous ≤ mark and that exact connection accepted the frame. Up to eight unconnected edges
 are retained for reordering. A later delivery cannot bridge an earlier lost step. Dispatch applies the same stash rules.
 
-A successful response publishes remaining deliberately frame-less steps as `Covered` envelopes. Non-2xx responses,
+A successful response, while WebSockets are enabled, publishes remaining deliberately frame-less steps as `Covered` envelopes. Non-2xx responses,
 cancellation and jobs publish no such coverage. Each edge is consumed once. KDF change emits two frames for one user
 revision and withholds its edge. Request publications are awaited before handler return; spawned API work is push,
 mail or key loading. Large audiences are split into envelopes of up to 100 recipients, reduced further to fit the
@@ -42,6 +58,8 @@ All capture SQL is behind a process-wide flag set only by the selected bus (or i
 keeps its signature. A selected single-user flush adds one lock-read round trip; a multi-user flush selects timestamps
 in its existing lock read. Selected `User::save` also captures coverage; an otherwise autocommit save uses a transaction,
 a lock read and its existing upsert. This adds BEGIN/lock/COMMIT round trips in HA mode only.
+Selected PostgreSQL `User::write_revisions` also wraps otherwise autocommit calls in the existing revision transaction.
+This covers personal purge and file-Send upload/access without changing its signature or standalone statements.
 
 ## Listener interruptions, writer changes and anonymous approvals
 
@@ -51,7 +69,9 @@ seven seconds plus scheduling overhead. Infrastructure must fence the old writer
 role checks cannot distinguish two writable primaries.
 
 Recovery runs in its own task, aborted when the bus is dropped or shut down. Revision reads use a separate native async
-PostgreSQL session with a real two-second deadline covering connect, role verification and all batches. A peer that ACKs
+PostgreSQL session with a real two-second deadline covering connect, role verification and all batches. The connection
+also starts with two-second statement and lock timeouts; a timed-out operation cannot remain an unbounded server query.
+The revision statement is prepared once per pass and reused for the batches. A peer that ACKs
 TCP without returning SQL cannot freeze publication, listener-loss detection or shutdown. These reads are independent of
 the blocking Diesel request tasks. The async session uses the same writer address and TLS policy; CFG-05 must also apply
 deployment-identity admission to this session when integrating runtime selection.
@@ -85,36 +105,210 @@ hint, any forced sync, a reload or unlock, or the client's own interval (a six-h
 The server cannot observe completion without a client acknowledgement. NET-03/LAB-01 own running-client measurement;
 a delayed second forced hint or an upstream change to in-flight reuse would narrow this limit. Neither is implemented.
 
-Uncaptured autocommit revision writes, jobs, stash overflow and registration races can cause an extra recovery hint.
+**L2, accepted reconnect limit:** A sync can finish before COMMIT, the origin can die before publication, and the socket
+can reconnect after COMMIT. Its new server baseline already includes R, while the client's reconnect `fullSync(false)`
+can skip retrieval because its own `lastSync` is later than R (including client clock skew). No uncovered step exists
+relative to that new baseline, so BUS-05 cannot infer this stale cache. The next forced sync, item update, reload/unlock
+or client interval repairs it. NET-03/LAB-01 must qualify this separately from open-socket recovery; there is no retained
+reconnect debt or second hint.
+
+The remaining specifically identified account route without capture is `POST /identity/connect/token` with
+`grant_type=password` **when the server's configured password-hash iteration count exceeds the account's stored count**:
+`User::check_persist_kdf_upgrade` persists the rehash directly. An ordinary current-iteration password login does not
+take this branch. That upgrade may cause one recovery hint per connected device. `POST /api/accounts/kdf` deliberately
+withholds coverage because the same revision produces logout and settings frames; it also causes one hint. Account
+deletion leaves no revision row and produces a deletion hint; a synthetic client that keeps that socket open can be
+hinted again on later comparison passes, until the normal HTTP guard rejects its session and the client logs out.
+These are named exceptions, not an allowance for normal
+cipher, folder, Send, import or organization-administration edits.
+
+Concurrent requests can interleave the committed steps of a bulk handler. The request store preserves the latest
+contiguous suffix rather than falsely bridging the other request's missing step; earlier separated segments can remain
+uncovered and cost an extra hint. After DB-06, cipher batches commit once. The remaining examples are bulk organization invitations, collection/group
+deletions and per-member confirmation/revoke/restore batches, which still accumulate several commits per request. An otherwise healthy handler whose COMMIT-to-publication or response time exceeds the two-second grace
+can likewise cause a redundant hint; the backstop cannot distinguish delay from loss. Jobs, stash overflow and
+registration races can cause an extra recovery hint.
 An inactive client account can ignore its hint. Queue acceptance certifies server delivery, not completed client sync.
 Pending authenticated approval prompts are retrieved through `/api/auth-requests/pending`, or restarted with a new code.
 
+**Delivered-frame parity limit:** DB-06's hand-off identifies single-item `POST/PUT /api/ciphers/move`, single
+`PUT /api/ciphers/<id>/archive` and `/unarchive`, attachment reservation (`POST .../attachment/v2`), legacy attachment
+creation (`POST .../attachment` and its admin alias), and direct attachment deletion (DELETE and POST/admin aliases).
+These existing item hints retain `cipher.updated_at`; official clients already holding that date can ignore them.
+The same bytes and outcome occur in standalone. Their edges therefore certify delivery parity normally, with zero
+healthy recovery allowance. A lost publication still loses its edge and produces a forcing hint. Correcting the
+unchanged-date hint semantics belongs to a BUS-01 follow-up; BUS-05 does not force every healthy device to sync for
+these common operations.
+
+DB-06 merge audit: membership and object fences remain before the ordered account lock/capture; its five-second
+transaction lock timeout is retained. JOB-04's lease check remains before COMMIT, with capture promotion after success.
+Confirmation/restoration with My Items emits one keys frame after its single commit. Bulk share, trash/delete/restore/archive/unarchive and multi-item folder move use one existing actor summary frame; other revised accounts retain standalone's frame-less behavior. Per-item helper
+publication is suppressed inside their outer transaction. Imports and personal/organization purge preserve their
+existing summary behavior. Bulk collection assignment, member/group/collection administration and partial favorite/folder edits with no frame use
+successful-response coverage. Remaining multi-transaction organization batches can retain a contiguous suffix and
+incur the already listed extra-hint case. KDF's two frames remain the sole explicitly withheld multi-frame transaction
+found in this audit. No publication is deferred beyond the handler. The only merge-restore conflict was the SQL test
+proxy: DB-06's optional parameter recording/reset and BUS-05's timing/hold controls were both preserved.
+
 ## Validation status and commands
 
-This revision supersedes the original production at `47d9cf1f`; artifacts already under `evidence/BUS-05` describe that
-historical executable and do not validate the changed recovery implementation. New evidence is being collected.
+The current proof bundle is [round2](evidence/BUS-05/round2/validation.json), including command logs, source/binary
+provenance, timelines and off-system ledgers. The files directly under `evidence/BUS-05` describe the superseded
+`47d9cf1f` executable; they are historical, not validation of this implementation. The final transport, route, chain,
+mutation and standalone proofs include DB-06 (`155207ec`) and JOB-04. Fleet acceptance preceded DB-06 and has its own
+[source and binary provenance](evidence/BUS-05/round2/acceptance-provenance.json); the later DB-06 chain/route audit is
+recorded above. No further fleet measurement is represented as having run against the merged executable.
 
-Initial targeted checks on the revised implementation:
+| Criterion and scenario | Measured result |
+|---|---|
+| Reset listener A, commit through B with no replay, restore A | Loss detected in 57.4 ms; resubscribed in 68.6 ms; fixed committed R retrieved in 2,927.4 ms. Covered and unchanged sockets receive zero hints. |
+| Writer change while old server still accepts TCP | Old writer demotion detected in 3,890.6 ms; subscription on the new writer 104.1 ms after it became usable; client R retrieved in 3,066.4 ms. The old standby is refused. |
+| Silent peer: Linux bidirectional packet DROP on both listeners, keepalives disabled | Two lost subscriptions detected in 6,624.9 ms; new-writer subscriptions in 6,471.1 ms after usable; exactly one queue hint per connection and authoritative SQL verification of R by 9,280.1 ms. PostgreSQL 18.7, kernel 6.18.62. This tests the application bound, not a reset or TCP keepalive shortcut. |
+| Origin dies after COMMIT before publication, listener stays healthy | Periodic comparison repairs the fixed revision in 24,046.9 ms; later B delivery cannot hide the earlier lost edge. Includes a pre-COMMIT sync and client clock ahead. |
+| Pending anonymous approval committed through B during A's listener interruption | Existing anonymous answer in 2,927.6 ms. Response retrieved through A and B in 2.24/1.65 ms. After A replacement, approved response delivered in 4,987.0 ms and retrieved through B; new challenge after clean restart in 30.7 ms. Pending retrieval is exercised. Negative tests announce neither unapproved nor consumed requests. |
+| Revision read peer ACKs TCP but withholds SQL for more than 12 seconds | Caller deadline is 2,000 ms. B-to-A and A-to-B ordinary publication stays live (28.7/22.7 ms); SIGTERM exits gracefully in 2,019.3 ms. Failed reads preserve marks and retry. |
+| Committed-edge integrity and registration | Eight concurrent workers execute 160 mixed single-flush, multi-flush, autocommit CTE and autocommit revision-transaction writes through four pool slots, starting in 2037: no fork, gap or duplicate. Commit between baseline and registry insertion remains detectable; a missing row with a future baseline still recovers. |
+| HTTP success/error/cancellation coverage | Real response fairing: successful frame-less requests produce zero hints; unsuccessful responses leave two gaps; cancelled origin leaves one. Only connections accepting the certified ordinary frame advance. |
+| Large audience and stash overflow | 500 members: five ordinary envelope chunks, zero healthy recovery frames. Twenty overflow edits queue 6,400 remote ordinary frames; exactly one hint per member repairs overflow in 13,852.7 ms. Slowest write 66.0 ms. |
+| Delivered-frame parity for unchanged cipher dates | Healthy single folder move, archive, unarchive, attachment reservation and deletion: zero recovery frames. Lost single-move publication: exactly one forcing hint. Ordinary dates remain unchanged. |
 
-- Notification unit tests: 35 passed, 7 opt-in tests ignored.
-- T4 production-path PostgreSQL chain test: 120 mixed single-user, multi-user and Send autocommit transactions, future
-  starting revision in 2037, no fork/gap/duplicate; final revision equals the chain end. Six concurrent workers use four
-  pool slots. Fault database: Apple container, 2 CPU / 1536 MiB.
-- Pinned-method L1 tests: stale response beyond grace remains stale; response completed inside grace permits a fresh
-  forced sync. Both passed. These inject API/platform dependencies and do not run a real client profile.
+FND-02 N2 requires resubscription within 30 seconds and client convergence within 60 seconds after the transport is usable. The measured resubscription and recovery bounds above are within those limits for the tested cohorts. The final Linux
+DROP proof observes the actual adapter queues and verifies R by SQL; it does not run HTTP clients. End-to-end HTTP
+retrieval is exercised by the native reset, writer-change and fleet fixtures.
+The fixed-rate fleet results qualify the stated 1,500-client reference fixture and explicitly fail that target at 5,000:
+
+| Reference fixture (pool ten, fixed 60/s) | 1,500 sockets | 5,000 sockets |
+|---|---:|---:|
+| Idle window / changing-account window | 60 s / 96 s | 60 s / 96 s |
+| Real cipher writes during changing window | 480 at 4.9994/s | 480 at 4.9988/s |
+| Healthy recovery frames / extra recovery HTTP calls | 0 / 0 | 0 / 0 |
+| Indexed comparison batches | 42 | 140 |
+| Fixed R retrieved after lost-update drill | 49,699.7 ms | 104,186.2 ms |
+| N2 60-second target | Pass, 10,300.3 ms margin | Fail, exceeds by 44,186.2 ms |
+| Hints / token refreshes / syncs | Exactly 1,500 each | Exactly 5,000 each |
+| Reconnects / extra hints | 0 / 0 | 0 / 0 |
+| Outside password-login and cipher-edit requests | 100, all HTTP 200 | 210, all HTTP 200 |
+| Outside maximum latency | 79.4 ms | 90.5 ms |
+| Outside during-dispatch p99 | 69.7 ms | 78.9 ms |
+
+Each account starts with one seeded cipher; 480 accounts receive one additional cipher. Independent event-driven socket
+waiters perform real token refresh and `/sync`; off-system ledgers reconcile every cohort. These are synthetic protocol
+and retrieval fixtures, not running official clients or qualification of realistic large vaults. The ordinary-workload
+check shows no 503s in this fixture, not a general availability guarantee.
+
+Capacity investigation used the same forced refresh plus sync work at pool four and pool ten. With synchronous
+journaling, both sustained 60/s, while pool four at 80/s recorded 581/1,600 failures despite database CPU 10.8%,
+application CPU 34.2% and SQL p99 19.7 ms: proxy event-loop utilization reached 94.3%, with semaphore p99 1,993.5 ms.
+The final worker-backed sweep returned all 480 responses at 40/s for each pool (p99 37/44 ms). At offered 80/s it returned
+all 960 responses for each pool but achieved only 76.3/76.2/s, p99 921/962 ms, with journal-worker utilization 91/92% and
+journal-before-send p99 458/475 ms. Main event-loop utilization was 28%; the journal worker is the first measured knee
+for both pools. This does not establish a server saturation rate. The final fixed 60/s decision was then validated by
+the fleet runs above. Earlier unpaced 200/s fleet runs and synchronous-ledger failures are harness-limited diagnostics,
+not server capacity claims; they remain identified in the evidence manifest.
+
+Commands (run suites sequentially; `VW_BASELINE_TEST_BIN` is the emitted executable):
 
 ```sh
+export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+export PQ_LIB_DIR=/opt/homebrew/opt/libpq/lib
 cargo fmt --all -- --check
-cargo test --locked --features postgresql --bin vaultwarden --no-run --message-format=json
-# Set VW_BASELINE_TEST_BIN to the resulting test executable.
-export VW_CONTAINER_RUNTIME=apple VW_CONTAINER_CPUS=2 VW_CONTAINER_MEMORY=1536M
-node --test --test-name-pattern='production revision edges' tools/fault-environment/bus-05.test.mjs
+cargo build --locked --no-default-features --features sqlite
+cargo build --locked --no-default-features --features mysql
+cargo build --locked --no-default-features --features postgresql
+cargo clippy --locked --all-targets --features sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode -- -D warnings
+CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_OPT_LEVEL=2 CARGO_PROFILE_TEST_LTO=false \
+  CARGO_PROFILE_TEST_CODEGEN_UNITS=256 RUSTFLAGS='-D warnings' \
+  cargo test --locked --features postgresql --bin vaultwarden --no-run --message-format=json
+# Read .executable from the compiler-artifact record into VW_BASELINE_TEST_BIN.
+"$VW_BASELINE_TEST_BIN" api::notifications:: --nocapture
 node --test tools/fault-environment/bus-05-client-sync.test.mjs
+export VW_CONTAINER_RUNTIME=apple VW_CONTAINER_CPUS=2 VW_CONTAINER_MEMORY=1536M
+node --test tools/fault-environment/bus-05.test.mjs
+node --test tools/fault-environment/bus-03.test.mjs
+node --test tools/fault-environment/bus-04.test.mjs
+node --test tools/fault-environment/bus-05-audience.test.mjs
+node --test tools/fault-environment/job-04.test.mjs
+node tools/fault-environment/bus-05-mutants.mjs mutants.json --lab
+node --test tools/fault-environment/bus-05-cost.test.mjs
+# Investigative sweep, not another acceptance round:
+VW_BUS05_POOLS=4,10 VW_BUS05_RATES=40,80 VW_BUS05_SECONDS=12 \
+  node --test tools/fault-environment/bus-05-capacity.test.mjs
+# In the owned Linux namespace, add only NET_ADMIN, 2 CPU / 3 GiB:
+VW_BUS05_REPETITIONS=1 python3 tools/fault-environment/bus-05-silent-linux.py "$LINUX_TEST_BIN" silent.json
+# The two bootstrap/lock-reset drivers require the explicit sqlite,postgresql feature pair.
+CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_OPT_LEVEL=0 RUSTFLAGS='-D warnings' \
+  cargo test --locked --features sqlite,postgresql --bin vaultwarden --no-run --message-format=json
+# Set VW_BASELINE_TEST_BIN to this emitted driver for the PostgreSQL baseline.
+# Set VW_BASELINE_BIN to the matching saved standalone backend executable for each run.
+tools/standalone-baseline/run.sh sqlite
+tools/standalone-baseline/run.sh postgresql
 ```
 
-Pending: targeted interruption/read-failure controls; BUS-03/04/05 labs; changing-account cost runs at 1,500 and 5,000
-connections; PostgreSQL standalone baseline; mutants; final Linux dropped-packet proof. CI owns the five feature sets and
-four-database standalone baseline matrix for this round. No result is claimed for these pending checks.
+Final local checks: three single-backend builds with warnings denied; the CI feature union all-targets clippy;
+44 notification tests passed (seven opt-in tests ignored); two pinned-method tests passed; BUS-05 13/13;
+BUS-03 11/11; BUS-04 19 passed with two macOS local-TLS push skips; audience 1/1; JOB-04 14/14 with capture enabled;
+harness tests 9/9. The BUS-04 healthy route window lasted 146.652 seconds (more than four maximum comparison periods):
+zero type-17 frames outside the explicitly named KDF/account-deletion cases, which totaled ten across their sockets.
+Its report of 56 additional HA frames also includes repeated anonymous approval answers; it is not an allowance for
+56 vault refreshes. Ordinary frames remain checked separately. The five CI feature-set tests and four-database standalone matrix are delegated to final-head CI;
+these are not claimed as locally rerun on this revision. SQLite full baseline: 132 passed, 75 backend skips, zero failures. PostgreSQL full run: 380 passed, 27 skips and two
+missing-driver failures (the supplied binary lacked the SQLite feature required by those two exact tests). Rebuilding
+the driver with explicit `sqlite,postgresql` and rerunning those two checks passed both. Thus all 382 selected PostgreSQL
+checks passed across those invocations; the original full-run exit 1 is retained in the evidence. The pool-init recorder
+defect did not occur. No unrelated test or expectation was changed to obtain those results. The opt-in `iam06` suite and real client profiles were not run.
+
+The final Linux dropped-packet proof ran one repetition and used the final production source with an unoptimized test profile to lower build memory;
+the native transport/fleet executable used test optimization level two. Database containers were configured at no more
+than 2 CPU / 3 GiB. Linux builds were configured at 2 CPU / 4 GiB, native builds at one Cargo job and debug info disabled
+(final PostgreSQL build maximum resident size 3.071 GB). Linux reports three visible CPUs although the container was
+configured for two; visible CPU count is not presented as proof of a hard CPU quota. No above-limit run is known.
+A first two-job optimized Linux build was killed within its 4 GiB limit; serial builds passed. Initial container DNS
+failed and was corrected on that owned container. Initial audience setup omitted its proxy pair and was corrected;
+initial BUS-03 expectations still assumed blanket gap refresh and were corrected to zero refresh for unchanged accounts.
+No production fix was inferred from those harness failures. Old cooldown-removal and failed-read-as-gap mutant ideas
+are behaviorally redundant with the grace/compare rules and are not counted as killed mutants.
+
+### Mutants
+
+The [33-result manifest](evidence/BUS-05/round2/mutants-complete-final.json) records **33 written, 33 killed, zero
+survivors**. Each unit mutant first runs its exact unmodified test; the six lab mutants have the passing full scenario
+run above as control. Selection exists only in test builds; shipping code cannot enable it.
+
+| Production mutation | Killing test (exact unit name or lab scenario pattern) |
+|---|---|
+| `capture-missing` | `db::notification_edges::tests::coverage_is_commit_scoped_once_and_never_bridges_missing_steps` |
+| `before-commit` | `db::notification_edges::tests::coverage_is_commit_scoped_once_and_never_bridges_missing_steps` |
+| `retain-pending` | `db::notification_edges::tests::coverage_is_commit_scoped_once_and_never_bridges_missing_steps` |
+| `consume-twice` | `db::notification_edges::tests::coverage_is_commit_scoped_once_and_never_bridges_missing_steps` |
+| `merge-missing-step` | `db::notification_edges::tests::coverage_is_commit_scoped_once_and_never_bridges_missing_steps` |
+| `scalar-cover` | `api::notifications::postgres::recovery::tests::recovery_edges_cannot_hide_an_earlier_loss_and_grace_cancels_covered_work` |
+| `stash-no-retry` | `api::notifications::postgres::recovery::tests::recovery_edges_cannot_hide_an_earlier_loss_and_grace_cancels_covered_work` |
+| `stash-ignore` | `api::notifications::postgres::recovery::tests::recovery_edges_cannot_hide_an_earlier_loss_and_grace_cancels_covered_work` |
+| `cancel-noop` | `api::notifications::postgres::recovery::tests::recovery_edges_cannot_hide_an_earlier_loss_and_grace_cancels_covered_work` |
+| `edge-ignore` | `api::notifications::postgres::recovery::tests::only_connections_accepting_the_certified_frame_advance` |
+| `wire-edge-detached` | `api::notifications::postgres::recovery::tests::only_connections_accepting_the_certified_frame_advance` |
+| `cover-rejected-queue` | `api::notifications::postgres::recovery::tests::only_connections_accepting_the_certified_frame_advance` |
+| `stale-target` | `api::notifications::postgres::recovery::tests::recovery_pending_target_coalesces_and_cooldown_survives_another_change` |
+| `postpone-target` | `api::notifications::postgres::recovery::tests::grace_and_coalescing_do_not_postpone_existing_work` |
+| `no-grace` | `api::notifications::postgres::recovery::tests::grace_and_coalescing_do_not_postpone_existing_work` |
+| `no-cap` | `api::notifications::postgres::recovery::tests::recovery_spreads_caps_coalesces_and_prunes_connections` |
+| `missing-clock` | `api::notifications::postgres::recovery::tests::recovery_missing_account_is_changed_even_with_a_future_baseline` |
+| `failed-read-empty` | `api::notifications::postgres::recovery::tests::failed_read_is_neither_an_empty_snapshot_nor_a_gap` |
+| `gap-blanket` | `api::notifications::postgres::recovery::tests::unchanged_listener_gap_never_refreshes_the_fleet` |
+| `stash-unbounded` | `api::notifications::postgres::recovery::tests::stash_overflow_falls_back_to_exactly_one_hint` |
+| `stash-drop-newest` | `api::notifications::postgres::recovery::tests::stash_overflow_falls_back_to_exactly_one_hint` |
+| `dispatch-stash-no-retry` | `api::notifications::postgres::recovery::tests::dispatch_retries_stashed_edges_newer_than_its_read_snapshot` |
+| `coverage-never-sent` | `api::notifications::postgres::recovery::tests::covered_steps_are_sent_and_apply_on_receivers_without_a_client_frame` |
+| `received-covered-ignored` | `api::notifications::postgres::recovery::tests::covered_steps_are_sent_and_apply_on_receivers_without_a_client_frame` |
+| `audience-no-split` | `api::notifications::postgres::wire::coverage_tests::large_audience_edges_stay_inside_their_ordinary_frames` |
+| `audience-fixed-chunks` | `api::notifications::postgres::wire::fallback_tests::a_large_payload_requires_smaller_audience_chunks_without_losing_edges` |
+| `malformed-ignore` | `api::notifications::postgres::tests::malformed_envelope_requests_comparison_but_own_echo_does_not` |
+| `non-forcing` | `periodic revision comparison repairs` |
+| `coverage-error-response` | `response coverage excludes` |
+| `approval-unapproved` | `never announces unapproved` |
+| `approval-consumed` | `never announces unapproved` |
+| `writer-check-skipped` | `writer admission refuses` |
+| `no-restore-comparison` | `reset gap preserves` |
 
 ## Hand-offs
 
@@ -123,6 +317,8 @@ four-database standalone baseline matrix for this round. No result is claimed fo
 | CFG-05 PR 6 | Keep the bus inert until selection is owned there. Preserve baseline-before-registration, enable capture only for the selected adapter, route response coverage to it, and admit the revision session's deployment identity. |
 | DB-05 | Its `.returning(replaced)` flush branch must return `(uuid, updated_at, replaced)` and feed the same edge capture; otherwise most writes become uncovered and healthy recovery cost returns. |
 | DB-06 | Capture is additive to the flush and its existing scopes. Rebase shared transaction/flush changes without moving publication into SQL transactions. |
+| REL / P0 load gate | Qualify realistic vaults, the true server capacity knee and 5,000-socket N2 convergence. Fixed 60/s is per replica; measure aggregate fleet load before activation. |
+| BUS-01 follow-up | Correct unchanged-date item hint semantics without charging every healthy operation a BUS-05 recovery sync. |
 | AVL-04 | Use subscription readiness and measured reconnect/convergence bounds; require writer fencing. |
 | OBS-02 | Export listener loss/restoration, comparison failure, coverage omission, pending and dispatched recovery counts; report per-replica and aggregate forced-sync load. |
 | IAM-05 | Qualify token refresh caused by forced sync, temporary storage failure and anonymous approval retrieval/restart. |

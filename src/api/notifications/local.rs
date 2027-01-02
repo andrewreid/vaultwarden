@@ -28,22 +28,22 @@ impl NotificationBus for LocalNotificationBus<'_> {
     }
 
     fn publish(&self, envelope: NotificationEnvelope<'_>) {
-        self.deliver(envelope);
+        self.deliver(&envelope);
     }
 }
 
 impl LocalNotificationBus<'_> {
-    pub(super) fn deliver(&self, envelope: NotificationEnvelope<'_>) -> Vec<(UserId, Vec<uuid::Uuid>)> {
+    pub(super) fn deliver(&self, envelope: &NotificationEnvelope<'_>) -> Vec<(UserId, Vec<uuid::Uuid>)> {
         let mut accepted = Vec::new();
-        match envelope.event {
+        match &envelope.event {
             NotificationEvent::Users {
                 recipients,
                 update_type,
                 context_id,
                 payload,
             } => {
-                let data = create_update(encode_payload(*payload), update_type, context_id);
-                for user_id in recipients {
+                let data = create_update(encode_payload(**payload), *update_type, *context_id);
+                for user_id in *recipients {
                     accepted.push((user_id.clone(), self.users.send_update(user_id, &data)));
                 }
             }
@@ -74,7 +74,11 @@ impl LocalNotificationBus<'_> {
                 date,
                 reason: None,
             }),
-            UpdateType::SyncOrganizations,
+            if crate::db::notification_edges::mutant("non-forcing") {
+                UpdateType::SyncVault
+            } else {
+                UpdateType::SyncOrganizations
+            },
             None,
         );
         let sender = self

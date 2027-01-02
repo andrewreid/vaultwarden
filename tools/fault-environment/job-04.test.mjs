@@ -68,7 +68,7 @@ async function start(t, settings = {}, options = {}) {
     process.env.VW_BASELINE_BIN = wrapper;
     const { Lab } = await import("./lab.mjs");
     const { until } = await import("../standalone-baseline/lib.mjs");
-    const lab = new Lab({ VW_JOB04_CONTROLS: controls, JOB_POLL_INTERVAL_MS: "0", ...settings }, options);
+    const lab = new Lab({ VW_JOB04_CONTROLS: controls, JOB_POLL_INTERVAL_MS: "0", ...(process.env.VW_BUS05_CAPTURE && {VW_BUS05_CAPTURE:process.env.VW_BUS05_CAPTURE}), ...settings }, options);
     const network = new Network();
     let closing;
     const close = () => closing ??= (async () => {
