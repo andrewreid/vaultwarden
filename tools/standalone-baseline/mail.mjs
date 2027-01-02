@@ -6,7 +6,8 @@ export class MailSink {
     // Every message that was submitted, in order, whether it was accepted or not
     messages = [];
     refuse = false;
-    #released = Promise.resolve();
+    #held = () => false;
+    #released;
     #server;
     #sockets = new Set();
 
@@ -28,9 +29,10 @@ export class MailSink {
         };
     }
 
-    // From now on no message is answered until the returned function is called.
-    hold() {
+    // From now on no message that `matches` is answered until the returned function is called.
+    hold(matches) {
         const { promise, resolve } = Promise.withResolvers();
+        this.#held = matches;
         this.#released = promise;
         return resolve;
     }
@@ -53,8 +55,9 @@ export class MailSink {
                 input = input.slice(length + end.length);
                 if (inMessage) {
                     inMessage = false;
-                    this.messages.push({ to, ...parse(part) });
-                    await this.#released;
+                    const message = { to, ...parse(part) };
+                    this.messages.push(message);
+                    if (this.#held(message)) await this.#released;
                     socket.write(this.refuse ? "550 refused\r\n" : "250 accepted\r\n");
                 } else if (/^DATA/i.test(part)) {
                     inMessage = true;
