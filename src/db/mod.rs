@@ -163,6 +163,8 @@ struct RevisionTransaction {
     #[cfg(postgresql)]
     authority_orgs: Option<Vec<OrganizationId>>,
     #[cfg(postgresql)]
+    personal_cipher_plan: bool,
+    #[cfg(postgresql)]
     authority_cipher_ids: Vec<CipherId>,
     #[cfg(mysql)]
     prelocked: Option<Vec<UserId>>,
@@ -174,6 +176,7 @@ struct RevisionTransaction {
 pub(crate) enum RevisionScope {
     Users(Vec<UserId>),
     Organization(OrganizationId, Vec<UserId>),
+    OrganizationActor(OrganizationId, UserId),
     Collection(CollectionId, Vec<UserId>),
     Cipher(CipherId, UserId),
     Ciphers(Vec<CipherId>, UserId),
@@ -188,6 +191,10 @@ impl RevisionScope {
 
     pub(crate) fn organization(org: &OrganizationId, extra: &[UserId]) -> Self {
         Self::Organization(org.clone(), extra.to_vec())
+    }
+
+    pub(crate) fn organization_actor(org: &OrganizationId, actor: &UserId) -> Self {
+        Self::OrganizationActor(org.clone(), actor.clone())
     }
 
     pub(crate) fn for_cipher(cipher: &Cipher, actor: Option<&UserId>) -> Self {
@@ -789,6 +796,11 @@ impl DbConn {
     async fn prepare_postgres_authority(&self, scope: &RevisionScope) -> Result<(), Error> {
         match scope {
             RevisionScope::Users(_) => return Ok(()),
+            RevisionScope::OrganizationActor(_, actor) => {
+                let orgs = models::Membership::fence_all_of_user(actor, self).await?;
+                self.set_authority_orgs(orgs);
+                return Ok(());
+            }
             RevisionScope::Cipher(id, _) => {
                 self.revision_transaction().as_mut().expect("transaction opened").authority_cipher_ids =
                     vec![id.clone()];
@@ -805,19 +817,19 @@ impl DbConn {
             postgresql {
                 use diesel::prelude::*;
                 use schema::{organizations, collections, users_organizations};
-                // The parent lock closes the membership-insertion gap through its foreign key.
+                // Administrative coordinators share this gate; NO KEY UPDATE permits child foreign-key checks.
                 // Existing editors never lock this parent, so they can drain through their membership fence.
                 let orgs = match scope {
                     RevisionScope::Organization(org, _) => organizations::table.filter(organizations::uuid.eq(org))
-                        .order(organizations::uuid).select(organizations::uuid).for_update().load::<OrganizationId>(connection)?,
+                        .order(organizations::uuid).select(organizations::uuid).for_no_key_update().load::<OrganizationId>(connection)?,
                     RevisionScope::Collection(id, _) => organizations::table.filter(organizations::uuid.eq_any(
                         collections::table.find(id).select(collections::org_uuid)))
-                        .order(organizations::uuid).select(organizations::uuid).for_update().load::<OrganizationId>(connection)?,
+                        .order(organizations::uuid).select(organizations::uuid).for_no_key_update().load::<OrganizationId>(connection)?,
                     RevisionScope::Membership(id) => organizations::table.filter(organizations::uuid.eq_any(
                         users_organizations::table.find(id).select(users_organizations::org_uuid)))
-                        .order(organizations::uuid).select(organizations::uuid).for_update().load::<OrganizationId>(connection)?,
+                        .order(organizations::uuid).select(organizations::uuid).for_no_key_update().load::<OrganizationId>(connection)?,
                     RevisionScope::All => organizations::table.order(organizations::uuid).select(organizations::uuid)
-                        .for_update().load::<OrganizationId>(connection)?,
+                        .for_no_key_update().load::<OrganizationId>(connection)?,
                     _ => unreachable!(),
                 };
                 if let RevisionScope::Membership(id) = scope {
@@ -851,6 +863,19 @@ impl DbConn {
         } else {
             ids.iter().map(ToString::to_string).collect()
         }
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn set_personal_cipher_plan(&self) {
+        let mut state = self.revision_transaction();
+        let state = state.as_mut().expect("transaction opened");
+        state.authority_orgs = Some(Vec::new());
+        state.personal_cipher_plan = true;
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn personal_cipher_plan(&self) -> bool {
+        self.revision_transaction().as_ref().is_some_and(|tx| tx.personal_cipher_plan)
     }
 
     #[cfg(postgresql)]
@@ -911,6 +936,7 @@ impl DbConn {
                 let (org, mut extra) = match scope {
                     RevisionScope::Users(users) => return Ok(users.clone()),
                     RevisionScope::Organization(org, extra) => (Some(org.clone()), extra.clone()),
+                    RevisionScope::OrganizationActor(org, actor) => (Some(org.clone()), vec![actor.clone()]),
                     RevisionScope::Collection(collection, extra) => {
                         let mut extra = extra.clone();
                         // Include existing direct grants, including stale ones from older data.

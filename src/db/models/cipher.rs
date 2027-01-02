@@ -214,7 +214,7 @@ impl Cipher {
                         .get_result::<Candidate>(conn).optional()?;
                     match candidate {
                         Some(candidate) if candidate.personal_locked => {
-                            connection.set_authority_orgs(Vec::new());
+                            connection.set_personal_cipher_plan();
                             return Ok(Some(candidate.cipher));
                         }
                         Some(candidate) if !candidate.shared_candidate => {
@@ -269,7 +269,14 @@ impl Cipher {
                 .as_ref()
                 .is_some_and(|org| !conn.authority_orgs().is_some_and(|orgs| orgs.contains(org)))
         {
-            return Err(Error::new_msg("Cipher is not accessible. Please resync before retrying."));
+            if !conn.personal_cipher_plan() {
+                err!("Cipher is not accessible. Please resync before retrying.")
+            }
+            return Err::<(), _>(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::SerializationFailure,
+                Box::new("Cipher ownership changed during lock acquisition".to_owned()),
+            ))
+            .map_res("Error locking cipher authority");
         }
         let _ = user;
         Ok(())

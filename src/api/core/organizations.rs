@@ -1791,33 +1791,18 @@ async fn confirm_invite_impl(
         err!("Key or UserId is not set, unable to process request");
     }
 
-    let Some(mut member_to_confirm) = Membership::find_by_uuid_and_org(member_id, org_id, conn).await else {
-        err!("The specified user isn't a member of the organization")
-    };
-
-    // As in Bitwarden, confirming is open to everyone managing the members, whatever the role of the member
-
-    if member_to_confirm.status != MembershipStatus::Accepted as i32 {
-        err!("User in invalid state")
-    }
-
-    member_to_confirm.status = MembershipStatus::Confirmed as i32;
-    member_to_confirm.akey = key.to_owned();
-
-    OrgPolicy::check_user_allowed(&member_to_confirm, "confirm", conn).await?;
-
-    log_event(
-        EventType::OrganizationUserConfirmed,
-        &member_to_confirm.uuid,
-        org_id,
-        &headers.user.uuid,
-        headers.device.atype,
-        &headers.ip.ip,
-        conn,
-    )
-    .await;
-
+    // Keep delivery failures before the row mutation, as in the existing confirmation flow.
+    // The fresh membership and policy are checked again under the transaction's authority fence.
     if CONFIG.mail_enabled() {
+        let Some(mut member_to_confirm) = Membership::find_by_uuid_and_org(member_id, org_id, conn).await else {
+            err!("The specified user isn't a member of the organization")
+        };
+        if member_to_confirm.status != MembershipStatus::Accepted as i32 {
+            err!("User in invalid state")
+        }
+        member_to_confirm.status = MembershipStatus::Confirmed as i32;
+        member_to_confirm.akey = key.to_owned();
+        OrgPolicy::check_user_allowed(&member_to_confirm, "confirm", conn).await?;
         let org_name = if let Some(org) = Organization::find_by_uuid(org_id, conn).await {
             org.name
         } else {
@@ -1831,17 +1816,44 @@ async fn confirm_invite_impl(
         mail::send_invite_confirmed(&address, &org_name).await?;
     }
 
-    member_to_confirm.save(conn).await?;
-    // Only once the membership is stored as confirmed, like upstream: a concurrent policy update then either
-    // finds this member confirmed or this check finds the policy enabled, so the member always gets one.
-    let result = Collection::create_default_user_collection(&member_to_confirm, default_collection_name, conn).await;
+    let member_to_confirm = conn
+        .transaction(RevisionScope::organization(org_id, &[]), async || {
+            let Some(mut member_to_confirm) = Membership::find_by_uuid_and_org(member_id, org_id, conn).await else {
+                err!("The specified user isn't a member of the organization")
+            };
 
-    // The membership is confirmed by now, also when its collection could not be created
+            // As in Bitwarden, confirming is open to everyone managing the members, whatever the role of the member
+
+            if member_to_confirm.status != MembershipStatus::Accepted as i32 {
+                err!("User in invalid state")
+            }
+
+            member_to_confirm.status = MembershipStatus::Confirmed as i32;
+            member_to_confirm.akey = key.to_owned();
+
+            OrgPolicy::check_user_allowed(&member_to_confirm, "confirm", conn).await?;
+
+            member_to_confirm.save(conn).await?;
+            Collection::create_default_user_collection(&member_to_confirm, default_collection_name, conn).await?;
+            Ok(member_to_confirm)
+        })
+        .await?;
+
+    log_event(
+        EventType::OrganizationUserConfirmed,
+        &member_to_confirm.uuid,
+        org_id,
+        &headers.user.uuid,
+        headers.device.atype,
+        &headers.ip.ip,
+        conn,
+    )
+    .await;
+
     if let Some(user) = User::find_by_uuid(&member_to_confirm.user_uuid, conn).await {
         nt.send_user_update(UpdateType::SyncOrgKeys, &user, headers.device.push_uuid.as_ref(), conn).await;
     }
-
-    result
+    Ok(())
 }
 
 #[get("/organizations/<org_id>/users/mini-details", rank = 1)]
@@ -1945,7 +1957,7 @@ async fn edit_member(
     // In one transaction, since the access is removed and added again row by row: a failure must not leave the member
     // half updated. Like upstream, the update is only logged once it is stored.
     conn.transaction(
-        RevisionScope::Users(vec![headers.user.uuid.clone(), member_to_edit.user_uuid.clone()]),
+        RevisionScope::organization(&org_id, &[headers.user.uuid.clone(), member_to_edit.user_uuid.clone()]),
         async || {
             // Delete all the odd collections, but keep the member's My Items
             CollectionUser::delete_all_but_my_items_by_user_and_org(&member_to_edit.user_uuid, &org_id, &conn).await?;
@@ -1972,20 +1984,19 @@ async fn edit_member(
                 group_entry.save(&conn).await?;
             }
 
-            member_to_edit.save(&conn).await
+            member_to_edit.save(&conn).await?;
+            if demoted {
+                Collection::create_default_user_collection(
+                    &member_to_edit,
+                    data.default_user_collection_name.as_deref(),
+                    &conn,
+                )
+                .await?;
+            }
+            Ok(())
         },
     )
     .await?;
-
-    // Only once the demotion is stored, like upstream, see `confirm_invite_impl()`
-    if demoted {
-        Collection::create_default_user_collection(
-            &member_to_edit,
-            data.default_user_collection_name.as_deref(),
-            &conn,
-        )
-        .await?;
-    }
 
     log_event(
         EventType::OrganizationUserUpdated,
@@ -2318,7 +2329,7 @@ async fn post_org_import(
 
     // Keep authorization and every write on the same connection. A failure at any later cipher or
     // relationship must also roll back newly created collections and their Manage assignments.
-    conn.transaction(RevisionScope::organization(&org_id, std::slice::from_ref(&headers.user.uuid)), async || {
+    conn.transaction(RevisionScope::organization_actor(&org_id, &headers.user.uuid), async || {
         let Some(membership) = Membership::lock_by_user_and_org(&headers.user.uuid, &org_id, &conn)
             .await?
             .filter(|m| m.status == MembershipStatus::Confirmed as i32)
@@ -2920,7 +2931,17 @@ async fn put_policy(
     let policy_becomes_enabled = data.enabled && !policy.enabled;
     policy.enabled = data.enabled;
     policy.data = serde_json::to_string(&policy_data)?;
-    policy.save(&conn).await?;
+    if pol_type_enum == OrgPolicyType::PersonalOwnership && policy_becomes_enabled {
+        conn.transaction(RevisionScope::organization(&org_id, &[]), async || {
+            policy.save(&conn).await?;
+            let collection_name = metadata.as_ref().and_then(|m| m.default_user_collection_name.as_deref());
+            let members = Membership::find_by_org(&org_id, &conn).await;
+            Collection::create_default_user_collections(&members, collection_name, &conn).await
+        })
+        .await?;
+    } else {
+        policy.save(&conn).await?;
+    }
 
     log_event(
         EventType::PolicyUpdated,
@@ -2934,15 +2955,6 @@ async fn put_policy(
     .await;
 
     OrgPolicy::sync_send_policies(&policy, &conn).await?;
-
-    // Like upstream, provision on first enable or re-enable, after the policy has been saved.
-    // A subsequent ordinary policy update must not create new My Items collections.
-    if pol_type_enum == OrgPolicyType::PersonalOwnership && policy_becomes_enabled {
-        let collection_name = metadata.as_ref().and_then(|m| m.default_user_collection_name.as_deref());
-        // `create_default_user_collections()` only provisions the confirmed members the policy applies to
-        let members = Membership::find_by_org(&org_id, &conn).await;
-        Collection::create_default_user_collections(&members, collection_name, &conn).await?;
-    }
 
     Ok(Json(policy.to_json()))
 }
@@ -3278,7 +3290,11 @@ async fn restore_member_impl(
             member.restore();
             // This check need to be done after restoring to work with the correct status
             OrgPolicy::check_user_allowed(&member, "restore", conn).await?;
-            member.save(conn).await?;
+            conn.transaction(RevisionScope::organization(org_id, &[]), async || {
+                member.save(conn).await?;
+                Collection::create_default_user_collection(&member, default_collection_name, conn).await
+            })
+            .await?;
 
             log_event(
                 EventType::OrganizationUserRestored,
@@ -3290,9 +3306,6 @@ async fn restore_member_impl(
                 conn,
             )
             .await;
-
-            // Only once the restore is stored, like upstream, see `confirm_invite_impl()`
-            Collection::create_default_user_collection(&member, default_collection_name, conn).await?;
         }
         Some(_) => err!("User is already active"),
         None => err!("User not found in organization"),
@@ -4026,7 +4039,8 @@ async fn post_v2_upgrades(
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
-    let upgrades = data.into_inner().upgrades;
+    let mut upgrades = data.into_inner().upgrades;
+    upgrades.sort_by(|a, b| a.organization_user_id.cmp(&b.organization_user_id));
     if upgrades.is_empty() || i64::try_from(upgrades.len()).map_or(true, |len| len > Membership::MAX_V2_UPGRADES) {
         err!(format!("The field Upgrades must contain between 1 and {} entries.", Membership::MAX_V2_UPGRADES))
     }
@@ -4056,7 +4070,10 @@ async fn post_v2_upgrades(
     // Every write in one transaction, as upstream's single statement, so a failure leaves the whole batch pending
     let applied = conn
         .transaction(
-            RevisionScope::Users(members.iter().map(|member| member.user_uuid.clone()).collect()),
+            RevisionScope::organization(
+                &org_id,
+                &members.iter().map(|member| member.user_uuid.clone()).collect::<Vec<_>>(),
+            ),
             async || {
                 let mut applied = Vec::with_capacity(members.len());
                 for (member, upgrade) in members.iter().zip(&upgrades) {

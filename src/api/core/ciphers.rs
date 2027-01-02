@@ -689,7 +689,7 @@ async fn save_cipher_data(
     let is_new = cipher.user_uuid.is_none() && cipher.organization_uuid.is_none();
     let transfer_cipher = cipher.organization_uuid.is_none() && data.organization_id.is_some();
     let revision_scope = match &data.organization_id {
-        Some(org) => RevisionScope::organization(org, std::slice::from_ref(&headers.user.uuid)),
+        Some(org) => RevisionScope::organization_actor(org, &headers.user.uuid),
         None => RevisionScope::for_cipher(cipher, Some(&headers.user.uuid)),
     };
     let affected_users = conn
@@ -1617,7 +1617,7 @@ async fn put_cipher_share_selected(
     }
     let org_id = data.ciphers[0].organization_id.clone().expect("validated organization");
     let (responses, ids) = conn
-        .transaction(RevisionScope::organization(&org_id, std::slice::from_ref(&headers.user.uuid)), async || {
+        .transaction(RevisionScope::organization_actor(&org_id, &headers.user.uuid), async || {
             let mut locked = Vec::new();
             let mut ids: Vec<_> = data.ciphers.iter().filter_map(|c| c.id.clone()).collect();
             ids.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
@@ -1716,7 +1716,7 @@ async fn share_cipher_by_uuid(
         UpdateType::SyncCipherCreate
     };
     let revision_scope = if let Some(org) = &data.cipher.organization_id {
-        RevisionScope::organization(org, std::slice::from_ref(&headers.user.uuid))
+        RevisionScope::organization_actor(org, &headers.user.uuid)
     } else if new_cipher.is_none() {
         RevisionScope::Cipher(cipher_id.clone(), headers.user.uuid.clone())
     } else {

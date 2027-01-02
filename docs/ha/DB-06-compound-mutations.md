@@ -64,12 +64,14 @@ the legacy unconditional-edit behavior; valid concurrent blind edits serialize w
 
 The normative PostgreSQL **coordinator/parent-row** lock order for DB-06 and subsequent account rotation is:
 
-1. Organization parent rows, in organization UUID order, when administration needs a gate.
+1. Organization parent rows, in organization UUID order, for administration only, using `FOR NO KEY UPDATE`. Stronger `FOR UPDATE` is reserved for organization deletion.
 2. Membership rows (`users_organizations`), in membership UUID order, before object locks.
 3. Ciphers, in cipher UUID order for a batch, before their folder references or attachment metadata.
 4. Folders and folder references; bulk move takes all selected cipher locks before the shared folder reference.
-5. Sends and their OTP children; attachment rows and cipher companion rows remain subordinate to their cipher parent.
-6. Account rows (`users`) **last**, with revision recipients deduplicated and ordered by **user UUID**, before commit.
+5. Sends and their OTP children; attachment rows and cipher companion rows remain subordinate to their cipher parent (a separate attachment sweep orders by attachment ID).
+6. Emergency-access rows.
+7. Account rows (`users`) **last** among parent rows, at `FOR NO KEY UPDATE` strength, with revision recipients deduplicated and ordered by **user UUID**, before commit.
+8. Sub-account rows (devices, passkeys, signature key pairs, two-factor), after their owner's account lock.
 
 This is an order of conflicting coordinator/parent locks, not a claim that every SQL child write is globally sorted
 by table. Cipher attachment, favorite, archive and folder/collection-link writes occur after their own cipher parent;
@@ -84,11 +86,11 @@ same statement after the dependent object write, rather than waiting for the def
 routes acquire no later parent-object lock after that owner update. Foreign-key checks may also take compatible
 `KEY SHARE` references on accounts while inserting children; they do not replace the final revision write lock.
 
-A PostgreSQL account-first rotation can deadlock against this order: an edit owns a cipher (or membership) and waits
-for the revision's account row, while rotation owns that account row and waits for the cipher (or membership).
-Therefore an account-first guard is **not compatible** with DB-06 merely because revisions are deferred. DB-05 must
-conform to the campaign design ruling before merging; changing that guard or the shared revision mechanism is a
-separate follow-up, not implemented here.
+An account-first transaction is allowed only when it subsequently touches sub-account rows and revises only that
+account. Taking an account lock first and then memberships or vault objects can deadlock with an edit holding those
+rows and waiting for its revision write. DB-05 must follow the membership/object sweep and use a non-key-changing
+account UPDATE under `FOR NO KEY UPDATE`; its rotation code remains outside this package. Second-factor removal
+can revoke memberships, so DB-06 fences the user's memberships before its `FOR NO KEY UPDATE` account lock.
 
 The account placement intentionally differs by engine. **MySQL/MariaDB lock sorted `users` rows first**, through
 DB-04's `RevisionScope` prelock, then run the body; this prevents foreign-key lock upgrades and establishes the
@@ -109,12 +111,12 @@ invalidated-lock path. No mutation callback is replayed and no new authority fen
 A held-delete test proves 400 on the waiting edit and retry, no cipher row, no open transaction and subsequent
 request recovery; the previous immutable binary fails that same test with 503.
 
-Organization/collection/group administration first locks organization parent rows with `FOR UPDATE`, then all
+Organization/collection/group administration first locks organization parent rows with `FOR NO KEY UPDATE`, then all
 memberships of those organizations with `FOR NO KEY UPDATE`. This intentionally costs O(organization members): it
-fences deleted and changed grants and groups without locking each grant chain. The parent gate also conflicts with
-the foreign-key lock required to insert a new membership, closing the absent-membership gap. Targeted membership
+fences deleted and changed grants and groups without locking each grant chain. Administrative membership insertion takes the same explicit parent gate. Foreign-key `KEY SHARE` references remain
+compatible with this gate, preventing the member/provisioning insertion cycle caused by `FOR UPDATE`. Targeted membership
 operations take that organization gate and the target membership. Direct grant insertion/removal independently
-fences its target membership before changing a grant. Editors never lock the organization parent. Row ordering is
+fences its target membership before changing a grant. Ordinary item edits, creation, sharing and imports never lock the organization parent or other actors' memberships; creation/sharing/import use `OrganizationActor`, while existing-item edits acquire the same actor fence through their locking query. Row ordering is
 independent of revision recipients, which remain deduplicated and ordered by user UUID.
 
 Reads after waiting see current committed rows at READ COMMITTED. A revocation/deletion that commits first is
@@ -129,8 +131,8 @@ mutation read. `RevisionScope::Ciphers` resolves the union of owners, organizati
 batches rather than extending the lock set item by item. PostgreSQL transactions batch `BEGIN` and
 `SET LOCAL lock_timeout = '5s'` in one round trip. The setting expires at commit/rollback, including pooled reuse.
 This is a per-lock acquisition deadline, not a statement or HTTP deadline. A request may wait for several distinct
-locks and make many transactions (the pre-existing bulk-access route updates each collection and assignment
-separately). `DbPool::get` also has a configured `DATABASE_TIMEOUT` for waiting on its permit and for native pool
+locks. Other unconverted routes listed in the hand-offs can make multiple transactions; bulk collection access
+updates now use one outer transaction for all collections and assignments. `DbPool::get` also has a configured `DATABASE_TIMEOUT` for waiting on its permit and for native pool
 checkout; it provides no aggregate request budget. SQL execution, database I/O and the number of acquired locks are
 not bounded by this setting, so there is **no finite end-to-end latency guarantee under arbitrary contention**.
 A client deadline or disconnect must be reconciled as an uncertain outcome; automatic replay is still forbidden.
@@ -452,7 +454,7 @@ model write can reduce the count.
 | `DELETE /organizations/<org>/collections` | N, one `Collection::delete` transaction per collection | A later error leaves earlier collections deleted and later ones untouched. The identical retry **does not converge**: missing collections fail the permission/read helper or deletion helper before remaining IDs are reached. Retry must first reconcile and remove already-deleted IDs. |
 | `DELETE /organizations/<org>/groups` | N, one `Group::delete` transaction per group | Same partial outcome. The identical retry aborts at the first already-deleted group (`Group not found`), so later groups remain. SQL DELETE itself being idempotent does not make this HTTP batch idempotent. |
 | `POST /organizations/<org>/users/invite` | One organization transaction per invited email; additional user/invitation SQL and compensating deletion on mail failure | Earlier invitations can remain when a later address or mail submission fails. It is not a single batch commit. |
-| `DELETE /organizations/<org>/users`; `PUT .../users/revoke`; `PUT .../users/restore`; `POST .../users/confirm`; `POST .../users/reinvite` | Up to N membership-save/delete organization transactions | These routes deliberately return per-member error results. Confirmation/restoration may additionally provision My Items in a separate user-scope transaction, not another organization gate. Mail reinvites can perform no membership write. |
+| `DELETE /organizations/<org>/users`; `PUT .../users/revoke`; `PUT .../users/restore`; `POST .../users/confirm`; `POST .../users/reinvite` | Up to N membership-save/delete organization transactions | These routes deliberately return per-member error results. Confirmation/restoration provision My Items inside the same organization transaction. Mail reinvites can perform no membership write. |
 | `PUT /organizations/<org>/policies/<type>` activating Single Organization / Two Factor policy | E membership-save organization gates during enforcement; policy save is separate SQL | A later enforcement failure can leave earlier members revoked. Policy/default-collection provisioning also has a separate boundary. This is a policy/account lifecycle follow-up. |
 
 The two bulk deletion routes log their `CollectionDeleted` / `GroupDeleted` audit events **before** the individual

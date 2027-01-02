@@ -448,3 +448,21 @@ test("DB-06 bulk collection access updates roll back all grants on a later failu
         assert.equal(grant.hidePasswords, true);
     }
 });
+
+test("DB-06 bulk assignment cannot link a cipher to another organization", local, async (t) => {
+    const { owner } = await fixture(t);
+    const { id: first } = await createOrganization(owner);
+    const [source] = await collectionsOf(owner, first);
+    const { id: second } = await createOrganization(owner);
+    const [destination] = await collectionsOf(owner, second);
+    const cipher = await owner.ok("POST", "/api/ciphers/create", {
+        cipher: login("organization boundary", { organizationId: first }), collectionIds: [source],
+    });
+    const result = await owner.call("POST", "/api/ciphers/bulk-collections", {
+        organizationId: second, cipherIds: [cipher.id], collectionIds: [destination], removeCollections: false,
+    });
+    assert.ok(result.status >= 400);
+    const current = await owner.ok("GET", `/api/ciphers/${cipher.id}`);
+    assert.equal(current.organizationId, first);
+    assert.deepEqual(current.collectionIds, [source]);
+});

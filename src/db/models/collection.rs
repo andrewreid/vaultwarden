@@ -564,7 +564,7 @@ impl Collection {
         // A concurrent request can create one of these between the read and insert. Retry when the unique index
         // rejects the insert, which MySQL and MariaDB often report as a deadlock instead of a unique violation; the
         // next read omits the collections created by the racer.
-        for attempt in 0..3 {
+        for attempt in 0..conn.max_tries(3) {
             if attempt > 0 {
                 // Give the concurrent request time to commit, so the next read sees what it created
                 sleep(Duration::from_millis(100)).await;
@@ -585,7 +585,7 @@ impl Collection {
                 ]))
                 .select(users_organizations::user_uuid);
             let result = conn
-                .transaction(RevisionScope::Users(user_uuids.clone()), async || {
+                .transaction(RevisionScope::organization(&org_uuid, &user_uuids), async || {
                     let changed = db_run! { conn:
                         mysql, postgresql {
                             // A concurrent removal locks the same membership before converting its collection.
@@ -613,7 +613,7 @@ impl Collection {
                             _,
                         )),
                     );
-                    if !retryable {
+                    if !retryable || attempt + 1 == conn.max_tries(3) {
                         return Err(error);
                     }
                 }

@@ -790,11 +790,12 @@ impl User {
         Self::try_find_by_uuid(uuid, conn).await.ok().flatten()
     }
 
-    /// Acquire the account lock as the first statement of a factor-removal transaction.
+    /// Serialize factor removals after their membership fences.
     pub(crate) async fn lock_factor_removal(uuid: &UserId, conn: &DbConn) -> QueryResult<()> {
         let query = users::table.filter(users::uuid.eq(uuid)).select(users::uuid);
         db_run! { conn:
-            mysql, postgresql { query.for_update().first::<UserId>(conn).map(|_| ()) }
+            postgresql { query.for_no_key_update().first::<UserId>(conn).map(|_| ()) }
+            mysql { query.for_update().first::<UserId>(conn).map(|_| ()) }
             // The transaction already acquired SQLite's writer lock.
             sqlite { query.first::<UserId>(conn).map(|_| ()) }
         }

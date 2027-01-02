@@ -1299,6 +1299,19 @@ impl Membership {
         .await
     }
 
+    /// Fence every existing membership before any object or account lock.
+    pub(crate) async fn fence_all_of_user(user: &UserId, conn: &DbConn) -> Result<Vec<OrganizationId>, Error> {
+        db_run! { conn:
+            postgresql {
+                users_organizations::table.filter(users_organizations::user_uuid.eq(user))
+                    .order(users_organizations::uuid).select(users_organizations::org_uuid)
+                    .for_no_key_update().load::<OrganizationId>(conn)
+            }
+            mysql, sqlite { let _ = (conn, user); QueryResult::Ok(Vec::new()) }
+        }
+        .map_res("Error fencing memberships")
+    }
+
     pub(crate) async fn lock_by_user_and_org(
         user: &UserId,
         org: &OrganizationId,
