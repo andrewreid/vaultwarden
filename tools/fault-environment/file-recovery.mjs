@@ -136,7 +136,8 @@ test("interrupted uploads and deletions on two managed replicas", { timeout: 300
         return existsSync(path) ? readdirSync(path).map((name) => join(path, name)) : [];
     });
     const deletesOf = (target) => store?.submissions.filter(({ operation, key }) => operation === "DELETE" && key.startsWith(target.key)) ?? [];
-    const events = () => sql("SELECT count(*) FROM event");
+    // Of this account only, as the drills of the startup check run at the same time and are logged too
+    const events = () => sql(`SELECT count(*) FROM event e JOIN users u ON u.uuid = e.act_user_uuid WHERE u.email = '${user.A.account.email}'`);
     const states = (targets) => Promise.all(targets.map(state));
 
     const item = async (device) => (await device.ok("POST", "/api/ciphers",
@@ -955,39 +956,55 @@ test("interrupted uploads and deletions on two managed replicas", { timeout: 300
     // isn't proof that it stays so, and nothing here may remove a file on that ground. DB-05 is what keeps it gone, so this
     // fails without it, and is never skipped
     await drill("4. a Send and an item that are deleted during a key rotation", async () => {
+        // Before the rotation has locked anything, so that the deletion is committed first, and at its first write
+        const points = { "before its locks": /^BEGIN|(INSERT INTO|UPDATE) "(sends|ciphers)"/, "at its first write": /(INSERT INTO|UPDATE) "(sends|ciphers)"/ };
         const results = [];
-        for (const kind of KINDS) {
-            for (const isUploading of [false, true]) {
-                const own = await newAccount();
-                const target = await (isUploading ? reserve : { send: () => uploaded(own.A, "send"), attachment: () => uploaded(own.A, "attachment") })[kind](own.A);
-                const write = isUploading && await held(own, target, fill("z"));
-                const rotate = await rotation(own.B, kind === "send" ? { sends: [{ ...sendData, id: target.parent, key: encrypted("Send key under the new account key") }] }
-                    : { ciphers: [{ id: target.parent, type: 2, name: encrypted("rotated"), secureNote: { type: 0 }, attachments2: { [target.file]: { fileName: FILE_NAME, key: encrypted("rotated file key") } } }] });
-                const fault = B.proxy.interrupt("hold", /(INSERT INTO|UPDATE) "(sends|ciphers)"/);
-                let timer;
-                try {
-                    const rotated = rotate();
-                    await Promise.race([fault.held, rotated.then(({ status, body }) => assert.fail(`not held: ${status} ${JSON.stringify(body)}`))]);
-                    // A rotation that locks the account or the row makes the deletion wait for it
-                    const deletion = kind === "send" ? remove(own.B, target) : own.B.call("DELETE", `/api/ciphers/${target.parent}`);
-                    await Promise.race([deletion, new Promise((resolve) => (timer = setTimeout(resolve, 2000)))]);
-                    B.proxy.clear();
-                    assert.ok([200, 409].includes((await rotated).status));
-                    ok(await deletion);
-                } finally {
-                    clearTimeout(timer);
-                    B.proxy.clear();
-                }
-                const rows = await sql(`SELECT count(*) FROM ${kind === "send" ? "sends" : "ciphers"} WHERE uuid = '${target.parent}'`);
-                if (write) {
-                    write.release();
-                    await write.answer;
-                }
-                results.push(`${kind}${isUploading ? " during its upload" : ""}: ${await state(target)}, ${rows} rows`);
+        const expected = [];
+        for (const [kind, isUploading, point] of KINDS.flatMap((kind) => [false, true].flatMap((isUploading) => Object.keys(points).map((point) => [kind, isUploading, point])))) {
+            const own = await newAccount();
+            const target = await (isUploading ? reserve[kind](own.A) : uploaded(own.A, kind));
+            const write = isUploading && await held(own, target, fill("z"));
+            const rotate = await rotation(own.B, kind === "send" ? { sends: [{ ...sendData, id: target.parent, key: encrypted("Send key under the new account key") }] }
+                : { ciphers: [{ id: target.parent, type: 2, name: encrypted("rotated"), secureNote: { type: 0 }, attachments2: { [target.file]: { fileName: FILE_NAME, key: encrypted("rotated file key") } } }] });
+            const removal = () => kind === "send" ? remove(own.B, target) : own.B.call("DELETE", `/api/ciphers/${target.parent}`);
+            const rows = () => sql(`SELECT count(*) FROM ${kind === "send" ? "sends" : "ciphers"} WHERE uuid = '${target.parent}'`);
+            const name = `${kind}${isUploading ? " during its upload" : ""}, ${point}`;
+            const fault = B.proxy.interrupt("hold", points[point]);
+            let timer;
+            let statuses;
+            try {
+                const rotated = rotate();
+                await Promise.race([fault.held, rotated.then(({ status, body }) => assert.fail(`not held: ${status} ${JSON.stringify(body)}`))]);
+                // The locks of the rotation make the deletion wait for it
+                const deletion = removal();
+                await Promise.race([deletion, new Promise((resolve) => (timer = setTimeout(resolve, 1000)))]);
+                B.proxy.clear();
+                statuses = (await Promise.all([rotated, deletion])).map(({ status }) => status);
+            } finally {
+                clearTimeout(timer);
+                B.proxy.clear();
             }
+            const left = await rows();
+            if (write) {
+                write.release();
+                await write.answer;
+            }
+            const [rotated, deleted] = statuses;
+            results.push(`${name}: ${await state(target)}, ${left} rows`);
+            if (deleted === 200) {
+                assert.ok([200, 409].includes(rotated), `${name}: ${rotated}`);
+                expected.push(`${name}: Gone, 0 rows`);
+                continue;
+            }
+            // The rotation was first, and has ended the session of the deletion, which has changed nothing
+            assert.deepEqual([point, rotated, deleted], ["at its first write", 200, 409], name);
+            expected.push(`${name}: Valid, 1 rows`);
+            await own.B.login();
+            ok(await removal());
+            assert.deepEqual([await state(target), await rows()], ["Gone", "0"], name);
         }
         lab.event("deleted-during-rotation", { results });
-        assert.deepEqual(results, KINDS.flatMap((kind) => [`${kind}: Gone, 0 rows`, `${kind} during its upload: Gone, 0 rows`]));
+        assert.deepEqual(results, expected);
     });
 
     await startup;

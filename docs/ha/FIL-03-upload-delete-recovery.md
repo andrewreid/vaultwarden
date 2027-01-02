@@ -361,7 +361,7 @@ VW_BASELINE_FILE_STORAGE=s3 node --test tools/standalone-baseline/fil-03.test.mj
 | 1 | The confirmation fails: 503, the object and the row stay | Statement fails, connection is cut before it, before and after the commit, and another session holds the lock for 7 seconds |
 | 2 | The file of an upload to a deleted row can't be removed: 503 or the refusal, Unreferenced | Folder permissions, 500 and 403 for the `DELETE` |
 | 3 | The parts of a failed upload can't be removed: the answer is that of the part | 500 and 403, each for the part and the abort |
-| 4 | A Send and an item that are deleted during a key rotation stay deleted, also during an upload | The rotation is held at its first write. **Needs DB-05** |
+| 4 | A Send and an item that are deleted during a key rotation stay deleted, also during an upload. If the rotation was first the deletion is refused, and succeeds when it is repeated | The rotation is held before it locks anything, where the deletion is committed first, and at its first write, where the deletion waits and then gets 409. **Needs DB-05** |
 | 5 | An upload that publishes after another was acknowledged changes nothing | `SIGSTOP` with a partial staged file, or the request held at S3. Continued, and killed |
 | 6 | A wrong size changes nothing: 1 byte less, 1 more, and 2 MiB more | Held at its lookup until a valid upload is acknowledged |
 | 7 | A publication after the deletion: removed, or Unreferenced if the writer is killed. The older link reads it in between, and expires | Deletion while the upload is held |
