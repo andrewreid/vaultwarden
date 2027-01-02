@@ -859,7 +859,7 @@ async fn outages(pool: &DbPool) {
 fn sql_store_on_a_database() {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
         assert!(CONFIG.mail_enabled() && CONFIG.incomplete_2fa_time_limit() > 0);
-        let pool = DbPool::from_config().unwrap();
+        let pool = DbPool::from_config(|_| (), crate::db::bootstrap::Incompatible::Warn).unwrap();
         let (a, b) = (pool.get().await.unwrap(), pool.get().await.unwrap());
         contract(&store(&a), &store(&b), &Accounts::new(&a).await).await;
         checks::totp(&a, &b, &Accounts::new(&a).await).await;

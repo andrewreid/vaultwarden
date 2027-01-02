@@ -200,9 +200,10 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
             INNER JOIN ciphers ON ciphers.uuid = favorites.cipher_uuid WHERE ciphers.name = ${sqlLiteral(encrypted(marker))}`), "1");
     }
 
-    // A separate session that blocks writes to a table until release() ends it. `ended` is true if the session was cut off.
-    async function lockTable(table) {
-        const ended = lab.db.sql(`BEGIN; LOCK TABLE ${table} IN SHARE MODE; SELECT pg_sleep(40); COMMIT;`,
+    // A separate session that blocks writes to a table until release() ends it, and in ACCESS EXCLUSIVE mode also reads.
+    // `ended` is true if the session was cut off.
+    async function lockTable(table, mode = "SHARE") {
+        const ended = lab.db.sql(`BEGIN; LOCK TABLE ${table} IN ${mode} MODE; SELECT pg_sleep(40); COMMIT;`,
             { application: "fault-lock", timeout: 45_000 }).then(() => false, () => true);
         let pid;
         await until("the table lock is held", async () => pid = await lab.db.sql(
@@ -423,20 +424,22 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
             () => lab.db.sql(`DELETE FROM ciphers WHERE uuid = ${sqlLiteral(removed)}`), "acknowledged-and-LOST");
     });
 
-    await drill("kill A while a committed mutation is waiting for push, then restart A", { skip: pushSkip }, async () => {
+    await drill("kill A between the commit of a mutation and its answer, then restart A", async () => {
         const ledger = lab.ledger("kill-a");
         expectStatus(await writeCipher(ledger, "A"), 200, "pre-fault write on A");
-        const start = lab.push.submissions.length;
-        lab.serviceFault("push", "hang");
-        const pending = writeCipher(ledger, "A");
+        const marker = randomUUID();
+        // The answer lists the attachments of the new cipher, which are only read after the commit.
+        const blocker = await lockTable("attachments", "ACCESS EXCLUSIVE");
+        const pending = writeCipher(ledger, "A", { marker });
         try {
-            await until("A submits push after its commit", () => lab.push.submissions.slice(start)
-                .some(({ path, mode }) => path === "/relay/push/send" && mode === "hang"), 5_000);
+            await until("A has committed and waits to read its answer", async () => await lab.db.sql(
+                `SELECT (SELECT count(*) FROM ciphers WHERE name = ${sqlLiteral(encrypted(marker))}), (SELECT count(*)
+                FROM pg_stat_activity WHERE application_name = 'vw-A' AND wait_event_type = 'Lock')`) === "1|1", 5_000);
             await lab.replicaFault("A", "kill");
             await assert.rejects(() => lab.replicaFault("A", "kill"), /already down/);
             assert.equal((await pending).outcome, "ambiguous-no-response");
         } finally {
-            lab.serviceFault("push", "ok");
+            await blocker.release();
             await pending;
         }
         expectStatus(await writeCipher(ledger, "B"), 200, "write on surviving B");
@@ -577,7 +580,9 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         let cipher;
         try {
             cipher = expectStatus(await writeCipher(ledger, "A"), 200, "cipher create");
-            if (lab.pushEnabled) assert.ok(lab.push.submissions.some(({ item, mode }) => item === cipher.id && mode === "fail"));
+            // The write doesn't wait for the relay
+            if (lab.pushEnabled) await until("the relay rejects the push", () =>
+                lab.push.submissions.some(({ item, mode }) => item === cipher.id && mode === "fail"), 5_000);
         } finally {
             if (lab.pushEnabled) lab.serviceFault("push", "ok");
         }
@@ -640,7 +645,7 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         await corrupt("attachment-bytes", ledger, () => writeBytes("corrupted"), () => writeBytes(content));
     });
 
-    await drill("a live B socket misses A's event today (BUS-04)", async (t) => {
+    await drill("without a shared bus, a live B socket misses A's event", async (t) => {
         const ledger = lab.ledger("notifications");
         const hub = (replica, token) => Hub.connect(t, `${lab.server(replica).url}/notifications/hub?access_token=${token}`);
         const [onA, onB] = await Promise.all([hub("A", editor.token), hub("B", mobile.token)]);

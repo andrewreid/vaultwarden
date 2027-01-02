@@ -1831,13 +1831,12 @@ async fn confirm_invite_impl(
         mail::send_invite_confirmed(&address, &org_name).await?;
     }
 
-    let mut result = member_to_confirm.save(conn).await;
+    member_to_confirm.save(conn).await?;
     // Only once the membership is stored as confirmed, like upstream: a concurrent policy update then either
     // finds this member confirmed or this check finds the policy enabled, so the member always gets one.
-    if result.is_ok() {
-        result = Collection::create_default_user_collection(&member_to_confirm, default_collection_name, conn).await;
-    }
+    let result = Collection::create_default_user_collection(&member_to_confirm, default_collection_name, conn).await;
 
+    // The membership is confirmed by now, also when its collection could not be created
     if let Some(user) = User::find_by_uuid(&member_to_confirm.user_uuid, conn).await {
         nt.send_user_update(UpdateType::SyncOrgKeys, &user, headers.device.push_uuid.as_ref(), conn).await;
     }
@@ -2080,9 +2079,27 @@ async fn delete_member_impl(
         }
     }
 
+    let (member_uuid, user_uuid) = (member_to_delete.uuid.clone(), member_to_delete.user_uuid.clone());
+    if !CONFIG.mail_enabled()
+        && let Some(user) = User::find_by_uuid(&user_uuid, conn).await
+        && !Membership::find_invited_by_user(&user.uuid, conn)
+            .await
+            .into_iter()
+            .any(|m| m.uuid != member_to_delete.uuid)
+    {
+        Invitation::take(&user.email, conn).await;
+    }
+
+    member_to_delete.delete(conn).await?;
+
+    // Read again, for the revision that the removal committed
+    if let Some(user) = User::find_by_uuid(&user_uuid, conn).await {
+        nt.send_user_update(UpdateType::SyncOrgKeys, &user, headers.device.push_uuid.as_ref(), conn).await;
+    }
+
     log_event(
         EventType::OrganizationUserRemoved,
-        &member_to_delete.uuid,
+        &member_uuid,
         org_id,
         &headers.user.uuid,
         headers.device.atype,
@@ -2091,20 +2108,7 @@ async fn delete_member_impl(
     )
     .await;
 
-    if let Some(user) = User::find_by_uuid(&member_to_delete.user_uuid, conn).await {
-        nt.send_user_update(UpdateType::SyncOrgKeys, &user, headers.device.push_uuid.as_ref(), conn).await;
-
-        if !CONFIG.mail_enabled()
-            && !Membership::find_invited_by_user(&user.uuid, conn)
-                .await
-                .into_iter()
-                .any(|m| m.uuid != member_to_delete.uuid)
-        {
-            Invitation::take(&user.email, conn).await;
-        }
-    }
-
-    member_to_delete.delete(conn).await
+    Ok(())
 }
 
 #[post("/organizations/<org_id>/users/public-keys", data = "<data>")]

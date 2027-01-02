@@ -129,7 +129,8 @@ the id of the row, so this makes no difference.
   `twofactor` has one row per account and type. Changing that needs another key, so a migration. An alternative without one is a signed
   token, as passkeys have, with a record of its use.
 - **The provider's tokens are in plain text in `sso_auth`** (finding 13), until the login ends or the row is purged.
-- The list of security keys is read, changed and written as a whole. Two changes at the same time can lose one.
+- The list of security keys is read, changed and written as a whole. Two first keys that are added at the same time can lose
+  one. For all other changes see [DB-03](DB-03-serialized-migrations.md#security-keys).
 - The recovery code is used up in several statements. By then there are no factors left for it to replace.
 - Two requests for a code at the same time can both get past the wait of 30 seconds.
 - Two first steps of a login from the same new device can collide when they record the pending second factor.
