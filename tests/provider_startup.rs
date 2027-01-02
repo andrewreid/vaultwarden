@@ -674,6 +674,104 @@ fn the_mode_can_come_from_a_pipe() {
     }
 }
 
+/// What looks at the mode while dotenv fails has to understand it as the selection does. Otherwise a standalone server
+/// reports the error as a managed one, or a managed server shows the line.
+#[cfg(unix)]
+#[test]
+fn a_dotenv_error_follows_the_mode_of_the_selection() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    const SHOWN: &str =
+        "[ERROR] Failed parsing environment file: `.env`\nNear \"marker\" on position 6\nPlease fix and restart!\n\n";
+    const HIDDEN: &str = "[ERROR] Failed parsing environment file: `.env`\nIn the entry that ends on line 1\nThe text isn't \
+                          shown on a managed server, as it can have a credential.\nPlease fix and restart!\n\n";
+    const UNSUPPORTED: &str = "VW_HA_CONFIG_MODE has an unsupported value, expected standalone, managed, distributed";
+    const EMPTY: &str = " is empty";
+    const ENCODING_OF_VARIABLE: &str = "VW_HA_CONFIG_MODE is not valid Unicode";
+    const ENCODING_OF_FILE: &str = "VW_HA_CONFIG_MODE_FILE doesn't contain valid UTF-8";
+    const MANAGED: &str = "VW_HA_DEPLOYMENT_ID is required by VW_HA_CONFIG_MODE=managed";
+    const DISTRIBUTED: &str = "VW_HA_CONFIG_MODE=distributed requires VW_PROVIDER_CONFIG=postgresql";
+
+    // The refusal of the selection, if it has one: of the content of a file, and of the same value in the variable, which
+    // isn't trimmed
+    let cases: [(&[u8], Option<&str>, Option<&str>); 23] = [
+        (b"standalone", None, None),
+        (b"standalone\n", None, Some(UNSUPPORTED)),
+        (b"standalone\r\n", None, Some(UNSUPPORTED)),
+        (b" \t\r\nstandalone\x0B\x0C ", None, Some(UNSUPPORTED)),
+        ("\u{a0}standalone\u{a0}".as_bytes(), None, Some(UNSUPPORTED)),
+        ("\u{2003}standalone\u{85}\u{3000}\n".as_bytes(), None, Some(UNSUPPORTED)),
+        ("\u{feff}standalone".as_bytes(), Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        ("standalone\u{200b}".as_bytes(), Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        (b"Standalone", Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        (b"STANDALONE\n", Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        (b"stand alone", Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        // A variable can't have this
+        (b"standalone\0", Some(UNSUPPORTED), None),
+        (b"standalone\xff", Some(ENCODING_OF_FILE), Some(ENCODING_OF_VARIABLE)),
+        (b"standalone\xa0", Some(ENCODING_OF_FILE), Some(ENCODING_OF_VARIABLE)),
+        (b"\xff\xfes\0t\0", Some(ENCODING_OF_FILE), None),
+        (b"", Some(EMPTY), Some(EMPTY)),
+        ("\u{a0}\r\n".as_bytes(), Some(EMPTY), Some(UNSUPPORTED)),
+        (b"managed", Some(MANAGED), Some(MANAGED)),
+        (b"managed\r\n", Some(MANAGED), Some(UNSUPPORTED)),
+        ("\u{a0}managed\u{a0}".as_bytes(), Some(MANAGED), Some(UNSUPPORTED)),
+        ("\u{feff}managed".as_bytes(), Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        (b"Managed", Some(UNSUPPORTED), Some(UNSUPPORTED)),
+        (b"distributed", Some(DISTRIBUTED), Some(DISTRIBUTED)),
+    ];
+    for (mode, of_file, of_variable) in cases {
+        for (is_file, refusal) in [(true, of_file), (false, of_variable)] {
+            if !is_file && mode.contains(&0) {
+                continue;
+            }
+            let fixture = |args: &[&str]| {
+                let mut fixture = Fixture::new(args);
+                if is_file {
+                    fixture.write("mode", mode);
+                    fixture.command.env("VW_HA_CONFIG_MODE_FILE", "mode");
+                } else {
+                    fixture.command.env("VW_HA_CONFIG_MODE", OsStr::from_bytes(mode));
+                }
+                fixture
+            };
+            let case = format!("{:?}, from a file: {is_file}", mode.escape_ascii().to_string());
+
+            let mut selection = fixture(&["--version"]);
+            let code = selection.exit_code();
+            let stderr = selection.stream("stderr");
+            if let Some(refusal) = refusal {
+                assert_eq!(code, Some(12), "{case}");
+                assert!(stderr.ends_with(&format!("{refusal}\n\n")), "{case}: {stderr}");
+            } else {
+                assert_eq!((code, stderr.as_str()), (Some(0), ""), "{case}");
+            }
+
+            for args in [&["--version"][..], &["backup"], &[]] {
+                // Without SQLite this doesn't load the configuration
+                if args == ["backup"] && !cfg!(sqlite) {
+                    continue;
+                }
+                let mut fixture = fixture(args);
+                fixture.write(".env", "marker\n");
+                assert_eq!(fixture.exit_code(), Some(255), "{case}, {args:?}");
+                let expected = if refusal.is_none() {
+                    SHOWN
+                } else {
+                    HIDDEN
+                };
+                let start = if args.is_empty() {
+                    banner()
+                } else {
+                    String::new()
+                };
+                assert_eq!(normalize(&fixture.stream("stdout")), start + expected, "{case}, {args:?}");
+                assert_eq!(fixture.stream("stderr"), "", "{case}, {args:?}");
+            }
+        }
+    }
+}
+
 #[cfg(sqlite)]
 #[test]
 fn backup_without_inputs() {

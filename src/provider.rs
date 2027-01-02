@@ -8,6 +8,7 @@ use std::{
     io::{self, Write},
     num::NonZeroU32,
     process::exit,
+    string::FromUtf8Error,
     sync::{LazyLock, OnceLock, atomic::AtomicBool},
     time::Duration,
 };
@@ -529,14 +530,15 @@ fn read_positive(
 
 /// Whether the environment asks for a server that isn't standalone. While dotenv fails, that is what the process got and what
 /// the file has before the error. `resolve` reads the same input later, so this leaves alone what can only be read once.
+/// A mode that `resolve` will refuse isn't standalone either.
 pub(crate) fn asks_for_managed() -> bool {
-    let standalone = DEFAULT.config_mode.name();
+    let is_standalone = |mode: String| ConfigMode::parse(Some(mode)).is_ok_and(|mode| mode == ConfigMode::Standalone);
     if let Some(mode) = env::var_os(ConfigMode::KEY) {
-        return mode != standalone;
+        return !mode.into_string().is_ok_and(is_standalone);
     }
     env::var_os(format!("{}_FILE", ConfigMode::KEY)).is_some_and(|path| {
         fs::metadata(&path).is_ok_and(|file| file.is_file())
-            && fs::read(path).is_ok_and(|mode| mode.trim_ascii() != standalone.as_bytes())
+            && fs::read(path).is_ok_and(|content| !file_value(content).is_ok_and(is_standalone))
     })
 }
 
@@ -560,11 +562,16 @@ pub(crate) fn read_source(key: &str) -> Result<Option<(String, String)>, Refusal
         (None, Some(path)) => {
             let content = fs::read(unicode(&key_file, path)?)
                 .map_err(|e| Refusal::config(format!("{key_file} can't be read: {}", e.kind())))?;
-            let content = String::from_utf8(content)
-                .map_err(|_| Refusal::config(format!("{key_file} doesn't contain valid UTF-8")))?;
-            Ok(Some((key_file, content.trim().to_owned())))
+            let value =
+                file_value(content).map_err(|_| Refusal::config(format!("{key_file} doesn't contain valid UTF-8")))?;
+            Ok(Some((key_file, value)))
         }
     }
+}
+
+/// The value that the content of a `_FILE` stands for.
+fn file_value(content: Vec<u8>) -> Result<String, FromUtf8Error> {
+    String::from_utf8(content).map(|content| content.trim().to_owned())
 }
 
 fn unicode(name: &str, value: OsString) -> Result<String, Refusal> {

@@ -510,7 +510,8 @@ A standalone server behaves as before, with the same output, files, statements a
 - A standby, or a database that is read-only, gives `migration: failed`, also if nothing is left to migrate. This is temporary. FND-05 has such a server wait. DB-07 adds the writer check in PR #46. Its retryable result, `bootstrap::MigrationError::NotWriter`, maps to waiting unready, which whichever of #45 and #46 merges second wires.
 - **A wrong password looks like a database that can't be reached**: `database: unavailable` with exit code 1, after all attempts. FND-05 has only transient failures tried again, and a permanent one end the start at once. libpq reports both as text without an SQLSTATE, in the language of the server, and Diesel passes on nothing else. The attempts are limited by `DB_CONNECTION_RETRIES`, and the server isn't admitted meanwhile. The same goes for a database or a role that doesn't exist.
 - **The dotenv file can still be shown in one case.** dotenv reports a line that it can't parse with its text, and a value with a NUL byte ends in a panic that has it. A standalone server shows both, as before. A managed one only names the last line of the entry, if it knows by then that it is managed: from the environment of the process, or for a line that can't be parsed also from a line above it. If `VW_HA_CONFIG_MODE` is only in the file, and at or below the line that can't be parsed or anywhere in a file with a NUL byte, nothing has said so, as dotenv stops there. So set it in the environment of the process. A NUL byte in a file that can only be read once, such as a pipe, is shown too. The same goes for every error if the mode itself comes from a pipe by `VW_HA_CONFIG_MODE_FILE`, as only the selection may read that, which comes after dotenv.
-- **A setting can't come from a pipe.** The nine inputs of the selection, `CONFIG_FILE` and `ENV_FILE` can have a `_FILE` that is one, as they are read once. Each Site, Replica or Bootstrap setting is read again, so a managed server refuses it.
+- **The check for a dotenv error understands the mode as the selection does**: both decode, trim and compare it with the same code. A mode that the selection takes for `standalone` shows the line as before this package. Any other content hides it, also where the selection will refuse it, such as `Managed`, an empty file or one with a byte-order mark. Such a server never starts, and may have been meant as a managed one. If the file can't be read there is no mode to go by, and the line is shown.
+- **A setting can't come from a pipe.** The nine inputs of the selection, `CONFIG_FILE` and `ENV_FILE` can have a `_FILE` that is one. They are read once, with two exceptions. If the mode comes from a regular file, the check for a dotenv error reads it, and then the selection does again. And the message about a configured dotenv file that doesn't exist reads `ENV_FILE` again, as it did before this package. Each Site, Replica or Bootstrap setting is read again, so a managed server refuses it.
 - Each replica runs the local jobs, as standalone servers on one database do. Nothing selects the store of JOB-03 yet.
 - `/admin` still shows the form, and a save fails with the error of the store. PR 5 replaces both.
 - The paths below `/dev/null` are only known to be absent on a Unix.
@@ -535,6 +536,7 @@ Integration tests in `tests/managed_startup.rs` (M), unit tests (U), tests with 
 | `DATABASE_CONN_INIT` with another `search_path`, on two servers at once: no connection, nothing in either schema | F `two servers refuse statements for each connection`, U `statements_for_each_connection_are_refused` |
 | The key that was checked is the one that signs, and its file is read once | F `a signing key that is missing…` |
 | The mode from stdin or a FIFO, for a standalone server as before this package | `the_mode_can_come_from_a_pipe` in `tests/provider_startup.rs` |
+| The mode with other padding, case, encoding or end of line, from a file and from the variable: the selection and the check for a dotenv error agree | `a_dotenv_error_follows_the_mode_of_the_selection` in `tests/provider_startup.rs` |
 | A dotenv file with an error | M `a_malformed_dotenv_file_is_not_shown` |
 | Each refusal about the release | M `a_release_that_is_not_the_pinned_one`, U in `src/config/tests/release.rs` |
 | The setting is named for each check of `validate_config`, without its value | U `a_refused_configuration_names_the_setting`, M `a_release_whose_settings_are_not_valid` |
@@ -549,7 +551,7 @@ The last row covers what these tests do: each refusal, the start, the pool as it
 
 ### Mutants
 
-44 faults, each built and run alone. None survived. The 14 about the order of the start, the signing key, both digests and inputs from a pipe ran with the code as it is here. The others ran before the key was checked ahead of the admission. The letter says where a test is, as above. Most faults fail other tests too.
+50 faults, each built and run alone. None survived. The six about how the mode is understood ran with the code as it is here, and the 14 about the order of the start, the signing key, both digests and inputs from a pipe right before that was changed. The others ran before the key was checked ahead of the admission. The letter says where a test is, as above. Most faults fail other tests too.
 
 | Mutant | Killed by |
 |---|---|
@@ -559,6 +561,8 @@ The last row covers what these tests do: each refusal, the start, the pool as it
 | The server is admitted before the key is checked | F `a signing key that is missing…`, M `a_signing_key_that_the_release_does_not_name` |
 | The key is read again to sign with it | F `a signing key that is missing…` |
 | The check for a dotenv error reads the mode from a pipe | `the_mode_can_come_from_a_pipe` in `tests/provider_startup.rs` |
+| The check for a dotenv error trims ASCII whitespace only, doesn't trim, ignores the case, takes a file that isn't UTF-8 for standalone, or trims the variable (five faults) | `a_dotenv_error_follows_the_mode_of_the_selection` in `tests/provider_startup.rs` |
+| The selection trims ASCII whitespace only, where the check doesn't | `a_dotenv_error_follows_the_mode_of_the_selection` in `tests/provider_startup.rs` |
 | A setting from a pipe is accepted | M `an_environment_that_is_not_for_a_managed_server` |
 | A file that isn't a key is accepted | M `a_signing_key_that_the_release_does_not_name`, U `a_managed_server_needs_the_signing_key_of_its_release` |
 | The release is read after the admission | M `a_release_that_is_not_the_pinned_one`, M `a_release_whose_settings_are_not_valid`, F `a server with the wrong release…` |
