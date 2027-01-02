@@ -144,6 +144,18 @@ impl Attachment {
         }
     }
 
+    /// Only the key and the name, in the transaction of a key rotation. Nothing happens if the item has no such attachment
+    /// anymore.
+    pub async fn rotate_key(&self, conn: &DbConn) -> EmptyResult {
+        conn.run(|conn| {
+            diesel::update(attachments::table.find(&self.id).filter(attachments::cipher_uuid.eq(&self.cipher_uuid)))
+                .set((attachments::akey.eq(&self.akey), attachments::file_name.eq(&self.file_name)))
+                .execute(conn)
+                .map_res("Error saving attachment")
+        })
+        .await
+    }
+
     #[cfg(postgresql)]
     fn postgresql_write(
         &self,

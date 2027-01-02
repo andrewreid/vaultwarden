@@ -215,13 +215,15 @@ impl EmergencyAccess {
     pub async fn save_key(&mut self, conn: &DbConn) -> EmptyResult {
         self.updated_at = Utc::now().naive_utc();
         conn.run(|conn| {
-            diesel::update(emergency_access::table.find(&self.uuid))
-                .set((
-                    emergency_access::key_encrypted.eq(&self.key_encrypted),
-                    emergency_access::updated_at.eq(self.updated_at),
-                ))
-                .execute(conn)
-                .map_res("Error saving emergency access key")
+            diesel::update(
+                emergency_access::table.find(&self.uuid).filter(emergency_access::grantor_uuid.eq(&self.grantor_uuid)),
+            )
+            .set((
+                emergency_access::key_encrypted.eq(&self.key_encrypted),
+                emergency_access::updated_at.eq(self.updated_at),
+            ))
+            .execute(conn)
+            .map_res("Error saving emergency access key")
         })
         .await
     }

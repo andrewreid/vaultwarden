@@ -121,14 +121,9 @@ export class Vault {
         this.isTrusted = true;
         await device.ok("PUT", `/api/devices/${device.id}/keys`, this.trust(userKey));
         this.passkeyKeys = keyPair();
-        await this.#addPasskey();
-
-        const contact = await otherAccount(recorder, `${device.account.name}-contact`);
-        this.contactKeys = contact.keys;
-        await device.ok("POST", "/api/emergency-access/invite", { email: contact.email, type: 1, waitTimeDays: 7 });
-        const { data } = await device.ok("GET", "/api/emergency-access/trusted");
-        this.contactId = data[0].id;
-        await device.ok("POST", `/api/emergency-access/${this.contactId}/confirm`, { key: share(contact.keys.public, userKey) });
+        await this.addPasskey();
+        this.contact = await otherAccount(recorder, `${device.account.name}-contact`);
+        await this.addContact();
 
         const owner = await otherAccount(recorder, `${device.account.name}-owner`);
         this.organizationKeys = keyPair();
@@ -208,7 +203,16 @@ export class Vault {
         assert.equal(status, 200);
     }
 
-    async #addPasskey() {
+    // The server must not send mail, as the contact had to accept then
+    async addContact() {
+        const { device, contact } = this;
+        await device.ok("POST", "/api/emergency-access/invite", { email: contact.email, type: 1, waitTimeDays: 7 });
+        const { data } = await device.ok("GET", "/api/emergency-access/trusted");
+        this.contactId = data[0].id;
+        await device.ok("POST", `/api/emergency-access/${this.contactId}/confirm`, { key: this.keyForContact() });
+    }
+
+    async addPasskey() {
         const { device, passkeyKeys, userKey } = this;
         const secret = { masterPasswordHash: this.masterPasswordHash };
         const { options, token } = await device.ok("POST", "/api/webauthn/attestation-options", secret);
@@ -329,19 +333,19 @@ export class Vault {
                 ciphers: ciphers.map(rotatedCipher),
             },
             unlockData: {
-                emergencyAccessUnlockData: [
-                    { id: this.contactId, waitTimeDays: 7, type: 1, keyEncrypted: share(this.contactKeys.public, next) },
-                ],
+                emergencyAccessUnlockData: this.contactId
+                    ? [{ id: this.contactId, waitTimeDays: 7, type: 1, keyEncrypted: share(this.contact.keys.public, next) }]
+                    : [],
                 organizationAccountRecoveryUnlockData: [
                     {
                         organizationId: this.organizationId,
                         resetPasswordKey: isUpgrade ? null : share(this.organizationKeys.public, next),
                     },
                 ],
-                passkeyUnlockData: [{
+                passkeyUnlockData: this.passkeyId ? [{
                     ...{ id: this.passkeyId, encryptedUserKey: share(this.passkeyKeys.public, next) },
                     encryptedPublicKey: seal(next, this.passkeyKeys.public),
-                }],
+                }] : [],
                 deviceKeyUnlockData: this.isTrusted ? [{ deviceId: this.device.id, ...this.trust(next) }] : [],
                 v2UpgradeToken: null,
             },
@@ -430,7 +434,7 @@ export class Vault {
     }
 
     keyForContact() {
-        return share(this.contactKeys.public, this.userKey);
+        return share(this.contact.keys.public, this.userKey);
     }
 
     // A request that replaces the keys of the passkey with another pair, once the passkey has confirmed it
@@ -503,9 +507,11 @@ export class Vault {
         } else {
             for (const kind of ["user", "public", "private"]) assert.equal(shared[`device ${kind} key`], "", "the device is trusted");
         }
-        isUserKey("the passkey", this.passkeyKeys.private, shared["passkey user key"]);
-        assert.equal(opens("the passkey public key", () => text(userKey, shared["passkey public key"])), this.passkeyKeys.public);
-        isUserKey("the emergency contact", this.contactKeys.private, shared["contact"]);
+        if (this.passkeyId) {
+            isUserKey("the passkey", this.passkeyKeys.private, shared["passkey user key"]);
+            assert.equal(opens("the passkey public key", () => text(userKey, shared["passkey public key"])), this.passkeyKeys.public);
+        }
+        if (this.contactId) isUserKey("the emergency contact", this.contact.keys.private, shared["contact"]);
         if (shared["upgrade token"]) {
             // Who has the key from before the upgrade gets the current one with the token, and the other way around
             const previous = opens("the organization", () => unshare(this.organizationKeys.private, shared["organization"]));
@@ -557,7 +563,12 @@ export class Vault {
         const concat = (name, column) => process.env.VW_BASELINE_DATABASE_URL?.startsWith("mysql:")
             ? `CONCAT('${name}=', COALESCE(${column}, ''))`
             : `'${name}=' || COALESCE(${column}, '')`;
-        const isThere = ([, , from]) => this.isMember || !from.startsWith("users_organizations");
+        const gone = [
+            ...(this.isMember ? [] : ["organization", "organization upgrade token"]),
+            ...(this.passkeyId ? [] : ["passkey user key", "passkey public key"]),
+            ...(this.contactId ? [] : ["contact"]),
+        ];
+        const isThere = ([name]) => !gone.includes(name);
         const query = columns.filter(isThere).map(([name, column, from]) => `SELECT ${concat(name, column)} FROM ${from}`).join(" UNION ALL ");
         const rows = (await sql(this.recorder.server, query)).map((row) => {
             const at = row.indexOf("=");

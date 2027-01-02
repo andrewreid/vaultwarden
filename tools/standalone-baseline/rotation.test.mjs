@@ -231,8 +231,9 @@ describe("a key rotation that is interrupted", { ...ownServer, concurrency: BACK
                     assert.equal((await session.phone.refresh()).status, 200, `the refresh token at ${step}`);
                     assert.deepEqual(await session.since(), SILENCE, step);
                 }
-                // Each of these is a row: the revision, 2 folders, a contact, an organization, a passkey, 2 Sends, 3 items,
-                // 2 attachments, a trusted device and the account. Around those are BEGIN, what it reads, and COMMIT.
+                // Each of these is a row: 2 folders, a contact, an organization, a passkey, 2 Sends, 3 items, 2 attachments, a
+                // trusted device and the account, and the signature key pair or the refresh tokens. Around those are BEGIN,
+                // what it reads, and COMMIT.
                 assert.ok(steps >= (way === WRITE_FAILS ? 15 : 30), `only ${steps} steps were interrupted`);
                 t.diagnostic(`${steps} steps`);
 
@@ -362,10 +363,6 @@ const CONCURRENT = {
         const { id } = await vault.itemNamed("plain item");
         return () => other.call("PUT", `/api/ciphers/${id}/partial`, { folderId: null, favorite: false });
     },
-    "deletes an item": async (vault, other) => {
-        const { id } = await vault.addItem("item to delete");
-        return () => other.call("DELETE", `/api/ciphers/${id}`);
-    },
     "adds an attachment": async (vault, other) => {
         const { id } = await vault.itemNamed("item in the trash");
         const data = { key: vault.sealed(newKey()), fileName: vault.sealed("added.txt"), fileSize: 4 };
@@ -415,10 +412,54 @@ const CONCURRENT = {
     },
 };
 
+// How another session deletes one of what a rotation encrypts again. `row` is where it was, and `isFree` tells that the
+// account isn't revised, so that the deletion and the rotation don't exclude each other.
+const deletion = (row, send, more) => Object.assign(send, { row, ...more });
+const DELETIONS = {
+    "deletes an item": async (vault, other) => {
+        const { id } = await vault.addItem("item to delete");
+        return deletion(`ciphers WHERE uuid = '${id}'`, () => other.call("DELETE", `/api/ciphers/${id}`));
+    },
+    "deletes an attachment": async (vault, other) => {
+        await vault.addAttachment(await vault.itemNamed("plain item"));
+        const { id, attachments } = await vault.itemNamed("plain item");
+        const attachment = attachments.at(-1).id;
+        return deletion(`attachments WHERE id = '${attachment}'`, () => other.call("DELETE", `/api/ciphers/${id}/attachment/${attachment}`));
+    },
+    "deletes a folder": async (vault, other) => {
+        const { id } = await vault.addFolder("folder to delete");
+        return deletion(`folders WHERE uuid = '${id}'`, () => other.call("DELETE", `/api/folders/${id}`));
+    },
+    "deletes a Send": async (vault, other) => {
+        const { id } = await vault.addSend("Send to delete");
+        return deletion(`sends WHERE uuid = '${id}'`, () => other.call("DELETE", `/api/sends/${id}`));
+    },
+    "removes the emergency contact": async (vault, other) => {
+        if (!vault.contactId) await vault.addContact();
+        const id = vault.contactId;
+        return deletion(`emergency_access WHERE uuid = '${id}'`, () => other.call("DELETE", `/api/emergency-access/${id}`), {
+            done: () => void (vault.contactId = undefined),
+        });
+    },
+    "deletes the passkey": async (vault, other) => {
+        if (!vault.passkeyId) await vault.addPasskey();
+        const id = vault.passkeyId;
+        const secret = { masterPasswordHash: vault.masterPasswordHash };
+        return deletion(`webauthn_credentials WHERE uuid = '${id}'`, () => other.call("POST", `/api/webauthn/${id}/delete`, secret), {
+            ...{ isFree: true, done: () => void (vault.passkeyId = undefined) },
+        });
+    },
+};
+
+// Whatever a rotation that was done at the same time has written
+async function assertDeleted(server, { row }) {
+    assert.deepEqual(await sql(server, `SELECT 'it is back' FROM ${row}`), []);
+}
+
 // What another session has locked or stored, but not committed, when the rotation comes. It is held at the statement `at`,
 // for most the last one before the commit, which revises the account. `waits` tells whether the second has to wait for the
 // first, and `expected` how the rotation and the write are answered. `late` is what both answer when the rotation is the
-// one that is held, with all its locks but that of the account.
+// one that is held, with all its locks but that of the account, or else at `lateAt`.
 const REVISION = /^UPDATE "users" SET "updated_at"/;
 const ACCOUNT_LOCK = /^SELECT .* FROM "users" .* FOR NO KEY UPDATE/s;
 const PAUSED = {
@@ -426,13 +467,19 @@ const PAUSED = {
         ...{ at: /^DELETE FROM "groups_users"/, waits: true, expected: [409, 200], late: [200, 200] },
         prepare: (vault) => vault.memberChange(),
     },
-    "a session that deletes an attachment": {
-        ...{ at: REVISION, waits: true, expected: [409, 200], late: [200, 409] },
-        async prepare(vault) {
-            await vault.addAttachment(await vault.itemNamed("plain item"));
-            const { id, attachments } = await vault.itemNamed("plain item");
-            return () => vault.device.call("DELETE", `/api/ciphers/${id}/attachment/${attachments[0].id}`);
-        },
+    ...Object.fromEntries(Object.entries(DELETIONS).filter(([what]) => what !== "deletes the passkey").map(([what, prepare]) => [
+        `a session that ${what}`,
+        { at: REVISION, waits: true, expected: [409, 200], late: [200, 409], prepare: (vault) => prepare(vault, vault.device) },
+    ])),
+    // The rotation has read the passkey, and goes on to write
+    "a session that deletes the passkey": {
+        ...{ at: /^DELETE FROM "webauthn_credentials"/, lateAt: /^UPDATE "folders"/, waits: false, expected: [200, 200], late: [200, 200] },
+        prepare: (vault) => DELETIONS["deletes the passkey"](vault, vault.device),
+    },
+    // Another account, which the rotation doesn't log out
+    "the emergency contact, who leaves": {
+        ...{ at: REVISION, waits: true, expected: [409, 200], late: [200, 200] },
+        prepare: (vault) => DELETIONS["removes the emergency contact"](vault, vault.contact.device),
     },
     "a session that corrects the size of an attachment": {
         ...{ at: REVISION, waits: true, expected: [409, 200], late: [200, 409] },
@@ -506,17 +553,38 @@ describe("a key rotation and another session", { ...ownServer, concurrency: 5 },
         }
     });
 
+    // The set of the client may have more than what is stored: everything that is still there is encrypted again, and what
+    // isn't stays away
+    test("what was deleted since the client has read it stays deleted", async (t) => {
+        const { server, recorder } = await start(t);
+        const vault = await Vault.create(recorder, "deleted");
+        for (const [what, prepare] of Object.entries(DELETIONS)) await t.test(`another session ${what}`, async () => {
+            assert.equal((await vault.device.login(vault.masterPasswordHash)).status, 200);
+            const remove = await prepare(vault, await vault.session("other"));
+            const rotation = await vault.passwordRotation();
+            assert.equal((await remove()).status, 200);
+            remove.done?.();
+            const previous = await vault.snapshot();
+            await succeed(rotation);
+            await assertDeleted(server, remove);
+            assert.deepEqual(await vault.snapshot(), rotated(previous, rotation));
+        });
+    });
+
     // Both have logged in with the old key and wait for the same account. Whichever is first wins, and the other is refused.
-    for (const [group, writes] of groups(CONCURRENT, 4)) test(`both write at the same time: ${group}`, async (t) => {
+    // Only the server of the first can send mail, which an emergency contact had to answer.
+    const RACES = [...groups(CONCURRENT, 4).map((group) => [...group, true]), ...groups(DELETIONS, 2).map((group) => [...group, false])];
+    for (const [group, writes, sendsMail] of RACES) test(`both write at the same time: ${group}`, async (t) => {
         const mail = await MailSink.start();
         t.after(() => mail.stop());
         const { server, recorder, restart } = await start(t);
         const vault = await Vault.create(recorder, "concurrent");
         // To share the key with the organization
-        await restart(mail.env);
+        const settings = sendsMail ? mail.env : {};
+        if (sendsMail) await restart(settings);
         // The other session is on another server, unless SQLite keeps the database to one
         const replica = Proxy
-            ? (await start(t, { ...mail.env, RSA_KEY_FILENAME: join(server.dataFolder, "rsa_key") })).recorder
+            ? (await start(t, { ...settings, RSA_KEY_FILENAME: join(server.dataFolder, "rsa_key") })).recorder
             : recorder;
 
         // Sends one after the other while both have to wait. Returns whether the rotation was the first to be served.
@@ -544,13 +612,18 @@ describe("a key rotation and another session", { ...ownServer, concurrency: 5 },
             assert.ok(statuses.includes(200), `neither was done: ${statuses}`);
 
             if (rotationAnswer.status === 200) rotation.done();
-            else write.done?.();
+            if (answer.status === 200) write.done?.();
             // This fails if anything is under another key than the account
             const found = await vault.snapshot([password, vault.password]);
             assert.equal(found.userKey, vault.userKey.toString("hex"));
             assert.equal(found.password, vault.password);
             if (answer.status !== 200) assert.deepEqual(found.content, previous.content, "a refused write left something");
+            if (answer.status === 200 && write.row) await assertDeleted(server, write);
             await write.check?.(answer, rotationAnswer);
+            if (write.isFree) {
+                assert.deepEqual(statuses, [200, 200]);
+                return rotationFirst;
+            }
             // Only an approval can be done together with the rotation, as that replaces nothing that depends on it
             if (!write.check) assert.ok(statuses.includes(409), "both were done");
             return answer.status === 409;
@@ -577,8 +650,10 @@ describe("a key rotation and another session", { ...ownServer, concurrency: 5 },
     test("the rotation locks in the order of everybody", needsPostgres, async (t) => {
         const mail = await MailSink.start();
         t.after(() => mail.stop());
-        const { proxy, recorder } = await start(t, mail.env);
+        const { proxy, recorder, restart } = await start(t);
         const vault = await Vault.create(recorder, "lock-order");
+        // To share the key with the organization
+        await restart(mail.env);
         const tables = ["users_organizations", "ciphers", "attachments", "folders", "sends", "emergency_access", "users"];
         const isWrite = ({ sql }) => /^(INSERT|UPDATE|DELETE|WITH)/.test(sql);
         const lock = /^SELECT .* FOR (NO KEY UPDATE|UPDATE|SHARE|KEY SHARE)\b/s;
@@ -592,10 +667,15 @@ describe("a key rotation and another session", { ...ownServer, concurrency: 5 },
                 tables.map((table) => `SELECT ${table}: NO KEY UPDATE`),
             );
             assert.ok(trips.findIndex(isWrite) > trips.indexOf(locks.at(-1)), "something is written before the locks");
-            // The new keys, and the revision. An upsert would have to wait for whoever has added something that refers to
+            // The new keys, with the revision. An upsert would have to wait for whoever has added something that refers to
             // the account.
             const saves = trips.filter(isWrite).map(({ summary }) => summary).filter((text) => /\busers\b/.test(text));
-            assert.deepEqual(saves, ["UPDATE users", "UPDATE users"]);
+            assert.deepEqual(saves, ["UPDATE users"]);
+            // What is deleted can't come back, and only the key pair of an upgrade is new
+            const isInsert = ({ sql }) => /\bINSERT\b/.test(sql);
+            const inserted = new Set(trips.filter(isInsert).map(({ summary }) => summary));
+            assert.deepEqual([...inserted], type === "with a new password" ? [] : ["INSERT user_signature_key_pairs"]);
+
         });
 
         // Saving the recovery key takes the same locks as any other change of a membership
@@ -611,7 +691,7 @@ describe("a key rotation and another session", { ...ownServer, concurrency: 5 },
         const { server, proxy, recorder } = await start(t);
         const vault = await Vault.create(recorder, "paused");
         const replica = await start(t, { RSA_KEY_FILENAME: join(server.dataFolder, "rsa_key") });
-        for (const [who, { at, waits, expected, late, prepare }] of Object.entries(PAUSED)) for (const isLate of [false, true]) {
+        for (const [who, { at, lateAt = ACCOUNT_LOCK, waits, expected, late, prepare }] of Object.entries(PAUSED)) for (const isLate of [false, true]) {
             await t.test(`${who}${isLate ? ", and the rotation is held" : ""}`, async () => {
                 const other = await vault.session("other", replica.recorder);
                 const write = await prepare(vault);
@@ -620,7 +700,7 @@ describe("a key rotation and another session", { ...ownServer, concurrency: 5 },
                 const requests = [() => rotation.send(), write];
                 const [first, second] = isLate ? requests : requests.toReversed();
                 const held = isLate ? replica.proxy : proxy;
-                const fault = held.interrupt("hold", isLate ? ACCOUNT_LOCK : at);
+                const fault = held.interrupt("hold", isLate ? lateAt : at);
                 const firstAnswer = first();
                 await until("the first is held", () => fault.fired);
                 let isAnswered = false;
@@ -633,6 +713,8 @@ describe("a key rotation and another session", { ...ownServer, concurrency: 5 },
                 const [rotationAnswer, answer] = isLate ? answers : answers.toReversed();
                 assert.deepEqual([rotationAnswer.status, answer.status], isLate ? late : expected);
                 if (rotationAnswer.status === 200) rotation.done();
+                if (answer.status === 200) write.done?.();
+                if (answer.status === 200 && write.row) await assertDeleted(server, write);
                 await vault.snapshot([password, vault.password]);
                 assert.equal((await vault.device.login(vault.masterPasswordHash)).status, 200);
             });
@@ -671,7 +753,7 @@ describe("a key rotation and another session", { ...ownServer, concurrency: 5 },
         const rotation = await vault.passwordRotation();
         const previous = await vault.snapshot();
         const [{ id }] = (await vault.sync()).folders;
-        const { create, drop } = refusal("postgresql", { table: "folders", operation: "INSERT", value: id });
+        const { create, drop } = refusal("postgresql", { table: "folders", operation: "UPDATE", value: id });
         await sql(server, create);
         const answer = await rotation.send().finally(() => sql(server, drop));
         assert.equal(answer.status, 500);

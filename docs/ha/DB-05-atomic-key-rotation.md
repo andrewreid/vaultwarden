@@ -23,7 +23,7 @@ account has it, or nothing has changed.
 4. Refuse if the account was revised since the request authenticated. Each write of a personal item revises it, so that
    covers the security stamp, the keys and the set of items.
 5. Read everything that is under the user key, and check the request against that.
-6. Write the folders, emergency contacts, recovery keys, passkeys, Sends, items with their attachments, trusted devices,
+6. Update the folders, emergency contacts, recovery keys, passkeys, Sends, items with their attachments, trusted devices,
    refresh tokens, the signature key pair, and the account with its new key and security stamp.
 7. Commit, with one revision date.
 8. Tell the other sessions, over their sockets and by push.
@@ -102,9 +102,9 @@ with one statement per table, all before its first write.
 | 7 | The account, or several accounts | The own account, `FOR NO KEY UPDATE` |
 | 8 | What belongs to one account alone: devices, passkeys, signature keys, second factors | Written after the account is locked |
 
-The order is that of the other writers, which change a row and revise the account last, when they commit. The attachments
-have a place of their own because a session that deletes one, or corrects its size, doesn't lock the item for that in a way
-that a rotation would notice.
+The order is that of the other writers, which change a row and revise the account last, when they commit. Since DB-06 they
+lock an item before they touch its attachments, so the lock of the item keeps them away from both. The rotation locks the
+attachments as well, by id after all items, and so doesn't depend on every writer doing that.
 
 The strength of the lock of the account matters as much as its place. Whoever adds a row that refers to the account, such as
 an item or an access right to a collection, has a share lock on the account from the foreign key. It goes on to lock other
@@ -131,11 +131,52 @@ sets since DB-06, 5 seconds on SQLite, and `innodb_lock_wait_timeout` on MySQL a
 configured. The server doesn't try again by itself. The hash of the new password is the slow part, and the client has to
 ask again anyway when something was changed while it waited.
 
-### Memberships
+### Only rows that are still there
 
-A rotation reads the memberships after it has locked them, and writes two columns of them: the recovery key and its upgrade
-token. It does that with an `UPDATE` of the row. So it can't bring a membership back that was removed, and a revoked one
-stays revoked. An administrator who ends the membership first has revised the account, and the rotation is refused.
+A rotation replaces what is encrypted, in rows that the account still owns. It doesn't save whole rows. A save of a row is an
+upsert almost everywhere else, and would bring back what has been deleted since it was read: a Send whose file is gone, or a
+membership that an administrator has ended. So everything that it writes is an `UPDATE` by the id and the owner. If there is
+no such row, nothing happens.
+
+| Row | Found by | What is replaced |
+|---|---|---|
+| Folder | Id and user | The name |
+| Item | Id, user, and that no organization has it | The item key, the encrypted content and the reprompt setting of the request |
+| Attachment | Id and item | The key and the name of the file |
+| Send | Id and user | The key |
+| Emergency access | Id and grantor | The key of the grantor |
+| Membership | Id and user | The recovery key and its upgrade token. A revoked membership stays revoked |
+| Passkey | Id and user | The user key and the public key |
+| Trusted device | Id and user | The user key and the public key |
+| Any device, when the sessions end | Id and user | The refresh token and the remembered second factor |
+| Account | Id, and that it has the private key of before | All of it |
+
+Folders, items, Sends, grants, passkeys and devices get a new date with it. The signature key pair is the exception. An
+upgrade to version 2 creates it, so it's saved with an upsert. There is one for each account, only the account itself writes
+it, and it can't be deleted without the account.
+
+What happens when something is deleted follows from two rules:
+
+- **The client has to send everything that is stored, and may send more.** What is stored is read inside the transaction. A
+  row that the request doesn't have refuses the rotation with 400, as it would stay under the old key. A row that only the
+  request has is ignored. The [validators of the official server][validators] do the same.
+- **Nobody may have revised the account since the request authenticated.** Otherwise the answer is 409, whatever the revision
+  was.
+
+| Deleted | Rotation | Deletion |
+|---|---|---|
+| Before the rotation is sent, after the client has read it | 200 | 200 |
+| While the rotation is under way, stored before it has the locks | 409, the client syncs and tries again | 200 |
+| The same, but it has to wait for the rotation | 200 | 409 for a session of the account, which still has the old key. 200 for somebody else, such as the emergency contact |
+| A passkey, at any time, as that doesn't revise the account | 200 | 200 |
+
+In no case is the row back afterwards. In the second case the rotation could ignore the row as well, and the validators of
+the official server would. It doesn't look at what the revision was, because the strict rule is also the one that keeps an
+edit from being lost.
+
+An administrator who ends a membership first has revised the account as well, and the rotation is refused.
+
+[validators]: https://github.com/bitwarden/server/tree/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Api/KeyManagement/Validators
 
 ### A lost answer
 
@@ -180,10 +221,11 @@ wraps is encrypted the same way in the envelope of version 2. The server looks a
 
 | Criterion | Evidence |
 |---|---|
-| Revalidate the account version and guard concurrent edits inside the transaction | *it is refused when it does not match what is stored*: eight requests that don't match, seven of them because something changed between the client's sync and its rotation. *both write at the same time*: 21 kinds of writes by another session, each sent before and after the rotation while both wait for the account. A device and a passkey get another key pair there. On the database servers the other session is on a second server process. One wins, the other gets 409, and everything opens with the key that the password gives. An approval that comes first succeeds together with the rotation, and one that comes after is refused, without the key being stored or anybody being told |
+| Revalidate the account version and guard concurrent edits inside the transaction | *it is refused when it does not match what is stored*: eight requests that don't match, seven of them because something changed between the client's sync and its rotation. *both write at the same time*: 26 kinds of writes by another session, each sent before and after the rotation while both wait for the account. A device and a passkey get another key pair there. On the database servers the other session is on a second server process. One wins, the other gets 409, and everything opens with the key that the password gives. An approval that comes first succeeds together with the rotation, and one that comes after is refused, without the key being stored or anybody being told |
+| What is deleted stays deleted | *both write at the same time* has the deletion of an item, an attachment, a folder, a Send, an emergency contact and a passkey, before and after the rotation (all databases). *another session has stored something and not committed it* (PostgreSQL) stops each of these deletions before its commit, and then the rotation with its locks, or for the passkey after it has read it and before it writes. *what was deleted since the client has read it stays deleted* (all databases): the rotation is prepared, the row is deleted, and the rotation succeeds. Each looks for the row in the database afterwards. `rotation_only_updates_rows_that_are_still_owned` is a unit test of each `UPDATE` without any lock: the row is deleted or has another owner. *the rotation locks in the order of everybody* also finds no `INSERT` among the statements of a rotation, other than that of the signature key pair |
 | A membership that ends meanwhile | *the membership ends meanwhile* (all databases): it is revoked or removed before or after the rotation, which wait for the same account. The status is the one that the administrator left, or there is no row, also after the next rotation |
 | Wait for too long | *it is given up when it has to wait for too long* (all databases): somebody else holds the account, or a membership on PostgreSQL. The answer is the 503, the snapshot is the one from before, the other session hears nothing and keeps working, and the same request succeeds afterwards |
-| Nobody waits for each other in a circle | *the rotation locks in the order of everybody* (PostgreSQL): the locking statements that the proxy sees, their order and strength, that nothing is written before them, and that the account isn't saved with an upsert. *another session has stored something and not committed it* (PostgreSQL): an administrator who changes the membership, and sessions that delete an attachment, correct its size, add an item, share one, or change a personal item and one of the organization together. Each is held before it goes on, until the rotation is done or waits, and then the rotation is held with its locks while they wait. None gets a 503, and everything opens. *two members change the same items* (all databases): the account and another member change two items of the organization, both favorites of both, in opposite order, while the account rotates |
+| Nobody waits for each other in a circle | *the rotation locks in the order of everybody* (PostgreSQL): the locking statements that the proxy sees, their order and strength, that nothing is written before them, and that the account isn't saved with an upsert. *another session has stored something and not committed it* (PostgreSQL): an administrator who changes the membership, an emergency contact who leaves, and sessions that delete something, correct the size of an attachment, add an item, share one, or change a personal item and one of the organization together. Each is held before it goes on, until the rotation is done or waits, and then the rotation is held with its locks while they wait. None gets a 503, and everything opens. *two members change the same items* (all databases): the account and another member change two items of the organization, both favorites of both, in opposite order, while the account rotates |
 | Interrupt the rotation at every write | *each step*: the connection is cut at every statement from `BEGIN` to `COMMIT` (PostgreSQL, MySQL, MariaDB), the database refuses every statement (PostgreSQL), or every row write (SQLite, MySQL, MariaDB). After each the answer is 503, the snapshot is the one from before, and the same request succeeds once it isn't interrupted |
 | Lose a commit response | *the answer to the commit is lost*: the database commits, and the connection is cut before its answer arrives. The snapshot has everything under the new key. *the client sends the same request again* covers the answer of the server, also on SQLite |
 | A test client can open all affected items with the matching old or new key | The snapshot, after each of the above |
@@ -194,32 +236,33 @@ is at version 2.
 
 | Steps interrupted | New password | Upgrade | Version 2 |
 |---|---:|---:|---:|
-| SQLite, row writes refused | 33 | 26 | 35 |
+| SQLite, row writes refused | 18 | 15 | 20 |
 | PostgreSQL, connection cut / statement refused | 37 / 37 | 34 / 34 | 40 / 40 |
-| MySQL and MariaDB, connection cut / row writes refused | 35 / 32 | 32 / 25 | 38 / 34 |
+| MySQL and MariaDB, connection cut / row writes refused | 33 / 18 | 30 / 15 | 36 / 20 |
 
-The writes of SQLite and MySQL are counted by triggers, where an upsert counts for its insert and its update.
+The writes of SQLite and MySQL are counted by triggers, where the upsert of the signature key pair can count twice.
 
-Commands, with the results of the last run, after the merge of DB-03 and BUS-04:
+Commands, with the results of the last run, after the merge of DB-06, JOB-04 and the managed admin mode of CFG-05:
 
 | Command | Result |
 |---|---|
-| `tools/standalone-baseline/run.sh sqlite` | 169 passed, 33 skipped |
-| `tools/standalone-baseline/run.sh postgresql`, with `VW_BASELINE_TEST_BIN` | 357 passed, 24 skipped |
-| `tools/standalone-baseline/run.sh mariadb`, with `VW_BASELINE_TEST_BIN` | 178 passed, 27 skipped |
-| `tools/standalone-baseline/run.sh mysql`, with `VW_BASELINE_TEST_BIN` | 178 passed, 27 skipped |
-| The same for MariaDB and MySQL with `--test-name-pattern="statement-based binary logging\|unplanned revision"` | passed |
-| `cargo test` with each feature set of `build.yml` | passed |
-| `cargo clippy --workspace --all-targets` with the features of `build.yml`, `cargo fmt --all -- --check` | clean |
-| `node --test tools/standalone-baseline/checks/*.test.mjs` | 18 passed |
+| `tools/standalone-baseline/run.sh sqlite` | 215 passed, 81 skipped |
+| `tools/standalone-baseline/run.sh postgresql`, with `VW_BASELINE_TEST_BIN` | 502 passed, 27 skipped |
+| `tools/standalone-baseline/run.sh mariadb` and `mysql`, the tests of rotations, password changes, BUS-04, DB-04 and DB-06 | passed on both |
+| The same with `VW_BASELINE_INNODB_STATEMENT=1` and `--test-name-pattern="statement-based binary logging\|unplanned revision"` | passed on both |
+| `cargo test` with `sqlite`, `mysql`, `postgresql`, all three, and all features of `build.yml` | passed |
+| `cargo rustc -- -D warnings` with each of these | no warnings |
+| `cargo clippy --workspace --all-targets` with all features of `build.yml`, `cargo fmt --all -- --check` | clean |
+| `node --test tools/standalone-baseline/checks/*.test.mjs` | 19 passed |
+
+CI runs the whole baselines of MariaDB and MySQL.
 
 Who is first isn't always up to the test. A writer that waits for SQLite asks again after a while. On PostgreSQL a session
 that has added an item, a folder or a Send shares a lock on the account already, and gets no place in the queue of those who
 want to change it. The test sends those again, up to eight times, until the order is the one that it is about, and reports
 it if that doesn't happen. Whoever is first, the checks of the outcome apply.
 
-The databases ran in Apple `container` on macOS. The skipped tests need
-another database, Linux or an opt-in.
+The databases ran in Apple `container` on macOS. The skipped tests need another database, Linux or an opt-in.
 
 The push relay needs a server that trusts a certificate for the length of a test, which works on Linux. On macOS the
 suite reports that it ran without push. The interrupted rotations were also run there on each database with a build that
@@ -232,7 +275,7 @@ meanwhile* and *password change, interrupted*.
 
 ### Mutants
 
-46 changes of the production code, each tested by itself. 45 are killed. Number 45 changes
+53 changes of the production code, each tested by itself. 52 are killed. Number 45 changes
 nothing that a client can see: `DbConn::transaction` has locked the account on MySQL before the rotation does.
 
 | # | Mutant | Killed by |
@@ -260,7 +303,7 @@ nothing that a client can see: `DbConn::transaction` has locked the account on M
 | 21 | The recovery key is saved with the membership | `stale_rows_keep_the_rotated_keys` |
 | 22 | The key of the contact is saved with the grant | `stale_rows_keep_the_rotated_keys` |
 | 23 | The keys of a trusted device are saved with the device | `stale_rows_keep_the_rotated_keys` |
-| 24 | A storage failure isn't reported as 503 | each step |
+| 24 | A permanent failure of the database is left as it is, which is a 400 | the database refuses what it writes for good |
 | 25 | A password change isn't a transaction | password change, in consistency.test.mjs |
 | 26 | A password change locks the devices first | changes the password: deadlocks |
 | 27 | The signature key pair isn't saved | each step |
@@ -279,10 +322,17 @@ nothing that a client can see: `DbConn::transaction` has locked the account on M
 | 40 | Its signature keys aren't compared | the client sends the same request again |
 | 41 | Its upgrade token isn't compared | the client sends the same request again |
 | 42 | The memberships are locked last | the rotation locks in the order of everybody |
-| 43 | The attachments aren't locked before the account | another session has stored something: a deadlock |
+| 43 | The attachments aren't locked before the account | the rotation locks in the order of everybody |
 | 44 | The rotation saves the account with the upsert | another session has stored something: deadlocks |
 | 45 | The account isn't locked a second time, MySQL | survives, see above |
 | 46 | Saving a recovery key doesn't lock the organization first | the rotation locks in the order of everybody |
+| 47 | The rotation saves the whole folder with an upsert | `rotation_only_updates_rows_that_are_still_owned` |
+| 48 | The same for a Send | `rotation_only_updates_rows_that_are_still_owned` |
+| 49 | The same for an item | `rotation_only_updates_rows_that_are_still_owned` |
+| 50 | The same for an attachment | `rotation_only_updates_rows_that_are_still_owned` |
+| 51 | The key of a Send is replaced whoever owns it | `rotation_only_updates_rows_that_are_still_owned` |
+| 52 | The content of an item is replaced although an organization has it | `rotation_only_updates_rows_that_are_still_owned` |
+| 53 | New refresh tokens are saved with the whole device | the rotation locks in the order of everybody |
 
 The second and third survived at first. The trigger that refuses a write lost its count when the statement was undone, so
 every later write failed too and hid the ignored error. It keeps its count now.

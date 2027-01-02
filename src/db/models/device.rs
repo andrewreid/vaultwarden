@@ -396,12 +396,30 @@ impl Device {
         // Generate a new token per device.
         // We cannot do a single UPDATE with one value because each device needs a unique token.
         let devices = Self::try_find_by_user(user_uuid, conn).await.map_res("Error loading devices")?;
-        for mut device in devices {
-            device.refresh_token = Self::generate_refresh_token();
-            device.twofactor_remember = None;
-            device.save(false, conn).await?;
+        for device in devices {
+            device.replace_refresh_token(conn).await?;
         }
         Ok(())
+    }
+
+    /// Not a save of the whole device, which would bring back one that has been removed meanwhile.
+    async fn replace_refresh_token(&self, conn: &DbConn) -> EmptyResult {
+        let tries = conn.max_tries(10);
+        conn.run(|conn| {
+            crate::util::retry(
+                || {
+                    diesel::update(devices::table.find((&self.uuid, &self.user_uuid)))
+                        .set((
+                            devices::refresh_token.eq(Self::generate_refresh_token()),
+                            devices::twofactor_remember.eq(None::<String>),
+                        ))
+                        .execute(conn)
+                },
+                tries,
+            )
+            .map_res("Error saving device")
+        })
+        .await
     }
 
     pub async fn clear_twofactor_remember_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {

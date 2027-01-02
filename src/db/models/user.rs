@@ -571,9 +571,6 @@ impl User {
         let now = Utc::now().naive_utc();
         self.updated_at = now;
         let user = &*self;
-        // The other databases lock the account before anything else
-        #[cfg(not(postgresql))]
-        let _ = is_rotation;
         let unrotated = users::private_key.is_null().or(users::private_key.eq(previous));
         // The revision that it was saved with, where the database returns it, or `None` if the keys were replaced
         let saved: Option<Option<NaiveDateTime>> = db_run! { conn:
@@ -589,7 +586,7 @@ impl User {
                 let exists: bool = diesel::select(diesel::dsl::exists(users::table.find(&user.uuid)))
                     .get_result(conn)
                     .map_res("Error saving user")?;
-                if exists {
+                if is_rotation || exists {
                     return Ok(None);
                 }
                 diesel::insert_into(users::table)
@@ -623,13 +620,18 @@ impl User {
                     .map_res("Error saving user")
             }
             sqlite {
-                let upsert = diesel::insert_into(users::table)
-                    .values(user)
-                    .on_conflict(users::uuid)
-                    .do_update()
-                    .set((user, users::updated_at.eq(sqlite_revision_at!(now))));
-                diesel::query_dsl::methods::FilterDsl::filter(upsert, unrotated)
-                    .execute(conn)
+                let changes = (user, users::updated_at.eq(sqlite_revision_at!(now)));
+                let saved = if is_rotation {
+                    diesel::update(users::table.find(&user.uuid).filter(unrotated)).set(changes).execute(conn)
+                } else {
+                    let upsert = diesel::insert_into(users::table)
+                        .values(user)
+                        .on_conflict(users::uuid)
+                        .do_update()
+                        .set(changes);
+                    diesel::query_dsl::methods::FilterDsl::filter(upsert, unrotated).execute(conn)
+                };
+                saved
                     .map(|rows| (rows > 0).then_some(None))
                     .map_res("Error saving user")
             }

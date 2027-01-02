@@ -727,7 +727,7 @@ impl Cipher {
         .await
     }
 
-    pub async fn save_row(&mut self, conn: &DbConn) -> EmptyResult {
+    fn advance_revision(&mut self) {
         // The wire revision must change even for two writes in the same millisecond or a slow clock.
         let now = Utc::now().naive_utc();
         observe_revision_lead(self.updated_at, now);
@@ -736,6 +736,37 @@ impl Cipher {
                 .expect("cipher revision is in range")
                 .naive_utc(),
         );
+    }
+
+    /// Only what is encrypted, in the transaction of a key rotation. Nothing happens if the item is gone, or isn't a personal
+    /// one of the same user anymore.
+    pub async fn rotate_content(&mut self, conn: &DbConn) -> EmptyResult {
+        self.advance_revision();
+        conn.run(|conn| {
+            diesel::update(
+                ciphers::table
+                    .find(&self.uuid)
+                    .filter(ciphers::user_uuid.eq(&self.user_uuid))
+                    .filter(ciphers::organization_uuid.is_null()),
+            )
+            .set((
+                ciphers::updated_at.eq(self.updated_at),
+                ciphers::key.eq(&self.key),
+                ciphers::name.eq(&self.name),
+                ciphers::notes.eq(&self.notes),
+                ciphers::fields.eq(&self.fields),
+                ciphers::data.eq(&self.data),
+                ciphers::password_history.eq(&self.password_history),
+                ciphers::reprompt.eq(self.reprompt),
+            ))
+            .execute(conn)
+            .map_res("Error saving cipher")
+        })
+        .await
+    }
+
+    pub async fn save_row(&mut self, conn: &DbConn) -> EmptyResult {
+        self.advance_revision();
 
         db_run! { conn:
             mysql {

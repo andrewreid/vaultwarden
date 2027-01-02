@@ -1891,13 +1891,16 @@ async fn rotate_stored_data(
         }
     }
 
+    // From here on everything is an update of what is encrypted in a row that the user still has. A save of a whole row would
+    // bring one back that has been deleted since it was read. The locks don't let that happen, and this doesn't depend on them.
+
     // Update folder data, ignoring ids that aren't the user's, like upstream
     for folder_data in data.account_data.folders {
         // Skip `null` folder id entries.
         // See: https://github.com/bitwarden/clients/issues/8453
         if let Some(saved_folder) = folder_data.id.and_then(|id| existing_folders.iter_mut().find(|f| f.uuid == id)) {
             saved_folder.name = folder_data.name;
-            saved_folder.save(conn).await?;
+            saved_folder.rotate_name(conn).await?;
         }
     }
 
@@ -1935,7 +1938,7 @@ async fn rotate_stored_data(
         if let Some(send) = send_data.id.as_ref().and_then(|id| existing_sends.iter_mut().find(|s| &s.uuid == id)) {
             // Like upstream, only the key changes on rotation
             send.akey = send_data.key;
-            send.save(conn).await?;
+            send.rotate_key(conn).await?;
         }
     }
 
@@ -3022,5 +3025,140 @@ mod tests {
         assert_eq!(data.compat.key(), "key");
         assert_eq!(data.compat.kdf().kdf_iterations, 600_000);
         assert!(data.keys.is_some());
+    }
+
+    // The locks of a rotation keep others from deleting most of what it has read. This is what it writes without them.
+    #[cfg(sqlite)]
+    #[test]
+    fn rotation_only_updates_rows_that_are_still_owned() {
+        use crate::db::{
+            models::{MembershipStatus, SendAuthType, SendType},
+            test_db,
+        };
+        use diesel::{connection::SimpleConnection, dsl::sql, prelude::*, sql_types::BigInt};
+
+        // Each table, with who owns a row and something that is under the user key
+        const ROTATED: [[&str; 3]; 8] = [
+            ["folders", "user_uuid", "name"],
+            ["sends", "user_uuid", "akey"],
+            ["ciphers", "user_uuid", "name"],
+            ["attachments", "cipher_uuid", "akey"],
+            ["emergency_access", "grantor_uuid", "key_encrypted"],
+            ["users_organizations", "user_uuid", "reset_password_key"],
+            ["webauthn_credentials", "user_uuid", "encrypted_user_key"],
+            ["devices", "user_uuid", "encrypted_user_key"],
+        ];
+
+        test_db::run(async |db| {
+            let conn = db.conn();
+            // Only the rows themselves matter here
+            conn.run(|c| c.batch_execute("PRAGMA foreign_keys = OFF")).await.unwrap();
+
+            for meanwhile in ["nothing", "deleted", "somebody else's"] {
+                let mut user = User::new(&format!("{}@example.com", crate::util::get_uuid()), None);
+                user.save(&conn).await.unwrap();
+                let id = user.uuid.clone();
+
+                let mut folder = Folder::new(id.clone(), "old".into());
+                folder.save(&conn).await.unwrap();
+                let mut send = Send::new(
+                    SendType::Text,
+                    SendAuthType::None,
+                    id.clone(),
+                    "name".into(),
+                    None,
+                    "{}".into(),
+                    "old".into(),
+                    None,
+                    None,
+                    None,
+                    Utc::now().naive_utc() + chrono::TimeDelta::days(1),
+                    false,
+                    false,
+                );
+                send.save(&conn).await.unwrap();
+                let mut cipher = Cipher::new(1);
+                cipher.name = "old".into();
+                cipher.user_uuid = Some(id.clone());
+                cipher.save_row(&conn).await.unwrap();
+                let mut attachment = Attachment::new(
+                    crypto::generate_attachment_id(),
+                    cipher.uuid.clone(),
+                    "file".into(),
+                    1,
+                    Some("old".into()),
+                );
+                attachment.save(&conn).await.unwrap();
+                let mut contact = EmergencyAccess::new(id.clone(), "contact@example.com".into(), 2, 1, 7);
+                contact.key_encrypted = Some("old".into());
+                contact.save_with_key(&conn).await.unwrap();
+                let mut membership = Membership::new(id.clone(), OrganizationId::from(crate::util::get_uuid()), None);
+                membership.status = MembershipStatus::Confirmed as i32;
+                membership.reset_password_key = Some("old".into());
+                membership.save_with_recovery_key(&conn).await.unwrap();
+                let mut device = Device::new(crate::util::get_uuid().into(), id.clone(), "device".into(), 9);
+                device.save(true, &conn).await.unwrap();
+                conn.run(|c| {
+                    c.batch_execute(&format!(
+                        "INSERT INTO webauthn_credentials VALUES ('{}', '{id}', 'passkey', 'id', '{{}}', TRUE, 'old', 'old',
+                         'old', NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                        crate::util::get_uuid()
+                    ))
+                })
+                .await
+                .unwrap();
+                let [passkey] =
+                    WebauthnCredential::try_find_by_user(&id, &conn).await.unwrap().try_into().ok().unwrap();
+
+                let count = async |condition: &str| {
+                    let tables = ROTATED.map(|[table, _, sealed]| {
+                        format!("(SELECT COUNT(*) FROM {table} WHERE {})", condition.replace("sealed", sealed))
+                    });
+                    let query = tables.join(" + ");
+                    conn.run(move |c| diesel::select(sql::<BigInt>(&query)).get_result::<i64>(c)).await.unwrap()
+                };
+                assert_eq!(count("TRUE").await, 8);
+                let change = ROTATED.map(|[table, owner, _]| match meanwhile {
+                    "deleted" => format!("DELETE FROM {table};"),
+                    "nothing" => String::new(),
+                    _ => format!("UPDATE {table} SET {owner} = 'somebody else';"),
+                });
+                conn.run(move |c| c.batch_execute(&change.concat())).await.unwrap();
+
+                folder.name = "new".into();
+                folder.rotate_name(&conn).await.unwrap();
+                send.akey = "new".into();
+                send.rotate_key(&conn).await.unwrap();
+                cipher.name = "new".into();
+                cipher.rotate_content(&conn).await.unwrap();
+                attachment.akey = Some("new".into());
+                attachment.rotate_key(&conn).await.unwrap();
+                contact.key_encrypted = Some("new".into());
+                contact.save_key(&conn).await.unwrap();
+                membership.reset_password_key = Some("new".into());
+                membership.save_recovery_key(&conn).await.unwrap();
+                passkey.rotate_keys("new".into(), "new".into(), &conn).await.unwrap();
+                device.encrypted_user_key = Some("new".into());
+                device.save_trust(&conn).await.unwrap();
+
+                let expected = match meanwhile {
+                    "deleted" => (0, 0),
+                    "nothing" => (8, 8),
+                    _ => (8, 0),
+                };
+                assert_eq!((count("TRUE").await, count("sealed = 'new'").await), expected, "{meanwhile}");
+
+                // An item that was shared with an organization is no longer under the key of the user
+                if meanwhile == "nothing" {
+                    let share = "UPDATE ciphers SET organization_uuid = 'organization'";
+                    conn.run(move |c| c.batch_execute(share)).await.unwrap();
+                    cipher.name = "newer".into();
+                    cipher.rotate_content(&conn).await.unwrap();
+                    assert_eq!(count("sealed = 'newer'").await, 0);
+                }
+                let clear = ROTATED.map(|[table, ..]| format!("DELETE FROM {table};")).concat();
+                conn.run(move |c| c.batch_execute(&clear)).await.unwrap();
+            }
+        });
     }
 }

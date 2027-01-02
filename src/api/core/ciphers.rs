@@ -686,14 +686,14 @@ pub async fn rotate_cipher(
     conn: &DbConn,
 ) -> EmptyResult {
     set_cipher_content(cipher, &mut data)?;
-    cipher.save_row(conn).await?;
+    cipher.rotate_content(conn).await?;
 
     let mut included = data.attachments2.take().unwrap_or_default();
     for attachment in attachments {
         if let Some(data) = included.remove(&attachment.id) {
             attachment.akey = Some(data.key);
             attachment.file_name = data.file_name;
-            attachment.save(conn).await?;
+            attachment.rotate_key(conn).await?;
         }
     }
     Ok(())

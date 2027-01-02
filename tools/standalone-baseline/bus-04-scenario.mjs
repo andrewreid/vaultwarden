@@ -13,11 +13,11 @@ const USER_REMOVED = 1503;
 const NEW_PASSWORD = Buffer.from("another synthetic hash").toString("base64");
 const event = (message) => message[4][0];
 
-// The statements that make the database refuse to insert or delete the rows with this value, and that undo it. An upsert
+// The statements that make the database refuse to insert, update or delete the rows with this value, and that undo it. An upsert
 // counts as an insert on all databases, also when it ends up updating the row. Saving an account that exists is no upsert
 // on MySQL, but an update.
 export function refusal(dialect, { table, operation, column = "uuid", value }) {
-    assert.match(`${table} ${operation} ${column} ${value}`, /^[a-z_]+ (?:INSERT|DELETE) [a-z_]+ [\da-f-]{36}$/);
+    assert.match(`${table} ${operation} ${column} ${value}`, /^[a-z_]+ (?:INSERT|UPDATE|DELETE) [a-z_]+ [\da-f-]{36}$/);
     const row = operation === "DELETE" ? "OLD" : "NEW";
     const matches = `${row}.${column} = '${value}'`;
     const trigger = `CREATE TRIGGER bus04_refuse BEFORE ${operation} ON ${table} FOR EACH ROW`;

@@ -250,6 +250,19 @@ impl Send {
         .await
     }
 
+    /// Only the key, in the transaction of a key rotation. Nothing happens if the user has no such Send anymore: it must not
+    /// come back, as its file may be gone.
+    pub async fn rotate_key(&self, conn: &DbConn) -> EmptyResult {
+        let now = Utc::now().naive_utc();
+        conn.run(|conn| {
+            diesel::update(sends::table.find(&self.uuid).filter(sends::user_uuid.eq(&self.user_uuid)))
+                .set((sends::akey.eq(&self.akey), sends::revision_date.eq(now)))
+                .execute(conn)
+                .map_res("Error saving send")
+        })
+        .await
+    }
+
     /// Registers an access, incrementing `access_count` only while below `max_access_count`.
     /// Returns false when the limit was already reached. The check and the increment are a single
     /// statement, otherwise concurrent accesses can both pass the check and exceed the limit.

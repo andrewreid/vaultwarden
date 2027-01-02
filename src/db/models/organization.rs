@@ -1093,13 +1093,15 @@ impl Membership {
     /// Only the account recovery key and its upgrade token, in a transaction that revises the user.
     pub async fn save_recovery_key(&self, conn: &DbConn) -> EmptyResult {
         conn.run(|conn| {
-            diesel::update(users_organizations::table.find(&self.uuid))
-                .set((
-                    users_organizations::reset_password_key.eq(&self.reset_password_key),
-                    users_organizations::v2_upgrade_token.eq(&self.v2_upgrade_token),
-                ))
-                .execute(conn)
-                .map_res("Error saving account recovery key")
+            diesel::update(
+                users_organizations::table.find(&self.uuid).filter(users_organizations::user_uuid.eq(&self.user_uuid)),
+            )
+            .set((
+                users_organizations::reset_password_key.eq(&self.reset_password_key),
+                users_organizations::v2_upgrade_token.eq(&self.v2_upgrade_token),
+            ))
+            .execute(conn)
+            .map_res("Error saving account recovery key")
         })
         .await
     }

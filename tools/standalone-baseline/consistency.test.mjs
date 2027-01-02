@@ -53,7 +53,9 @@ function leaves(name, state, states) {
 const into = (table) => new RegExp(`^(?:WITH changed AS \\()?INSERT INTO "${table}"`);
 const from = (table) => new RegExp(`^SELECT .* FROM \\(*"${table}"`, "s");
 const deleteFrom = (table) => new RegExp(`^DELETE\\s+FROM "${table}"`);
-const DEVICE_KEYS = /^UPDATE "devices"/;
+const update = (table) => new RegExp(`^UPDATE "${table}"`);
+const DEVICE_KEYS = /^UPDATE "devices" SET "encrypted_/;
+const REFRESH_TOKEN = /^UPDATE "devices" SET "refresh_token"/;
 const REVISION = /\bUPDATE (?:"users"|users) SET "?updated_at"?/;
 const COMMIT = /^COMMIT/;
 // A replacement pool connection can initialize concurrently with a recorded request. Those session settings are not
@@ -203,22 +205,22 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         // the transaction that they are in now
         const stages = [
             ["before the trusted device", ["cut", DEVICE_KEYS], { ...nothing, folder: NEW }],
-            ["before the Send", ["cut", into("sends")], { ...nothing, folder: NEW, device: NEW }],
-            ["before the first item", ["cut", into("ciphers")], { ...nothing, folder: NEW, device: NEW, send: NEW }],
+            ["before the Send", ["cut", update("sends")], { ...nothing, folder: NEW, device: NEW }],
+            ["before the first item", ["cut", update("ciphers")], { ...nothing, folder: NEW, device: NEW, send: NEW }],
             [
                 "before the second item",
-                ["cut", into("ciphers"), { skip: 1 }],
+                ["cut", update("ciphers"), { skip: 1 }],
                 { ...nothing, folder: NEW, device: NEW, send: NEW, items: [NEW, OLD] },
             ],
             [
                 "before the sessions end",
-                ["cut", into("devices")],
+                ["cut", REFRESH_TOKEN],
                 { ...nothing, folder: NEW, device: NEW, send: NEW, items: [NEW, NEW] },
             ],
             [
                 // The password gives a key that can't read what is left. Only the trusted device has the key that can.
                 "before the account",
-                ["cut", into("users")],
+                ["cut", update("users")],
                 { ...nothing, folder: NEW, device: NEW, send: NEW, items: [NEW, NEW], refresh: 400 },
             ],
         ];
@@ -254,7 +256,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         // Today the item is added while the rotation is held. At the target it may have to wait for the rotation, and only
         // then is there a limit to how long the rotation waits for it.
         let adding;
-        const [rotation] = await whileHeld(into("users"), rotate, async () => {
+        const [rotation] = await whileHeld(update("users"), rotate, async () => {
             adding = other.call("POST", "/api/ciphers", item);
             if (NOW[name] === CURRENT) return adding;
             let timer;
