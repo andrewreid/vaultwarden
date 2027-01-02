@@ -1,0 +1,180 @@
+{
+  "mode": "standalone",
+  "diagnostic": true,
+  "profile": {
+    "max": 10,
+    "min": 2,
+    "replicas": 2,
+    "requestsPerSecond": 20,
+    "steadySeconds": 120,
+    "dataset": "one synthetic personal account, empty vault",
+    "tls": "verify-full; private test CA; loopback virtual endpoint"
+  },
+  "connect": "DB07 tls-connect samples=100 p50_us=7221 p95_us=8643 p99_us=9158",
+  "steady": {
+    "samples": 2400,
+    "p50Ms": 10.22900000000027,
+    "p99Ms": 16.208874999996624,
+    "maxMs": 62.71854100000928,
+    "statuses": {
+      "200": 2400
+    }
+  },
+  "newConnectionsDuringSteady": 0,
+  "observations": [
+    {
+      "seconds": 0,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 5.071627458,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 10.409606499999999,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 15.114536207999997,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 20.072673541,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 25.064527415999997,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 30.075340500000003,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 35.070607208,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 40.111611625,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 45.078534250000004,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 50.068800958,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 55.072888541,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 60.058610916000006,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 65.07032070800001,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 70.080555666,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 75.07352179099999,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 80.06855520799999,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 85.067175291,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 90.0736285,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 95.066139166,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 100.060988958,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 105.07073529099999,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 110.062540125,
+      "sessions": 20,
+      "newConnections": 0
+    },
+    {
+      "seconds": 115.077746583,
+      "sessions": 20,
+      "newConnections": 0
+    }
+  ],
+  "wholeGeneration": {
+    "initial": 20,
+    "retainedAfterIdle": 20,
+    "observedIdleMs": 35076.10037500001,
+    "requestWave": {
+      "samples": 40,
+      "p50Ms": 40.818333000002895,
+      "p99Ms": 55.53720799999428,
+      "maxMs": 55.53720799999428,
+      "statuses": {
+        "200": 40
+      }
+    }
+  },
+  "setup": {
+    "offered": 2,
+    "recorded": 2,
+    "results": [
+      {
+        "id": 1,
+        "replica": "A",
+        "outcome": "acknowledged",
+        "status": 200,
+        "classification": "acknowledged-and-present"
+      },
+      {
+        "id": 2,
+        "replica": "A",
+        "outcome": "acknowledged",
+        "status": 200,
+        "classification": "acknowledged-and-present"
+      }
+    ]
+  }
+}

@@ -173,6 +173,9 @@ mod admission {
     const TLS: &str = "sslmode=verify-full&sslrootcert=system";
     const NO_DEFAULTS: &str = "&gssencmode=disable&passfile=/dev/null/pgpass&sslcrl=/dev/null/root.crl";
     const NO_CERTIFICATE: &str = "&sslcert=/dev/null/postgresql.crt";
+    /// What bounds the loss of a peer that says nothing.
+    const TRANSPORT: &str =
+        "&tcp_user_timeout=5000&keepalives=1&keepalives_idle=2&keepalives_interval=1&keepalives_count=3";
     const CLIENT: &str = "sslcert={}/client.pem&sslkey={}/key.pem";
 
     // The URLs have passwords, so a failed test only shows the name of its case
@@ -367,6 +370,7 @@ mod admission {
             ("keepalives", "1"),
             ("keepalives_idle", "30"),
             ("keepalives_interval", "10"),
+            ("keepalives_count", "3"),
             ("sslcert", "{}/client.pem"),
             ("sslkey", "{}/key.pem"),
             ("sslmode", "verify-full"),
@@ -396,6 +400,7 @@ mod admission {
                 "connect_timeout" | "keepalives" | "keepalives_idle" | "keepalives_interval" | "tcp_user_timeout" => {
                     ("1", true)
                 }
+                "keepalives_count" => ("3", false),
                 "sslmode" => ("verify-full", false),
                 "sslcert" | "sslkey" | "sslrootcert" => ("%2Fsynthetic.pem", false),
                 _ => panic!("{name}"),
@@ -440,6 +445,26 @@ mod admission {
         assert!(url.parts().parameters.is_empty());
     }
 
+    #[test]
+    fn deployment_transport_overrides_are_preserved() {
+        let url = "postgresql://user:marker@127.0.0.1/vault?sslmode=disable&tcp_user_timeout=9000&keepalives=0&keepalives_idle=9&keepalives_interval=4&keepalives_count=7";
+        let writer = WriterUrl::parse(url).unwrap();
+        assert_eq!(
+            writer.for_libpq(Duration::from_secs(5)).text(),
+            format!("{url}{NO_DEFAULTS}{NO_CERTIFICATE}&connect_timeout=5")
+        );
+        for value in ["-1", "2147483648", "abc"] {
+            assert!(
+                WriterUrl::parse(
+                    &format!("{url}&application_name=x")
+                        .replace("keepalives_count=7", &format!("keepalives_count={value}"))
+                )
+                .is_err()
+            );
+        }
+        assert!(WriterUrl::parse(&url.replace("keepalives_count", "keepalives_retries")).is_err());
+    }
+
     /// With the encryption of Kerberos, libpq checks no certificate.
     #[test]
     fn url_for_libpq() {
@@ -455,17 +480,21 @@ mod admission {
             let effective = files.parse(&url).unwrap().for_libpq(limit);
             let effective = effective.text();
             let added = effective.strip_prefix(&url).unwrap();
-            assert_eq!(added, format!("{NO_DEFAULTS}{NO_CERTIFICATE}&connect_timeout={seconds}"), "{limit:?}");
+            assert_eq!(
+                added,
+                format!("{NO_DEFAULTS}{NO_CERTIFICATE}&connect_timeout={seconds}{TRANSPORT}"),
+                "{limit:?}"
+            );
         }
         let url = format!("{url}&connect%5Ftimeout=7");
         let effective = files.parse(&url).unwrap().for_libpq(Duration::from_secs(30));
         let effective = effective.text();
-        assert_eq!(effective.strip_prefix(&url).unwrap(), format!("{NO_DEFAULTS}{NO_CERTIFICATE}"));
+        assert_eq!(effective.strip_prefix(&url).unwrap(), format!("{NO_DEFAULTS}{NO_CERTIFICATE}{TRANSPORT}"));
 
         // The certificate that is configured stays
         let url = files.parse(&format!("postgresql://user@db/vault?{TLS}&{CLIENT}&connect_timeout=7")).unwrap();
         let effective = url.for_libpq(Duration::from_secs(30));
-        assert!(effective.text().ends_with(&format!("/key.pem&connect_timeout=7{NO_DEFAULTS}")));
+        assert!(effective.text().ends_with(&format!("/key.pem&connect_timeout=7{NO_DEFAULTS}{TRANSPORT}")));
 
         for parameter in ["gssencmode=prefer", "gssencmode=disable", "gss%65ncmode=require"] {
             let error = files.error(&format!("postgresql://user:marker@db/vault?{parameter}&{TLS}"));
@@ -1007,6 +1036,8 @@ mod pool_of_a_deployment {
     /// What keeps libpq away from Kerberos and the home directory.
     const ADDED: &str = "&gssencmode=disable&passfile=/dev/null/pgpass&sslcrl=/dev/null/root.crl\
         &sslcert=/dev/null/postgresql.crt";
+    const TRANSPORT: &str =
+        "&tcp_user_timeout=5000&keepalives=1&keepalives_idle=2&keepalives_interval=1&keepalives_count=3";
 
     /// Diesel tells its instrumentation what it gives to libpq.
     #[test]
@@ -1037,9 +1068,9 @@ mod pool_of_a_deployment {
             };
 
             DbPool::open_deployment(&writer, ID).err().unwrap();
-            recorded(&format!("{ADDED}&connect_timeout=2"));
+            recorded(&format!("{ADDED}&connect_timeout=2{TRANSPORT}"));
             bootstrap::connect_within(&writer, Duration::from_secs(7)).err().unwrap();
-            recorded(&format!("{ADDED}&connect_timeout=7"));
+            recorded(&format!("{ADDED}&connect_timeout=7{TRANSPORT}"));
             DbPool::open(&url).err().unwrap();
             recorded("");
         });
@@ -1094,7 +1125,7 @@ mod pool_of_a_deployment {
             let manager = manager(&writer);
             let mut lost = manager.connect().unwrap();
             lost.batch_execute("SELECT pg_terminate_backend(pg_backend_pid())").unwrap_err();
-            assert_eq!(manager.is_valid(&mut lost).unwrap_err().to_string(), "the connection to the database was lost");
+            assert_eq!(manager.is_valid(&mut lost).unwrap_err().to_string(), "the database writer is unavailable");
 
             // Until the database is the right one again
             comment(Some(ID));
@@ -1185,7 +1216,7 @@ fn assert_bootstraps_without_config(url: &str) {
         // With PostgreSQL it is up to the caller how the start ends
         Ok(result) => {
             assert!(conn_type.serializes_migrations());
-            assert!(matches!(&result, Err(MigrationError::Failed(e)) if e.contains("read-only")), "{result:?}");
+            assert!(matches!(&result, Err(MigrationError::NotWriter)), "{result:?}");
         }
         Err(panic) => {
             assert!(!conn_type.serializes_migrations());
@@ -1861,7 +1892,7 @@ mod postgresql {
         let read_only = format!("ALTER DATABASE {} SET default_transaction_read_only = on", database.name);
         database.raw().batch_execute(&read_only).unwrap();
         let failed = refused();
-        assert_eq!((failed.code, failed.reason.as_str()), (1, "migration: failed"));
+        assert_eq!((failed.code, failed.reason.as_str()), (1, "database: unavailable"));
     }
 
     /// The database is the right one when the server connects, and another when it gets its turn.

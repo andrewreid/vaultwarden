@@ -374,7 +374,7 @@ pub(super) fn assemble(release: Release, env: ConfigBuilder, boot: &Independent)
 | FND-05 | Retries and timeout as positive integers before policy | PR 1 (parse), PR 3 (use) |
 | FND-05 | Capability gate; declarations then live evidence | Gate in PR 1. Live evidence goes to AVL-03, DB-07 and FIL-02. |
 | FND-05 | Evidence: deployment, release, secret versions, policy match | PR 2 and PR 4. Secret versions are covered by the pin (D7). |
-| FND-05 | Startup step 3: role, writer authority, durability before migration | Endpoint, deployment and upgrade compatibility in PR 3. Writer and durability are deferred to DB-07, which owns that evidence. PR #46 has the check for the writer, before and after the wait for the lock. |
+| FND-05 | Startup step 3: role, writer authority, durability before migration | Endpoint, deployment and upgrade compatibility in PR 3. DB-07 checks for the writer before and after the lock is taken, and PR 4 has the server wait for it, see [section 3](#3-deployment-identity). Fencing and synchronous durability remain preconditions of the infrastructure. The lock proves neither. |
 | FND-05 | Managed must load its release; never switch stores | PR 2, PR 4 |
 | FND-05 | A5 overlap | CFG-05 supplies revision and fingerprint. Measurement is OBS-02. |
 | FND-05 | A7 re-entry | Checked at every start (PR 4). AVL-04 owns verification on re-entry without restart and needs a fleet source for the intended release. |

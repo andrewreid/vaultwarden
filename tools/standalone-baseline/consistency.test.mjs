@@ -55,6 +55,9 @@ const from = (table) => new RegExp(`^SELECT .* FROM \\(*"${table}"`, "s");
 const deleteFrom = (table) => new RegExp(`^DELETE\\s+FROM "${table}"`);
 const REVISION = /\bUPDATE (?:"users"|users) SET "?updated_at"?/;
 const COMMIT = /^COMMIT/;
+// A replacement pool connection can initialize concurrently with a recorded request. Those session settings are not
+// mutation boundaries and need not recur when that request is repeated on an existing connection.
+const CONNECTION_INIT = /^(?:SET TIME ZONE 'UTC'|SET CLIENT_ENCODING TO 'UTF8')$/;
 
 const LOG_OUT = 11;
 const SYNC_ORG_KEYS = 6;
@@ -938,8 +941,15 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         ]) {
             await t.test(name, async (t) => {
                 const { id } = await create();
-                const recorded = await proxy.record(async () => assert.equal((await write(id)).status, 200));
-                const trips = recorded.filter(({ kind }) => kind === "execute");
+                const recorded = await proxy.record(async () => assert.equal((await write(id)).status, 200),
+                    { connections: Boolean(process.env.VW_DB07_COMPARE_TAG) });
+                if (process.env.VW_DB07_COMPARE_TAG) {
+                    const init = recorded.filter(({ kind, sql }) => kind === "execute" &&
+                        CONNECTION_INIT.test(sql));
+                    t.diagnostic(`DB07_POOL_COMPARE ${JSON.stringify({ tag: process.env.VW_DB07_COMPARE_TAG, mutation: name,
+                        initStatements: init.map(({ sql }) => sql), connects: recorded.filter(({ kind }) => kind === "connect").length })}`);
+                }
+                const trips = recorded.filter(({ kind, sql }) => kind === "execute" && !CONNECTION_INIT.test(sql));
                 const commit = trips.findIndex(({ sql }) => COMMIT.test(sql));
                 assert.ok(commit > 0, "a transaction was committed");
                 const revision = trips.filter(({ sql }) => REVISION.test(sql));

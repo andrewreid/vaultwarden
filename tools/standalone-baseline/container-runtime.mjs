@@ -116,11 +116,14 @@ export function appleCreateArgs(project, service, hostPort, env = process.env) {
             ? ["--log-bin", "--binlog-format=STATEMENT"] : [])];
 }
 
-export function createDatabase(runtime, project, database, { fault = false, diagnostic = () => {} } = {}) {
+export function createDatabase(runtime, project, database, { fault = false, diagnostic = () => {}, extraPorts = [] } = {}) {
+    assert.ok(extraPorts.every((port) => Number.isInteger(port) && port > 0 && port <= 65535));
     const env = { ...process.env };
     const executable = runtime === "docker" ? "docker" : "container";
     const startupTimeout = 120_000;
     const service = database.service;
+    // A pair shares the resource-bounded lab container, but each postmaster must survive the other's crash.
+    const pairCommand = ["sh", "-c", "docker-entrypoint.sh postgres & wait; sleep infinity"];
 
     async function command(args, { timeout = 15_000, cancel, stderr = false, stdout = false } = {}) {
         const task = detached(executable, args, { env, stdio: ["ignore", stdout ? "inherit" : "pipe", stderr ? "inherit" : "pipe"] });
@@ -173,8 +176,12 @@ export function createDatabase(runtime, project, database, { fault = false, diag
   ${service}:
     command: ["--log-bin", "--binlog-format=STATEMENT"]
 `);
+        const portsFile = extraPorts.length ? join(tmpdir(), `${project}-ports.yml`) : undefined;
+        if (portsFile) writeFileSync(portsFile, `services:\n  ${service}:\n    cpus: 2\n    mem_limit: 1536M\n    command: ${JSON.stringify(pairCommand)}\n    ports: !override ${JSON.stringify(
+            [database.port, ...extraPorts].map((port) => `127.0.0.1::${port}`))}\n`);
         const compose = (args, options) => command(["compose", "--project-name", project, "--project-directory", playwright,
-            "--file", manifest, "--file", override, ...(statementFile ? ["--file", statementFile] : []), "--env-file", fixtureEnv, "--profile", "playwright", ...args], options);
+            "--file", manifest, "--file", override, ...(statementFile ? ["--file", statementFile] : []),
+            ...(portsFile ? ["--file", portsFile] : []), "--env-file", fixtureEnv, "--profile", "playwright", ...args], options);
         const resources = () => Promise.all([["ps", "-aq"], ["network", "ls", "-q"], ["volume", "ls", "-q"]].map((args) =>
             command([...args, "--filter", `label=com.docker.compose.project=${project}`], { timeout: 5_000 })));
         const logs = () => compose(["logs", "--no-color", "--tail", "100", service], { timeout: 5_000 });
@@ -187,6 +194,7 @@ export function createDatabase(runtime, project, database, { fault = false, diag
             },
             logs,
             address: () => compose(["port", service, String(database.port)]),
+            addressFor: (port) => compose(["port", service, String(port)]),
             sqlClient: async () => ["docker", "exec", "--interactive", await compose(["ps", "--quiet", service])],
             exec: (envArgs, args, timeout) => compose(["exec", "-T", ...envArgs, service, ...args], { timeout }),
             stop: () => compose(["stop", "--timeout", "5", service]),
@@ -205,6 +213,7 @@ export function createDatabase(runtime, project, database, { fault = false, diag
                     try {
                         await compose(["down", "--volumes"], { timeout: 30_000, stderr: true, stdout: true });
                         if (statementFile) unlinkSync(statementFile);
+                        if (portsFile) unlinkSync(portsFile);
                         return;
                     } catch (error) {
                         console.error(`${error.message}; retrying project cleanup`);
@@ -219,12 +228,14 @@ export function createDatabase(runtime, project, database, { fault = false, diag
                     return (await resources()).every((result) => result === "");
                 });
                 if (statementFile) unlinkSync(statementFile);
+                if (portsFile) unlinkSync(portsFile);
             },
             resources,
         };
     }
 
     let port;
+    const extraPublished = new Map();
     let attached;
     let result;
     const inspect = async () => JSON.parse(await command(["inspect", project], { timeout: 2_000 }))[0].status.state;
@@ -265,6 +276,12 @@ export function createDatabase(runtime, project, database, { fault = false, diag
                 cancel?.throwIfAborted();
                 port = await freePort();
                 const args = appleCreateArgs(project, config, port, env);
+                if (extraPorts.length) args.push(...pairCommand);
+                for (const guest of extraPorts) {
+                    const published = await freePort();
+                    extraPublished.set(guest, published);
+                    args.unshift("--publish", `${loopback}:${published}:${guest}`);
+                }
                 try {
                     if (fault) {
                         await command(["create", ...args], { timeout: startupTimeout, cancel });
@@ -290,6 +307,7 @@ export function createDatabase(runtime, project, database, { fault = false, diag
         },
         logs,
         address: () => `${loopback}:${port}`,
+        addressFor: (guest) => `${loopback}:${guest === database.port ? port : extraPublished.get(guest)}`,
         sqlClient: () => ["container", "exec", "--interactive", project],
         exec,
         stop: () => command(["stop", "--time", "5", project]),

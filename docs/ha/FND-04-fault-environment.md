@@ -155,6 +155,11 @@ interrupted during Compose startup exited with status 130 and left no project co
 
 ## Scope and remaining evidence
 
+[DB-07](DB-07-writer-changes.md) adds a separate `writer-changes.test.mjs` suite: two real PostgreSQL postmasters,
+synchronous streaming replication, one writer endpoint, controlled promotion/demotion and an explicitly unsafe
+split-brain control. It uses the deployment pool through a test-only server entry point. The original default suite
+below continues using one PostgreSQL server and standalone startup.
+
 This is one host and one database authority. It exercises stop/start, session breakage, stalling and operation-level
 dependency failures. It has no independent network failure domains, asymmetric partitions, latency/loss shaping,
 database promotion, concurrent startup migration case or durable S3 replication. The in-memory S3 double survives
