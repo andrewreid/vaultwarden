@@ -99,18 +99,20 @@ impl TwoFactor {
                 }.map_res("Error saving twofactor")
             }
             postgresql {
-                // We need to make sure we're not going to violate the unique constraint on user_uuid and atype.
+                // We need to make sure we're not going to violate the primary key when a twofactor gets another type,
+                // like a verified EmailVerificationChallenge which becomes the Email one.
                 // This happens automatically on other DBMS backends due to replace_into(). PostgreSQL does
                 // not support multiple constraints on ON CONFLICT clauses.
-                let _: () = diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(&self.user_uuid)).filter(twofactor::atype.eq(&self.atype)))
+                // The twofactor with the same type isn't deleted, else the user would be without it until the insert.
+                let _: () = diesel::delete(twofactor::table.filter(twofactor::uuid.eq(&self.uuid)).filter(twofactor::atype.ne(&self.atype)))
                     .execute(conn)
                     .map_res("Error deleting twofactor for insert")?;
 
                 diesel::insert_into(twofactor::table)
                     .values(self)
-                    .on_conflict(twofactor::uuid)
+                    .on_conflict((twofactor::user_uuid, twofactor::atype))
                     .do_update()
-                    .set(self)
+                    .set((twofactor::uuid.eq(&self.uuid), self))
                     .execute(conn)
                     .map_res("Error saving twofactor")
             }
