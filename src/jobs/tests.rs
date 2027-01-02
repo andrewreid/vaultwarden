@@ -147,10 +147,6 @@ impl JobStore for TestStore {
         self.events.send(Event::Failed(claim.run.clone())).unwrap();
         self.end_error.map_or(LocalJobStore.fail(claim).await, Err)
     }
-
-    async fn recover(&self, job: Job) -> Result<Option<Claim>, JobStoreError> {
-        LocalJobStore.recover(job).await
-    }
 }
 
 fn run_of(job: Job, occurrence: &str) -> Run {
@@ -506,8 +502,6 @@ pub(super) async fn store_lifecycle_contract<S: JobStore>(store: S) {
         store.complete(claim).await.unwrap();
     }
     // Nothing was lost or failed, so there is nothing to recover
-    assert_eq!(store.recover(Job::PurgeSends).await, Ok(None));
-    assert_eq!(store.recover(Job::PurgeTrashedCiphers).await, Ok(None));
 
     // A run can also fail. Whether it is tried again is up to the store.
     let run = run_of(Job::EventCleanup, "2026-06-15T00:10:00Z");
@@ -559,7 +553,6 @@ async fn local_store_promises_no_exclusion_and_keeps_nothing() {
 
     // A run that failed or was lost is not tried again
     LocalJobStore.fail(first).await.unwrap();
-    assert_eq!(LocalJobStore.recover(Job::PurgeSends).await, Ok(None));
 }
 
 const FIXTURE: &str = "VAULTWARDEN_JOBS_FIXTURE";

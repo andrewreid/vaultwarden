@@ -71,6 +71,19 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
         FROM users AS grantor CROSS JOIN users AS grantee
         WHERE grantor.email = '${grantor}' AND grantee.email = '${grantee}'`);
     const mails = (email) => lab.smtp.submissions.filter((mail) => mail.envelope.includes(addr(email)));
+    const newOccurrence = async (job) => {
+        await sql(`DELETE FROM job_runs WHERE job = '${job}'; DELETE FROM job_schedule_cursors WHERE job = '${job}'`);
+        await due(job);
+    };
+    const changeRecovery = (id, action) => promisify(execFile)(
+        bin, ["--ignored", "--exact", "jobs::postgresql::tests::job05::lab_change_recovery_through_model"], {
+            timeout: 10_000,
+            env: {
+                ...process.env, ...lab.settings("B"), DATA_FOLDER: scratch, ENV_FILE: "/dev/null",
+                VW_JOB05_FORCE_CANCEL_SELECTION: "1", VW_JOB05_RECOVERY: id, VW_JOB05_RECOVERY_ACTION: action,
+            },
+        },
+    );
     async function reset() {
         for (const replica of ["A", "B"]) {
             for (const job of [loginJob, timeoutJob, reminderJob, trashJob, sendJob, eventJob]) stop(replica, job);
@@ -158,6 +171,30 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
         await sql("DROP FUNCTION pause_receipt() CASCADE");
     });
 
+    await t.test("a paused generation before submission cannot send after takeover", async () => {
+        await reset();
+        await seedLogin(grantor, "12111111-1111-4111-8111-111111111111");
+        await due(loginJob);
+        const gate = join(controls, "vw-A-hold-before-mail");
+        writeFileSync(gate, "");
+        start("A", loginJob);
+        await until("reservation is committed before the sender's lease check",
+            () => existsSync(join(controls, "vw-A-ready-before-mail")), 8_000);
+        await lab.replicaFault("A", "pause");
+        try {
+            stop("A", loginJob);
+            start("B", loginJob);
+            await wait(loginJob, "2:completed");
+            stop("B", loginJob);
+        } finally {
+            rmSync(gate, { force: true });
+            await lab.replicaFault("A", "resume");
+        }
+        await until("old holder stops after its rejected refund", () =>
+            lab.server("A").log.includes("its outcome is not recorded"), 5_000);
+        assert.equal(mails(grantor).length, 1);
+    });
+
     await t.test("unanswered SMTP submissions consume the same per-login budget across polls", async () => {
         await reset();
         await seedLogin(grantor, "33333333-3333-4333-8333-333333333333");
@@ -185,12 +222,42 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
             await wait(loginJob, "1:completed");
             stop("B", loginJob);
             assert.equal(mails(grantor).length, 3);
+            assert.equal(await sql("SELECT count(*) FROM twofactor_incomplete"), "0");
+            lab.smtp.record = record;
+            await seedLogin(grantor, "33333333-3333-4333-8333-333333333333");
+            await newOccurrence(loginJob);
+            start("B", loginJob);
+            await wait(loginJob, "1:completed");
+            stop("B", loginJob);
+            assert.equal(mails(grantor).length, 4, "the exhausted identity does not mute a later login");
         } finally {
             lab.smtp.record = record;
         }
     });
 
-    await t.test("a rejected timeout notice exhausts its own budget without blocking the other recipient", async () => {
+    await t.test("an incomplete-login alert survives three explicit SMTP rejections", async () => {
+        await reset();
+        await seedLogin(grantor, "12345678-1111-4111-8111-111111111111");
+        await due(loginJob);
+        lab.smtp.fault("fail");
+        start("A", loginJob);
+        for (const generation of [1, 2, 3]) {
+            await wait(loginJob, generation === 3 ? "3:failed" : `${generation}:retry`);
+            if (generation !== 3) await sql("UPDATE job_runs SET retry_at = clock_timestamp()");
+        }
+        stop("A", loginJob);
+        assert.equal(await sql("SELECT attempts FROM job_pending_effects"), "0");
+        assert.equal(await sql("SELECT count(*) FROM twofactor_incomplete"), "1");
+        lab.smtp.fault("ok");
+        await newOccurrence(loginJob);
+        start("B", loginJob);
+        await wait(loginJob, "1:completed");
+        stop("B", loginJob);
+        assert.equal(mails(grantor).filter((message) => message.mode === "ok").length, 1);
+        assert.equal(await sql("SELECT count(*) FROM twofactor_incomplete"), "0");
+    });
+
+    await t.test("explicit SMTP rejection refunds attempts and preserves delivery after recovery", async () => {
         await reset();
         await seedRecovery("cccccccc-cccc-4ccc-8ccc-cccccccccccc", 192);
         await due(timeoutJob);
@@ -210,12 +277,16 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
             assert.equal(mails(grantor).length, 3);
             assert.equal(mails(grantee).length, 1);
             assert.equal(await sql("SELECT status FROM emergency_access"), "4");
+            assert.equal(await sql("SELECT attempts FROM job_pending_effects"), "0");
+            lab.smtp.record = function (fields) {
+                return Object.assign(record.call(this, fields), { replyDelay: 1250 });
+            };
             await sql("TRUNCATE job_runs, job_schedule_cursors");
             await due(timeoutJob);
             start("B", timeoutJob);
             await wait(timeoutJob, "1:completed");
             stop("B", timeoutJob);
-            assert.equal(mails(grantor).length, 3);
+            assert.equal(mails(grantor).length, 4);
             assert.equal(await sql("SELECT count(*) FROM job_pending_effects"), "0");
         } finally {
             lab.smtp.record = record;
@@ -243,11 +314,18 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
         assert.equal(await sql("SELECT count(*) FROM job_pending_effects WHERE kind LIKE 'timeout-%'"), "0");
     });
 
-    await t.test("overlapping timeout and reminder workers send just one timeout pair", async () => {
+    await t.test("overlapping timeout and reminder workers send just one timeout pair with slow acknowledgements", async (ctx) => {
         await reset();
         await seedRecovery("dddddddd-dddd-4ddd-8ddd-dddddddddddd", 192);
         await seedRecovery("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", 156);
+        await seedRecovery("abababab-abab-4aba-8aba-abababababab", 192);
+        await sql("UPDATE emergency_access SET recovery_initiated_at = NULL WHERE uuid LIKE 'abab%'");
         await due(reminderJob, timeoutJob);
+        const record = lab.smtp.record;
+        lab.smtp.record = function (fields) {
+            return Object.assign(record.call(this, fields), { replyDelay: 1250 });
+        };
+        ctx.after(() => { lab.smtp.record = record; });
         start("A", reminderJob);
         start("B", timeoutJob);
         await Promise.all([wait(reminderJob, "1:completed"), wait(timeoutJob, "1:completed")]);
@@ -256,7 +334,7 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
         assert.equal(mails(grantee).length, 1);
     });
 
-    await t.test("mail rechecks a completed login and a rejected recovery after scanning", async (ctx) => {
+    await t.test("current-state mail checks and receipts preserve newer logins and recoveries", async (ctx) => {
         const proxy = await PostgresProxy.start(lab.db.url("A"));
         ctx.after(() => proxy.stop());
         await lab.replicaFault("A", "restart", { DATABASE_URL: proxy.url });
@@ -265,8 +343,10 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
         await seedRecovery("99999999-9999-4999-8999-999999999999", 156);
         await due(loginJob, reminderJob);
         for (const [job, recheck, change] of [
-            [loginJob, /FROM "twofactor_incomplete".*"device_uuid" =/s, "DELETE FROM twofactor_incomplete"],
-            [reminderJob, /FROM "emergency_access".*"uuid" =/s, "UPDATE emergency_access SET status = 2"],
+            [loginJob, /FROM "twofactor_incomplete".*"device_uuid" =/s,
+                "UPDATE twofactor_incomplete SET login_time = now() - interval '10 min', ip_address = '192.0.2.2'"],
+            [reminderJob, /FROM "emergency_access".*"uuid" =/s,
+                "UPDATE emergency_access SET last_notification_at = clock_timestamp()"],
         ]) {
             const held = proxy.interrupt("hold", recheck);
             start("A", job, "once");
@@ -275,6 +355,133 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
             proxy.clear();
             await wait(job, "1:completed");
             assert.equal(lab.smtp.submissions.length, 0);
+        }
+
+        await newOccurrence(loginJob);
+        const loginReceipt = proxy.interrupt("hold", /^DELETE FROM "twofactor_incomplete"/);
+        start("A", loginJob, "once");
+        await until("accepted mail reaches its receipt", () => loginReceipt.fired, 8_000);
+        await sql("UPDATE twofactor_incomplete SET login_time = now() - interval '10 min', ip_address = '192.0.2.3'");
+        proxy.clear();
+        await wait(loginJob, "1:completed");
+        assert.equal(await sql("SELECT ip_address FROM twofactor_incomplete"), "192.0.2.3");
+
+        for (const sameRecovery of [true, false]) {
+            await sql("UPDATE emergency_access SET last_notification_at = NULL, wait_time_days = 7");
+            await newOccurrence(reminderJob);
+            const reminderReceipt = proxy.interrupt("hold", /^UPDATE "emergency_access".*"last_notification_at"/s);
+            start("A", reminderJob, "once");
+            await until("accepted reminder reaches its receipt", () => reminderReceipt.fired, 8_000);
+            await sql(sameRecovery
+                ? "UPDATE emergency_access SET updated_at = clock_timestamp(), wait_time_days = 8"
+                : "UPDATE emergency_access SET recovery_initiated_at = now() - interval '181 hours', wait_time_days = 8");
+            proxy.clear();
+            await wait(reminderJob, "1:completed");
+            assert.equal(await sql("SELECT last_notification_at IS NOT NULL FROM emergency_access"), sameRecovery ? "t" : "f");
+            assert.equal(await sql("SELECT count(*) FROM job_pending_effects WHERE kind = 'emergency-reminder'"),
+                sameRecovery ? "0" : "1");
+        }
+        await lab.replicaFault("A", "restart");
+    });
+
+    await t.test("approval rechecks a changed deadline and a busy row does not block a reminder", async (ctx) => {
+        const proxy = await PostgresProxy.start(lab.db.url("A"));
+        ctx.after(() => proxy.stop());
+        await lab.replicaFault("A", "restart", { DATABASE_URL: proxy.url });
+        await reset();
+        await seedRecovery("12345678-dddd-4ddd-8ddd-dddddddddddd", 192);
+        await due(timeoutJob, reminderJob);
+        const lock = /FROM "emergency_access".*FOR UPDATE/s;
+        const held = proxy.interrupt("hold", lock);
+        start("A", timeoutJob, "once");
+        await until("timeout candidate reaches the row lock", () => held.fired, 8_000);
+        await sql("UPDATE emergency_access SET wait_time_days = 14");
+        proxy.clear();
+        await wait(timeoutJob, "1:completed");
+        assert.equal(await sql("SELECT status FROM emergency_access"), "3");
+        assert.equal(lab.smtp.submissions.length, 0);
+
+        await sql("UPDATE emergency_access SET wait_time_days = 7");
+        await seedRecovery("12345678-eeee-4eee-8eee-eeeeeeeeeeee", 156);
+        const fault = proxy.interrupt("fail", lock);
+        start("A", reminderJob, "once");
+        await wait(reminderJob, "1:retry");
+        assert.equal(fault.fired, true);
+        assert.equal(mails(grantor).length, 1);
+        assert.equal(await sql("SELECT count(*) FROM emergency_access WHERE status = 4"), "0");
+        proxy.clear();
+        await lab.replicaFault("A", "restart");
+    });
+
+    await t.test("aged unsent notices survive and grantor actions cancel them through the model", async () => {
+        for (const action of ["keep", "reject", "remove-grantor", "remove-grantee"]) {
+            await reset();
+            const request = "12345678-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+            await seedRecovery(request, 192);
+            await sql("UPDATE users SET updated_at = '2000-01-01' WHERE email IN ('grantor@example.com', 'grantee@example.com')");
+            await due(reminderJob, timeoutJob);
+            start("A", reminderJob);
+            await wait(reminderJob, "1:completed");
+            stop("A", reminderJob);
+            assert.equal(await sql("SELECT count(*) FROM job_pending_effects"), "2");
+            assert.equal(await sql("SELECT count(*) FROM users WHERE email = 'grantee@example.com' AND updated_at > '2000-01-01'"), "1");
+            assert.equal(await sql("SELECT count(*) FROM users WHERE email = 'grantor@example.com' AND updated_at = '2000-01-01'"), "1");
+            await sql("UPDATE job_pending_effects SET created_at = now() - interval '25 hours'");
+            if (action === "keep") {
+                await sql("UPDATE emergency_access SET updated_at = now() + interval '1 second'");
+            } else {
+                await changeRecovery(request, action);
+            }
+            const cancelled = action === "reject" || action === "remove-grantor";
+            assert.equal(await sql("SELECT count(*) FROM job_pending_effects"), cancelled ? "0" : "2");
+            start("B", timeoutJob);
+            await wait(timeoutJob, "1:completed");
+            stop("B", timeoutJob);
+            assert.equal(mails(grantor).length, cancelled ? 0 : 1);
+            assert.equal(mails(grantee).length, action === "keep" ? 1 : 0);
+        }
+    });
+
+    await t.test("mail age starts with the first reservation, and obsolete attempts are pruned", async () => {
+        await reset();
+        const device = "12345678-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        await seedLogin(grantor, device);
+        await sql(`INSERT INTO job_pending_effects(kind,subject,object,version,attempts,first_attempt_at)
+            SELECT 'incomplete-2fa',user_uuid,device_uuid,login_time,1,now() - interval '25 hours' FROM twofactor_incomplete
+            UNION ALL
+            SELECT 'incomplete-2fa',user_uuid,device_uuid,login_time - interval '1 hour',1,now() FROM twofactor_incomplete`);
+        await due(loginJob);
+        start("A", loginJob);
+        await wait(loginJob, "1:completed");
+        stop("A", loginJob);
+        assert.equal(mails(grantor).length, 0);
+        assert.equal(await sql("SELECT count(*) FROM twofactor_incomplete"), "0");
+        assert.equal(await sql("SELECT count(*) FROM job_pending_effects"), "0");
+    });
+
+    await t.test("mail intents commit atomically with timeout approval", async (ctx) => {
+        const proxy = await PostgresProxy.start(lab.db.url("A"));
+        ctx.after(() => proxy.stop());
+        await lab.replicaFault("A", "restart", { DATABASE_URL: proxy.url });
+        for (const mode of ["cut", "cut-after"]) {
+            await reset();
+            await seedRecovery("12345678-cccc-4ccc-8ccc-cccccccccccc", 192);
+            await due(timeoutJob);
+            const fault = proxy.interrupt(mode, /^COMMIT$/, { skip: 1 });
+            start("A", timeoutJob, "once");
+            await wait(timeoutJob, "1:retry");
+            proxy.clear();
+            assert.equal(fault.fired, true);
+            assert.equal(await sql("SELECT status FROM emergency_access"), mode === "cut" ? "3" : "4");
+            assert.equal(await sql("SELECT count(*) FROM job_pending_effects"), mode === "cut" ? "0" : "2");
+            assert.equal(lab.smtp.submissions.length, 0);
+            await sql("UPDATE job_runs SET retry_at = clock_timestamp()");
+            start("B", timeoutJob);
+            await wait(timeoutJob, "2:completed");
+            stop("B", timeoutJob);
+            assert.equal(await sql("SELECT status FROM emergency_access"), "4");
+            assert.equal(mails(grantor).length, 1);
+            assert.equal(mails(grantee).length, 1);
         }
         await lab.replicaFault("A", "restart");
     });
@@ -346,12 +553,59 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
         await lab.replicaFault("A", "restart");
     });
 
+    await t.test("a pending file intent cannot delete the bytes of a live Send", async () => {
+        await reset();
+        const id = "12345678-ffff-4fff-8fff-ffffffffffff";
+        const dir = join(lab.data, "sends", id);
+        mkdirSync(dir, { recursive: true });
+        const file = join(dir, "fixture-file");
+        writeFileSync(file, "synthetic");
+        await sql(`INSERT INTO sends (uuid, user_uuid, name, atype, data, akey, access_count, creation_date, revision_date,
+                deletion_date, disabled, hide_email)
+            SELECT '${id}', uuid, 'fixture', 1, '{}', 'fixture', 0, now(), now(), now() + interval '1 day', false, false
+            FROM users WHERE email = '${grantor}';
+            INSERT INTO job_pending_effects(kind,subject,object,version)
+            VALUES ('send-file','${id}','','1970-01-01')`);
+        await due(sendJob);
+        start("A", sendJob);
+        await wait(sendJob, "1:completed");
+        stop("A", sendJob);
+        assert.ok(existsSync(file));
+        assert.equal(await sql("SELECT count(*) FROM job_pending_effects"), "1");
+    });
+
+    await t.test("event cleanup advances its UUID cursor across committed batches", async (ctx) => {
+        const proxy = await PostgresProxy.start(lab.db.url("A"));
+        ctx.after(() => proxy.stop());
+        await lab.replicaFault("A", "restart", { DATABASE_URL: proxy.url });
+        await reset();
+        await sql(`INSERT INTO event (uuid, event_type, event_date)
+            SELECT '11111111-1111-4111-8111-' || lpad(to_hex(n), 12, '0'), 1007, now() - interval '9 days'
+            FROM generate_series(1, 1500) AS series(n)`);
+        await due(eventJob);
+        const held = proxy.interrupt("hold", /^WITH due AS/, { skip: 1 });
+        start("A", eventJob, "once");
+        await until("the second event batch starts after the first commits", () => held.fired, 8_000);
+        assert.equal(await sql("SELECT count(*) FROM event"), "500");
+        const added = "00000000-0000-4000-8000-000000000001";
+        await sql(`INSERT INTO event (uuid, event_type, event_date) VALUES ('${added}', 1007, now() - interval '9 days')`);
+        proxy.clear();
+        await wait(eventJob, "1:completed");
+        assert.equal(await sql("SELECT uuid FROM event"), added);
+        await newOccurrence(eventJob);
+        start("B", eventJob, "once");
+        await wait(eventJob, "1:completed");
+        assert.equal(await sql("SELECT count(*) FROM event"), "0");
+        await lab.replicaFault("A", "restart");
+    });
+
     await t.test("a long event scan commits separate batches and preserves recent events", async () => {
         await reset();
         await sql(`CREATE TABLE job05_batches (tx bigint PRIMARY KEY);
             CREATE FUNCTION record_batch() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 INSERT INTO job05_batches VALUES (txid_current()) ON CONFLICT DO NOTHING;
+                IF current_setting('application_name') = 'vw-A' THEN PERFORM pg_sleep(1.7); END IF;
                 RETURN NULL;
             END $$;
             CREATE TRIGGER record_batch AFTER DELETE ON event FOR EACH STATEMENT EXECUTE FUNCTION record_batch();
@@ -359,8 +613,11 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
                 SELECT gen_random_uuid(), 1007, now() - interval '9 days' FROM generate_series(1, 2501);
             INSERT INTO event (uuid, event_type, event_date) VALUES (gen_random_uuid(), 1007, now())`);
         await due(eventJob);
-        start("A", eventJob);
-        await wait(eventJob, "1:completed");
+        start("A", eventJob, "once");
+        await until("the first batch has committed", async () => await sql("SELECT count(*) FROM job05_batches") === "1");
+        start("B", eventJob);
+        await wait(eventJob, "2:completed");
+        stop("B", eventJob);
         assert.equal(await sql("SELECT count(*) FROM job05_batches"), "3");
         assert.equal(await sql("SELECT count(*) FROM event"), "1");
     });

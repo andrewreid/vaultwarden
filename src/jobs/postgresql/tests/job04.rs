@@ -1,7 +1,7 @@
 //! Leases, takeover and the writes of handlers, on a PostgreSQL whose clock the test sets.
 //! See docs/ha/JOB-04-leases.md.
 
-use std::{collections::HashSet, fs, path::PathBuf};
+use std::{fs, path::PathBuf};
 
 use super::*;
 use crate::db::{DbConn, RevisionScope};
@@ -243,45 +243,33 @@ async fn job04_only_the_latest_generation_can_write() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable PostgreSQL test database"]
-async fn job04_each_expired_run_goes_to_one_worker_oldest_first() {
+async fn job04_an_expired_scan_goes_to_one_worker() {
     let mut db = Fixture::with_effects();
     let job = Job::PurgeSends;
-    let part = |name: &str| Run {
-        partition: Some(name.to_owned()),
+    let partition = Run {
+        partition: Some("independent".to_owned()),
         ..run(job)
     };
-    for (second, name) in [(3, "a"), (1, "b"), (2, "")] {
-        db.set_clock(&format!("2026-06-15 10:00:0{second}+00"));
-        db.store.claim(part(name)).await.unwrap().unwrap();
-    }
-    db.set_clock("2026-06-15 10:01:02+00");
+    db.store.claim(partition).await.unwrap().unwrap();
     db.store.claim(run(job)).await.unwrap().unwrap();
     db.store.claim(run(Job::EventCleanup)).await.unwrap().unwrap();
-    let first = db.peer().recover(job).await.unwrap().unwrap();
-    assert_eq!(first.run, part("b"));
-    assert_eq!(db.peer().recover(job).await.unwrap().unwrap().run, part(""));
-    assert_eq!(db.peer().recover(job).await, Ok(None), "the other has a second left");
+    db.seed_cursor(job);
+    db.set_clock(EXPIRED);
 
-    db.set_clock("2026-06-15 10:10:00+00");
     let gate = Arc::new(Barrier::new(12));
     let mut tasks = JoinSet::new();
     for _ in 0..12 {
         let (store, gate) = (db.peer(), Arc::clone(&gate));
         tasks.spawn(async move {
             gate.wait().await;
-            let mut runs = Vec::new();
-            while let Some(claim) = store.recover(job).await.unwrap() {
-                runs.push((claim.run, claim.generation));
-            }
-            runs
+            store.recover(job).await.unwrap()
         });
     }
-    let runs: Vec<_> = tasks.join_all().await.into_iter().flatten().collect();
-    assert_eq!(runs.len(), 4, "{runs:?}");
-    assert_eq!(
-        runs.iter().cloned().collect::<HashSet<_>>(),
-        HashSet::from([(part("a"), 2), (part("b"), 3), (part(""), 3), (run(job), 2),])
-    );
+    let claims: Vec<_> = tasks.join_all().await.into_iter().flatten().collect();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].run, run(job));
+    assert_eq!(claims[0].generation, 2);
+    assert_eq!(db.count("job_runs WHERE partition IS NOT NULL AND generation = 1"), 1);
     assert_eq!(db.count("job_runs WHERE job = 'event-cleanup' AND generation = 1"), 1);
 }
 
@@ -457,6 +445,7 @@ async fn job04_an_active_statement_ends_with_the_lease() {
         length: Duration::from_secs(3),
         renew: [Duration::from_millis(500), Duration::from_secs(1)],
         stop: Duration::from_secs(2),
+        attempt: Duration::from_mins(15),
     };
     let waits = "UPDATE effects SET step = 'changed' WHERE step = 'locked'";
     for db in [Fixture::without_limits(), Fixture::deployment()] {
@@ -851,7 +840,7 @@ async fn job04_a_takeover_waits_for_a_session_that_ends_late() {
 }
 
 /// Adds a run that nobody works on, whose claim expired this many milliseconds after that of `run`
-fn lose_later(db: &mut Fixture, name: &str, later: i32) -> Run {
+fn lose_later(db: &mut Fixture, name: &str, later: i32) {
     db.admin
         .batch_execute(&format!(
             "INSERT INTO job_runs (job, occurrence, partition, owner, lease_expires_at)
@@ -859,10 +848,6 @@ fn lose_later(db: &mut Fixture, name: &str, later: i32) -> Run {
                FROM job_runs WHERE job = 'purge-sends' AND partition IS NULL"
         ))
         .unwrap();
-    Run {
-        partition: Some(name.to_owned()),
-        ..run(Job::PurgeSends)
-    }
 }
 
 /// Runs that are free are no reason to leave the first one to a holder that is stuck, however many more there are
@@ -886,36 +871,20 @@ async fn job04_a_stuck_holder_is_not_passed_over_for_later_runs() {
     let pid = backend.await.unwrap();
     let sleeps = format!("EXISTS (SELECT FROM pg_stat_activity WHERE pid = {pid} AND wait_event = 'PgSleep')");
     db.until("the holder is stuck", 5, &sleeps).await;
-    let mut later = vec![lose_later(&mut db, "0", 1)];
+    lose_later(&mut db, "later", 1);
     assert_eq!(peer.recover(Job::PurgeSends).await, Ok(None), "none has expired");
 
     db.set_clock("2026-06-15 10:02:00+00");
-    let mut order = Vec::new();
-    for poll in 1..=8 {
-        later.push(lose_later(&mut db, &poll.to_string(), poll + 1));
-        let taken = peer.recover(Job::PurgeSends).await.unwrap().unwrap();
-        assert_eq!(taken.generation, 2);
-        order.push(taken.run.clone());
-        // This one has the expiry that the later ones go by
-        if taken.run.partition.is_none() {
-            db.admin
-                .batch_execute(&format!(
-                    "UPDATE job_runs SET lease_expires_at = '{EXPIRED}', outcome = 'completed', finished_at = now()
-                      WHERE partition IS NULL"
-                ))
-                .unwrap();
-        }
-    }
-    // So that this ends, even if nobody has closed it
-    db.admin.batch_execute(&format!("SELECT pg_terminate_backend({pid})")).unwrap();
-    later.insert(0, run(Job::PurgeSends));
-    assert_eq!(order, later[..8]);
+    let taken = peer.recover(Job::PurgeSends).await.unwrap().unwrap();
+    assert_eq!(taken.generation, 2);
+    assert_eq!(taken.run, run(Job::PurgeSends));
+    assert_eq!(db.count("job_runs WHERE partition = 'later' AND generation = 1"), 1);
     assert!(!holder.await.unwrap());
     assert_eq!(db.effects(), [""; 0]);
 }
 
 /// A session can be closed by its own role, and else by one with `pg_signal_backend`. A run that can't be taken without it
-/// is tried first each time, and doesn't keep those that expired later from being taken, be they free or not.
+/// remains open, so this job cannot start another scheduled occurrence until it can be taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL test database"]
 async fn job04_a_takeover_says_if_it_may_not_end_a_session() {
@@ -930,21 +899,10 @@ async fn job04_a_takeover_says_if_it_may_not_end_a_session() {
     let conn = handler_conn(&db.store, &claim).await;
     let result = conn.transaction(RevisionScope::Users(Vec::new()), async || {
         effect(&conn, "open").await?;
-        let stuck = lose_later(&mut db, "stuck", 1);
-        let free = lose_later(&mut db, "free", 2);
-        let id = db.count("(SELECT generate_series(1, id) FROM job_runs WHERE partition = 'stuck') AS id");
-        let mut own = connection(&url);
-        own.batch_execute(&format!(
-            "BEGIN; SELECT pg_advisory_xact_lock_shared('job_runs'::regclass::oid::integer, {id});
-             SELECT 1 FROM job_runs WHERE id = {id} FOR KEY SHARE"
-        ))
-        .unwrap();
+        lose_later(&mut db, "independent", 1);
         db.set_clock("2026-06-15 10:02:00+00");
-        for later in [stuck, free] {
-            assert_eq!(other.recover(Job::PurgeSends).await.unwrap().unwrap().run, later);
-        }
-        assert!(own.batch_execute("SELECT 1").is_err(), "the session of its own role is closed");
         assert_eq!(other.recover(Job::PurgeSends).await, Err(JobStoreError::NotPermitted));
+        assert_eq!(db.count("job_runs WHERE job = 'purge-sends' AND generation = 1"), 2);
         conn.run(|conn| conn.batch_execute("SELECT 1")).await.expect("it is still open");
         db.admin.batch_execute(&format!("GRANT pg_signal_backend TO {role}")).unwrap();
         let taken = other.recover(Job::PurgeSends).await.unwrap().unwrap();
@@ -969,9 +927,9 @@ async fn job04_a_session_that_does_not_end_keeps_only_its_own_run() {
     let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
     let mut holder = connection(&db.url);
     holder.batch_execute("BEGIN; SELECT 1 FROM job_runs FOR KEY SHARE").unwrap();
-    let free = lose_later(&mut db, "free", 1);
+    lose_later(&mut db, "free", 1);
     db.set_clock("2026-06-15 10:02:00+00");
-    assert_eq!(peer.recover(Job::PurgeSends).await.unwrap().unwrap().run, free);
+    assert_eq!(peer.recover(Job::PurgeSends).await, Err(JobStoreError::Unavailable));
     holder.batch_execute("COMMIT").unwrap();
     assert_eq!(peer.recover(Job::PurgeSends).await.unwrap().unwrap().run, claim.run);
 }
@@ -1009,14 +967,12 @@ async fn job04_a_server_of_another_deployment_takes_nothing() {
         let conn = handler_conn(&db.store, &claim).await;
         let result = conn.transaction(RevisionScope::Users(Vec::new()), async || {
             effect(&conn, "open").await?;
-            let free = lose_later(&mut db, "free", 1);
+            lose_later(&mut db, "free", 1);
             db.set_clock("2026-06-15 10:02:00+00");
             db.admin.batch_execute(&format!("SELECT pg_catalog.pg_terminate_backend({of_stranger})")).unwrap();
             assert_eq!(stranger.recover(Job::PurgeSends).await, Err(JobStoreError::Unavailable));
             conn.run(|conn| conn.batch_execute("SELECT 1")).await.expect("it is still open");
-            for next in [run(Job::PurgeSends), free] {
-                assert_eq!(peer.recover(Job::PurgeSends).await.unwrap().unwrap().run, next);
-            }
+            assert_eq!(peer.recover(Job::PurgeSends).await.unwrap().unwrap().run, run(Job::PurgeSends));
             Ok(())
         });
         assert!(result.await.is_err());
@@ -1058,7 +1014,7 @@ async fn job04_a_renewal_and_a_takeover_wait_for_each_other() {
         db.set_clock(EXPIRED);
         let (taker, job) = (peer.clone(), claim.run.job);
         let takeover = tokio::spawn(async move { taker.recover(job).await });
-        db.until_it_waits("SELECT id, occurrence, retry_at IS NOT NULL").await;
+        db.until_it_waits("SELECT id, retry_at IS NOT NULL").await;
         renewal.batch_execute("COMMIT").unwrap();
         assert_eq!(takeover.await.unwrap(), Ok(None));
         Ok(())
@@ -1094,6 +1050,7 @@ async fn job04_a_long_handler_keeps_its_claim_and_a_lost_one_records_nothing() {
         length: Duration::from_millis(1500),
         renew: [Duration::from_millis(300), Duration::from_millis(600)],
         stop: Duration::from_millis(1200),
+        attempt: Duration::from_mins(15),
     };
     let peer = db.peer();
     let job = Job::PurgeSends;
@@ -1478,6 +1435,7 @@ const TENTH: LeaseTimes = LeaseTimes {
     length: Duration::from_secs(6),
     renew: [Duration::from_secs(2), Duration::from_secs(4)],
     stop: Duration::from_secs(5),
+    attempt: Duration::from_mins(15),
 };
 
 /// What a replica of the drill does with a run, and how it tells the harness

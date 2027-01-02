@@ -23,15 +23,16 @@ pub(super) struct LeaseTimes {
     pub(super) renew: [Duration; 2],
     /// When the holder stops. This is earlier than `length`, so that it has stopped before another process can start.
     pub(super) stop: Duration,
+    /// Maximum lifetime from the first claim of this generation, even when renewals succeed.
+    pub(super) attempt: Duration,
 }
-
-pub(super) const MAX_ATTEMPT: Duration = Duration::from_mins(15);
 
 /// J0 of docs/ha/FND-02-service-objectives.md
 pub(super) const TIMES: LeaseTimes = LeaseTimes {
     length: Duration::from_secs(60),
     renew: [Duration::from_secs(20), Duration::from_secs(40)],
     stop: Duration::from_secs(50),
+    attempt: Duration::from_mins(15),
 };
 
 /// What the handler of a claimed run works under. A connection of a pool that has one checks it in each transaction.
@@ -70,7 +71,7 @@ impl Lease {
             owner,
             generation: claim.generation,
             times,
-            stop_at: requested + MAX_ATTEMPT.saturating_sub(times.length.saturating_sub(times.stop)),
+            stop_at: requested + times.attempt.saturating_sub(times.length.saturating_sub(times.stop)),
             state: Mutex::new(State {
                 renewed: Some(requested),
                 reported: false,
@@ -101,6 +102,12 @@ impl Lease {
         self.renewed_by(now).is_some_and(|renewed| {
             (renewed + self.0.times.stop).min(self.0.stop_at).saturating_duration_since(now) > duration
         })
+    }
+
+    /// Reserve part of a lease window for recording the receipt.
+    #[cfg(postgresql)]
+    pub(crate) fn mail_timeout(&self) -> Duration {
+        self.0.times.stop.mul_f64(0.8).min(Duration::from_secs(40))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {

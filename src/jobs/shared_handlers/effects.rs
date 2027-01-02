@@ -23,6 +23,7 @@ diesel::table! {
         counterpart -> Nullable<Text>,
         access_type -> Nullable<Integer>,
         created_at -> Timestamptz,
+        first_attempt_at -> Nullable<Timestamptz>,
         attempts -> Integer,
     }
 }
@@ -94,22 +95,52 @@ impl Effect {
         Ok(())
     }
 
-    /// Reserve durably before submission, including when delivery is ambiguous or the sender is killed.
-    /// An exhausted subject-derived effect retains its count until it is no longer eligible.
+    /// Reserve before submission so a crash counts against the ambiguous-delivery budget.
+    /// The first attempt remains eligible regardless of how long it took to reach delivery.
     pub(super) async fn reserve(&self, conn: &DbConn) -> Result<bool, Error> {
-        use self::job_pending_effects::attempts;
+        use self::job_pending_effects::{attempts, first_attempt_at};
+        use diesel::sql_types::{Bool, Nullable, Timestamptz};
         let changed = conn
             .run(|conn| {
                 diesel::update(job_pending_effects::table.find(self.id()))
                     .filter(attempts.lt(3))
-                    .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
-                        "created_at > clock_timestamp() - INTERVAL '24 hours'",
+                    .filter(diesel::dsl::sql::<Bool>(
+                        "(first_attempt_at IS NULL OR first_attempt_at > clock_timestamp() - INTERVAL '24 hours')",
                     ))
-                    .set(attempts.eq(attempts + 1))
+                    .set((
+                        attempts.eq(attempts + 1),
+                        first_attempt_at.eq(diesel::dsl::sql::<Nullable<Timestamptz>>(
+                            "COALESCE(first_attempt_at, clock_timestamp())",
+                        )),
+                    ))
                     .execute(conn)
             })
             .await?;
         Ok(changed == 1)
+    }
+
+    /// An explicit rejection does not consume the ambiguous-delivery budget.
+    pub(super) async fn refund(&self, conn: &DbConn) -> EmptyResult {
+        use self::job_pending_effects::attempts;
+        conn.leased(async || {
+            conn.run(|conn| {
+                diesel::update(job_pending_effects::table.find(self.id()))
+                    .filter(attempts.gt(0))
+                    .set(attempts.eq(attempts - 1))
+                    .execute(conn)
+            })
+            .await?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn exists(&self, conn: &DbConn) -> Result<bool, Error> {
+        conn.run(|conn| {
+            diesel::select(diesel::dsl::exists(job_pending_effects::table.find(self.id()))).get_result(conn)
+        })
+        .await
+        .map_err(Error::from)
     }
 
     pub(super) async fn list(kind: Kind, conn: &DbConn) -> Result<Vec<Self>, Error> {
@@ -195,7 +226,10 @@ pub(super) async fn delete_committed_file(effect: Result<Option<Effect>, Error>,
 /// Called in the transaction that changes a grantor's relationship. Removing it as the grantee
 /// leaves the grantor's notice eligible.
 pub(crate) async fn cancel_timeout_notices(request: &EmergencyAccessId, conn: &DbConn) -> EmptyResult {
-    if crate::provider::selection().jobs != crate::provider::JobsProvider::Postgresql {
+    let coordinated = crate::provider::selection().jobs == crate::provider::JobsProvider::Postgresql;
+    #[cfg(test)]
+    let coordinated = coordinated || std::env::var_os("VW_JOB05_FORCE_CANCEL_SELECTION").is_some();
+    if !coordinated {
         return Ok(());
     }
     conn.run(|conn| {

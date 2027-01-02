@@ -19,20 +19,50 @@ use super::effects::{self, Effect, Kind};
 const INITIATED: i32 = EmergencyAccessStatus::RecoveryInitiated as i32;
 const APPROVED: i32 = EmergencyAccessStatus::RecoveryApproved as i32;
 
-fn mail_time() -> Duration {
-    Duration::from_secs(u64::from(CONFIG.smtp_timeout()).clamp(1, 40))
-}
-
-fn check_mail_budget(conn: &DbConn) -> EmptyResult {
-    if !conn.job_allows(mail_time() + Duration::from_secs(1)) {
-        return Err(Error::new_msg("Too little of the job lease remains to submit mail"));
+async fn submit(conn: &DbConn, effect: &Effect, budget: Duration, mail: Result<lettre::Message, Error>) -> EmptyResult {
+    #[cfg(test)]
+    before_mail_submission().await;
+    let mail = match mail {
+        Ok(mail) if CONFIG.mail_enabled() && !budget.is_zero() && conn.job_allows(budget) => mail,
+        Ok(_) => {
+            effect.refund(conn).await?;
+            return Err(Error::new_msg("Too little of the job lease remains to submit mail"));
+        }
+        Err(error) => {
+            effect.refund(conn).await?;
+            return Err(error);
+        }
+    };
+    match tokio::time::timeout(budget, transport::submit_job_mail(mail)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err((error, rejected))) => {
+            if rejected {
+                effect.refund(conn).await?;
+            }
+            Err(error)
+        }
+        Err(_) => Err(Error::new_msg("Scheduled mail submission timed out")),
     }
-    Ok(())
 }
 
-async fn submit(conn: &DbConn, mail: impl Future<Output = EmptyResult>) -> EmptyResult {
-    check_mail_budget(conn)?;
-    tokio::time::timeout(mail_time(), mail).await.map_err(|_| Error::new_msg("Scheduled mail submission timed out"))?
+/// The fault lab can pause after the reservation commits and before the last lease check.
+#[cfg(test)]
+async fn before_mail_submission() {
+    let Some(controls) = std::env::var_os("VW_JOB05_CONTROLS") else {
+        return;
+    };
+    let url = url::Url::parse(&CONFIG.database_url()).unwrap();
+    let Some((_, name)) = url.query_pairs().find(|(key, _)| key == "application_name") else {
+        return;
+    };
+    let controls = std::path::PathBuf::from(controls);
+    let gate = controls.join(format!("{name}-hold-before-mail"));
+    if gate.exists() {
+        std::fs::write(controls.join(format!("{name}-ready-before-mail")), "").unwrap();
+        while gate.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 fn incomplete_cutoff() -> Option<NaiveDateTime> {
@@ -61,6 +91,7 @@ pub(super) async fn incomplete_logins(conn: &DbConn) -> EmptyResult {
 }
 
 async fn notify_login(login: &TwoFactorIncomplete, conn: &DbConn) -> EmptyResult {
+    let budget = conn.wait_for_job_mail_budget().await?;
     let effect = conn
         .leased(async || {
             let Some(cutoff) = incomplete_cutoff() else {
@@ -77,7 +108,6 @@ async fn notify_login(login: &TwoFactorIncomplete, conn: &DbConn) -> EmptyResult
             let Some(user) = User::try_find_by_uuid(&login.user_uuid, conn).await? else {
                 return Ok(None);
             };
-            check_mail_budget(conn)?;
             let effect = Effect::new(
                 Kind::Incomplete2fa,
                 login.user_uuid.to_string(),
@@ -89,6 +119,9 @@ async fn notify_login(login: &TwoFactorIncomplete, conn: &DbConn) -> EmptyResult
             if effect.reserve(conn).await? {
                 Ok(Some((effect, current, user.email)))
             } else {
+                warn!("Scheduled incomplete login notice was not delivered before its retry limit");
+                delete_login(login, conn).await?;
+                effect.remove(conn).await?;
                 Ok(None)
             }
         })
@@ -98,7 +131,9 @@ async fn notify_login(login: &TwoFactorIncomplete, conn: &DbConn) -> EmptyResult
     };
     submit(
         conn,
-        transport::send_incomplete_2fa_login(
+        &effect,
+        budget,
+        transport::build_incomplete_2fa_login(
             &email,
             &current.ip_address,
             &current.login_time,
@@ -108,24 +143,30 @@ async fn notify_login(login: &TwoFactorIncomplete, conn: &DbConn) -> EmptyResult
     )
     .await?;
     conn.leased(async || {
-        conn.run(|conn| {
-            diesel::delete(
-                twofactor_incomplete::table
-                    .find((&login.user_uuid, &login.device_uuid))
-                    .filter(twofactor_incomplete::login_time.eq(login.login_time)),
-            )
-            .execute(conn)
-        })
-        .await?;
+        delete_login(login, conn).await?;
         effect.remove(conn).await
     })
     .await
+}
+
+async fn delete_login(login: &TwoFactorIncomplete, conn: &DbConn) -> EmptyResult {
+    conn.run(|conn| {
+        diesel::delete(
+            twofactor_incomplete::table
+                .find((&login.user_uuid, &login.device_uuid))
+                .filter(twofactor_incomplete::login_time.eq(login.login_time)),
+        )
+        .execute(conn)
+    })
+    .await?;
+    Ok(())
 }
 
 async fn initiated(conn: &DbConn) -> Result<Vec<EmergencyAccess>, Error> {
     conn.run(|conn| {
         emergency_access::table
             .filter(emergency_access::status.eq(INITIATED))
+            .filter(emergency_access::recovery_initiated_at.is_not_null())
             .order_by(emergency_access::uuid)
             .load::<EmergencyAccess>(conn)
     })
@@ -141,10 +182,20 @@ async fn approve_due(conn: &DbConn) -> Result<EmptyResult, Error> {
     for recovery in initiated(conn).await? {
         match approve_one(&recovery, conn).await {
             Ok(subject) => subjects = subjects.and(subject),
+            Err(error) if is_lock_timeout(&error) => subjects = subjects.and(Err(error)),
             Err(error) => storage = storage.and(Err(error)),
         }
     }
     storage.map(|()| subjects)
+}
+
+fn is_lock_timeout(error: &Error) -> bool {
+    use std::error::Error as _;
+    matches!(
+        error.source().and_then(|source| source.downcast_ref::<diesel::result::Error>()),
+        Some(diesel::result::Error::DatabaseError(_, info))
+            if info.sqlstate().is_some_and(|code| code.as_str() == "55P03")
+    )
 }
 
 async fn approve_one(recovery: &EmergencyAccess, conn: &DbConn) -> Result<EmptyResult, Error> {
@@ -179,6 +230,9 @@ async fn approve_one(recovery: &EmergencyAccess, conn: &DbConn) -> Result<EmptyR
             Err(error) => return Ok(Err(error)),
             Ok(true) => (),
         }
+        let Some(initiated_at) = current.recovery_initiated_at else {
+            return Ok(Ok(()));
+        };
         let Some(grantee) = current.grantee_uuid.as_ref() else {
             return Ok(Err(Error::new_msg("Emergency recovery has no grantee")));
         };
@@ -199,7 +253,7 @@ async fn approve_one(recovery: &EmergencyAccess, conn: &DbConn) -> Result<EmptyR
                 (Kind::TimeoutGrantor, &current.grantor_uuid, grantee),
                 (Kind::TimeoutGrantee, grantee, &current.grantor_uuid),
             ] {
-                let mut effect = Effect::new(kind, current.uuid.to_string(), recipient.to_string(), now);
+                let mut effect = Effect::new(kind, current.uuid.to_string(), recipient.to_string(), initiated_at);
                 effect.counterpart = Some(other.to_string());
                 effect.access_type = Some(current.atype);
                 effect.insert(conn).await?;
@@ -228,6 +282,11 @@ pub(super) async fn timeouts(conn: &DbConn) -> EmptyResult {
 
 async fn send_timeout(kind: Kind, effect: &Effect, conn: &DbConn) -> EmptyResult {
     let grantor_notice = matches!(kind, Kind::TimeoutGrantor);
+    let budget = if CONFIG.mail_enabled() {
+        conn.wait_for_job_mail_budget().await?
+    } else {
+        Duration::ZERO
+    };
     let recipient = conn
         .leased(async || {
             if !CONFIG.mail_enabled() {
@@ -253,8 +312,9 @@ async fn send_timeout(kind: Kind, effect: &Effect, conn: &DbConn) -> EmptyResult
                         emergency_access::table
                             .filter(emergency_access::uuid.eq(&effect.subject))
                             .filter(emergency_access::status.eq(APPROVED))
-                            .filter(emergency_access::updated_at.eq(effect.version))
-                            .filter(emergency_access::grantee_uuid.eq(Some(&effect.object))),
+                            .filter(emergency_access::recovery_initiated_at.eq(Some(effect.version)))
+                            .filter(emergency_access::grantee_uuid.eq(Some(&effect.object)))
+                            .filter(emergency_access::grantor_uuid.nullable().eq(effect.counterpart.as_deref())),
                     ))
                     .get_result::<bool>(conn)
                 })
@@ -264,10 +324,11 @@ async fn send_timeout(kind: Kind, effect: &Effect, conn: &DbConn) -> EmptyResult
                 effect.remove(conn).await?;
                 return Ok(None);
             };
-            check_mail_budget(conn)?;
             if !effect.reserve(conn).await? {
-                warn!("Scheduled emergency timeout notice was not delivered before its retry limit");
-                effect.remove(conn).await?;
+                if effect.exists(conn).await? {
+                    warn!("Scheduled emergency timeout notice was not delivered before its retry limit");
+                    effect.remove(conn).await?;
+                }
                 return Ok(None);
             }
             Ok(Some((recipient.email, other.map_or_else(|| "Emergency contact".to_owned(), |user| user.name))))
@@ -282,17 +343,22 @@ async fn send_timeout(kind: Kind, effect: &Effect, conn: &DbConn) -> EmptyResult
         } else {
             "Takeover"
         };
-        submit(conn, transport::send_emergency_access_recovery_timed_out(&recipient, &name, access)).await?;
+        submit(conn, effect, budget, transport::build_emergency_access_recovery_timed_out(&recipient, &name, access))
+            .await?;
     } else {
-        submit(conn, transport::send_emergency_access_recovery_approved(&recipient, &name)).await?;
+        submit(conn, effect, budget, transport::build_emergency_access_recovery_approved(&recipient, &name)).await?;
     }
     conn.leased(async || effect.remove(conn).await).await
 }
 
-fn reminder_due(recovery: &EmergencyAccess, now: NaiveDateTime) -> Result<bool, Error> {
+fn reminder_in_window(recovery: &EmergencyAccess, now: NaiveDateTime) -> Result<bool, Error> {
     let deadline = recovery.deadline_at()?;
-    let day = TimeDelta::days(1);
-    Ok(now < deadline && deadline - now <= day && recovery.last_notification_at.is_none_or(|last| now - last >= day))
+    Ok(now < deadline && deadline - now <= TimeDelta::days(1))
+}
+
+fn reminder_due(recovery: &EmergencyAccess, now: NaiveDateTime) -> Result<bool, Error> {
+    Ok(reminder_in_window(recovery, now)?
+        && recovery.last_notification_at.is_none_or(|last| now - last >= TimeDelta::days(1)))
 }
 
 pub(super) async fn reminders(conn: &DbConn) -> EmptyResult {
@@ -315,6 +381,11 @@ async fn remind(recovery: &EmergencyAccess, conn: &DbConn) -> EmptyResult {
     if !reminder_due(recovery, super::super::now().naive_utc())? {
         return Ok(());
     }
+    let budget = if CONFIG.mail_enabled() {
+        conn.wait_for_job_mail_budget().await?
+    } else {
+        Duration::ZERO
+    };
     let notice = conn
         .leased(async || {
             let current = conn
@@ -322,6 +393,7 @@ async fn remind(recovery: &EmergencyAccess, conn: &DbConn) -> EmptyResult {
                     emergency_access::table
                         .find(&recovery.uuid)
                         .filter(emergency_access::status.eq(INITIATED))
+                        .filter(emergency_access::recovery_initiated_at.is_not_null())
                         .first::<EmergencyAccess>(conn)
                         .optional()
                 })
@@ -343,9 +415,8 @@ async fn remind(recovery: &EmergencyAccess, conn: &DbConn) -> EmptyResult {
                 return Err(Error::new_msg("Emergency recovery grantor is absent"));
             };
             if !CONFIG.mail_enabled() {
-                return record_reminder(&current, now, conn).await.map(|()| None);
+                return record_reminder(&current, now, conn).await.map(|_| None);
             }
-            check_mail_budget(conn)?;
             let Some(initiated_at) = current.recovery_initiated_at else {
                 return Err(Error::new_msg("Emergency recovery is missing its initiation time"));
             };
@@ -353,6 +424,7 @@ async fn remind(recovery: &EmergencyAccess, conn: &DbConn) -> EmptyResult {
                 .insert(conn)
                 .await?;
             if !effect.reserve(conn).await? {
+                warn!("Scheduled emergency reminder was not delivered before its retry limit");
                 return Ok(None);
             }
             Ok(Some((effect, current, grantor, grantee)))
@@ -362,12 +434,14 @@ async fn remind(recovery: &EmergencyAccess, conn: &DbConn) -> EmptyResult {
         return Ok(());
     };
     let sent_at = super::super::now().naive_utc();
-    if !reminder_due(&current, sent_at)? {
-        return Ok(());
+    if !reminder_in_window(&current, sent_at)? {
+        return effect.refund(conn).await;
     }
     submit(
         conn,
-        transport::send_emergency_access_recovery_reminder(
+        &effect,
+        budget,
+        transport::build_emergency_access_recovery_reminder(
             &grantor.email,
             &grantee.name,
             current.get_type_as_str(),
@@ -376,24 +450,25 @@ async fn remind(recovery: &EmergencyAccess, conn: &DbConn) -> EmptyResult {
     )
     .await?;
     conn.leased(async || {
-        record_reminder(&current, sent_at, conn).await?;
-        effect.remove(conn).await
+        if record_reminder(&current, sent_at, conn).await? {
+            effect.remove(conn).await?;
+        }
+        Ok(())
     })
     .await
 }
 
-async fn record_reminder(recovery: &EmergencyAccess, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
-    crate::db_run! { conn:
+async fn record_reminder(recovery: &EmergencyAccess, now: NaiveDateTime, conn: &DbConn) -> Result<bool, Error> {
+    let rows = crate::db_run! { conn:
         postgresql {
             diesel::update(emergency_access::table.find(&recovery.uuid)
                 .filter(emergency_access::status.eq(INITIATED))
-                .filter(emergency_access::updated_at.eq(recovery.updated_at))
                 .filter(emergency_access::recovery_initiated_at.is_not_distinct_from(recovery.recovery_initiated_at))
                 .filter(emergency_access::last_notification_at.is_not_distinct_from(recovery.last_notification_at)))
-                .set((emergency_access::last_notification_at.eq(now), emergency_access::updated_at.eq(now)))
+                .set(emergency_access::last_notification_at.eq(now))
                 .execute(conn)
         }
         mysql, sqlite { let _ = conn; Err(diesel::result::Error::RollbackTransaction) }
     }?;
-    Ok(())
+    Ok(rows == 1)
 }

@@ -67,25 +67,42 @@ async fn clean_events(conn: &DbConn) -> EmptyResult {
         return Ok(());
     };
     let cutoff = cutoff_days(days)?;
+    let mut after = None;
     loop {
-        let deleted = conn
+        let batch = conn
             .leased(async || {
+                use diesel::sql_types::{BigInt, Nullable, Text, Timestamp};
+
+                #[derive(QueryableByName)]
+                struct Batch {
+                    #[diesel(sql_type = Nullable<Text>)]
+                    last: Option<String>,
+                    #[diesel(sql_type = BigInt)]
+                    deleted: i64,
+                }
+
                 conn.run(|conn| {
                     diesel::sql_query(
-                        "WITH due AS (SELECT uuid FROM event WHERE event_date < $1 ORDER BY uuid LIMIT $2 FOR UPDATE)
-                     DELETE FROM event USING due WHERE event.uuid = due.uuid",
+                        "WITH due AS (
+                            SELECT uuid FROM event WHERE event_date < $1 AND ($3 IS NULL OR uuid > $3)
+                            ORDER BY uuid LIMIT $2 FOR UPDATE
+                         ), removed AS (
+                            DELETE FROM event USING due WHERE event.uuid = due.uuid RETURNING event.uuid
+                         ) SELECT max(uuid) AS last, count(*) AS deleted FROM removed",
                     )
-                    .bind::<diesel::sql_types::Timestamp, _>(cutoff)
-                    .bind::<diesel::sql_types::BigInt, _>(i64::from(BATCH))
-                    .execute(conn)
+                    .bind::<Timestamp, _>(cutoff)
+                    .bind::<BigInt, _>(i64::from(BATCH))
+                    .bind::<Nullable<Text>, _>(&after)
+                    .get_result::<Batch>(conn)
                 })
                 .await
                 .map_err(Error::from)
             })
             .await?;
-        if deleted < usize::from(BATCH) {
+        if batch.deleted < i64::from(BATCH) {
             return Ok(());
         }
+        after = batch.last;
     }
 }
 

@@ -296,10 +296,6 @@ pub(crate) trait JobStore: Clone + Send + Sync + 'static {
 
     /// Ends the claim of a run that returned an error or panicked. The store decides whether it is tried again.
     fn fail(&self, claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send;
-
-    /// Claims an older run ready for another attempt. A shared scheduler combines recovery and cron polling.
-    #[cfg(test)]
-    fn recover(&self, job: Job) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send;
 }
 
 /// For a server that is the only one on its database. It grants every claim and keeps nothing, so it neither keeps
@@ -333,11 +329,6 @@ impl JobStore for LocalJobStore {
 
     fn fail(&self, _claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send {
         ready(Ok(()))
-    }
-
-    #[cfg(test)]
-    fn recover(&self, _job: Job) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send {
-        ready(Ok(None))
     }
 }
 

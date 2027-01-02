@@ -13,6 +13,7 @@ const SHORT: LeaseTimes = LeaseTimes {
     length: Duration::from_millis(1200),
     renew: [Duration::from_millis(200), Duration::from_millis(400)],
     stop: Duration::from_millis(1000),
+    attempt: Duration::from_mins(15),
 };
 
 fn claim() -> Claim {
@@ -98,10 +99,6 @@ impl JobStore for LeasedStore {
     fn fail(&self, _claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send {
         self.note(Asked::Fail);
         ready(Ok(()))
-    }
-
-    async fn recover(&self, job: Job) -> Result<Option<Claim>, JobStoreError> {
-        LocalJobStore.recover(job).await
     }
 }
 

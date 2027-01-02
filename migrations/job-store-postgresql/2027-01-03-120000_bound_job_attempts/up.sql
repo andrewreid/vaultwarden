@@ -24,6 +24,7 @@ CREATE TABLE job_pending_effects (
     counterpart TEXT,
     access_type INTEGER,
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    first_attempt_at TIMESTAMPTZ,
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 3),
     PRIMARY KEY (kind, subject, object, version)
 );

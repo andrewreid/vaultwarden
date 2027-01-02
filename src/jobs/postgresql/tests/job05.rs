@@ -133,6 +133,7 @@ fn lab_replica() {
             length: Duration::from_secs(6),
             renew: [Duration::from_secs(2), Duration::from_secs(4)],
             stop: Duration::from_secs(5),
+            attempt: Duration::from_mins(15),
         };
         let controls = std::path::PathBuf::from(std::env::var_os("VW_JOB05_CONTROLS").unwrap());
         let handler_pool = pool.clone();
@@ -140,7 +141,11 @@ fn lab_replica() {
             let mut jobs = Job::ALL.map(|job| {
                 let pool = handler_pool.clone();
                 let handler = move |job: Job, lease| job.run(pool.clone().with_lease(lease));
-                (job, Scheduler::new(SystemClock, store.clone(), vec![(job, ONCE.parse().unwrap())], handler))
+                let mut store = store.clone();
+                if name == "A" && job == Job::EventCleanup {
+                    store.times.attempt = Duration::from_millis(3500);
+                }
+                (job, Scheduler::new(SystemClock, store, vec![(job, ONCE.parse().unwrap())], handler))
             });
             loop {
                 for (job, scheduler) in &mut jobs {
@@ -157,5 +162,36 @@ fn lab_replica() {
         });
         crate::launch_rocket(pool, true).await.unwrap();
         workers.abort();
+    });
+}
+
+#[test]
+#[ignore = "launched explicitly by the JOB-05 fault harness"]
+fn lab_change_recovery_through_model() {
+    use crate::db::{
+        models::{EmergencyAccess, EmergencyAccessStatus},
+        schema::emergency_access,
+    };
+    use diesel::prelude::*;
+
+    rocket::execute(async {
+        crate::crypto::install_rustls_crypto_provider();
+        crate::check_data_folder().await;
+        let pool = crate::create_db_pool().await;
+        let conn = pool.get().await.unwrap();
+        let id = std::env::var("VW_JOB05_RECOVERY").unwrap();
+        let mut recovery = conn
+            .run(|conn| emergency_access::table.filter(emergency_access::uuid.eq(&id)).first::<EmergencyAccess>(conn))
+            .await
+            .unwrap();
+        match std::env::var("VW_JOB05_RECOVERY_ACTION").unwrap().as_str() {
+            "reject" => {
+                recovery.status = EmergencyAccessStatus::Confirmed as i32;
+                recovery.save_rejection(&conn).await.unwrap();
+            }
+            "remove-grantor" => recovery.delete_as_grantor(&conn).await.unwrap(),
+            "remove-grantee" => recovery.delete(&conn).await.unwrap(),
+            action => panic!("unknown fixture recovery action {action}"),
+        }
     });
 }

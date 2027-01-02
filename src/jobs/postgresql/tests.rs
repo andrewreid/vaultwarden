@@ -14,6 +14,13 @@ use crate::jobs::{Clock, Scheduler, SystemClock, execute, tests::store_lifecycle
 mod job04;
 mod job05;
 
+impl PostgresJobStore {
+    /// The ordinary SQL poll with no due cron occurrence, for testing recovery in isolation.
+    async fn recover(&self, job: Job) -> Result<Option<Claim>, JobStoreError> {
+        self.claim_due(job, &"0 0 0 1 1 * 1970".parse().unwrap()).await
+    }
+}
+
 const DEPLOYMENT_ID: &str = "job04-contract";
 const OCCURRENCE: &str = "2026-06-15T10:00:00Z";
 const CADENCE: &str = "0 * * * * * *";
@@ -291,6 +298,7 @@ async fn job03_lifecycle_and_conditional_claims() {
     assert_eq!(db.snapshot(), before);
 
     let work = run(Job::PurgeAuthRequests);
+    assert_eq!(db.store.recover(work.job).await, Ok(None));
     let claim = db.store.claim(work.clone()).await.unwrap().unwrap();
     assert_eq!(claim.generation, 1);
     let before = db.snapshot();
