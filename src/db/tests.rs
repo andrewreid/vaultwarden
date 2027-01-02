@@ -680,6 +680,38 @@ mod admission {
         }
     }
 
+    /// How often a server tries again depends on why, and no reason counts for another.
+    #[test]
+    fn setbacks_of_an_admission() {
+        use super::bootstrap::{
+            MIGRATION_WAIT,
+            Setback::{self, Held, NotWriter, Unavailable},
+            try_again,
+        };
+
+        /// The refusal, and how many of the attempts were made.
+        fn run(attempts: u32, setbacks: Vec<Setback>) -> (Option<(i32, String)>, usize) {
+            let mut setbacks = setbacks.into_iter();
+            let mut waits = Vec::new();
+            let result = try_again(attempts, Duration::ZERO, |wait| {
+                waits.push(wait);
+                setbacks.next().map_or(Ok(()), Err)
+            });
+            assert!(waits.iter().all(|wait| [Duration::ZERO, MIGRATION_WAIT].contains(wait)));
+            (result.err().map(|refusal| (refusal.code, refusal.reason)), waits.len())
+        }
+
+        let not_the_writer = Some((1, "database: not the writer".to_owned()));
+        let unavailable = Some((1, "database: unavailable".to_owned()));
+        assert_eq!(run(1, vec![NotWriter]), (not_the_writer.clone(), 1));
+        assert_eq!(run(3, vec![NotWriter, NotWriter]), (None, 3));
+        assert_eq!(run(3, vec![NotWriter, NotWriter, NotWriter]), (not_the_writer.clone(), 3));
+        assert_eq!(run(3, vec![NotWriter, Unavailable, NotWriter, Unavailable]), (None, 5));
+        assert_eq!(run(3, vec![NotWriter, Unavailable, NotWriter, Unavailable, Unavailable]), (unavailable, 5));
+        assert_eq!(run(3, vec![Unavailable, NotWriter, Unavailable, NotWriter, NotWriter]), (not_the_writer, 5));
+        assert_eq!(run(1, (0..20).map(|_| Held).collect()), (None, 21));
+    }
+
     /// What libpq takes from the home directory if the URL doesn't have it. Each case is there for a standalone server too,
     /// which shows that libpq finds the files.
     #[cfg(all(unix, sqlite, postgresql))]
@@ -912,6 +944,7 @@ mod pool_of_a_deployment {
         net::TcpListener,
         sync::Mutex,
         thread,
+        time::Instant,
     };
 
     use diesel::{
@@ -1040,22 +1073,22 @@ mod pool_of_a_deployment {
         "&tcp_user_timeout=5000&keepalives=1&keepalives_idle=2&keepalives_interval=1&keepalives_count=3";
 
     /// Diesel tells its instrumentation what it gives to libpq.
+    static URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn record_urls() -> Option<Box<dyn Instrumentation>> {
+        Some(Box::new(|event: InstrumentationEvent<'_>| {
+            if let InstrumentationEvent::StartEstablishConnection {
+                url,
+                ..
+            } = event
+            {
+                URLS.lock().unwrap().push(url.to_owned());
+            }
+        }))
+    }
+
     #[test]
     fn the_pool_connects_with_the_url_for_libpq() {
-        static URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-        fn record_urls() -> Option<Box<dyn Instrumentation>> {
-            Some(Box::new(|event: InstrumentationEvent<'_>| {
-                if let InstrumentationEvent::StartEstablishConnection {
-                    url,
-                    ..
-                } = event
-                {
-                    URLS.lock().unwrap().push(url.to_owned());
-                }
-            }))
-        }
-
         isolated(&[("DATABASE_TIMEOUT", "2")], async || {
             let url = server_that_refuses_logins();
             let writer = WriterUrl::parse(&url).unwrap();
@@ -1073,6 +1106,24 @@ mod pool_of_a_deployment {
             recorded(&format!("{ADDED}&connect_timeout=7{TRANSPORT}"));
             DbPool::open(&url).err().unwrap();
             recorded("");
+        });
+    }
+
+    /// With the default of 30 seconds for `DATABASE_TIMEOUT`. The pool opens a connection before it is returned, so how long
+    /// that is tried is the limit of r2d2, and the URL has that of libpq.
+    #[test]
+    fn a_failover_is_not_outwaited() {
+        isolated(&[], async || {
+            assert_eq!(CONFIG.database_timeout(), 30);
+            let url = server_that_refuses_logins();
+            let writer = WriterUrl::parse(&url).unwrap();
+            set_default_instrumentation(record_urls).unwrap();
+            let started = Instant::now();
+            DbPool::open_deployment(&writer, ID).err().unwrap();
+            let elapsed = started.elapsed().as_secs();
+            assert!((4..15).contains(&elapsed), "{elapsed}");
+            let urls = URLS.lock().unwrap();
+            assert!(!urls.is_empty() && urls.iter().all(|url| url.contains("&connect_timeout=5&")), "{urls:?}");
         });
     }
 
@@ -1109,6 +1160,8 @@ mod pool_of_a_deployment {
 
             comment(Some(ID));
             let pool = open().unwrap();
+            // What is less than the limit for a failover stays
+            assert_eq!(pool.pool.as_ref().unwrap().connection_timeout(), Duration::from_secs(3));
             let first = process(&mut get(&pool).unwrap()).unwrap();
             comment(Some("synthetic-2"));
             // That connection was checked when it was new
@@ -1887,12 +1940,51 @@ mod postgresql {
         enroll(&database, "synthetic-2");
         assert_eq!(refused().reason, mismatch.reason);
 
-        // Such as a standby. There is nothing to migrate, but the step that finds this out needs to write.
+        // As on a standby there is nothing to migrate, but a server needs the writer
         enroll(&database, "synthetic-1");
         let read_only = format!("ALTER DATABASE {} SET default_transaction_read_only = on", database.name);
         database.raw().batch_execute(&read_only).unwrap();
         let failed = refused();
-        assert_eq!((failed.code, failed.reason.as_str()), (1, "database: unavailable"));
+        assert_eq!((failed.code, failed.reason.as_str()), (1, "database: not the writer"));
+    }
+
+    /// Only a managed server tries a step again that lost its connection, and no other step that failed.
+    #[test]
+    #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+    fn a_step_that_loses_its_connection() {
+        const LOSE: &str = "SELECT pg_terminate_backend(pg_backend_pid())";
+        let database = Database::new();
+        enroll(&database, "synthetic-1");
+        let managed = || Turns::of_deployment(Duration::ZERO, "synthetic-1");
+        let run = |mut turns: Turns, sql: &str, is_ignored: bool| {
+            exclusively(&mut database.connect(), &mut turns, |conn| match conn.batch_execute(sql) {
+                Err(e) if !is_ignored => Err(MigrationError::Failed(e.to_string())),
+                _ => Ok(()),
+            })
+        };
+        let is_lost = |result: &_| matches!(result, Err(MigrationError::Unavailable(_)));
+        let has_failed = |result: &_| matches!(result, Err(MigrationError::Failed(_)));
+
+        // In the step, and when it is stored
+        for is_ignored in [false, true] {
+            let result = run(managed(), LOSE, is_ignored);
+            assert!(is_lost(&result), "{result:?}");
+            for incompatible in [Warn, Refuse] {
+                let result = run(Turns::new(Duration::ZERO, incompatible), LOSE, true);
+                assert!(has_failed(&result), "{result:?}");
+            }
+        }
+
+        // The second is what a lost connection is called, and the last is only found when it is stored
+        for sql in [
+            "SELECT FROM missing",
+            "DO $$ BEGIN RAISE 'server closed the connection unexpectedly' USING ERRCODE = '08006'; END $$",
+            "CREATE TABLE a (id INT PRIMARY KEY, b INT REFERENCES a DEFERRABLE INITIALLY DEFERRED); \
+                INSERT INTO a VALUES (1, 2)",
+        ] {
+            let result = run(managed(), sql, false);
+            assert!(has_failed(&result), "{sql}: {result:?}");
+        }
     }
 
     /// The database is the right one when the server connects, and another when it gets its turn.

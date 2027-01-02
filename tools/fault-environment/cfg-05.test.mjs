@@ -15,6 +15,7 @@ import { after, before, describe, test } from "node:test";
 import { Recorder, Server, encrypted, signUp, until } from "../standalone-baseline/lib.mjs";
 import { PostgresProxy } from "../standalone-baseline/pg-proxy.mjs";
 import { Lab } from "./lab.mjs";
+import { WriterPair } from "./writer-pair.mjs";
 
 const DEPLOYMENT = "fault-lab";
 const ROLE = "cfg05_role";
@@ -23,6 +24,7 @@ const DATABASE_PASSWORD = secret("database");
 const SMTP_PASSWORD = secret("smtp");
 const PUSH_KEY = secret("push");
 const WAITING = "Another server is migrating the database, waiting until it is done";
+const READ_ONLY = "The database isn't the writer, waiting until it is";
 const LAUNCHED = "Rocket has launched";
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
@@ -37,8 +39,8 @@ const sha256 = (bytes) => `sha256:${createHash("sha256").update(bytes).digest("h
 const otherEnd = (digest) => digest.slice(0, -1) + (digest.endsWith("0") ? "1" : "0");
 const pem = () => generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
 
-describe("CFG-05 managed startup", { timeout: 300_000 }, () => {
-    const lab = new Lab();
+describe("CFG-05 managed startup", { timeout: 420_000 }, () => {
+    const lab = new Lab({}, { postgresPair: true });
     const root = mkdtempSync(join(tmpdir(), "vw-cfg05-"));
     const key = pem();
     // All that any server wrote, to look for what must not be in there
@@ -362,6 +364,97 @@ describe("CFG-05 managed startup", { timeout: 300_000 }, () => {
         await assertSameService(a.server, b.server);
     });
 
+    // What a server ran of the migrations, and asked about the writer
+    const ranMigrations = (trips) => statementsOf(trips).filter((sql) => migrations.some((migration) => migration.sql === sql));
+    const roleChecks = (trips) => statementsOf(trips).filter((sql) => sql.includes("pg_is_in_recovery"));
+    const connects = (trips) => trips.filter(({ kind }) => kind === "connect").length;
+    const waitsForWriter = ({ server }) => {
+        assert.equal(server.log.split(READ_ONLY).length, 2, "it says so once");
+        for (const text of [LAUNCHED, "Managed release", "Job scheduler", WAITING]) assert.ok(!server.log.includes(text), text);
+    };
+
+    test("a server that loses its connection in a migration tries again", async (t) => {
+        const release = deploy();
+        const sql = migrations[40].sql;
+        const migration = { test: (text) => text === sql };
+        for (const [name, mode, statement, runs] of [
+            ["before the migration", "cut", migration, 2],
+            ["after the migration", "cut-after", migration, 2],
+            ["before it is stored", "cut", /^COMMIT$/, 2],
+            ["after it is stored", "cut-after", /^COMMIT$/, 1],
+        ]) {
+            const database = await createDatabase({ count: 40 });
+            const own = await replica(t, database, "site-a", release);
+            const fault = own.proxy.interrupt(mode, statement);
+            const trips = await own.proxy.record(() => own.start());
+            assert.ok(fault.fired, name);
+            assert.equal(ranMigrations(trips).filter((text) => text === sql).length, runs, name);
+            assert.deepEqual(await appliedVersions(database), versions, name);
+            assert.ok(!own.server.log.includes("migration: failed"), name);
+            await own.server.stop();
+        }
+
+        // As often as it tries to connect
+        const database = await createDatabase({ count: 40 });
+        const own = await replica(t, database, "site-a", release);
+        own.proxy.interrupt("cut", migration, { always: true });
+        const trips = await own.proxy.record(() => assert.rejects(own.start(), /The server exited/), { connections: true });
+        assert.equal(own.server.exitCode, 1);
+        assert.ok(own.server.log.includes("Error loading config:\n  database: unavailable\n\n"), own.server.log);
+        assert.equal(connects(trips), 3);
+        assert.deepEqual(await appliedVersions(database), versions.slice(0, 40));
+
+        // The conversions panic if they can't read the second factors, so there it isn't tried again
+        const current = await createDatabase({ count: migrations.length });
+        const converting = await replica(t, current, "site-a", release);
+        converting.proxy.interrupt("cut", /^SELECT .* FROM "twofactor"/);
+        await assert.rejects(converting.start(), /The server exited/);
+        assert.equal(converting.server.exitCode, 1);
+        assert.ok(converting.server.log.includes("Error loading config:\n  migration: failed\n\n"), converting.server.log);
+        await (await replica(t, current, "site-a", release)).start();
+    });
+
+    test("a database that stops being the writer before and after the checks with the lock", async (t) => {
+        const release = deploy();
+        // It applies to the transactions that sessions begin from then on, and is what the check in one sees at once
+        const readOnly = async (enabled) => {
+            const loaded = () => lab.db.sql("SELECT pg_conf_load_time()");
+            const before = await loaded();
+            await lab.db.sql(`ALTER SYSTEM ${enabled ? "SET default_transaction_read_only = on" : "RESET default_transaction_read_only"}`);
+            await lab.db.sql("SELECT pg_reload_conf()");
+            await until("the setting is loaded", async () => await loaded() !== before);
+        };
+        for (const [name, statement, applied] of [
+            ["between the checks", /pg_try_advisory_xact_lock/, 40],
+            ["in a step, which is stored", { test: (sql) => sql === migrations[40].sql }, 41],
+        ]) {
+            const database = await createDatabase({ count: 40 });
+            const own = await replica(t, database, "site-a", { ...release, DB_CONNECTION_RETRIES: "60" });
+            const held = own.proxy.interrupt("hold", statement);
+            let started;
+            const trips = await own.proxy.record(async () => {
+                started = own.start();
+                await Promise.race([held.held, started]);
+                await readOnly(true);
+                try {
+                    own.proxy.clear();
+                    await until("the server waits for the writer", () => own.server.log.includes(READ_ONLY));
+                } finally {
+                    await readOnly(false);
+                }
+            });
+            assert.ok(ranMigrations(trips).length >= applied - 40, name);
+            await started;
+            assert.equal(own.server.log.split(READ_ONLY).length, 2, name);
+            assert.deepEqual(await appliedVersions(database), versions, name);
+            const at = (test) => trips.findIndex(({ kind, sql }) => kind === "execute" && test(sql));
+            // Its first round ended where the database changed
+            const end = at((sql) => sql === "ROLLBACK");
+            assert.equal(ranMigrations(trips.slice(0, end)).length, applied - 40, name);
+            await own.server.stop();
+        }
+    });
+
     // `after` looks at what these wrote
     test("nothing secret is logged at any level", async (t) => {
         const database = await createDatabase();
@@ -377,5 +470,62 @@ describe("CFG-05 managed startup", { timeout: 300_000 }, () => {
         assert.equal(status, 200);
         await until("the pool logs an error", () => server.log.includes("can't be reached or refused the connection") ||
             fetch(`${server.url}/alive`).then(() => false, () => false), 30_000);
+    });
+
+    // The last, as they end with another PostgreSQL than they start with
+    describe("a standby", () => {
+        const pair = new WriterPair(lab.db);
+        const release = deploy();
+        let standbyUrl;
+
+        before(async () => {
+            await pair.seed();
+            const port = (await lab.db.runtime.addressFor(5433)).split(":")[1];
+            standbyUrl = (url) => Object.assign(new URL(url), { port }).href;
+        });
+
+        test("that stays one: the server gives up after as many tries as for one that it can't reach", async (t) => {
+            for (const count of [40, migrations.length]) {
+                const database = await createDatabase({ count });
+                await until("the standby has the database", async () => await lab.db.sql(
+                    "SELECT pg_last_wal_replay_lsn() = pg_last_wal_receive_lsn()", { port: 5433 }) === "t");
+                const trips = await refused(t, { ...database, url: standbyUrl(database.url) }, release, 1, "database: not the writer");
+                assert.equal(connects(trips), 3);
+                assert.equal(roleChecks(trips).length, 3);
+                const statements = statementsOf(trips);
+                assert.match(statements[0], /shobj_description/);
+                assert.ok(!statements.some((sql) => sql.includes("advisory")), "it doesn't ask for the lock");
+                assert.deepEqual(ranMigrations(trips), []);
+                waitsForWriter({ server: servers.at(-1) });
+                assert.deepEqual(await appliedVersions(database), versions.slice(0, count));
+            }
+        });
+
+        // One server is in a migration on the writer when that is killed. Another already waits for the standby.
+        test("that is promoted: servers go on with the migrations there", async (t) => {
+            const database = await createDatabase({ count: 40 });
+            const env = { ...release, DB_CONNECTION_RETRIES: "60" };
+            const a = await replica(t, database, "site-a", env);
+            const b = await replica(t, { ...database, url: standbyUrl(database.url) }, "site-b", env);
+            const sql = migrations[40].sql;
+            const held = a.proxy.interrupt("hold", { test: (text) => text === sql });
+            const startedA = a.start();
+            await Promise.race([held.held, startedA]);
+            const startedB = b.start();
+            // Either can only fail once both are awaited below
+            const started = Promise.all([startedA, startedB]);
+            started.catch(() => {});
+            await until("the other server waits for the writer", () => b.server?.log.includes(READ_ONLY), 10_000);
+            waitsForWriter(b);
+            await pair.stopPrimary(true);
+            a.proxy.clear();
+            assert.deepEqual((await pair.sql(5433, "SELECT 1")), "1");
+            waitsForWriter(b);
+            await pair.promote();
+            await started;
+            assert.ok(!a.server.log.includes("migration: failed"));
+            assert.deepEqual(await appliedVersions(database), versions);
+            await assertSameService(a.server, b.server);
+        });
     });
 });

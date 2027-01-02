@@ -185,10 +185,22 @@ pub(crate) fn admit(i: &Independent) -> Result<(), Refusal>;
 
 1. Connect on a helper thread with `recv_timeout(db_timeout)`.
 2. Verify once before the lock (fail fast).
-3. Run each migration, and then the conversions, in an `exclusively` of its own from #29. Each of these transactions takes the lock, verifies and then changes something.
+3. Run each migration, and then the conversions, in an `exclusively` of its own from #29. Each of these transactions checks that the database is the writer, takes the lock, checks that again together with the deployment, and then changes something.
 4. Drop the connection.
 
-An attempt that only found the lock taken doesn't count as one of `DB_CONNECTION_RETRIES`. The first of these doesn't wait, so the message about it comes at once.
+What an attempt ends with decides how often there is another:
+
+| The attempt | Then | Limit |
+|---|---|---|
+| found the lock taken | Waits for it, `MIGRATION_WAIT` at a time | None. The first attempt doesn't wait, so the message about it comes at once. |
+| got no connection, or lost it, also in a migration | Connects again after a second | `DB_CONNECTION_RETRIES` such attempts, then `database: unavailable` and exit code 1 |
+| found a standby or a read-only database (`MigrationError::NotWriter`) | Says so once and connects again after a second. It hasn't asked for the lock, or has given it back, and changed nothing. | `DB_CONNECTION_RETRIES` such attempts, then `database: not the writer` and exit code 1 |
+
+Each limit has a count of its own. So an outage and the wait for a promotion can each take all their attempts, and the lock uses up none. A standby answers at once, so 15 attempts, which is the default, are about 15 seconds. Set `DB_CONNECTION_RETRIES` higher if a promotion takes longer, or have the server started again. Until the admission is done the server has no listener and no jobs.
+
+The pool comes after the admission and has as many attempts again. Each waits for up to five seconds, or `DATABASE_TIMEOUT` if that is less. It refuses a standby too, and then ends with `Error creating database pool`.
+
+A connection that is lost in a migration, or while it is stored, isn't a failed migration. PostgreSQL has rolled the migration back, or stored all of it if only the answer was lost, and the next attempt reads what is left to do. What counts is whether libpq still has the connection, and not the error. So a migration that fails by itself ends the start, also if its error is one about connections.
 
 **Where it is checked:**
 
@@ -240,8 +252,8 @@ Nothing is added per request. A mismatch on a pool connection discards it. A mis
 | `sslrootcert` | Required with `verify-full`. Use `system` or an absolute path to a readable PEM with at least one certificate. |
 | `sslcert`, `sslkey` | Supply both or omit both. Use absolute paths and an unencrypted PEM key. |
 | `target_session_attrs` | Absent or `read-write` |
-| Others allowed | `application_name`, `connect_timeout`, `keepalives`, `keepalives_idle`, `keepalives_interval`, `tcp_user_timeout`, `channel_binding` |
-| Refused | `options`, `service`, `passfile`, `sslpassword`, `sslcrl*`, `hostaddr`, `keepalives_count`, `load_balance_hosts`, `gssencmode`, any unknown key |
+| Others allowed | `application_name`, `connect_timeout`, `keepalives`, `keepalives_idle`, `keepalives_interval`, `keepalives_count`, `tcp_user_timeout`, `channel_binding` |
+| Refused | `options`, `service`, `passfile`, `sslpassword`, `sslcrl*`, `hostaddr`, `keepalives_retries`, `load_balance_hosts`, `gssencmode`, any unknown key |
 
 `sslrootcert=system` requires libpq 16 or later. PR 3 exercised libpq 19, so confirm the minimum version with a test that connects using libpq 16. [PostgreSQL 16 release notes](https://www.postgresql.org/docs/16/release-16.html)
 
@@ -257,7 +269,8 @@ Refusals before logger activation use the provider guard's stderr format, `Error
 | selection | Mode/store conflict, missing or unused identity or revision, or invalid grammar | 12 | `VW_HA_SITE_ID is required by VW_HA_CONFIG_MODE=managed` |
 | selection | Feature missing, not implemented, capability shortfall | 12 | Section 1 |
 | database | No explicit URL, not PostgreSQL, matrix violation, `PG*` set, zero retries or timeout | 12 | `database: DATABASE_URL parameter sslmode must be verify-full` |
-| database | Unreachable after `db_attempts` | 1 | `database: unavailable` (no driver text) |
+| database | Unreachable, or the connection was lost, `db_attempts` times | 1 | `database: unavailable` (no driver text) |
+| database | Not the writer, after `db_attempts` | 1 | `database: not the writer`. At the first attempt `The database isn't the writer, waiting until it is` |
 | deployment | `Missing` | 12 | `deployment: the database has no deployment identity` plus the `COMMENT` statement |
 | deployment | `Mismatch` | 12 | `deployment: the database belongs to another deployment` |
 | migration | `Newer(v)` | 12 | `migration: the database has migrations this version doesn't know: <v>` |
@@ -355,8 +368,7 @@ pub(super) fn assemble(release: Release, env: ConfigBuilder, boot: &Independent)
 | CFG-07 | `Revision` becomes the store's revision and replaces the byte digest for distributed mode. |
 | JOB-03/04 | Add `PostgresJobStore::CAPABILITIES` and match on `selection().jobs` in `schedule_jobs`. Apply the job-store extension migrations after core migrations as described in [JOB-03](JOB-03-persisted-runs.md). |
 | AVL-03 | Enable `availability`, build `Availability` from `selection().availability` and read `provider::report()` for readiness. |
-| DB-07 | Its evidence lets `DbConnType::Postgresql` declare D S W in all builds. The writer check may require `target_session_attrs=read-write`. DB-07 adds the writer check in PR #46. Its retryable result, `bootstrap::MigrationError::NotWriter`, maps to waiting unready, which whichever of #45 and #46 merges second wires. The step is an arm for `NotWriter` where `src/db/bootstrap.rs` turns a `MigrationError` into a `Setback`: the server waits and connects again at a limited rate, as it does for `Held`, and never ends. Such a round doesn't count as one of `DB_CONNECTION_RETRIES`. That `match` has no wildcard, so without the arm it doesn't compile. |
-| #45 and #46, the second to merge | Keep both checks for the writer in `in_turn`, before the lock is asked for and with it. Keep what `for_libpq` adds so that nothing comes from the home directory (`passfile`, `sslcrl`, `sslcert`) next to the TCP defaults of #46, also if the URL has a `connect_timeout` of its own. |
+| DB-07 | Its evidence lets `DbConnType::Postgresql` declare D S W in all builds. Its check for the writer is part of the admission and of the pool, see [section 3](#3-deployment-identity). |
 | PR 5 or 6 | Declare the `Writer` capability of the database in `src/provider.rs`. CFG-05 owns this declaration, and DB-07 the evidence for it. |
 | No package yet | `DATABASE_CONN_INIT` on a managed server. The admission would need the statements of the prepared release, and run them on its own connections before it verifies the deployment, and so before it takes the lock of DB-03. Both have to hold for what the statements leave behind, such as another `search_path`. |
 | IAM-05 | The auth-state store declares D S C |
@@ -406,7 +418,8 @@ pub(super) fn assemble(release: Release, env: ConfigBuilder, boot: &Independent)
 | DB-02, CFG-05 | Account for libpq home-directory defaults such as `~/.pgpass` and `~/.postgresql/`. Bound bootstrap so at most one connection attempt remains unfinished. | PR 4 |
 | CFG-03, OBS-01 | Document that the fingerprint excludes the values of Secret-classed paths and include the revision in the store refusal text | PR 5 |
 | BUS-03 | Test driver acceptance and construct listener TLS settings from the parsed `WriterUrl` | PR 6 |
-| DB-07 | PR #46 admits and validates `keepalives_count`, which is refused until then. `tokio-postgres` calls it `keepalives_retries`, so the listener has to map it and can't pass on the parameter of libpq. | PR 6 |
+| DB-07 | `keepalives_count` is accepted now. `tokio-postgres` calls it `keepalives_retries`, and the listener of BUS-03 translates it in the URL. A listener configuration that is built from the parsed `WriterUrl` has to do so too, and leave zero to the system. | PR 6 |
+| DB-07 | The TCP defaults of `for_libpq` aren't in the URL that the listener gets, so it needs limits of its own for a peer that says nothing. | PR 6, BUS-05 |
 
 ## 9. Work breakdown
 
@@ -507,7 +520,8 @@ A standalone server behaves as before, with the same output, files, statements a
 - **No `DATABASE_CONN_INIT`.** A release that sets it is refused, because the admission doesn't run it, see the decisions.
 - **The folders are only checked after the admission.** A replica without its data folder, web vault or temporary folder migrates the database and then ends, as `main` checks these where it does so for a standalone server.
 - There is no limit on a statement once the server is connected, other than those that DB-03 sets for each step.
-- A standby, or a database that is read-only, gives `migration: failed`, also if nothing is left to migrate. This is temporary. FND-05 has such a server wait. DB-07 adds the writer check in PR #46. Its retryable result, `bootstrap::MigrationError::NotWriter`, maps to waiting unready, which whichever of #45 and #46 merges second wires.
+- **The check for the writer is one for its role.** It can't tell two writable servers apart, so the one that was replaced has to be fenced, see [DB-07](DB-07-writer-changes.md).
+- **A connection that is lost in the conversion of the second factors** can still end the start with `migration: failed`. The code for it panics if it can't read them, as on a standalone server, and a release build can't go on after that. Nothing is stored then, and the next start converts them. Migrations and everything else in the admission are tried again.
 - **A wrong password looks like a database that can't be reached**: `database: unavailable` with exit code 1, after all attempts. FND-05 has only transient failures tried again, and a permanent one end the start at once. libpq reports both as text without an SQLSTATE, in the language of the server, and Diesel passes on nothing else. The attempts are limited by `DB_CONNECTION_RETRIES`, and the server isn't admitted meanwhile. The same goes for a database or a role that doesn't exist.
 - **The dotenv file can still be shown in one case.** dotenv reports a line that it can't parse with its text, and a value with a NUL byte ends in a panic that has it. A standalone server shows both, as before. A managed one only names the last line of the entry, if it knows by then that it is managed: from the environment of the process, or for a line that can't be parsed also from a line above it. If `VW_HA_CONFIG_MODE` is only in the file, and at or below the line that can't be parsed or anywhere in a file with a NUL byte, nothing has said so, as dotenv stops there. So set it in the environment of the process. A NUL byte in a file that can only be read once, such as a pipe, is shown too. The same goes for every error if the mode itself comes from a pipe by `VW_HA_CONFIG_MODE_FILE`, as only the selection may read that, which comes after dotenv.
 - **The check for a dotenv error understands the mode as the selection does**: both decode, trim and compare it with the same code. A mode that the selection takes for `standalone` shows the line as before this package. Any other content hides it, also where the selection will refuse it, such as `Managed`, an empty file or one with a byte-order mark. Such a server never starts, and may have been meant as a managed one. If the file can't be read there is no mode to go by, and the line is shown.
@@ -526,6 +540,13 @@ Integration tests in `tests/managed_startup.rs` (M), unit tests (U), tests with 
 | The identity is the first thing asked, and again in each step. One connection at a time until the admission is done. | F the same |
 | A server that waits says so at once, and doesn't serve | F `a server waits for the migrations of another…` |
 | Another deployment, or none: one connection, one statement, no table | F `a server that isn't for this database…`, D `a_managed_server_is_only_admitted_to_its_deployment` |
+| A standby that stays one: as many attempts as for a database that can't be reached, without the lock, a migration or a listener | F `that stays one…` |
+| The writer is killed in a migration of one server while another waits for the standby. After its promotion both go on and serve, and each migration is there once. | F `that is promoted…` |
+| The database stops being the writer between the two checks, and in a migration | F `a database that stops being the writer…` |
+| No reason to try again counts for another | U `setbacks_of_an_admission` |
+| A connection that is lost before, in and after a migration, and in the conversions | F `a server that loses its connection…` |
+| Only a lost connection is one: errors that say so, and one that is only found at the `COMMIT`, are failures. A standalone server tries none of them again. | D `a_step_that_loses_its_connection` |
+| The pool limits libpq and r2d2 to five seconds for a deployment, and keeps less | U `a_failover_is_not_outwaited`, `the_pool_connects_with_the_url_for_libpq`, D `each_new_connection_is_checked` |
 | The deployment changes while the server waits for the lock | D `the_deployment_is_checked_with_the_lock` |
 | Newer schema, no advisory locks, failed migration | D `a_managed_server_refuses_a_schema_that_it_cannot_serve`, F `a schema that this version can't serve` |
 | A failed conversion, which panics in a standalone server | F the same |
@@ -551,7 +572,7 @@ The last row covers what these tests do: each refusal, the start, the pool as it
 
 ### Mutants
 
-50 faults, each built and run alone. None survived. The six about how the mode is understood ran with the code as it is here, and the 14 about the order of the start, the signing key, both digests and inputs from a pipe right before that was changed. The others ran before the key was checked ahead of the admission. The letter says where a test is, as above. Most faults fail other tests too.
+71 faults, each built and run alone. None survived. The 21 about the writer, a lost connection, and the limits and parameters of a connection, which are the last in the table, ran with the code as it is here. The others ran with the code of the time: the six about how the mode is understood right before DB-07 was merged, the 14 about the order of the start, the signing key, both digests and inputs from a pipe right before those six, and the rest before the key was checked ahead of the admission. The second in the table ran again with the code as it is here. The letter says where a test is, as above. Most faults fail other tests too.
 
 | Mutant | Killed by |
 |---|---|
@@ -597,3 +618,15 @@ The last row covers what these tests do: each refusal, the start, the pool as it
 | The pool has no query logger | F `nothing secret is logged at any level` |
 | The line with the report isn't logged | F `two servers start at once…`, F `the fingerprint is that of the shared policy` |
 | `Config::database_url` has another text | M `offline_commands_do_not_connect` |
+| A database that isn't the writer counts as one that can't be reached, or as a failed migration (two) | D `a_managed_server_is_only_admitted_to_its_deployment`, F `that stays one…`, F `that is promoted…`, F `a database that stops being the writer…` |
+| The wait for the writer has no limit, as that for the lock | F `that stays one…` |
+| The wait for the writer has one round too many or never ends, or both reasons share one count (three) | U `setbacks_of_an_admission` |
+| The wait for the writer isn't reported, or each time (two) | F `that stays one…` |
+| The writer isn't checked before the lock is asked for | F `that stays one…` |
+| The writer isn't checked with the lock | F `a database that stops being the writer…` |
+| A lost connection fails the migration: always, if it was lost in the step, or if that was while the step was stored (three) | D `a_step_that_loses_its_connection`, F `a server that loses its connection…` |
+| A standalone server tries again too | D `a_lost_connection_releases_the_lock`, D `a_step_that_loses_its_connection` |
+| Each failed step is tried again | D `a_step_that_loses_its_connection`, D `a_managed_server_refuses_a_schema_that_it_cannot_serve` |
+| The pool waits longer than five seconds for a connection, in libpq or in r2d2 (two) | U `a_failover_is_not_outwaited` |
+| The limit of five seconds extends a shorter one, in libpq or in r2d2 (two) | U `the_pool_connects_with_the_url_for_libpq`, D `each_new_connection_is_checked` |
+| A `connect_timeout` in the URL drops the TCP defaults, or lets the certificate come from the home directory (two) | U `url_for_libpq` |

@@ -109,7 +109,7 @@ pub(crate) enum MigrationError {
     Held(Option<i32>),
     /// Managed startup reached a non-writer. Wait unready, then reconnect within the startup budget.
     NotWriter,
-    /// The database didn't answer before the step began.
+    /// The database didn't answer before the step began. Or a managed server lost its connection in a step.
     Unavailable(diesel::result::Error),
     /// The database has these migrations, which this build doesn't know, and `Incompatible::Refuse` was asked for.
     Unknown(Vec<String>),
@@ -308,6 +308,15 @@ pub(super) mod postgresql_lock {
                 is_done = true;
                 Ok(result)
             });
+            // Nothing of the step is stored, or all of it if only the answer to COMMIT was lost. The next connection of a
+            // managed server finds out which, as each step reads what is left to do. The driver itself knows whether it still
+            // has its connection, so this doesn't depend on what an error says.
+            if turns.deployment_id.is_some()
+                && matches!(result, Err(Rollback::Step(MigrationError::Failed(_)) | Rollback::Database(_)))
+                && let Err(lost) = postgresql(conn).version()
+            {
+                return Err(MigrationError::Unavailable(lost));
+            }
             match result {
                 Ok(result) => return Ok(result),
                 Err(Rollback::Step(e)) => return Err(e),
@@ -400,15 +409,28 @@ pub(crate) fn migrate(
 /// Brings the database of an independent bootstrap to the schema of this build, and its credentials to the current format.
 /// It only connects to the one that `DATABASE_URL` names, and changes nothing unless that belongs to the deployment.
 ///
-/// It returns once nothing is left to do and the connection is closed, or with why this server can't be admitted. While
-/// another server migrates it waits, without a limit. This runs before the logger, so what it has to say goes to stderr,
-/// and never has a text of the driver, which can name the host and the user.
+/// It returns once nothing is left to do and the connection is closed, or with why this server can't be admitted. This runs
+/// before the logger, so what it has to say goes to stderr, and never has a text of the driver, which can name the host and
+/// the user.
 pub(crate) fn admit(independent: &Independent) -> Result<(), Refusal> {
+    try_again(independent.db_attempts.get(), RETRY_INTERVAL, |wait| admit_once(independent, wait))
+}
+
+/// Calls `attempt` with how long it may wait for the lock, until it succeeds or it is no use to go on.
+///
+/// While another server migrates this waits without a limit. It only takes `attempts` that found no database, and as many
+/// that found one which isn't the writer. Neither counts for the other, so a failover can't use up what is left for an outage.
+pub(super) fn try_again(
+    attempts: u32,
+    interval: Duration,
+    mut attempt: impl FnMut(Duration) -> Result<(), Setback>,
+) -> Result<(), Refusal> {
     let mut failures = 0;
+    let mut read_only = 0;
     // The first round doesn't wait, so that somebody who watches is told at once
     let mut wait = Duration::ZERO;
     loop {
-        match admit_once(independent, wait) {
+        match attempt(wait) {
             Ok(()) => return Ok(()),
             Err(Setback::Held) => {
                 let text = "Another server is migrating the database, waiting until it is done";
@@ -417,10 +439,21 @@ pub(crate) fn admit(independent: &Independent) -> Result<(), Refusal> {
             }
             Err(Setback::Unavailable) => {
                 failures += 1;
-                if failures >= independent.db_attempts.get() {
+                if failures >= attempts {
                     return Err(Refusal::unavailable("database: unavailable"));
                 }
-                thread::sleep(RETRY_INTERVAL);
+                thread::sleep(interval);
+            }
+            Err(Setback::NotWriter) => {
+                if read_only == 0 {
+                    let text = "The database isn't the writer, waiting until it is";
+                    let _written = writeln!(io::stderr(), "{text}");
+                }
+                read_only += 1;
+                if read_only >= attempts {
+                    return Err(Refusal::unavailable("database: not the writer"));
+                }
+                thread::sleep(interval);
             }
             Err(Setback::Refused(refusal)) => return Err(refusal),
         }
@@ -432,9 +465,11 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Why one try of `admit` didn't get to the end.
 #[derive(Debug)]
-enum Setback {
+pub(super) enum Setback {
     /// Another server had the lock for the whole round. This isn't a failure.
     Held,
+    /// The database is a standby or read-only, and nothing was changed there.
+    NotWriter,
     Unavailable,
     Refused(Refusal),
 }
@@ -481,9 +516,8 @@ impl From<(MigrationError, &str)> for Setback {
     fn from((error, deployment_id): (MigrationError, &str)) -> Self {
         Self::Refused(match error {
             MigrationError::Held(_) => return Self::Held,
-            MigrationError::NotWriter
-            | MigrationError::Unavailable(_)
-            | MigrationError::Deployment(DeploymentError::Unavailable) => {
+            MigrationError::NotWriter => return Self::NotWriter,
+            MigrationError::Unavailable(_) | MigrationError::Deployment(DeploymentError::Unavailable) => {
                 return Self::Unavailable;
             }
             MigrationError::Deployment(e @ DeploymentError::Missing) => Refusal::config(format!(
