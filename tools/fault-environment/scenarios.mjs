@@ -164,8 +164,8 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
             FROM ciphers WHERE uuid = ${sqlLiteral(id)}`;
     }
 
-    function writeCipher(ledger, replica, { marker = randomUUID(), id, notes = null, expectedRejection } = {}) {
-        const json = { type: 2, name: encrypted(marker), notes, favorite: false, secureNote: { type: 0 } };
+    function writeCipher(ledger, replica, { marker = randomUUID(), id, notes = null, favorite = false, expectedRejection } = {}) {
+        const json = { type: 2, name: encrypted(marker), notes, favorite, secureNote: { type: 0 } };
         const effect = { kind: "cipher", marker, id, object: `cipher:${marker}`, content: fingerprint(cipherFields(json)),
             expectedRejection };
         return mutate(ledger, replica, effect, id ? "PUT" : "POST", id ? `/api/ciphers/${id}` : "/api/ciphers", { json },
@@ -503,13 +503,14 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         }
     });
 
-    await drill("a write refused after its cipher row committed is reported as rejected but present", async () => {
-        const ledger = lab.ledger("refused-after-commit");
-        // Creating a cipher commits its row, and later deletes any archive entry for it. Cut that second statement off.
-        const blocker = await lockTable("archives");
-        const pending = writeCipher(ledger, "A", { expectedRejection: true });
+    await drill("a write interrupted after its cipher insert rolls back its data and revision", async () => {
+        const ledger = lab.ledger("refused-before-commit");
+        // Favoriting writes a child row after inserting the cipher, inside the same transaction.
+        const before = (await sync("B")).profile.revisionDate;
+        const blocker = await lockTable("favorites");
+        const pending = writeCipher(ledger, "A", { favorite: true, expectedRejection: true });
         try {
-            await until("A waits for the table lock after its insert", async () => await lab.db.sql(
+            await until("A waits for the favorite write after its insert", async () => await lab.db.sql(
                 "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'vw-A' AND wait_event_type = 'Lock'") === "1");
             assert.equal(await lab.db.sql(`SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
                 WHERE application_name = 'vw-A' AND wait_event_type = 'Lock'`), "1");
@@ -518,7 +519,8 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
             await blocker.release();
             await Promise.allSettled([pending]);
         }
-        await record("refused-after-commit", ledger, ["rejected-but-present"]);
+        assert.equal((await sync("B")).profile.revisionDate, before);
+        await record("refused-before-commit", ledger, [absent]);
     });
 
     await drill("mail rejection, push failure and a file write fault leave distinguishable effects", async () => {
