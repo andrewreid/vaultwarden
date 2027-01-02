@@ -455,7 +455,7 @@ model write can reduce the count.
 | `DELETE /organizations/<org>/groups` | N, one `Group::delete` transaction per group | Same partial outcome. The identical retry aborts at the first already-deleted group (`Group not found`), so later groups remain. SQL DELETE itself being idempotent does not make this HTTP batch idempotent. |
 | `POST /organizations/<org>/users/invite` | One organization transaction per invited email; additional user/invitation SQL and compensating deletion on mail failure | Earlier invitations can remain when a later address or mail submission fails. It is not a single batch commit. |
 | `DELETE /organizations/<org>/users`; `PUT .../users/revoke`; `PUT .../users/restore`; `POST .../users/confirm`; `POST .../users/reinvite` | Up to N membership-save/delete organization transactions | These routes deliberately return per-member error results. Confirmation/restoration provision My Items inside the same organization transaction. Mail reinvites can perform no membership write. |
-| `PUT /organizations/<org>/policies/<type>` activating Single Organization / Two Factor policy | E membership-save organization gates during enforcement; policy save is separate SQL | A later enforcement failure can leave earlier members revoked. Policy/default-collection provisioning also has a separate boundary. This is a policy/account lifecycle follow-up. |
+| `PUT /organizations/<org>/policies/<type>` activating Single Organization / Two Factor policy | E membership-save organization gates during enforcement; policy save is separate SQL | A later enforcement failure can leave earlier members revoked. First Personal Ownership enablement and its default-collection provisioning now share one organization transaction; enforcement of Single Organization / Two Factor remains a policy/account lifecycle follow-up. |
 
 The two bulk deletion routes log their `CollectionDeleted` / `GroupDeleted` audit events **before** the individual
 model deletion transaction. A SQL failure can therefore leave an event for an undeleted object; retrying only the
@@ -693,3 +693,145 @@ and should remain mandatory. The PostgreSQL-only 1,000/5,000-member timing dimen
 performance lane while retaining a smaller mandatory authority/insertion-fence race; they are already skipped on
 SQLite and moving them would not help this leg. No such rearrangement was made. Existing slow fixtures remain
 explicitly enabled in this full run, preserving CI coverage.
+
+
+### Administrative provisioning and actor-scope review corrections
+
+The current PostgreSQL gate is `FOR NO KEY UPDATE` in all four administrative scope arms. Administrative
+membership insertion explicitly takes that gate; a child foreign-key `KEY SHARE` remains compatible. This removes
+the cycle in which an administrator held the organization `FOR UPDATE` while an editor held its membership and
+needed the organization's foreign-key reference. Collection/grant changes, member edits, My Items provisioning,
+and V2 member upgrades use the same administrative organization/membership order. V2 input is sorted by membership
+UUID before loading and writing members. Second-factor removal locks all of the account's existing memberships,
+then the account at `FOR NO KEY UPDATE`, before applying factor removal and possible policy revocations. MySQL's
+account prelock and SQLite's writer transaction remain unchanged.
+
+Ordinary organization item creation, sharing, and organization import use `OrganizationActor`: PostgreSQL fences
+only that actor's existing memberships in membership UUID order before object locks. It neither locks the
+organization parent nor scans or locks other actors' membership rows. This includes the actor's source and
+destination organizations during sharing. InnoDB still resolves the complete revision-recipient scope before its
+ordered user prelock; this new scope does not weaken that backend's account/FK protection.
+
+Confirmation, demotion, restoration, and first Personal Ownership policy enablement now commit their parent state
+and required My Items collections/grants in the same organization transaction. A provisioning error rolls back the
+parent state and all grants; no committed confirmation hint is sent for that failure. Confirmation mail retains its
+previous delivery-before-row-write behavior outside the transaction. With mail enabled, a preflight checks the
+accepted membership and policy, sends mail, then repeats the membership and policy checks under the transaction's
+fence. Mail delivery can therefore precede a subsequent database failure; it is not a commit acknowledgement.
+Collection provisioning does not retry a deadlock inside an already-open outer transaction, and preserves its typed
+last error so IAM-04 can return the exact temporary-unavailability response.
+
+For a mixed batch initially planned as entirely personal, a later selected item can move to an organization before
+its row lock is acquired. The batch then rolls back with the exact HTTP 503 contract, including `Retry-After: 5`
+and no-store. The server does not grow its membership lock set after owning an earlier cipher. A fresh request
+recomputes the plan; ordinary inaccessible shared items retain their permission/resync refusal.
+
+The personal-purge folder ordering hand-off remains: folder deletion is inside the all-or-nothing transaction,
+but the existing folder loading/deletion helper does not acquire the complete set in one ordered locking query.
+Two concurrent folder-only purges are exercised; that observed outcome does not establish a global folder-order
+contract. Adding an ordered set-lock helper is a separate follow-up, rather than changing the existing shared helper
+as part of this correction.
+
+Merged `origin/main` at `889185f6` using merge commit `1221386c`, with zero conflicts or hand-merged regions.
+DB-07's deployment-only writer verification, checkout caps, idle retirement and TCP defaults were retained.
+The diff of this merge in `src/db/mod.rs` leaves `RevisionScope`, authority preparation, and the transaction-local
+`SET LOCAL lock_timeout` statement unchanged. Performance comparisons below use immutable pre-merge executables
+and one frozen harness; final compile/baseline checks use the merged source.
+
+
+### Bounded long-coordinator diagnosis; push held
+
+This phase is diagnostic. It does not authorize merging the current performance regression, and no narrowing
+of production locks was implemented. Comparisons use the immutable pre-DB-07 executable built from the reviewed
+corrections at `af81908d`, with temporary PID, static route and native-thread diagnostic tags. The application
+runs on the macOS host (15 Rocket workers, blocking maximum 512); only PostgreSQL has a two-CPU container limit.
+The frozen mixed workload uses pool 24, 1,000 additional confirmed members, 256 accepted members and five real
+members (1,261 memberships initially), policies 3/5 and My Items. Each replay observes 35 seconds. One loop is
+removed per replay; all other jobs are retained. The four requested replays were run once each, with no retries.
+
+| Removed loop | Requests | Lock-timeout HTTP 503 | Typed ownership-plan HTTP 503 | Weighted host CPU busy |
+| --- | ---: | ---: | ---: | ---: |
+| Organization purge, replay 1 | 20,316 | 0 | 0 | 50.9% |
+| Organization purge, replay 2 | 19,594 | 0 | 1 | 58.8% |
+| Organization import, replay 1 | 21,314 | 0 | 1 | 53.9% |
+| Organization import, replay 2 | 19,941 | 0 | 2 | 53.0% |
+
+There were no pool-checkout failures or database error-message records in these four replays. The four 503s
+are independently witnessed ownership-plan invalidations in personal purge, taking 132–157 ms, with the exact
+temporary-unavailability response. They are not lock timeouts. Successful ordinary member edits numbered
+2,169 / 2,315 without organization purge (p50 29 / 31 ms, maximum 248 / 216 ms), and 1,487 / 1,816 without
+organization import (p50 34 / 41 ms, maximum 161 / 368 ms). With purge removed, import had 699 / 494 successes
+(p50 48 / 69 ms; maximum 134 / 190 ms). With import removed, purge had seven successes in each replay
+(p50 1,156 / 1,014 ms; maximum 1,736 / 1,281 ms).
+
+Both removals eliminate the observed lock-timeout convoy in this bounded sample. This is not a causal separation:
+these hosts were substantially quieter than the stalled full-workload hunt runs (about 98–100% busy). Full-workload
+head runs also sometimes completed without lock timeouts. The earlier bounded hunt had convoys in five of eight
+head replays: 72,361 requests, 49 typed lock-timeout 503s and four ownership-plan 503s; four interleaved base replays
+had 57,943 requests and no 503. Shared host pressure can amplify the lock convoy, but these results do not prove
+it is the sole cause. Removing import also prevents accumulated imported items from lengthening later purges.
+No further replay was run after the four-replay bound.
+
+### Long coordinator lock inventory and unimplemented options
+
+The following describes PostgreSQL application row locks. Ordinary INSERT/UPDATE/DELETE tuple locks and
+foreign-key `KEY SHARE` references apply in addition. All locks last until the enclosing transaction commits or
+rolls back; a five-second `lock_timeout` limits each acquisition wait, not the transaction's total duration.
+Nested `DbConn::transaction` calls reuse the outer coordinator and do not acquire another scope.
+
+| Coordinator | Explicit locks and writes | Invariant and duration |
+| --- | --- | --- |
+| Organization purge (`Cipher::purge_organization`) | Organization `FOR NO KEY UPDATE`; every existing organization membership `FOR NO KEY UPDATE` in membership UUID order; every selected cipher `FOR UPDATE` in cipher UUID order before deletion; deleted cipher children/attachments, then cipher DELETE; selected revision recipients' users `FOR NO KEY UPDATE` in UUID order, then revision UPDATE, last | Gate excludes administration and new membership insertion. Membership fences prevent concurrent editors/creators and authority changes. Cipher locks freeze edits, sharing, links and deletion; reload prevents resurrection. My Items classification follows cipher locks. The quiet 3,000-item purge previously measured 6.614 s; a loaded full-workload replay reached 7.891 s. Object deletion runs after commit. |
+| Organization import (`post_org_import`) | No organization gate and no all-member sweep. Only the actor's existing memberships `FOR NO KEY UPDATE`, UUID ordered; fresh membership read; inserted collections, optional Manage grants, folders, ciphers and companions; assigned folder references `FOR SHARE`; revision users last | Actor fences stabilize confirmed membership and collection/grant authority against administrators and factor-policy revocation. `Collection::lock` and `Membership::lock_by_user_and_org` are plain reads here; their protection comes from the coordinator fence, not additional collection/member locking SQL. Inserted-row locks grow with import size. A long importer can hold its membership while an administrator waits for it after obtaining the gate and some earlier memberships, propagating a convoy. Earlier isolated 3,000-item import measured 5.405 s with no member-edit 503; loaded replays also hit a 15 s client deadline, which does not establish whether the transaction later committed. |
+| Bulk collection assignment (both aliases) | Organization gate and all memberships as for purge; sorted selected ciphers `FOR UPDATE`; destination collection validation is a plain read; links changed under their cipher parent; revisions last | Whole-batch authorization and links are atomic. Work grows with selected ciphers and assignments. Gate/fences freeze destination authority; cipher locks serialize item-side assignment and deletion. Unrelated members are currently blocked for the whole batch. |
+| Collection deletion | Collection scope obtains the organization gate and all memberships; DELETE of matching cipher-collection links, direct/group grants and collection; users last | It does not lock each affected cipher first. The broad membership fence is what drains editors and freezes their authority before link removal. Dropping this fence alone would invalidate that protection. Work grows with link/grant count. Bulk collection deletion invokes these transactions separately. |
+| Bulk share, trash, restore, archive, hard delete and move | Actor memberships when shared items are involved, then selected cipher parents in UUID order; child writes; folder references after ciphers; users last. Bulk share uses actor scope. No organization gate/all-member sweep | Selected-item contention is inherent to all-or-nothing batch semantics. Ordinary edits of other ciphers need not wait on those cipher locks, although same-actor membership fences still conflict. No extra broad administrative lock is needed merely to count revisions. |
+| Personal import/purge and folder deletion | Personal import writes new rows in one user scope. Personal purge locks selected cipher parents, deletes children and folders, then users last. Folder delete locks its folder and removes its links. No organization gate | Size-dependent transactions remain atomic. The previously recorded personal-purge ordered-folder-set follow-up remains open; this phase makes no new folder-order claim. |
+
+For purge, the all-member fence is not intrinsically needed for final revision accounting: recipients are already
+queued and written in the final DB-04 users-last phase. Holding the organization gate excludes administrative
+membership, grant, policy and My Items provisioning changes. Holding the actor's own membership prevents its
+owner authorization from being revoked by paths such as factor-policy enforcement. Each selected cipher's row
+lock plus fresh reload can serialize edits/deletions and its link changes. Other members' independent authority
+changes advance their own revisions; exact snapshot-recipient behavior still needs races before changing scope.
+
+However, narrowing the scope alone is incorrect. `CollectionCipher::delete_all_shared_by_organization` currently
+deletes every link into an ordinary shared collection in the organization, without filtering cipher IDs. With
+ordinary creators allowed to proceed, a new post-selection cipher can commit with links and survive the purge's
+selected-cipher deletion, but then lose those links to the global cleanup. A concurrent personal-to-organization
+share has the same issue. The cleanup must be restricted to the locked, protected My Items ciphers from the purge's
+selection; new unselected items must survive with their companions. This is an invariant requirement for the
+proposed change, not a failure observed under the current all-member fence.
+
+Unimplemented options, in increasing scope:
+
+- Keep the current fences: no new correctness gap, but known organization-wide throughput regression and long
+  administrative waits remain. Increasing timeout or retrying would not remove that blocking and was not done.
+- Give purge a dedicated scope: gate plus actor's membership, retaining authority-org bookkeeping, existing sorted
+  cipher locks and final users-last revisions; also restrict shared-link cleanup to the selected protected cipher
+  IDs (respect backend bind limits). Keep MySQL's whole-recipient user prelock and SQLite's writer transaction.
+  This permits unaffected creates/edits while preserving an atomic selection cutoff. Selected item edits and other
+  administrators still wait, and large purges still hold many cipher locks. Required proof: post-selection create
+  and share keep links; selected-item edits/deletes cannot resurrect rows; My Items stay protected; owner revocation,
+  revision recipients and the exact 503 contract remain correct. Reusing membership scope directly is insufficient:
+  its PostgreSQL authority-org bookkeeping and MySQL recipient scope are different.
+- Separately move bulk collection assignment to actor authority fencing, keeping sorted cipher locks. Its link writes
+  already have selected parents, so it lacks purge's global-cleanup hazard, but needs destination revocation, both
+  aliases, multi-actor and revision tests. This does not make collection deletion safe to narrow: that coordinator
+  needs an affected-cipher locking plan before its link deletion can run concurrently with editors.
+- Reduce purge/import statement count with set-based database work while retaining one commit. This can reduce hold
+  time but costs a larger model refactor: preserve My Items, audience accounting, bind limits, attachment-byte
+  cleanup and every backend's failure behavior. It does not itself remove a broad membership fence.
+
+Removing import's actor fence would reopen access-revocation races; releasing it before commit is not a smaller
+safe change. Splitting purge/import into batch commits violates their current atomicity requirement. Actor-first
+reordering of an administrative all-membership sweep would conflict with the binding membership UUID order;
+no such exception was introduced. No proposed narrowing or performance tuning was implemented in this phase.
+
+Final merged-source compilation passed all five feature configurations: main tests 297 passed/34 ignored for
+`sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode`, 289/34 for all three engines, 260/3 for SQLite,
+208/3 for MySQL and 233/32 for PostgreSQL. Every configuration also passed its additional writer/doctest suites;
+Clippy and executable build passed. Four focused new PostgreSQL coordinator cases (36 runner passes including
+subtests) passed. Final full baseline continuation was interrupted to prioritize this bounded diagnosis; it is
+incomplete, not a completed all-backend validation. The new reviewer/own mutation reruns were not executed in this
+phase. Historical tests and mutants above describe their original heads and are not relabelled as merged-head runs.

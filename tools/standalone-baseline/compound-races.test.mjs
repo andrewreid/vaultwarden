@@ -796,11 +796,11 @@ test("DB-06 member edits serialize with collection edits and bulk access", needs
     for (const route of ["collection", "bulk"]) await t.test(route, async () => {
         const trips = await a.proxy.record(async () => {
             await writeMustFence(t, f, /^SELECT "users_organizations"\."uuid".*user_uuid.*FOR NO KEY UPDATE/s, edit,
-            () => route === "collection"
-                ? ownerB.call("PUT", `/api/organizations/${org}/collections/${collection}`, {
+                () => route === "collection"
+                    ? ownerB.call("PUT", `/api/organizations/${org}/collections/${collection}`, {
                     name: encrypted("concurrent edit"), externalId: null, groups: [], users: [grant],
                 })
-                : ownerB.call("POST", `/api/organizations/${org}/collections/bulk-access`, {
+                    : ownerB.call("POST", `/api/organizations/${org}/collections/bulk-access`, {
                     collectionIds: [collection], groups: [], users: [grant],
                 }));
         });
@@ -1115,7 +1115,7 @@ test("DB-06 demotion restoration and ownership policy provision My Items atomica
             (SELECT user_uuid FROM users_organizations WHERE uuid='${membership}')`);
         const before = await state();
         const action = () => kind === "demotion" ? edit(2) : kind === "restoration"
-            ? owner.call("PUT", `/api/organizations/${org}/users/${membership}/restore`, { defaultUserCollectionName: encrypted("My Items") })
+            ? owner.call("PUT", `/api/organizations/${org}/users/${membership}/restore/vnext`, { defaultUserCollectionName: encrypted("My Items") })
             : policy(5);
         const fail = a.proxy.interrupt("fail", /^INSERT INTO "collections"/);
         let denied;
