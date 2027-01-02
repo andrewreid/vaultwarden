@@ -1,42 +1,20 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
+import { event, expectStatus, quiet, sqlLiteral, startBusLab } from "./bus-lab.mjs";
 import { reconcile } from "./ledger.mjs";
 
 const exec = promisify(execFile);
 const contract = "api::notifications::tests::postgres_bus_satisfies_publish_contract";
 const writerProbe = "api::notifications::postgres::tests::postgres_bus_writer_probe_rejects_read_only";
 const drainProbe = "api::notifications::postgres::tests::postgres_bus_shutdown_drains_healthy_publications";
-const replica = "api::notifications::postgres::tests::postgres_bus_lab_replica";
-const sqlLiteral = (value) => `'${value.replaceAll("'", "''")}'`;
-const shellArg = (value) => `'${value.replaceAll("'", "'\\''")}'`;
-const event = (frame) => frame[4]?.[0];
 const cipher = (id) => (frame) => event(frame)?.Payload?.Id === id;
 const refresh = (frame) => event(frame)?.Type === 5;
-
-function expectStatus(answer, status) {
-    assert.equal(answer.status, status);
-    return answer.body;
-}
-
-async function quiet(hub, duration = 500) {
-    const deadline = performance.now() + duration;
-    while (performance.now() < deadline) {
-        try {
-            const frame = await hub.next(deadline - performance.now());
-            assert.equal(frame[0], 6, "unexpected delivery during quiet window");
-        } catch (error) {
-            if (error.message !== "Timed out waiting until the hub sends a message") throw error;
-            break;
-        }
-    }
-}
 
 async function nextEvent(hub, until) {
     let match;
@@ -50,39 +28,8 @@ async function nextEvent(hub, until) {
 }
 
 test("BUS-03 PostgreSQL transport on two replicas", { timeout: 180_000 }, async (t) => {
-    assert.ok(process.env.VW_BASELINE_TEST_BIN, "set VW_BASELINE_TEST_BIN to the PostgreSQL-feature vaultwarden test binary");
-    const bin = resolve(process.env.VW_BASELINE_TEST_BIN);
-    const scratch = mkdtempSync(join(tmpdir(), "vw-bus03-"));
-    const wrapper = join(scratch, "vaultwarden");
-    writeFileSync(wrapper, `#!/bin/sh\nexec ${shellArg(bin)} --exact ${replica} --ignored --nocapture\n`, { mode: 0o700 });
-    process.env.VW_BASELINE_BIN = wrapper;
-    const { Lab } = await import("./lab.mjs");
-    const { Hub, PASSWORD_HASH, Recorder, encrypted, signUp, until, upgradeStatus } = await import("../standalone-baseline/lib.mjs");
-    const lab = new Lab();
-    let interrupted = false;
-    const interrupt = (code) => {
-        if (interrupted) return;
-        interrupted = true;
-        void lab.close().then(() => process.exit(code), () => process.exit(1));
-    };
-    const sigint = () => interrupt(130);
-    const sigterm = () => interrupt(143);
-    process.on("SIGINT", sigint);
-    process.on("SIGTERM", sigterm);
-    process.once("exit", (code) => {
-        rmSync(scratch, { recursive: true, force: true });
-        if (!code && !lab.keepEvidence) rmSync(lab.evidence, { recursive: true, force: true });
-        else process.stderr.write(`BUS-03 evidence at ${lab.evidence}\n`);
-    });
-    t.after(async () => {
-        try { await lab.close(); }
-        finally {
-            process.off("SIGINT", sigint);
-            process.off("SIGTERM", sigterm);
-        }
-    });
-    await lab.start();
-    const pushEnabled = lab.pushEnabled ?? (process.platform === "linux");
+    const { lab, client, bin, scratch, pushEnabled, pid, withStalledNotify } = await startBusLab(t, "BUS-03");
+    const { Hub, PASSWORD_HASH, Recorder, encrypted, signUp, until, upgradeStatus } = client;
 
     await t.test("publish contract, writer probe and graceful drain through real PostgreSQL", async () => {
         const writer = new URL(lab.db.url("contract"));
@@ -109,8 +56,7 @@ test("BUS-03 PostgreSQL transport on two replicas", { timeout: 180_000 }, async 
     const enrollment = lab.ledger("bus-03-enrollment");
     class Enrollment extends Recorder {
         call(actor, method, path, options) {
-            const writerProbe = "api::notifications::postgres::tests::postgres_bus_writer_probe_rejects_read_only";
-const replica = this.server === lab.server("A") ? "A" : "B";
+            const replica = this.server === lab.server("A") ? "A" : "B";
             return lab.call(replica, method, path, options, { ledger: enrollment, effect: { kind: path, actor } });
         }
     }
@@ -132,12 +78,6 @@ const replica = this.server === lab.server("A") ? "A" : "B";
         return lab.call(replica, "POST", path, { ...auth, json: org ? { cipher: note, collectionIds: collections } : note }, {
             ledger, effect: { kind: "cipher", marker, object: marker }, witness: ({ id }) => ({ id }),
         });
-    };
-    const pid = async (replica, role) => {
-        const rows = await lab.db.sql(`SELECT pid FROM pg_stat_activity WHERE application_name = 'vw-${replica}-bus-${role}'`);
-        if (!rows) return undefined;
-        assert.match(rows, /^\d+$/, `one dedicated ${role} session on ${replica}`);
-        return Number(rows);
     };
     const account = expectStatus(await lab.call("B", "GET", "/api/accounts/profile", auth), 200);
     const pushCount = (id) => lab.push?.submissions.filter(({ path, item }) => path === "/relay/push/send" && item === id).length ?? 0;
@@ -240,13 +180,8 @@ const replica = this.server === lab.server("A") ? "A" : "B";
 
     await t.test("a stalled NOTIFY session does not hold the write or local hint", async (ctx) => {
         const [onA, onB] = await Promise.all([hub("A", ctx), hub("B", ctx)]);
-        const stalled = await pid("A", "publish");
-        assert.ok(stalled);
-        const definition = await lab.db.sql("SELECT pg_get_functiondef('pg_catalog.pg_notify(text,text)'::regprocedure)");
-        // Only the publisher's statement is delayed. The request pool and listener can still use the writer.
-        await lab.db.sql(`CREATE OR REPLACE FUNCTION pg_catalog.pg_notify(text, text)
-            RETURNS void LANGUAGE SQL VOLATILE AS $$ SELECT pg_sleep(10) $$`);
-        try {
+        assert.ok(await pid("A", "publish"));
+        await withStalledNotify(async () => {
             const start = performance.now();
             const item = expectStatus(await write("A"), 200);
             const elapsedMs = Math.round(performance.now() - start);
@@ -255,10 +190,7 @@ const replica = this.server === lab.server("A") ? "A" : "B";
             expectStatus(await lab.call("B", "GET", `/api/ciphers/${item.id}`, auth), 200);
             await until("the publisher deadline expires", () => lab.server("A").log.includes("notification publication failed; refresh pending"), 5_000);
             lab.event("bus-03-stalled-notify", { acknowledgedMs: elapsedMs });
-        } finally {
-            await lab.db.sql(definition);
-            await lab.db.sql(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = ${stalled}`);
-        }
+        });
         assert.ok(refresh(await nextEvent(onB, until)), "a failed publication signals a gap to peers");
     });
 
@@ -290,8 +222,8 @@ const replica = this.server === lab.server("A") ? "A" : "B";
         assert.equal(await upgradeStatus(`${lab.server("A").url}/notifications/hub?access_token=${editor.token}`), 404);
         const onB = await hub("B", ctx);
         const item = expectStatus(await write("A"), 200);
-        assert.equal(pushCount(item.id), Number(pushEnabled));
         await quiet(onB);
+        assert.equal(pushCount(item.id), Number(pushEnabled));
         assert.equal(await pid("A", "publish"), undefined, "the disabled origin has not published");
         lab.event("bus-03-disabled-websocket", { pushed: pushEnabled, published: false });
     });

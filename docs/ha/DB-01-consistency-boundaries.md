@@ -602,7 +602,8 @@ to cut. The sequences are those of the same code, so the gaps between the writes
   deleting a Send and deleting an attachment. Neither order is right by itself. A reserved attachment and a complete one
   have the same row. Flip one line.
 - **BUS-04** What is sent before its write, or although it failed: removing and confirming a member, a password change,
-  a recovery by an organization, a reserved attachment.
+  a recovery by an organization, a reserved attachment. [Done](BUS-04-forward-committed-events.md#producers) for the
+  notifications. The events and mails of these operations are DB-06's.
 - **AVL-01** Writes by operation are in the tables above, and the `GET` routes that write [with the
   logins](#login-refresh-and-sync). Most reads need no write, but the list of emergency contacts can make some, a
   refresh needs two, and a new session one or two. Access to a Send is a write. A server that can only read can answer a

@@ -322,6 +322,25 @@ impl Drop for DbPool {
 }
 
 impl DbPool {
+    /// A fault fixture owns a single checkout and never starts a background replacement when
+    /// it returns broken. This lets its process finish with every libpq operation joined by
+    /// the Tokio runtime, before the native libraries run their process exit handlers.
+    #[cfg(all(test, postgresql))]
+    pub(crate) fn job_fault_fixture(url: &str) -> Self {
+        let pool = Pool::builder()
+            .max_size(1)
+            .min_idle(Some(0))
+            .connection_timeout(Duration::from_secs(2))
+            .build(DbConnManager::new(url))
+            .unwrap_or_else(|_| panic!("could not open the fault fixture pool"));
+        Self {
+            pool: Some(pool),
+            semaphore: Arc::new(Semaphore::new(1)),
+            #[cfg(mysql)]
+            mysql: None,
+        }
+    }
+
     /// The database bootstrap of a standalone server: for the configured database URL, guess its type, run migrations,
     /// create pool, and return it. Each try of `retry_db` starts from the beginning.
     ///

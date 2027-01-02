@@ -503,7 +503,10 @@ async fn delete_sso_user(user_id: UserId, token: AdminToken, conn: DbConn) -> Em
 #[post("/users/<user_id>/deauth", format = "application/json")]
 async fn deauth_user(user_id: UserId, _token: AdminToken, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
     let mut user = get_user_or_404(&user_id, &conn).await?;
+    user.reset_security_stamp(&conn).await?;
+    user.save(&conn).await?;
 
+    // Before the devices are gone, as the push depends on them
     nt.send_logout(&user, None, &conn).await;
 
     if CONFIG.push_enabled() {
@@ -515,10 +518,7 @@ async fn deauth_user(user_id: UserId, _token: AdminToken, conn: DbConn, nt: Noti
         }
     }
 
-    Device::delete_all_by_user(&user.uuid, &conn).await?;
-    user.reset_security_stamp(&conn).await?;
-
-    user.save(&conn).await
+    Device::delete_all_by_user(&user.uuid, &conn).await
 }
 
 #[post("/users/<user_id>/disable", format = "application/json")]
@@ -527,13 +527,11 @@ async fn disable_user(user_id: UserId, _token: AdminToken, conn: DbConn, nt: Not
     user.reset_security_stamp(&conn).await?;
     user.enabled = false;
 
-    let save_result = user.save(&conn).await;
+    user.save(&conn).await?;
 
     nt.send_logout(&user, None, &conn).await;
 
-    Device::delete_all_by_user(&user.uuid, &conn).await?;
-
-    save_result
+    Device::delete_all_by_user(&user.uuid, &conn).await
 }
 
 #[post("/users/<user_id>/enable", format = "application/json")]

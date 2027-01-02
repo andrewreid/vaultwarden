@@ -1090,14 +1090,14 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
     )
     .await?;
 
-    let save_result = user.save(&conn).await;
+    user.save(&conn).await?;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
     // Adding the device uuid will prevent this.
     nt.send_logout(&user, Some(&headers.device), &conn).await;
 
-    save_result
+    Ok(())
 }
 
 fn set_kdf_data(user: &mut User, data: &KDFData) -> EmptyResult {
@@ -1995,13 +1995,11 @@ async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
     data.validate(&mut user, &conn).await?;
 
     user.reset_security_stamp(&conn).await?;
-    let save_result = user.save(&conn).await;
+    user.save(&conn).await?;
 
     nt.send_logout(&user, None, &conn).await;
 
-    Device::delete_all_by_user(&user.uuid, &conn).await?;
-
-    save_result
+    Device::delete_all_by_user(&user.uuid, &conn).await
 }
 
 #[derive(Deserialize)]
@@ -2122,11 +2120,11 @@ async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn,
 
     user.set_password(&data.new_master_password_hash, Some(data.key), true, None, &conn).await?;
 
-    let save_result = user.save(&conn).await;
+    user.save(&conn).await?;
 
     nt.send_logout(&user, None, &conn).await;
 
-    save_result
+    Ok(())
 }
 
 #[post("/accounts/verify-email")]

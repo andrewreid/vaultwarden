@@ -27,7 +27,7 @@ const NOW = {
     "item delete, interrupted": TARGET, // DB-06
     "organization creation, interrupted": CURRENT, // DB-06
     "collection access, interrupted": CURRENT, // DB-06
-    "member removal, failed": CURRENT, // DB-06
+    "member removal, failed": TARGET, // BUS-04
     "member revocation, revision lost": TARGET, // DB-04
     "import, revision lost": TARGET, // DB-04
     "import, answer to the commit lost": TARGET, // DB-04
@@ -295,7 +295,8 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         leaves(
             "password change, interrupted",
             { loggedOut, refresh: (await second.refresh()).status },
-            { current: { loggedOut: true, refresh: 400 }, target: { loggedOut: false, refresh: 200 } },
+            // BUS-04 took the logout away that came although the password was not saved
+            { current: { loggedOut: false, refresh: 400 }, target: { loggedOut: false, refresh: 200 } },
         );
     });
 
