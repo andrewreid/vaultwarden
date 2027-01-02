@@ -237,6 +237,7 @@ impl EmergencyAccess {
         self.last_notification_at = Some(date.to_owned());
         date.clone_into(&mut self.updated_at);
 
+        let tries = conn.max_tries(10);
         conn.run(move |conn| {
             crate::util::retry(
                 || {
@@ -244,7 +245,7 @@ impl EmergencyAccess {
                         .set((emergency_access::last_notification_at.eq(date), emergency_access::updated_at.eq(date)))
                         .execute(conn)
                 },
-                10,
+                tries,
             )
             .map_res("Error updating emergency access status")
         })

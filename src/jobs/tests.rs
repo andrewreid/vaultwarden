@@ -166,7 +166,7 @@ async fn occurrences(schedule: &str, ticks: &[&str]) -> Vec<Vec<DateTime<Utc>>> 
     let (clock, _sleeps) = TestClock::new("2026-06-15T00:00:00Z");
     let (store, mut events) = TestStore::new();
     let jobs = vec![(Job::PurgeSends, schedule.parse().unwrap())];
-    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_| Ok(()));
+    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_, _| Ok(()));
     let mut all = Vec::new();
     for now in ticks {
         clock.set(now);
@@ -253,7 +253,7 @@ async fn each_job_has_its_own_reading_and_its_own_last_tick() {
     clock.step = Duration::from_millis(600);
     let (store, mut events) = TestStore::new();
     let jobs = vec![every_second(Job::PurgeSends), every_second(Job::EventCleanup)];
-    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_| Ok(()));
+    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_, _| Ok(()));
 
     // Read at 0.8 s and 1.4 s. The second job doesn't take the first one's reading for its own last tick.
     assert!(scheduler.tick().is_empty());
@@ -279,7 +279,7 @@ async fn jobs_are_dispatched_in_their_order() {
     let (clock, _sleeps) = TestClock::new("2026-06-15T00:00:00Z");
     let (store, mut events) = TestStore::new();
     let jobs = Job::ALL.map(every_second).into();
-    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_| Ok(()));
+    let mut scheduler = Scheduler::new(clock.clone(), store, jobs, async |_, _| Ok(()));
     assert!(scheduler.tick().is_empty());
     clock.advance(Duration::from_secs(1));
     for run in scheduler.tick() {
@@ -298,7 +298,7 @@ async fn events_of(
     let (mut store, mut events) = TestStore::new();
     store.refusal = refusal;
     let events_of_handler = store.events.clone();
-    let handler = move |job| {
+    let handler = move |job, _lease| {
         let (events, outcome) = (events_of_handler.clone(), outcome.clone());
         events.send(Event::Called(job)).unwrap();
         async move {
@@ -351,10 +351,11 @@ async fn nothing_runs_without_a_claim() {
 /// That holds for any time, unlike what can be seen by waiting.
 #[test]
 fn a_poll_interval_of_zero_builds_and_keeps_nothing() {
+    type Handler = fn(Job, Option<Lease>) -> std::future::Ready<EmptyResult>;
     let (held, mut kept) = unbounded_channel::<()>();
     start(
         || 0,
-        move || -> Scheduler<SystemClock, LocalJobStore, fn(Job) -> std::future::Ready<EmptyResult>> {
+        move || -> Scheduler<SystemClock, LocalJobStore, Handler> {
             held.send(()).unwrap();
             unreachable!()
         },
@@ -423,7 +424,7 @@ async fn the_scheduler_ticks_first_then_sleeps_and_never_waits_for_a_run() {
     let release = Arc::new(Semaphore::new(0));
     let handler = {
         let (events, release) = (store.events.clone(), Arc::clone(&release));
-        move |job| {
+        move |job, _lease| {
             let (events, release) = (events.clone(), Arc::clone(&release));
             async move {
                 events.send(Event::Handled(job)).unwrap();
@@ -862,7 +863,7 @@ mod limits {
     async fn run_job_by(clock: &TestClock, job: Job, pool: &DbPool) {
         let handler = {
             let (clock, pool) = (clock.clone(), pool.clone());
-            move |job: Job| HANDLER_CLOCK.scope(clock.clone(), job.run(pool.clone()))
+            move |job: Job, _lease| HANDLER_CLOCK.scope(clock.clone(), job.run(pool.clone()))
         };
         *clock.now.lock().unwrap() -= TimeDelta::seconds(1);
         let mut scheduler = Scheduler::new(clock.clone(), LocalJobStore, vec![every_second(job)], handler);
@@ -1077,7 +1078,7 @@ fn store_errors_are_logged() {
         let (mut store, _events) = TestStore::new();
         store.refusal = Some(Err(JobStoreError::Unavailable));
         let job = Job::PurgeSends;
-        execute(store.clone(), job, store.claim(run_of(job, "2026-06-15T10:00:00Z")), |_| ready(Ok(()))).await;
+        execute(store.clone(), job, store.claim(run_of(job, "2026-06-15T10:00:00Z")), |_, _| ready(Ok(()))).await;
         assert!(
             LOGGER
                 .0
@@ -1090,7 +1091,7 @@ fn store_errors_are_logged() {
         store.end_error = Some(JobStoreError::Ambiguous);
         for success in [true, false] {
             LOGGER.0.lock().unwrap().clear();
-            execute(store.clone(), job, store.claim(run_of(job, "2026-06-15T10:00:00Z")), |_| {
+            execute(store.clone(), job, store.claim(run_of(job, "2026-06-15T10:00:00Z")), |_, _| {
                 ready(if success {
                     Ok(())
                 } else {
