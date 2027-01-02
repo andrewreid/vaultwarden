@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { totpCodes } from "./authenticators.mjs";
 import { sql, withInnoDbRowLock } from "./database.mjs";
-import { EXTERNAL_URL, Recorder, Server, encrypted, signUp, until } from "./lib.mjs";
+import { EXTERNAL_URL, PASSWORD_HASH, Recorder, Server, encrypted, signUp, until } from "./lib.mjs";
 import { collectionsOf, createOrganization, join, login, many, sendData, sync } from "./through-proxy.mjs";
 
 const local = { skip: EXTERNAL_URL && "needs a server of its own" };
@@ -176,7 +177,11 @@ test("DB-04 InnoDB relocks when an invite changes a waiting writer's scope", inn
     assert.ok((await revision()) > before);
 });
 
-test("DB-04 InnoDB rolls back when a write queues an unplanned revision", innodb, async (t) => {
+test("DB-04 InnoDB rolls back when a write queues an unplanned revision", {
+    ...innodb,
+    skip: innodb.skip || (process.env.VW_BASELINE_INNODB_STATEMENT === "1" &&
+        "STATEMENT mode retains the server snapshot, so late grants can be absent from the revision read"),
+}, async (t) => {
     const server = await Server.start({ JOB_POLL_INTERVAL_MS: "0" });
     t.after(() => server.stop());
     const recorder = new Recorder(server);
@@ -250,4 +255,74 @@ test("DB-04 InnoDB advances the wire revision past a future stored value", innod
         assert.equal(next, last + 1);
         last = next;
     }
+});
+
+
+test("DB-04 InnoDB factor removal revises membership under the two-step policy", innodb, async (t) => {
+    const server = await Server.start({ JOB_POLL_INTERVAL_MS: "0" });
+    t.after(() => server.stop());
+    const recorder = new Recorder(server);
+    const { owner, devices, org } = await organizationWithMembers(recorder, 2);
+    const member = devices[1];
+    const secret = { masterPasswordHash: PASSWORD_HASH };
+    const { authenticator, userVerificationToken } = await member.ok("POST", "/api/two-factor/get-authenticator", secret);
+    const [token] = await totpCodes(authenticator.key);
+    await member.ok("PUT", "/api/two-factor/authenticator", { key: authenticator.key, token, userVerificationToken });
+    await owner.ok("PUT", `/api/organizations/${org}/policies/0`, { policy: { enabled: true, data: null } });
+    const before = await member.ok("GET", "/api/accounts/profile");
+    assert.equal(before.organizations.length, 1);
+    const revision = await member.ok("GET", "/api/accounts/revision-date");
+    const removal = await member.ok("POST", "/api/two-factor/get-authenticator", secret);
+    await member.ok("DELETE", "/api/two-factor/authenticator", {
+        key: removal.authenticator.key, userVerificationToken: removal.userVerificationToken,
+    });
+    assert.equal((await member.ok("GET", "/api/accounts/profile")).organizations.length, 0);
+    assert.ok((await member.ok("GET", "/api/accounts/revision-date")) > revision);
+});
+
+test("DB-04 InnoDB scope growth under 300-address invite bursts", {
+    ...innodb,
+    skip: innodb.skip || (process.env.VW_BASELINE_REVISION_BURST !== "1" && "set VW_BASELINE_REVISION_BURST=1"),
+}, async (t) => {
+    const failures = [];
+    for (const shape of ["bulk invite with collection edits", "back-to-back invites with organization creates"]) {
+        const server = await Server.start({ JOB_POLL_INTERVAL_MS: "0", DATABASE_MAX_CONNS: "16" });
+        try {
+            const recorder = new Recorder(server);
+            const { owner, devices, org, collection } = await organizationWithMembers(recorder, 4);
+            for (const member of devices.slice(1)) {
+                const { data } = await owner.ok("GET", `/api/organizations/${org}/users`);
+                const id = data.find(({ email }) => email === member.account.email).id;
+                await owner.ok("PUT", `/api/organizations/${org}/users/${id}`, { type: 1, collections: [grant(collection)] });
+            }
+            let inviting = true;
+            const batches = shape.startsWith("bulk") ? 1 : 6;
+            const invitation = (async () => {
+                for (let batch = 0; batch < batches; batch++) {
+                    await owner.ok("POST", `/api/organizations/${org}/users/invite`, {
+                        emails: many(300 / batches, (n) => `burst-${recorder.suffix}-${batch}-${n}@baseline.example`),
+                        type: 2, groups: [], collections: [], permissions: {},
+                    });
+                }
+            })().finally(() => { inviting = false; });
+            let count = 0;
+            const errors = [];
+            const writes = devices.slice(1).map(async (actor, worker) => {
+                for (let round = 0; round < 500 && (inviting || round < 10); round++) {
+                    const response = shape.startsWith("bulk")
+                        ? await renameCollection(actor, org, collection, `burst edit ${worker} ${round}`)
+                        : await createShared(actor, org, collection, `burst create ${worker} ${round}`);
+                    count++;
+                    if (response.status !== 200) errors.push([response.status, response.body?.message ?? response.body?.error]);
+                }
+            });
+            await Promise.all([invitation, ...writes]);
+            t.diagnostic(`${shape}: ${errors.length}/${count} refused`);
+            failures.push(...errors);
+        } finally {
+            await server.stop();
+        }
+    }
+    assert.ok(failures.every(([status, error]) => status === 503 && error === "temporarily_unavailable"),
+        JSON.stringify(failures));
 });

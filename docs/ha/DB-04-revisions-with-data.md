@@ -29,7 +29,7 @@ the current membership, the actor and explicit incoming users. That bounds both 
 collections and groups. Collection access removal also locks existing direct grantees. Versioned access upgrades scope
 to the members being updated. Emergency access locks both ends of the grant. Nested writes queue their actual
 recipients. After acquiring the locks, the outer transaction resolves the scope again. If it grew during the wait,
-the transaction rolls back and starts again, up to three attempts, before any data write. The revision guard still
+the transaction rolls back and starts again, up to eight attempts, before any data write. The revision guard still
 aborts a write that discovers an unplanned recipient after this validation.
 The prelock serializes writes that share a user. In alternating MariaDB probes, same-user folder creation fell from
 995 and 1,699 requests per second to 711 and 806. That throughput cost is accepted to avoid foreign-key lock upgrades
@@ -123,3 +123,43 @@ their model transaction returns. Organization purge now collects attachments in 
 them after COMMIT. Invitation mail and events remain after the invitation transaction returns. Events and
 notifications on shared cipher edits remain after the transaction returns. No file, remote service or mail call
 remains inside these organization-prelock transaction bodies.
+
+
+## Scope contention and snapshot limits
+
+Exhausting eight scope-growth attempts returns HTTP 503 with the IAM-04 response body
+`{"error":"temporarily_unavailable"}`, `Retry-After: 5` and no-store. Scope growth is transient contention.
+As with IAM-04's lock-timeout response, the request itself needs no correction. Each abandoned attempt rolls back
+before the operation begins, so exhaustion writes nothing and retrying this request is safe.
+
+This differs from main under invite bursts. With the previous three-attempt bound the independent review measured
+12/91 MariaDB and 3/125 MySQL collection edits refused during a bulk invite of 300 addresses. With back-to-back
+invites, organization creates were refused 206/687 versus 36/746 on main for MariaDB, and 106/557 versus 0/539 on
+main for MySQL. Increasing the bound reduces this difference but does not eliminate bounded exhaustion.
+
+At READ COMMITTED the late-recipient guard is the transaction's final backstop. Every queued revision must be
+covered by the prelocked users. Proceeding after the last growth detection would therefore still roll back when
+the operation queues a newly visible recipient. The black-box unplanned-recipient test checks that rollback and
+the data it preserves. The implementation always rolls back on final growth, before running the operation.
+
+With STATEMENT binary logging, Vaultwarden retains the server isolation. At REPEATABLE READ the scope recheck
+can establish a snapshot before a late grant commits. That grant can be absent from the later recipient query,
+so the late-recipient guard can miss it and the newly granted recipient can miss this revision. The guard test
+explicitly skips this mode for that reason. The ordered prelock and atomicity of the data and revisions actually
+queued still apply. DB-06 owns reducing this snapshot limitation.
+
+
+The local 300-address probes measured the following refusal counts with three concurrent writers.
+
+| Engine and workload | Three attempts | Eight attempts |
+|---|---:|---:|
+| MariaDB bulk invite, collection edits | 40/351 | 4/301 |
+| MySQL bulk invite, collection edits | 10/462 | 0/527 |
+| MySQL back-to-back invites, organization creates | 1/830 | 0/835 |
+| MariaDB back-to-back invites, organization creates | 39/487 | 0/563 |
+
+These are finite load samples. Eight attempts made exhaustion rare in these runs, with a remaining 1.3% refusal
+rate for MariaDB bulk-invite edits. The opt-in burst fixture permits the documented 503 response and rejects
+request-error responses for this contention.
+
+A repeat eight-attempt MariaDB sample returned 2/300 (0.7%) bulk-edit refusals and 0/518 organization-create refusals.

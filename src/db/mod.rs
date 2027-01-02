@@ -602,7 +602,7 @@ impl DbConn {
     async fn prepare_transaction(&self, scope: &RevisionScope) -> Result<(), Error> {
         #[cfg(mysql)]
         if self.mysql.is_some() {
-            const ATTEMPTS: usize = 3;
+            const ATTEMPTS: usize = 8;
             let dynamic = !matches!(scope, RevisionScope::Users(_));
             for _ in 0..ATTEMPTS {
                 // An autocommit read here leaves the transaction's first consistent snapshot for
@@ -618,7 +618,7 @@ impl DbConn {
                 // Never extend the acquired lock order. No data has been written, so start afresh.
                 self.rollback_transaction().await?;
             }
-            err!(REVISION_SCOPE_CHANGED)
+            return Err(Error::new_msg(REVISION_SCOPE_CHANGED).with_code(Status::ServiceUnavailable.code));
         }
         #[cfg(not(mysql))]
         let _ = scope;
