@@ -180,7 +180,11 @@ impl Error {
                 let mysql = crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Mysql);
                 #[cfg(not(mysql))]
                 let mysql = false;
-                storage_error_status(*kind, info.sqlstate(), mysql, info.message())
+                #[cfg(postgresql)]
+                let postgresql = crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Postgresql);
+                #[cfg(not(postgresql))]
+                let postgresql = false;
+                storage_error_status(*kind, info.sqlstate(), mysql, postgresql, info.message())
             }
             ErrorKind::Db(
                 DieselErr::BrokenTransactionManager
@@ -249,6 +253,7 @@ fn storage_error_status(
     kind: diesel::result::DatabaseErrorKind,
     sqlstate: Option<diesel::result::SqlState>,
     mysql: bool,
+    postgresql: bool,
     message: &str,
 ) -> Status {
     use diesel::result::DatabaseErrorKind as Kind;
@@ -256,7 +261,13 @@ fn storage_error_status(
         Kind::ClosedConnection | Kind::SerializationFailure | Kind::ReadOnlyTransaction => true,
         // libpq has no SQLSTATE once the connection is gone. Diesel also uses
         // UnableToSendCommand for protocol/input errors, so do not retry the kind alone.
-        Kind::UnableToSendCommand => !mysql && sqlstate.is_none() && message == "no connection to the server\n",
+        Kind::UnableToSendCommand => {
+            postgresql
+                && sqlstate.is_none()
+                && (message == "no connection to the server\n"
+                    || message.starts_with("server closed the connection unexpectedly\n")
+                    || message == "SSL error: unexpected eof while reading\n")
+        }
         Kind::Unknown => match sqlstate {
             Some(code)
                 if matches!(code.class().as_str(), "08" | "40" | "53" | "57" | "58")
@@ -290,14 +301,14 @@ mod storage_error_tests {
     fn classifies_driver_errors() {
         for code in ["08006", "40P01", "53000", "57014", "58030", "70100", "55P03"] {
             assert_eq!(
-                storage_error_status(Kind::Unknown, Some(code.parse().unwrap()), false, ""),
+                storage_error_status(Kind::Unknown, Some(code.parse().unwrap()), false, true, ""),
                 Status::ServiceUnavailable,
                 "{code}"
             );
         }
         for code in ["42P01", "42S02", "23505", "22001", "22021", "HY000"] {
             assert_eq!(
-                storage_error_status(Kind::Unknown, Some(code.parse().unwrap()), false, ""),
+                storage_error_status(Kind::Unknown, Some(code.parse().unwrap()), false, true, ""),
                 Status::InternalServerError,
                 "{code}"
             );
@@ -306,15 +317,45 @@ mod storage_error_tests {
 
     #[test]
     fn recognizes_dead_postgres_connection() {
+        let messages = [
+            "no connection to the server\n",
+            "server closed the connection unexpectedly\n\tThis probably means the server terminated abnormally\n\tbefore or while processing the request.\n",
+            "SSL error: unexpected eof while reading\n",
+        ];
+        for message in messages {
+            assert_eq!(
+                storage_error_status(Kind::UnableToSendCommand, None, false, true, message),
+                Status::ServiceUnavailable
+            );
+            // Both other backends keep their previous response, even for identical diagnostic text.
+            for mysql in [false, true] {
+                assert_eq!(
+                    storage_error_status(Kind::UnableToSendCommand, None, mysql, false, message),
+                    Status::InternalServerError
+                );
+            }
+            for state in ["08006", "22001", "42601", "HY000"] {
+                assert_eq!(
+                    storage_error_status(Kind::UnableToSendCommand, Some(state.parse().unwrap()), false, true, message),
+                    Status::InternalServerError
+                );
+            }
+            for kind in [Kind::UniqueViolation, Kind::ForeignKeyViolation, Kind::NotNullViolation, Kind::CheckViolation]
+            {
+                assert_eq!(storage_error_status(kind, None, false, true, message), Status::InternalServerError);
+            }
+        }
+        let repeated = messages[1].repeat(2);
         assert_eq!(
-            storage_error_status(Kind::UnableToSendCommand, None, false, "no connection to the server\n"),
+            storage_error_status(Kind::UnableToSendCommand, None, false, true, &repeated),
             Status::ServiceUnavailable
         );
-        // These shapes were already retryable before the dead-connection fix.
-        assert_eq!(
-            storage_error_status(Kind::ClosedConnection, Some("57P01".parse().unwrap()), false, ""),
-            Status::ServiceUnavailable
-        );
+        for state in [None, Some("57P01".parse().unwrap())] {
+            assert_eq!(
+                storage_error_status(Kind::ClosedConnection, state, false, true, ""),
+                Status::ServiceUnavailable
+            );
+        }
     }
 
     #[test]
@@ -328,25 +369,19 @@ mod storage_error_tests {
             "no connection to the server\ninvalid command",
             "invalid input: no connection to the server\n",
             "No connection to the server\n",
+            "server closed the connection unexpectedly",
+            "invalid input: server closed the connection unexpectedly\n",
+            "server closed the connection unexpectedly: invalid input\n",
+            "SSL error: unexpected eof while reading",
+            "SSL error: unexpected eof while reading\ninvalid command",
+            "invalid input: SSL error: unexpected eof while reading\n",
+            "SSL error: certificate verify failed\n",
         ] {
             assert_eq!(
-                storage_error_status(Kind::UnableToSendCommand, None, false, message),
+                storage_error_status(Kind::UnableToSendCommand, None, false, true, message),
                 Status::InternalServerError,
                 "{message:?}"
             );
-        }
-        let message = "no connection to the server\n";
-        // The libpq diagnostic must not affect any MySQL-family or server-supplied error.
-        assert_eq!(storage_error_status(Kind::UnableToSendCommand, None, true, message), Status::InternalServerError);
-        for state in ["08006", "22001", "42601", "HY000"] {
-            assert_eq!(
-                storage_error_status(Kind::UnableToSendCommand, Some(state.parse().unwrap()), false, message),
-                Status::InternalServerError,
-                "{state}"
-            );
-        }
-        for kind in [Kind::UniqueViolation, Kind::ForeignKeyViolation, Kind::NotNullViolation, Kind::CheckViolation] {
-            assert_eq!(storage_error_status(kind, None, false, message), Status::InternalServerError, "{kind:?}");
         }
     }
 
@@ -373,17 +408,17 @@ mod storage_error_tests {
         ];
         for message in cases {
             assert_eq!(
-                storage_error_status(Kind::Unknown, generic, true, message),
+                storage_error_status(Kind::Unknown, generic, true, false, message),
                 Status::ServiceUnavailable,
                 "{message}"
             );
             assert_eq!(
-                storage_error_status(Kind::Unknown, None, true, message),
+                storage_error_status(Kind::Unknown, None, true, false, message),
                 Status::ServiceUnavailable,
                 "{message}"
             );
             assert_eq!(
-                storage_error_status(Kind::UniqueViolation, generic, true, message),
+                storage_error_status(Kind::UniqueViolation, generic, true, false, message),
                 Status::InternalServerError,
                 "{message}"
             );
@@ -403,7 +438,7 @@ mod storage_error_tests {
         ] {
             for state in [Some("HY000".parse().unwrap()), None] {
                 assert_eq!(
-                    storage_error_status(Kind::Unknown, state, true, message),
+                    storage_error_status(Kind::Unknown, state, true, false, message),
                     Status::InternalServerError,
                     "{message}"
                 );
