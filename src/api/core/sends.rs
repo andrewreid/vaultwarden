@@ -66,20 +66,27 @@ pub async fn purge_sends(pool: DbPool) {
     debug!("Purging sends");
     if let Ok(conn) = pool.get().await {
         // Like upstream's `DeleteSendsJob`, the deletions are logged, as done by the server
-        for send in Send::find_by_past_deletion_date(&conn).await {
-            // The file goes first, and no transaction brings it back
+        let cutoff = Utc::now().naive_utc();
+        for listed in Send::find_by_past_deletion_date(&conn).await {
             if !conn.may_continue().await {
                 return;
             }
-            if send.delete(&conn).await.is_ok() {
-                let event_type = send_event_type(&send, EventType::SendDeletedText, EventType::SendDeletedFile);
-                let log = async || {
-                    log_send_event(event_type, &send, DeviceType::Server as i32, None, &conn).await;
-                    Ok(())
-                };
-                if let Err(e) = conn.leased(log).await {
-                    error!("Error logging the deletion of a send: {e}");
+            match listed.delete_if_due(cutoff, &conn).await {
+                Ok(Some(send)) => {
+                    if let Err(error) = send.delete_file().await {
+                        warn!("Scheduled Send byte cleanup failed: {error}");
+                    }
+                    let event_type = send_event_type(&send, EventType::SendDeletedText, EventType::SendDeletedFile);
+                    let log = async || {
+                        log_send_event(event_type, &send, DeviceType::Server as i32, None, &conn).await;
+                        Ok(())
+                    };
+                    if let Err(e) = conn.leased(log).await {
+                        error!("Error logging the deletion of a send: {e}");
+                    }
                 }
+                Ok(None) => {}
+                Err(error) => warn!("Scheduled Send deletion failed: {error}"),
             }
         }
     } else {
@@ -253,8 +260,11 @@ async fn post_send(data: Json<SendData>, headers: Headers, conn: DbConn, nt: Not
     }
 
     let mut send = create_send(data, headers.user.uuid.clone())?;
-    enforce_send_policy(&send, &headers, &conn).await?;
-    send.save(&conn).await?;
+    conn.transaction(crate::db::RevisionScope::user(&headers.user.uuid), async || {
+        enforce_send_policy(&send, &headers, &conn).await?;
+        send.save(&conn).await
+    })
+    .await?;
     nt.send_send_update(
         UpdateType::SyncSendCreate,
         &send,
@@ -291,41 +301,46 @@ async fn post_send_file_v2(data: Json<SendData>, headers: Headers, conn: DbConn)
         err!("Send size can't be negative")
     }
 
-    let size_limit = match CONFIG.user_send_limit() {
-        Some(0) => err!("File uploads are disabled"),
-        Some(limit_kb) => {
-            let Some(already_used) = Send::size_by_user(&headers.user.uuid, &conn).await else {
-                err!("Existing sends overflow")
+    let (send, file_id) = conn
+        .transaction(crate::db::RevisionScope::user(&headers.user.uuid), async || {
+            let size_limit = match CONFIG.user_send_limit() {
+                Some(0) => err!("File uploads are disabled"),
+                Some(limit_kb) => {
+                    let Some(already_used) = Send::size_by_user(&headers.user.uuid, &conn).await else {
+                        err!("Existing sends overflow")
+                    };
+                    let Some(left) = limit_kb.checked_mul(1024).and_then(|l| l.checked_sub(already_used)) else {
+                        err!("Send size overflow");
+                    };
+                    if left <= 0 {
+                        err!("Send storage limit reached! Delete some sends to free up space")
+                    }
+                    i64::clamp(left, 0, SIZE_525_MB)
+                }
+                None => SIZE_525_MB,
             };
-            let Some(left) = limit_kb.checked_mul(1024).and_then(|l| l.checked_sub(already_used)) else {
-                err!("Send size overflow");
-            };
-            if left <= 0 {
-                err!("Send storage limit reached! Delete some sends to free up space")
+
+            if file_length > size_limit {
+                err!("Send storage limit exceeded with this file");
             }
-            i64::clamp(left, 0, SIZE_525_MB)
-        }
-        None => SIZE_525_MB,
-    };
 
-    if file_length > size_limit {
-        err!("Send storage limit exceeded with this file");
-    }
+            let mut send = create_send(data, headers.user.uuid.clone())?;
+            enforce_send_policy(&send, &headers, &conn).await?;
 
-    let mut send = create_send(data, headers.user.uuid.clone())?;
-    enforce_send_policy(&send, &headers, &conn).await?;
+            let file_id = crate::crypto::generate_send_file_id();
 
-    let file_id = crate::crypto::generate_send_file_id();
-
-    let mut data_value: Value = serde_json::from_str(&send.data)?;
-    let Some(o) = data_value.as_object_mut() else {
-        err!("Invalid Send file data")
-    };
-    o.insert(String::from("id"), Value::String(file_id.clone()));
-    o.insert(String::from("size"), Value::Number(file_length.into()));
-    o.insert(String::from("sizeName"), Value::String(crate::util::get_display_size(file_length)));
-    send.data = serde_json::to_string(&data_value)?;
-    send.save(&conn).await?;
+            let mut data_value: Value = serde_json::from_str(&send.data)?;
+            let Some(o) = data_value.as_object_mut() else {
+                err!("Invalid Send file data")
+            };
+            o.insert(String::from("id"), Value::String(file_id.clone()));
+            o.insert(String::from("size"), Value::Number(file_length.into()));
+            o.insert(String::from("sizeName"), Value::String(crate::util::get_display_size(file_length)));
+            send.data = serde_json::to_string(&data_value)?;
+            send.save(&conn).await?;
+            Ok((send, file_id))
+        })
+        .await?;
     // Like upstream, the creation is logged here, and not again when the file is uploaded
     log_send_event(send_created_event_type(&send), &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
 
@@ -401,7 +416,8 @@ async fn post_send_file_v2_data(
     let size = data.data.len();
     if size != send_data.size {
         // Like upstream, a file of another size than announced deletes its Send, which is logged
-        send.delete(&conn).await?;
+        send.delete_rows(&conn).await?;
+        let cleanup = send.delete_file().await;
         nt.send_send_update(
             UpdateType::SyncSendDelete,
             &send,
@@ -411,6 +427,7 @@ async fn post_send_file_v2_data(
         )
         .await;
         log_send_event(EventType::SendDeletedFile, &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
+        cleanup?;
         err!("Send file size does not match.", format!("Expected a file size of {} got {size}", send_data.size));
     }
 
@@ -431,20 +448,29 @@ async fn post_send_file_v2_data(
 
 #[post("/sends/access")]
 async fn post_access(headers: SendHeaders, client: ClientHeaders, conn: DbConn, nt: Notify<'_>) -> JsonResult {
-    let Some(mut send) = Send::try_find_by_uuid(&headers.send_id, &conn).await.map_err(Error::auth_storage)? else {
+    let Some(current) = Send::try_find_by_uuid(&headers.send_id, &conn).await.map_err(Error::auth_storage)? else {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     };
-    if !send.is_accessible() {
-        err_code!(SEND_INACCESSIBLE_MSG, 404)
-    }
-    // Files are incremented and logged during the download, like upstream
+    let send = conn
+        .transaction(crate::db::RevisionScope::user(&current.user_uuid), async || {
+            let Some(mut send) = Send::lock(&headers.send_id, &conn).await? else {
+                err_code!(SEND_INACCESSIBLE_MSG, 404)
+            };
+            if !send.is_accessible() {
+                err_code!(SEND_INACCESSIBLE_MSG, 404)
+            }
+            if send.atype == SendType::Text as i32 {
+                if !send.register_access(&conn).await? {
+                    err_code!(SEND_INACCESSIBLE_MSG, 404)
+                }
+            } else {
+                User::try_update_uuid_revision(&send.user_uuid, &conn).await?;
+            }
+            Ok(send)
+        })
+        .await?;
     if send.atype == SendType::Text as i32 {
-        if !send.register_access(&conn).await.map_err(Error::auth_storage)? {
-            err_code!(SEND_INACCESSIBLE_MSG, 404)
-        }
         log_send_event(EventType::SendAccessedText, &send, client.device_type, Some(&client.ip.ip), &conn).await;
-    } else {
-        User::update_uuid_revision(&send.user_uuid, &conn).await;
     }
     process_access(send, conn, nt).await
 }
@@ -471,16 +497,24 @@ async fn post_access_file(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    let Some(mut send) = Send::try_find_by_uuid(&headers.send_id, &conn).await.map_err(Error::auth_storage)? else {
+    let Some(current) = Send::try_find_by_uuid(&headers.send_id, &conn).await.map_err(Error::auth_storage)? else {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     };
-    if !send.is_accessible() {
-        err_code!(SEND_INACCESSIBLE_MSG, 404)
-    }
-    check_send_file_id(&send, &file_id)?;
-    if !send.register_access(&conn).await.map_err(Error::auth_storage)? {
-        err_code!(SEND_INACCESSIBLE_MSG, 404)
-    }
+    let send = conn
+        .transaction(crate::db::RevisionScope::user(&current.user_uuid), async || {
+            let Some(mut send) = Send::lock(&headers.send_id, &conn).await? else {
+                err_code!(SEND_INACCESSIBLE_MSG, 404)
+            };
+            if !send.is_accessible() {
+                err_code!(SEND_INACCESSIBLE_MSG, 404)
+            }
+            check_send_file_id(&send, &file_id)?;
+            if !send.register_access(&conn).await? {
+                err_code!(SEND_INACCESSIBLE_MSG, 404)
+            }
+            Ok(send)
+        })
+        .await?;
     process_access_file(send, file_id, host, client, conn, nt).await
 }
 
@@ -553,11 +587,26 @@ async fn put_send(send_id: SendId, data: Json<SendData>, headers: Headers, conn:
         err!("Email are disabled, cannot send verification code");
     }
 
-    let Some(mut send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
-        err_code!("Resource not found.", "Send send_id is invalid or does not belong to user", 404)
-    };
-
-    update_send_from_data(&mut send, data, &headers, &conn, &nt, UpdateType::SyncSendUpdate).await?;
+    let send = conn
+        .transaction(crate::db::RevisionScope::user(&headers.user.uuid), async || {
+            let Some(mut send) = Send::lock(&send_id, &conn).await? else {
+                err_code!("Resource not found.", 404)
+            };
+            if send.user_uuid != headers.user.uuid {
+                err_code!("Resource not found.", 404)
+            }
+            update_send_from_data(&mut send, data, &headers, &conn, &nt, UpdateType::None).await?;
+            Ok(send)
+        })
+        .await?;
+    nt.send_send_update(
+        UpdateType::SyncSendUpdate,
+        &send,
+        std::slice::from_ref(&send.user_uuid),
+        &headers.device,
+        &conn,
+    )
+    .await;
     let event_type = send_event_type(&send, EventType::SendEditedText, EventType::SendEditedFile);
     log_send_event(event_type, &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
 
@@ -643,7 +692,8 @@ async fn delete_send(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify
         err_code!("Resource not found.", "Invalid send uuid, or does not belong to user", 404)
     };
 
-    send.delete(&conn).await?;
+    send.delete_rows(&conn).await?;
+    let cleanup = send.delete_file().await;
     nt.send_send_update(
         UpdateType::SyncSendDelete,
         &send,
@@ -655,20 +705,28 @@ async fn delete_send(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify
     let event_type = send_event_type(&send, EventType::SendDeletedText, EventType::SendDeletedFile);
     log_send_event(event_type, &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
 
-    Ok(())
+    cleanup
 }
 
 #[put("/sends/<send_id>/remove-password")]
 async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
-    let Some(mut send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
-        err_code!("Resource not found.", "Invalid send uuid, or does not belong to user", 404)
-    };
+    let send = conn
+        .transaction(crate::db::RevisionScope::user(&headers.user.uuid), async || {
+            let Some(mut send) = Send::lock(&send_id, &conn).await? else {
+                err_code!("Resource not found.", "Invalid send uuid, or does not belong to user", 404)
+            };
 
-    send.set_password(None);
-    send.emails = None;
-    send.auth_type = SendAuthType::None as i32;
-    enforce_send_policy(&send, &headers, &conn).await?;
-    send.save(&conn).await?;
+            if send.user_uuid != headers.user.uuid {
+                err_code!("Resource not found.", 404)
+            }
+            send.set_password(None);
+            send.emails = None;
+            send.auth_type = SendAuthType::None as i32;
+            enforce_send_policy(&send, &headers, &conn).await?;
+            send.save(&conn).await?;
+            Ok(send)
+        })
+        .await?;
     nt.send_send_update(
         UpdateType::SyncSendUpdate,
         &send,

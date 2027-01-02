@@ -688,7 +688,7 @@ test("shared storage across two replicas", { timeout: 600_000 }, async (t) => {
                 const removing = remove(ledger, "A", target);
                 await gate.arrived();
                 assert.ok((await download("B", url)).bytes.equals(content), "an issued link works until the object is deleted");
-                assert.equal((await grant("B", target)).status, type === "send" ? 200 : 400, "the row of an attachment is deleted first, that of a Send last");
+                assert.equal((await grant("B", target)).status, type === "send" ? 404 : 400, "row-based access is withdrawn before object deletion");
                 gate.release();
                 ok(await removing);
             } else {
@@ -749,7 +749,7 @@ test("shared storage across two replicas", { timeout: 600_000 }, async (t) => {
             }
         }
 
-        // A has read the row of the reservation, then B deletes it, and A saves the corrected size: the row is back.
+        // A waiting upload must reload the reservation after B deletes it. It cannot recreate metadata or bytes.
         const ledger = lab.ledger("row-returns");
         const target = await reserveAttachment(setup, "A", 100);
         const content = "size corrected";
@@ -768,10 +768,10 @@ test("shared storage across two replicas", { timeout: 600_000 }, async (t) => {
         } finally {
             await lab.replicaFault("A", "resume");
         }
-        ok(await uploading);
-        assert.deepEqual(await count([["attachments", `id = ${literal(target.file)} AND file_size = ${content.length}`]]), [1], "the row is back, with the size of A");
-        await holds(target.key, content, "the bytes are there as well");
-        await hazard("H3-deleted-attachment-returns", "FIL-03, DB-06", ledger, [lost, present]);
+        assert.match(ok(await uploading, 400).message, /Attachment doesn't exist/);
+        assert.deepEqual(await count([["attachments", `id = ${literal(target.file)}`]]), [0]);
+        await holds(target.key, undefined, "a deleted reservation stays deleted");
+        await record("deleted-reservation-stays-deleted", ledger, [gone, "rejected-and-absent"]);
     });
 
     await drill("kill A while it receives an upload, retry on B", async () => {

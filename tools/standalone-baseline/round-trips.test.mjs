@@ -41,6 +41,7 @@ async function warm(proxy, action) {
     return summarize(await proxy.record(action));
 }
 
+// `statements` counts protocol execute messages. PostgreSQL BEGIN and SET LOCAL share one such message.
 // `commits` are the statements that could have to wait for a standby: the commit of a transaction, and each write outside
 // of one. `waits` are those of them that changed a row, going by what PostgreSQL answered. Only these do wait.
 function summarize(trips) {

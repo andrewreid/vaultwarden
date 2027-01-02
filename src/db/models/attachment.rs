@@ -195,7 +195,7 @@ impl Attachment {
         }
     }
 
-    pub(super) async fn delete_row(&self, conn: &DbConn) -> EmptyResult {
+    pub(crate) async fn delete_row(&self, conn: &DbConn) -> EmptyResult {
         let tries = conn.max_tries(10);
         conn.run(move |conn| {
             crate::util::retry(
@@ -208,7 +208,7 @@ impl Attachment {
         .await
     }
 
-    pub(super) async fn delete_file(&self) -> EmptyResult {
+    pub(crate) async fn delete_file(&self) -> EmptyResult {
         let operator = CONFIG.opendal_operator_for_path_type(&PathType::Attachments)?;
         let file_path = self.get_file_path();
 

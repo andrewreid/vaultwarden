@@ -540,7 +540,7 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
             [trashJob, "ciphers", "UPDATE ciphers SET deleted_at = NULL"],
             [sendJob, "sends", "UPDATE sends SET deletion_date = now() + interval '1 day'"],
         ]) {
-            const held = proxy.interrupt("hold", new RegExp(`FROM "${table}".*FOR UPDATE`, "s"));
+            const held = proxy.interrupt("hold", new RegExp(`FROM (?:"${table}"|${table}\\b).*FOR UPDATE`, "s"));
             start("A", job, "once");
             await until("candidate reaches the locked recheck", () => held.fired, 8_000);
             await sql(edit);

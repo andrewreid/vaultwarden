@@ -15,6 +15,9 @@ const CANCEL_REQUEST = 80877102;
 
 // "SELECT users", "INSERT ciphers", "COMMIT": enough to follow what a request does, whatever the columns are
 function summary(sql) {
+    if (sql.startsWith("BEGIN; SET LOCAL")) return "BEGIN";
+    if (sql.startsWith("WITH selected AS MATERIALIZED")) return "SELECT ciphers (personal lock or organization candidate)";
+    if (sql.startsWith("WITH authority AS MATERIALIZED")) return "SELECT ciphers (membership fences then organization lock)";
     if (sql.startsWith("WITH locked AS (")) return "UPDATE users";
     if (sql.startsWith("WITH changed AS (")) {
         const data = sql.slice("WITH changed AS (".length, sql.lastIndexOf(" RETURNING 1)"));
@@ -77,6 +80,7 @@ export class PostgresProxy {
     #connections = new Set();
     #trips;
     #recordsConnections = false;
+    #recordsParameters = false;
     #started = 0;
     #fault;
 
@@ -116,13 +120,15 @@ export class PostgresProxy {
     // "ping" when the pool checks the connection that it hands out. The result is what PostgreSQL says it did, such as
     // "UPDATE 1". With `connections` there is also an entry of the kind "connect" and "disconnect" for each connection,
     // and all have the number of their `connection`, counted in the order that they start.
-    async record(action, { connections = false } = {}) {
+    async record(action, { connections = false, parameters = false } = {}) {
         const trips = (this.#trips = []);
         this.#recordsConnections = connections;
+        this.#recordsParameters = parameters;
         try {
             await action();
         } finally {
             this.#trips = undefined;
+            this.#recordsParameters = false;
         }
         return trips;
     }
@@ -206,11 +212,14 @@ export class PostgresProxy {
         let trip = [];
         let sql = "";
         let parsed = false;
+        let parameters = [];
 
         const endTrip = async (kind) => {
             const buffer = Buffer.concat(trip);
             if (kind === "execute" && /^\s*SELECT 1\s*;?\s*$/.test(sql)) kind = "ping";
-            current = { kind, sql, summary: summary(sql), connection: number };
+            current = { kind, sql, summary: summary(sql), connection: number,
+                ...(this.#recordsParameters && { parameters }) };
+            parameters = [];
             connection.idle = false;
             trip = [];
             this.#trips?.push(current);
@@ -236,6 +245,20 @@ export class PostgresProxy {
                 parsed = true;
             } else if (type === "B") {
                 sql = statements.get(textOf(bytes)[1]);
+                if (this.#recordsParameters) {
+                    let offset = bytes.indexOf(0, bytes.indexOf(0, 5) + 1) + 1;
+                    const formats = bytes.readUInt16BE(offset);
+                    offset += 2 + 2 * formats;
+                    const count = bytes.readUInt16BE(offset);
+                    offset += 2;
+                    parameters = [];
+                    for (let i = 0; i < count; i++) {
+                        const length = bytes.readInt32BE(offset);
+                        offset += 4;
+                        parameters.push(length < 0 ? null : bytes.toString("utf8", offset, offset + length));
+                        offset += Math.max(length, 0);
+                    }
+                }
                 parsed = false;
             } else if (type === "Q") {
                 [sql] = textOf(bytes);

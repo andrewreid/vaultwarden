@@ -119,14 +119,8 @@ async fn purge_sends(conn: &DbConn) -> EmptyResult {
     for send in due {
         let deleted = conn
             .transaction(RevisionScope::user(&send.user_uuid), async || {
-                let current = crate::db_run! { conn:
-                    postgresql {
-                        sends::table.find(&send.uuid).filter(sends::deletion_date.lt(cutoff)).for_update()
-                            .first::<Send>(conn).optional()
-                    }
-                    mysql, sqlite { let _ = conn; Err(diesel::result::Error::RollbackTransaction) }
-                }?;
-                if let Some(send) = current {
+                let current = Send::lock(&send.uuid, conn).await?;
+                if let Some(send) = current.filter(|send| send.deletion_date < cutoff) {
                     send.delete_rows(conn).await?;
                     record_send_purge(&send, conn).await?;
                     if send.atype == SendType::File as i32 {
@@ -154,16 +148,12 @@ async fn purge_trash(conn: &DbConn) -> EmptyResult {
     for cipher in due {
         let deleted = conn
             .transaction(RevisionScope::for_cipher(&cipher, None), async || {
-                let current = crate::db_run! { conn:
-                    postgresql {
-                        ciphers::table.find(&cipher.uuid).filter(ciphers::deleted_at.lt(cutoff)).for_update()
-                            .first::<Cipher>(conn).optional()
-                    }
-                    mysql, sqlite { let _ = conn; Err(diesel::result::Error::RollbackTransaction) }
-                }?;
+                let actor = cipher.user_uuid.clone().unwrap_or_else(|| String::new().into());
+                let current = Cipher::lock(&cipher.uuid, &actor, conn).await?;
                 let mut files = Vec::new();
-                if let Some(cipher) = current {
-                    for attachment in cipher.delete_job_rows(conn).await? {
+                if let Some(cipher) = current.filter(|cipher| cipher.deleted_at.is_some_and(|at| at < cutoff)) {
+                    let (_, attachments) = cipher.delete_rows(conn).await?;
+                    for attachment in attachments {
                         let file =
                             Effect::file(Kind::AttachmentFile, cipher.uuid.to_string(), attachment.id.to_string());
                         files.push(file.insert(conn).await?);

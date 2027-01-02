@@ -565,7 +565,7 @@ async fn job04_the_limits_end_with_the_transaction() {
     for works in [true, false] {
         let conn = handler_conn(&db.store, &claim).await;
         let result = conn.transaction(RevisionScope::Users(Vec::new()), async || {
-            assert_eq!(conn.run(session_state).await.1, "t 0 10s 1");
+            assert_eq!(conn.run(session_state).await.1, "t 5s 10s 1");
             if works {
                 Ok(())
             } else {

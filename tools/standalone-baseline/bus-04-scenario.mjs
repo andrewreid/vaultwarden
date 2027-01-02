@@ -166,7 +166,7 @@ export async function exerciseCommitOrder(t, { origin, listeners, refuse }) {
         run: () => owner.call("DELETE", `/api/organizations/${org.id}/users/${membership}`),
     });
 
-    await t.test("a confirmation that is stored is announced, although the member's collection then fails", async (t) => {
+    await t.test("a refused My Items provisioning rolls confirmation back and announces nothing", async (t) => {
         for (const policy of [3, 5]) {
             await owner.ok("PUT", `/api/organizations/${org.id}/policies/${policy}`, { policy: { enabled: true, data: null } });
         }
@@ -182,8 +182,9 @@ export async function exerciseCommitOrder(t, { origin, listeners, refuse }) {
         }
         assert.ok(answer.status >= 400, `the refused collection was answered with ${answer.status}`);
         const { organizations } = await late.ok("GET", "/api/accounts/profile");
-        assert.deepEqual(organizations.map(({ id, status }) => [id, status]), [[org.id, 2]], "the member is confirmed");
-        assert.equal((await sockets.next()).Type, ORG_KEYS);
+        assert.deepEqual(organizations, [], "an accepted member is absent from the confirmed-only profile");
+        const listing = await owner.ok("GET", `/api/organizations/${org.id}/users`);
+        assert.equal(listing.data.find((member) => member.id === id).status, 1, "the member remains accepted");
         await sockets.quiet();
     });
 }
