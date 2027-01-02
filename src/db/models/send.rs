@@ -14,7 +14,7 @@ use crate::{
     api::EmptyResult,
     config::PathType,
     db::{
-        DbConn, DbPool,
+        DbConn, DbPool, RevisionScope,
         schema::{sends, sends_otp},
     },
     error::MapResult,
@@ -218,60 +218,98 @@ impl Send {
 
 impl Send {
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        self.update_users_revision(conn).await;
         self.revision_date = Utc::now().naive_utc();
-
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(sends::table)
-                    .values(&*self)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving send")
-            }
-            postgresql, sqlite {
-                diesel::insert_into(sends::table)
-                    .values(&*self)
-                    .on_conflict(sends::uuid)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving send")
-            }
+        let send = &*self;
+        #[cfg(postgresql)]
+        if conn.is_postgresql().await {
+            return db_run! { conn:
+                postgresql {
+                    let write = diesel::insert_into(sends::table)
+                        .values(send)
+                        .on_conflict(sends::uuid)
+                        .do_update()
+                        .set(send);
+                    User::write_with_revision(write, &send.user_uuid, conn).map_res("Error saving send")
+                }
+                mysql, sqlite { let _ = conn; unreachable!() }
+            };
         }
+
+        conn.transaction(RevisionScope::user(&send.user_uuid), async || {
+            User::try_update_uuid_revision(&send.user_uuid, conn).await?;
+            let saved: EmptyResult = db_run! { conn:
+                mysql {
+                    diesel::insert_into(sends::table)
+                        .values(send)
+                        .on_conflict(diesel::dsl::DuplicatedKeys)
+                        .do_update()
+                        .set(send)
+                        .execute(conn)
+                        .map_res("Error saving send")
+                }
+                sqlite {
+                    diesel::insert_into(sends::table)
+                        .values(send)
+                        .on_conflict(sends::uuid)
+                        .do_update()
+                        .set(send)
+                        .execute(conn)
+                        .map_res("Error saving send")
+                }
+                postgresql { let _ = conn; unreachable!() }
+            };
+            saved
+        })
+        .await
     }
 
     /// Registers an access, incrementing `access_count` only while below `max_access_count`.
     /// Returns false when the limit was already reached. The check and the increment are a single
     /// statement, otherwise concurrent accesses can both pass the check and exceed the limit.
     pub async fn register_access(&mut self, conn: &DbConn) -> Result<bool, crate::Error> {
-        self.update_users_revision(conn).await;
-
         let revision_date = Utc::now().naive_utc();
-        let uuid = self.uuid.clone();
-        let updated = conn
-            .run(move |conn| {
-                diesel::update(sends::table)
-                    .filter(sends::uuid.eq(uuid))
-                    .filter(
-                        sends::max_access_count
-                            .is_null()
-                            .or(sends::access_count.nullable().lt(sends::max_access_count)),
-                    )
-                    .set((sends::access_count.eq(sends::access_count + 1), sends::revision_date.eq(revision_date)))
-                    .execute(conn)
+        let uuid = &self.uuid;
+        let owner = &self.user_uuid;
+        let write = || {
+            diesel::update(sends::table)
+                .filter(sends::uuid.eq(uuid))
+                .filter(
+                    sends::max_access_count.is_null().or(sends::access_count.nullable().lt(sends::max_access_count)),
+                )
+                .set((sends::access_count.eq(sends::access_count + 1), sends::revision_date.eq(revision_date)))
+        };
+        #[cfg(postgresql)]
+        let pg_write = if conn.is_postgresql().await {
+            let rows: usize = db_run! { conn:
+                postgresql { User::write_with_revision(write(), owner, conn) }
+                mysql, sqlite { let _ = conn; unreachable!() }
+            }
+            .map_res("Error registering Send access")?;
+            Some(rows != 0)
+        } else {
+            None
+        };
+        #[cfg(not(postgresql))]
+        let pg_write = None;
+        let updated = if let Some(changed) = pg_write {
+            changed
+        } else {
+            conn.transaction(RevisionScope::user(owner), async || {
+                let rows: usize =
+                    conn.run(move |conn| write().execute(conn)).await.map_res("Error registering Send access")?;
+                if rows != 0 {
+                    User::try_update_uuid_revision(owner, conn).await?;
+                }
+                Ok(rows != 0)
             })
-            .await?;
+            .await?
+        };
 
-        if updated == 0 {
-            return Ok(false);
+        if updated {
+            self.access_count += 1;
+            self.revision_date = revision_date;
         }
-
-        self.access_count += 1;
-        self.revision_date = revision_date;
-        Ok(true)
+        Ok(updated)
     }
 
     /// Whether the Send is currently within its validity window: not disabled, not past its
@@ -291,24 +329,23 @@ impl Send {
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
-        self.update_users_revision(conn).await;
-
         if self.atype == SendType::File as i32 {
             let operator = CONFIG.opendal_operator_for_path_type(&PathType::Sends)?;
             operator.delete_with(&format!("{}/", self.uuid)).recursive(true).await.ok();
         }
 
-        SendOTP::delete_all_by_send(&self.uuid, conn).await?;
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+            User::try_update_uuid_revision(&self.user_uuid, conn).await?;
+            SendOTP::delete_all_by_send(&self.uuid, conn).await?;
 
-        conn.run(move |conn| {
-            diesel::delete(sends::table.filter(sends::uuid.eq(&self.uuid))).execute(conn).map_res("Error deleting send")
+            conn.run(move |conn| {
+                diesel::delete(sends::table.filter(sends::uuid.eq(&self.uuid)))
+                    .execute(conn)
+                    .map_res("Error deleting send")
+            })
+            .await
         })
         .await
-    }
-
-    pub async fn update_users_revision(&self, conn: &DbConn) -> Vec<UserId> {
-        User::update_uuid_revision(&self.user_uuid, conn).await;
-        vec![self.user_uuid.clone()]
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {

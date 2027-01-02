@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::{
     api::EmptyResult,
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         schema::{folders, folders_ciphers},
     },
     error::MapResult,
@@ -73,39 +73,45 @@ impl FolderCipher {
 /// Database methods
 impl Folder {
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        User::update_uuid_revision(&self.user_uuid, conn).await;
-        self.updated_at = Utc::now().naive_utc();
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+            User::try_update_uuid_revision(&self.user_uuid, conn).await?;
+            self.updated_at = Utc::now().naive_utc();
 
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(folders::table)
-                    .values(&*self)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving folder")
+            db_run! { conn:
+                mysql {
+                    diesel::insert_into(folders::table)
+                        .values(&*self)
+                        .on_conflict(diesel::dsl::DuplicatedKeys)
+                        .do_update()
+                        .set(&*self)
+                        .execute(conn)
+                        .map_res("Error saving folder")
+                }
+                postgresql, sqlite {
+                    diesel::insert_into(folders::table)
+                        .values(&*self)
+                        .on_conflict(folders::uuid)
+                        .do_update()
+                        .set(&*self)
+                        .execute(conn)
+                        .map_res("Error saving folder")
+                }
             }
-            postgresql, sqlite {
-                diesel::insert_into(folders::table)
-                    .values(&*self)
-                    .on_conflict(folders::uuid)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving folder")
-            }
-        }
+        })
+        .await
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
-        User::update_uuid_revision(&self.user_uuid, conn).await;
-        FolderCipher::delete_all_by_folder(&self.uuid, conn).await?;
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+            User::try_update_uuid_revision(&self.user_uuid, conn).await?;
+            FolderCipher::delete_all_by_folder(&self.uuid, conn).await?;
 
-        conn.run(move |conn| {
-            diesel::delete(folders::table.filter(folders::uuid.eq(&self.uuid)))
-                .execute(conn)
-                .map_res("Error deleting folder")
+            conn.run(move |conn| {
+                diesel::delete(folders::table.filter(folders::uuid.eq(&self.uuid)))
+                    .execute(conn)
+                    .map_res("Error deleting folder")
+            })
+            .await
         })
         .await
     }

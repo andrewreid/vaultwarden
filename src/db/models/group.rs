@@ -6,14 +6,14 @@ use serde_json::Value;
 use crate::{
     api::EmptyResult,
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         schema::{collections, collections_groups, groups, groups_users, users_organizations},
     },
     error::MapResult,
 };
 use macros::UuidFromParam;
 
-use super::{CollectionId, Membership, MembershipId, MembershipStatus, OrganizationId, User, UserId};
+use super::{CollectionId, MembershipId, MembershipStatus, OrganizationId, User, UserId};
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = groups)]
@@ -280,13 +280,16 @@ impl Group {
     }
 
     pub async fn delete(&self, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        CollectionGroup::delete_all_by_group(&self.uuid, org_uuid, conn).await?;
-        GroupUser::delete_all_by_group(&self.uuid, org_uuid, conn).await?;
+        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
+            CollectionGroup::delete_all_by_group(&self.uuid, org_uuid, conn).await?;
+            GroupUser::delete_all_by_group(&self.uuid, org_uuid, conn).await?;
 
-        conn.run(move |conn| {
-            diesel::delete(groups::table.filter(groups::uuid.eq(&self.uuid)))
-                .execute(conn)
-                .map_res("Error deleting group")
+            conn.run(move |conn| {
+                diesel::delete(groups::table.filter(groups::uuid.eq(&self.uuid)))
+                    .execute(conn)
+                    .map_res("Error deleting group")
+            })
+            .await
         })
         .await
     }
@@ -315,39 +318,42 @@ impl Group {
 
 impl CollectionGroup {
     pub async fn save(&self, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        let group_users = GroupUser::find_by_group(&self.groups_uuid, org_uuid, conn).await;
-        for group_user in group_users {
-            group_user.update_user_revision(conn).await;
-        }
-
-        let values = (
-            collections_groups::collections_uuid.eq(&self.collections_uuid),
-            collections_groups::groups_uuid.eq(&self.groups_uuid),
-            collections_groups::read_only.eq(&self.read_only),
-            collections_groups::hide_passwords.eq(&self.hide_passwords),
-            collections_groups::manage.eq(&self.manage),
-        );
-
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(collections_groups::table)
-                    .values(values)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(values)
-                    .execute(conn)
-                    .map_res("Error adding group to collection")
+        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
+            let group_users = GroupUser::find_by_group(&self.groups_uuid, org_uuid, conn).await;
+            for group_user in group_users {
+                group_user.update_user_revision(conn).await?;
             }
-            postgresql, sqlite {
-                diesel::insert_into(collections_groups::table)
-                    .values(values)
-                    .on_conflict((collections_groups::collections_uuid, collections_groups::groups_uuid))
-                    .do_update()
-                    .set(values)
-                    .execute(conn)
-                    .map_res("Error adding group to collection")
+
+            let values = (
+                collections_groups::collections_uuid.eq(&self.collections_uuid),
+                collections_groups::groups_uuid.eq(&self.groups_uuid),
+                collections_groups::read_only.eq(&self.read_only),
+                collections_groups::hide_passwords.eq(&self.hide_passwords),
+                collections_groups::manage.eq(&self.manage),
+            );
+
+            db_run! { conn:
+                mysql {
+                    diesel::insert_into(collections_groups::table)
+                        .values(values)
+                        .on_conflict(diesel::dsl::DuplicatedKeys)
+                        .do_update()
+                        .set(values)
+                        .execute(conn)
+                        .map_res("Error adding group to collection")
+                }
+                postgresql, sqlite {
+                    diesel::insert_into(collections_groups::table)
+                        .values(values)
+                        .on_conflict((collections_groups::collections_uuid, collections_groups::groups_uuid))
+                        .do_update()
+                        .set(values)
+                        .execute(conn)
+                        .map_res("Error adding group to collection")
+                }
             }
-        }
+        })
+        .await
     }
 
     pub async fn find_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> Vec<Self> {
@@ -423,32 +429,38 @@ impl CollectionGroup {
     }
 
     pub async fn delete(&self, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        let group_users = GroupUser::find_by_group(&self.groups_uuid, org_uuid, conn).await;
-        for group_user in group_users {
-            group_user.update_user_revision(conn).await;
-        }
+        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
+            let group_users = GroupUser::find_by_group(&self.groups_uuid, org_uuid, conn).await;
+            for group_user in group_users {
+                group_user.update_user_revision(conn).await?;
+            }
 
-        conn.run(move |conn| {
-            diesel::delete(collections_groups::table)
-                .filter(collections_groups::collections_uuid.eq(&self.collections_uuid))
-                .filter(collections_groups::groups_uuid.eq(&self.groups_uuid))
-                .execute(conn)
-                .map_res("Error deleting collection group")
+            conn.run(move |conn| {
+                diesel::delete(collections_groups::table)
+                    .filter(collections_groups::collections_uuid.eq(&self.collections_uuid))
+                    .filter(collections_groups::groups_uuid.eq(&self.groups_uuid))
+                    .execute(conn)
+                    .map_res("Error deleting collection group")
+            })
+            .await
         })
         .await
     }
 
     pub async fn delete_all_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        let group_users = GroupUser::find_by_group(group_uuid, org_uuid, conn).await;
-        for group_user in group_users {
-            group_user.update_user_revision(conn).await;
-        }
+        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
+            let group_users = GroupUser::find_by_group(group_uuid, org_uuid, conn).await;
+            for group_user in group_users {
+                group_user.update_user_revision(conn).await?;
+            }
 
-        conn.run(move |conn| {
-            diesel::delete(collections_groups::table)
-                .filter(collections_groups::groups_uuid.eq(group_uuid))
-                .execute(conn)
-                .map_res("Error deleting collection group")
+            conn.run(move |conn| {
+                diesel::delete(collections_groups::table)
+                    .filter(collections_groups::groups_uuid.eq(group_uuid))
+                    .execute(conn)
+                    .map_res("Error deleting collection group")
+            })
+            .await
         })
         .await
     }
@@ -458,19 +470,23 @@ impl CollectionGroup {
         org_uuid: &OrganizationId,
         conn: &DbConn,
     ) -> EmptyResult {
-        let collection_assigned_to_groups = Self::find_by_collection(collection_uuid, conn).await;
-        for collection_assigned_to_group in collection_assigned_to_groups {
-            let group_users = GroupUser::find_by_group(&collection_assigned_to_group.groups_uuid, org_uuid, conn).await;
-            for group_user in group_users {
-                group_user.update_user_revision(conn).await;
+        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
+            let collection_assigned_to_groups = Self::find_by_collection(collection_uuid, conn).await;
+            for collection_assigned_to_group in collection_assigned_to_groups {
+                let group_users =
+                    GroupUser::find_by_group(&collection_assigned_to_group.groups_uuid, org_uuid, conn).await;
+                for group_user in group_users {
+                    group_user.update_user_revision(conn).await?;
+                }
             }
-        }
 
-        conn.run(move |conn| {
-            diesel::delete(collections_groups::table)
-                .filter(collections_groups::collections_uuid.eq(collection_uuid))
-                .execute(conn)
-                .map_res("Error deleting collection group")
+            conn.run(move |conn| {
+                diesel::delete(collections_groups::table)
+                    .filter(collections_groups::collections_uuid.eq(collection_uuid))
+                    .execute(conn)
+                    .map_res("Error deleting collection group")
+            })
+            .await
         })
         .await
     }
@@ -478,31 +494,34 @@ impl CollectionGroup {
 
 impl GroupUser {
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        self.update_user_revision(conn).await;
+        conn.transaction(RevisionScope::Membership(self.users_organizations_uuid.clone()), async || {
+            self.update_user_revision(conn).await?;
 
-        let values = (
-            groups_users::users_organizations_uuid.eq(&self.users_organizations_uuid),
-            groups_users::groups_uuid.eq(&self.groups_uuid),
-        );
+            let values = (
+                groups_users::users_organizations_uuid.eq(&self.users_organizations_uuid),
+                groups_users::groups_uuid.eq(&self.groups_uuid),
+            );
 
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(groups_users::table)
-                    .values(values)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_nothing()
-                    .execute(conn)
-                    .map_res("Error adding user to group")
+            db_run! { conn:
+                mysql {
+                    diesel::insert_into(groups_users::table)
+                        .values(values)
+                        .on_conflict(diesel::dsl::DuplicatedKeys)
+                        .do_nothing()
+                        .execute(conn)
+                        .map_res("Error adding user to group")
+                }
+                postgresql, sqlite {
+                    diesel::insert_into(groups_users::table)
+                        .values(values)
+                        .on_conflict((groups_users::users_organizations_uuid, groups_users::groups_uuid))
+                        .do_nothing()
+                        .execute(conn)
+                        .map_res("Error adding user to group")
+                }
             }
-            postgresql, sqlite {
-                diesel::insert_into(groups_users::table)
-                    .values(values)
-                    .on_conflict((groups_users::users_organizations_uuid, groups_users::groups_uuid))
-                    .do_nothing()
-                    .execute(conn)
-                    .map_res("Error adding user to group")
-            }
-        }
+        })
+        .await
     }
 
     pub async fn find_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> Vec<Self> {
@@ -576,39 +595,56 @@ impl GroupUser {
         .await
     }
 
-    pub async fn update_user_revision(&self, conn: &DbConn) {
-        match Membership::find_by_uuid(&self.users_organizations_uuid, conn).await {
-            Some(member) => User::update_uuid_revision(&member.user_uuid, conn).await,
-            None => warn!("Member could not be found!"),
+    async fn update_user_revision(&self, conn: &DbConn) -> EmptyResult {
+        Self::revise_member(&self.users_organizations_uuid, conn).await
+    }
+
+    async fn revise_member(member_uuid: &MembershipId, conn: &DbConn) -> EmptyResult {
+        let user = conn
+            .run(|conn| {
+                users_organizations::table
+                    .find(member_uuid)
+                    .select(users_organizations::user_uuid)
+                    .first::<UserId>(conn)
+                    .optional()
+            })
+            .await
+            .map_res("Error resolving the group member for a revision update")?;
+        if let Some(user) = user {
+            User::try_update_uuid_revision(&user, conn).await?;
         }
+        Ok(())
     }
 
     pub async fn delete_all_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        let group_users = Self::find_by_group(group_uuid, org_uuid, conn).await;
-        for group_user in group_users {
-            group_user.update_user_revision(conn).await;
-        }
+        conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
+            let group_users = Self::find_by_group(group_uuid, org_uuid, conn).await;
+            for group_user in group_users {
+                group_user.update_user_revision(conn).await?;
+            }
 
-        conn.run(move |conn| {
-            diesel::delete(groups_users::table)
-                .filter(groups_users::groups_uuid.eq(group_uuid))
-                .execute(conn)
-                .map_res("Error deleting group users")
+            conn.run(move |conn| {
+                diesel::delete(groups_users::table)
+                    .filter(groups_users::groups_uuid.eq(group_uuid))
+                    .execute(conn)
+                    .map_res("Error deleting group users")
+            })
+            .await
         })
         .await
     }
 
     pub async fn delete_all_by_member(member_uuid: &MembershipId, conn: &DbConn) -> EmptyResult {
-        match Membership::find_by_uuid(member_uuid, conn).await {
-            Some(member) => User::update_uuid_revision(&member.user_uuid, conn).await,
-            None => warn!("Member could not be found!"),
-        }
+        conn.transaction(RevisionScope::Membership(member_uuid.clone()), async || {
+            Self::revise_member(member_uuid, conn).await?;
 
-        conn.run(move |conn| {
-            diesel::delete(groups_users::table)
-                .filter(groups_users::users_organizations_uuid.eq(member_uuid))
-                .execute(conn)
-                .map_res("Error deleting user groups")
+            conn.run(move |conn| {
+                diesel::delete(groups_users::table)
+                    .filter(groups_users::users_organizations_uuid.eq(member_uuid))
+                    .execute(conn)
+                    .map_res("Error deleting user groups")
+            })
+            .await
         })
         .await
     }

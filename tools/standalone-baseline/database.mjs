@@ -38,6 +38,35 @@ async function query(client, statement) {
     return output.split("\n").filter(Boolean);
 }
 
+// Run a check on other connections while an isolated InnoDB session holds a row lock.
+export async function withInnoDbRowLock(statement, action, { commit = false } = {}) {
+    if (!CLIENT) throw new Error("VW_BASELINE_SQL_CLIENT isn't set, see run.sh");
+    const client = spawn(CLIENT[0], [...CLIENT.slice(1), "--unbuffered"], { stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    client.stdout.on("data", (data) => { stdout += data; });
+    client.stderr.on("data", (data) => { stderr += data; });
+    client.on("error", (error) => { stderr += error; });
+    client.stdin.on("error", (error) => { stderr += error; });
+    const closed = new Promise((resolve) => client.once("close", resolve));
+    let completed = false;
+    try {
+        client.stdin.write(`START TRANSACTION;\n${statement};\nSELECT 'lock acquired';\n`);
+        await until("the InnoDB lock holder is ready", () => {
+            if (stderr && (client.exitCode !== null || client.pid === undefined)) throw new Error(stderr);
+            return stdout.includes("lock acquired\n");
+        }, 5_000);
+        const result = await action();
+        completed = true;
+        return result;
+    } finally {
+        client.stdin.end(completed && commit ? "COMMIT;\n" : "ROLLBACK;\n");
+        const timer = setTimeout(() => client.kill("SIGKILL"), 5_000);
+        const code = await closed.finally(() => clearTimeout(timer));
+        if (completed) assert.equal(code, 0, stderr);
+    }
+}
+
 // The baseline owns the server and all schemas. Give these fixtures a separate schema so its
 // character set stays local to their migrations and requests.
 export async function withLatin1Mysql(body) {

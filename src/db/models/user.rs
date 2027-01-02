@@ -10,7 +10,7 @@ use crate::{
     auth::DEFAULT_ACCESS_VALIDITY,
     crypto,
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         models::DeviceId,
         schema::{invitations, sso_users, twofactor_incomplete, users},
     },
@@ -25,6 +25,71 @@ use super::{
     TwoFactor, TwoFactorIncomplete, UserSignatureKeyPair, WebauthnCredential,
 };
 
+// Compare at the column, under the UPDATE's row lock. Truncate the old value before adding
+// a millisecond so legacy fractional timestamps also advance on the wire.
+#[cfg(postgresql)]
+macro_rules! postgresql_revision_at {
+    ($now:expr) => {
+        diesel::dsl::sql::<diesel::sql_types::Timestamp>(
+            "GREATEST(date_trunc('milliseconds', users.updated_at) + INTERVAL '1 millisecond', ",
+        )
+        .bind::<diesel::sql_types::Timestamp, _>($now)
+        .sql(")")
+    };
+}
+
+#[cfg(mysql)]
+macro_rules! mysql_revision_at {
+    ($now:expr) => {
+        diesel::dsl::sql::<diesel::sql_types::Timestamp>(
+            "GREATEST(TIMESTAMPADD(MICROSECOND, 1000 - MOD(MICROSECOND(users.updated_at), 1000), users.updated_at), ",
+        )
+        .bind::<diesel::sql_types::Timestamp, _>($now)
+        .sql(")")
+    };
+}
+
+#[cfg(sqlite)]
+macro_rules! sqlite_revision_at {
+    ($now:expr) => {
+        diesel::dsl::sql::<diesel::sql_types::Timestamp>(
+            "max(strftime('%Y-%m-%d %H:%M:%f', substr(users.updated_at, 1, 23), '+0.001 seconds'), \
+             strftime('%Y-%m-%d %H:%M:%f', substr(",
+        )
+        .bind::<diesel::sql_types::Timestamp, _>($now)
+        .sql(", 1, 23)))")
+    };
+}
+
+/// Let PostgreSQL commit a single model statement and its owner's revision in one round trip.
+#[cfg(postgresql)]
+#[derive(diesel::query_builder::QueryId)]
+struct WriteWithRevision<Q> {
+    write: Q,
+    owner: UserId,
+    now: NaiveDateTime,
+}
+
+#[cfg(postgresql)]
+impl<Q: diesel::query_builder::QueryFragment<diesel::pg::Pg>> diesel::query_builder::QueryFragment<diesel::pg::Pg>
+    for WriteWithRevision<Q>
+{
+    fn walk_ast<'b>(&'b self, mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>) -> QueryResult<()> {
+        use diesel::sql_types::{Text, Timestamp};
+        out.push_sql("WITH changed AS (");
+        self.write.walk_ast(out.reborrow())?;
+        out.push_sql(" RETURNING 1) UPDATE users SET updated_at = GREATEST(");
+        out.push_bind_param::<Timestamp, _>(&self.now)?;
+        out.push_sql(", date_trunc('milliseconds', users.updated_at) + INTERVAL '1 millisecond') WHERE uuid = ");
+        out.push_bind_param::<Text, _>(&self.owner)?;
+        out.push_sql(" AND EXISTS (SELECT 1 FROM changed)");
+        Ok(())
+    }
+}
+
+#[cfg(postgresql)]
+impl<Q> RunQueryDsl<PgConnection> for WriteWithRevision<Q> {}
+
 #[derive(Identifiable, Queryable, Insertable, AsChangeset, Selectable)]
 #[diesel(table_name = users)]
 #[diesel(treat_none_as_null = true)]
@@ -33,6 +98,7 @@ pub struct User {
     pub uuid: UserId,
     pub enabled: bool,
     pub created_at: NaiveDateTime,
+    #[diesel(skip_update)]
     pub updated_at: NaiveDateTime,
     pub verified_at: Option<NaiveDateTime>,
     pub last_verifying_at: Option<NaiveDateTime>,
@@ -473,27 +539,47 @@ impl User {
             err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
         }
 
-        self.updated_at = Utc::now().naive_utc();
-
-        db_run! { conn:
+        let now = Utc::now().naive_utc();
+        self.updated_at = now;
+        let user = &*self;
+        let stored: Option<NaiveDateTime> = db_run! { conn:
             mysql {
                 diesel::insert_into(users::table)
-                    .values(&*self)
+                    .values(user)
                     .on_conflict(diesel::dsl::DuplicatedKeys)
                     .do_update()
-                    .set(&*self)
+                    .set((user, users::updated_at.eq(mysql_revision_at!(now))))
                     .execute(conn)
+                    .map(|_| None)
                     .map_res("Error saving user")
             }
-            postgresql, sqlite {
-                diesel::insert_into(users::table) // Insert or update
-                    .values(&*self)
+            postgresql {
+                diesel::insert_into(users::table)
+                    .values(user)
                     .on_conflict(users::uuid)
                     .do_update()
-                    .set(&*self)
-                    .execute(conn)
+                    .set((user, users::updated_at.eq(postgresql_revision_at!(now))))
+                    .returning(users::updated_at)
+                    .get_result(conn)
+                    .map(Some)
                     .map_res("Error saving user")
             }
+            sqlite {
+                diesel::insert_into(users::table)
+                    .values(user)
+                    .on_conflict(users::uuid)
+                    .do_update()
+                    .set((user, users::updated_at.eq(sqlite_revision_at!(now))))
+                    .execute(conn)
+                    .map(|_| None)
+                    .map_res("Error saving user")
+            }
+        }?;
+        if let Some(stored) = stored {
+            self.updated_at = stored;
+            Ok(())
+        } else {
+            self.read_revision(conn).await
         }
     }
 
@@ -504,22 +590,29 @@ impl User {
 
             self.set_password(pwd_hash, None, false, None, conn).await?;
 
-            conn.run(move |conn| {
-                diesel::update(
-                    users::table
-                        .filter(users::uuid.eq(&self.uuid))
-                        .filter(users::password_iterations.eq(old_iteration))
-                        .filter(users::password_hash.eq(old_hash)),
-                )
-                .set((
-                    users::updated_at.eq(Utc::now().naive_utc()),
-                    users::password_iterations.eq(&self.password_iterations),
-                    users::password_hash.eq(&self.password_hash),
-                ))
-                .execute(conn)
-                .map_res("Error updating user KDF iterations")
-            })
-            .await
+            let now = Utc::now().naive_utc();
+            macro_rules! upgrade {
+                ($conn:ident, $revision_at:ident) => {
+                    diesel::update(
+                        users::table
+                            .filter(users::uuid.eq(&self.uuid))
+                            .filter(users::password_iterations.eq(old_iteration))
+                            .filter(users::password_hash.eq(old_hash)),
+                    )
+                    .set((
+                        users::updated_at.eq($revision_at!(now)),
+                        users::password_iterations.eq(&self.password_iterations),
+                        users::password_hash.eq(&self.password_hash),
+                    ))
+                    .execute($conn)
+                    .map_res("Error updating user KDF iterations")
+                };
+            }
+            db_run! { conn:
+                mysql { upgrade!(conn, mysql_revision_at) }
+                postgresql { upgrade!(conn, postgresql_revision_at) }
+                sqlite { upgrade!(conn, sqlite_revision_at) }
+            }
         } else {
             Ok(())
         }
@@ -559,76 +652,129 @@ impl User {
     }
 
     pub async fn update_uuid_revision(uuid: &UserId, conn: &DbConn) {
-        if let Err(e) = Self::update_revision_impl(uuid, &Utc::now().naive_utc(), conn).await {
-            warn!("Failed to update revision for {uuid}: {e:#?}");
+        if let Err(error) = Self::try_update_uuid_revision(uuid, conn).await {
+            warn!("Failed to update revision for {uuid}: {error:#?}");
         }
     }
 
-    /// `update_uuid_revision()` for callers that return a result. It doesn't fail: a failure is only logged, and in
-    /// `DbConn::transaction()` the revision is only written after the commit.
     pub async fn try_update_uuid_revision(uuid: &UserId, conn: &DbConn) -> EmptyResult {
-        Self::update_uuid_revision(uuid, conn).await;
-        Ok(())
+        Self::try_update_uuid_revisions(std::slice::from_ref(uuid), conn).await
     }
 
-    /// Like `try_update_uuid_revision()`, for several users.
-    pub async fn try_update_uuid_revisions(uuids: Vec<UserId>, conn: &DbConn) -> EmptyResult {
-        if uuids.is_empty() || conn.defer_revisions(&uuids) {
+    pub async fn try_update_uuid_revisions(uuids: &[UserId], conn: &DbConn) -> EmptyResult {
+        if uuids.is_empty() {
             return Ok(());
         }
-        let updated_at = Utc::now().naive_utc();
-        if let Err(e) = conn
-            .run(move |conn| {
-                retry(
-                    || {
-                        diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
-                            .set(users::updated_at.eq(updated_at))
-                            .execute(conn)
-                    },
-                    10,
-                )
-                .map(|_| ())
-                .map_res("Error updating user revisions")
-            })
-            .await
-        {
-            warn!("Failed to update user revisions: {e:#?}");
+        if conn.defer_revisions(uuids)? {
+            return Ok(());
         }
-        Ok(())
+        Self::write_revisions(uuids.to_vec(), conn).await
+    }
+
+    pub(crate) fn sort_revision_users(uuids: &mut Vec<UserId>) {
+        uuids.sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
+        uuids.dedup();
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn write_with_revision<Q>(write: Q, owner: &UserId, conn: &mut PgConnection) -> QueryResult<usize>
+    where
+        Q: diesel::query_builder::QueryFragment<diesel::pg::Pg> + diesel::query_builder::QueryId,
+    {
+        WriteWithRevision {
+            write,
+            owner: owner.clone(),
+            now: Utc::now().naive_utc(),
+        }
+        .execute(conn)
+    }
+
+    pub(crate) async fn write_revisions(uuids: Vec<UserId>, conn: &DbConn) -> EmptyResult {
+        Self::write_revisions_at(uuids, Utc::now().naive_utc(), conn).await
+    }
+
+    async fn write_revisions_at(mut uuids: Vec<UserId>, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        Self::sort_revision_users(&mut uuids);
+        if uuids.is_empty() {
+            return Ok(());
+        }
+        let tries = conn.max_tries(10);
+        db_run! { conn:
+            postgresql {
+                if uuids.len() > 1 && tries == 1 {
+                    // Lock with a separate statement so the UPDATE takes its snapshot after any wait for a writer.
+                    users::table
+                        .filter(users::uuid.eq_any(&uuids))
+                        .order(users::uuid)
+                        .select(users::uuid)
+                        .for_no_key_update()
+                        .load::<UserId>(conn).map_res("Error locking users affected by the change")?;
+                }
+                retry(|| {
+                    diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
+                        .set(users::updated_at.eq(postgresql_revision_at!(now)))
+                        .execute(conn)
+                }, tries).map_res("Error updating user revisions")
+            }
+            mysql {
+                use diesel::sql_types::{Text, Timestamp};
+                // A primary-index range scan takes the locks in index order, even for overlapping batches.
+                // Stay below MySQL's prepared-statement parameter limit while preserving global UUID order.
+                for batch in uuids.chunks(10_000) {
+                    let () = retry(|| {
+                        let mut query = diesel::sql_query(
+                            "UPDATE users FORCE INDEX (PRIMARY) SET updated_at = GREATEST(?, \
+                             TIMESTAMPADD(MICROSECOND, 1000 - MOD(MICROSECOND(updated_at), 1000), updated_at)) WHERE uuid IN (",
+                        )
+                        .into_boxed()
+                        .bind::<Timestamp, _>(now);
+                        for (index, uuid) in batch.iter().enumerate() {
+                            query = query.sql(if index == 0 { "?" } else { ", ?" }).bind::<Text, _>(uuid);
+                        }
+                        query.sql(") ORDER BY uuid").execute(conn)
+                    }, tries).map_res("Error updating user revisions")?;
+                }
+                Ok(())
+            }
+            sqlite {
+                // The bundled SQLite has a finite bind limit. The transaction's write lock spans all batches.
+                for batch in uuids.chunks(500) {
+                    let () = retry(|| {
+                        diesel::update(users::table.filter(users::uuid.eq_any(batch)))
+                            .set(users::updated_at.eq(sqlite_revision_at!(now)))
+                            .execute(conn)
+                    }, tries).map_res("Error updating user revisions")?;
+                }
+                Ok(())
+            }
+        }
     }
 
     pub async fn update_all_revisions(conn: &DbConn) -> EmptyResult {
-        let updated_at = Utc::now().naive_utc();
-
-        conn.run(move |conn| {
-            retry(|| diesel::update(users::table).set(users::updated_at.eq(updated_at)).execute(conn), 10)
-                .map_res("Error updating revision date for all users")
+        conn.transaction(RevisionScope::All, async || {
+            let uuids = conn
+                .run(|conn| users::table.select(users::uuid).load::<UserId>(conn))
+                .await
+                .map_res("Error resolving users affected by the change")?;
+            Self::try_update_uuid_revisions(&uuids, conn).await
         })
         .await
     }
 
     pub async fn update_revision(&mut self, conn: &DbConn) -> EmptyResult {
-        self.updated_at = Utc::now().naive_utc();
-
-        Self::update_revision_impl(&self.uuid, &self.updated_at, conn).await
+        Self::try_update_uuid_revision(&self.uuid, conn).await?;
+        self.read_revision(conn).await
     }
 
-    async fn update_revision_impl(uuid: &UserId, date: &NaiveDateTime, conn: &DbConn) -> EmptyResult {
-        if conn.defer_revisions(std::slice::from_ref(uuid)) {
-            return Ok(());
-        }
-        conn.run(move |conn| {
-            retry(
-                || {
-                    diesel::update(users::table.filter(users::uuid.eq(uuid)))
-                        .set(users::updated_at.eq(date))
-                        .execute(conn)
-                },
-                10,
-            )
-            .map_res("Error updating user revision")
-        })
-        .await
+    pub async fn read_revision(&mut self, conn: &DbConn) -> EmptyResult {
+        self.updated_at = Self::revision_date(&self.uuid, conn).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn revision_date(uuid: &UserId, conn: &DbConn) -> Result<NaiveDateTime, Error> {
+        conn.run(|conn| users::table.find(uuid).select(users::updated_at).first(conn))
+            .await
+            .map_res("Error reading user revision")
     }
 
     pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {
@@ -975,6 +1121,57 @@ mod tests {
             };
             relinked.save(&conn).await.unwrap();
             assert!(SsoUser::find_by_user(&recreated.uuid, &conn).await.unwrap().is_some());
+        });
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    #[test]
+    fn revision_users_are_sorted_and_unique() {
+        let first = UserId::from("a".to_owned());
+        let second = UserId::from("b".to_owned());
+        let third = UserId::from("c".to_owned());
+        let mut users = vec![third.clone(), first.clone(), second.clone(), first.clone(), third.clone()];
+        User::sort_revision_users(&mut users);
+        assert_eq!(users, [first, second, third]);
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn stored_revision_advances_in_wire_milliseconds() {
+        crate::db::test_db::run(async |db| {
+            let conn = db.conn();
+            let mut user = User::new("revision-clock@example.com", None);
+            user.save(&conn).await.unwrap();
+
+            let now = |text| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").unwrap();
+            let stored = now("2080-01-01 23:59:59.999999");
+            conn.run(|conn| {
+                diesel::update(users::table.find(&user.uuid)).set(users::updated_at.eq(stored)).execute(conn)
+            })
+            .await
+            .unwrap();
+
+            let first = stored.and_utc().timestamp_millis();
+            let uuid = user.uuid.clone();
+            let wire = async || User::find_by_uuid(&uuid, &conn).await.unwrap().updated_at.and_utc().timestamp_millis();
+            for (clock, expected) in [
+                (now("2080-01-01 23:59:59.999999999"), first + 1),
+                (now("2079-12-31 00:00:00"), first + 2),
+                (now("2080-01-02 00:00:00.0011"), first + 3),
+                (now("2080-01-02 00:00:01.345678"), first + 1346),
+            ] {
+                User::write_revisions_at(vec![user.uuid.clone()], clock, &conn).await.unwrap();
+                assert_eq!(wire().await, expected);
+            }
+
+            // A profile or password save must preserve the same rule against the stored row.
+            user.save(&conn).await.unwrap();
+            assert_eq!(wire().await, first + 1347);
+            assert_eq!(user.updated_at.and_utc().timestamp_millis(), first + 1347);
         });
     }
 }

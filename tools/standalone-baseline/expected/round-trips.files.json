@@ -1,11 +1,11 @@
 {
   "attachment, reserve": {
-    "roundTrips": 13,
-    "statements": 11,
+    "roundTrips": 12,
+    "statements": 10,
     "pings": 2,
     "prepared": 0,
-    "commits": 2,
-    "waits": 2,
+    "commits": 1,
+    "waits": 1,
     "sequence": [
       "-- a connection from the pool",
       "SELECT devices",
@@ -13,8 +13,7 @@
       "-- a connection from the pool",
       "SELECT ciphers",
       "SELECT ciphers_collections",
-      "INSERT attachments",
-      "UPDATE users",
+      "UPDATE users (with INSERT attachments)",
       "SELECT attachments",
       "SELECT ciphers_collections",
       "SELECT folders_ciphers",
@@ -65,20 +64,19 @@
     "sequence": []
   },
   "file Send, reserve": {
-    "roundTrips": 7,
-    "statements": 5,
+    "roundTrips": 6,
+    "statements": 4,
     "pings": 2,
     "prepared": 0,
-    "commits": 2,
-    "waits": 2,
+    "commits": 1,
+    "waits": 1,
     "sequence": [
       "-- a connection from the pool",
       "SELECT devices",
       "SELECT users",
       "-- a connection from the pool",
       "SELECT org_policies",
-      "UPDATE users",
-      "INSERT sends"
+      "UPDATE users (with INSERT sends)"
     ]
   },
   "file Send, upload": {
@@ -111,18 +109,16 @@
     ]
   },
   "file Send, grant": {
-    "roundTrips": 5,
-    "statements": 4,
+    "roundTrips": 3,
+    "statements": 2,
     "pings": 1,
     "prepared": 0,
-    "commits": 3,
-    "waits": 3,
+    "commits": 1,
+    "waits": 1,
     "sequence": [
       "-- a connection from the pool",
       "SELECT sends",
-      "UPDATE users",
-      "UPDATE sends",
-      "UPDATE users"
+      "UPDATE users (with UPDATE sends)"
     ]
   }
 }

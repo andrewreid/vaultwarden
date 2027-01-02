@@ -415,6 +415,12 @@ export class Hub {
         while (!last(messages.at(-1)));
         return messages;
     }
+
+    // Collect messages received before the SignalR keep-alive echo, without an HTTP write.
+    async throughKeepAlive() {
+        this.#socket.send(Uint8Array.of(2, 0x91, 6));
+        return (await this.through((message) => message[0] === 6)).slice(0, -1);
+    }
 }
 
 // The status a hub answers a WebSocket upgrade with.
