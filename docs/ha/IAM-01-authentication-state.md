@@ -449,7 +449,8 @@ None of these is fixed here. Each is pinned where it says so.
 5. **Consumption isn't atomic** for TOTP, email codes, the WebAuthn challenge of a second factor, Duo's context, codes for
    protected actions, the SSO state at redemption, and answering an approval request. All from source: that two at once
    both pass wasn't run. What limits the damage differs: Duo and the SSO provider redeem their code once anyway. A passkey
-   login and a login with an approval **are** conditional updates, and show how. For **IAM-03**.
+   login and a login with an approval **are** conditional updates, and show how. For **IAM-03**, which
+   [made them atomic](IAM-03-authentication-state-store.md#atomic-consumption).
 6. **One WebAuthn challenge per account** [F]: two logins at the same time break each other. For **IAM-03**.
 7. **An outage of `users` in prelogin is answered with made-up KDF settings** [F]. For **IAM-04**.
 8. **The refresh cache for SSO is per process** and also hides the end of a session at the provider [P], for up to 30

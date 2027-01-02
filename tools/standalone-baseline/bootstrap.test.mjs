@@ -4,25 +4,20 @@
 // Each test has a database of its own, which starts empty. One that needs a migrated database migrates it first.
 
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
-import { connect } from "node:net";
 import { join } from "node:path";
-import { before, test } from "node:test";
+import { test } from "node:test";
 import { promisify } from "node:util";
 
-import { EXTERNAL_URL, Server, matchesExpected, until } from "./lib.mjs";
+import { admin, emptyDatabase } from "./database.mjs";
+import { EXTERNAL_URL, Server, matchesExpected } from "./lib.mjs";
 import { PostgresProxy } from "./pg-proxy.mjs";
 
 const DATABASE_URL = process.env.VW_BASELINE_DATABASE_URL;
 // The unit tests, as `cargo test --no-run` builds them
 const TEST_BIN = process.env.VW_BASELINE_TEST_BIN;
 const backend = DATABASE_URL?.startsWith("postgresql:") ? "postgresql" : "mysql";
-// The command line client of the database, as a user that can create databases. Set by run.sh.
-const ADMIN = process.env.VW_BASELINE_SQL_ADMIN_ARGS
-    ? JSON.parse(process.env.VW_BASELINE_SQL_ADMIN_ARGS)
-    : process.env.VW_BASELINE_SQL_ADMIN?.split(" ");
 const options = { skip: (EXTERNAL_URL || !DATABASE_URL) && "needs a server of its own on a database server" };
 
 const ENV = {
@@ -101,51 +96,11 @@ function messagesOf(events) {
     ]);
 }
 
-// A container counts as healthy while it still sets its database up, which it does without listening on its port. Other
-// fixtures don't notice, as the server tries again. Here that would be part of the transcript.
-before(() => options.skip || until("the database answers", () => new Promise((resolve) => {
-    const { hostname, port } = new URL(DATABASE_URL);
-    const socket = connect(Number(port), hostname);
-    // MySQL speaks first, PostgreSQL answers whether it takes TLS
-    if (backend === "postgresql") socket.write(Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]));
-    socket.setTimeout(1_000, () => socket.destroy());
-    socket.once("data", () => {
-        resolve(true);
-        socket.destroy();
-    });
-    socket.once("error", () => {});
-    socket.once("close", () => resolve(false));
-}), 60_000));
-
-// Runs statements as an administrator and returns the lines that they print
-async function admin(statements) {
-    if (!ADMIN) throw new Error("VW_BASELINE_SQL_ADMIN isn't set, see run.sh");
-    const child = spawn(ADMIN[0], ADMIN.slice(1), { timeout: 15_000 });
-    let [output, errors] = ["", ""];
-    child.stdout.on("data", (data) => (output += data));
-    child.stderr.on("data", (data) => (errors += data));
-    child.stdin.end(statements);
-    const status = await new Promise((resolve, reject) => child.once("error", reject).once("close", resolve));
-    assert.equal(status, 0, errors);
-    return output.split("\n").filter(Boolean);
-}
-
 // For the command line client, which starts in the database of the other fixtures
 const selectDatabase = (url) => {
     const name = new URL(url).pathname.slice(1);
     return backend === "mysql" ? `USE ${name};\n` : `\\connect ${name}\n`;
 };
-
-// Creates an empty database for one test, and returns its URL
-async function emptyDatabase(t) {
-    const url = new URL(DATABASE_URL);
-    const name = `bootstrap_${randomBytes(6).toString("hex")}`;
-    url.pathname = `/${name}`;
-    const [grant, force] = backend === "mysql" ? [`GRANT ALL ON ${name}.* TO '${url.username}'@'%';`, ""] : ["", " WITH (FORCE)"];
-    await admin(`CREATE DATABASE ${name};\n${grant}\n`);
-    t.after(() => admin(`DROP DATABASE ${name}${force};\n`));
-    return url.href;
-}
 
 async function start(t, url, env) {
     const server = await Server.start({ ...ENV, DATABASE_URL: url, ...env });

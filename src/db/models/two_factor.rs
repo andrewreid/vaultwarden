@@ -5,7 +5,7 @@ use webauthn_rs_core::proto::CredentialV3;
 use webauthn_rs_proto::{AttestationFormat, RegisteredExtensions};
 
 use crate::{
-    api::{EmptyResult, core::two_factor::webauthn::WebauthnRegistration},
+    api::{ApiResult, EmptyResult, core::two_factor::webauthn::WebauthnRegistration},
     db::{DbConn, DbConnInner, schema::twofactor},
     error::{Error, MapResult},
 };
@@ -126,6 +126,45 @@ impl TwoFactor {
         .await
     }
 
+    /// Like `delete`, but leaves a row whose data changed since. `false` then, or when it was already gone.
+    pub async fn take(self, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::delete(twofactor::table.filter(twofactor::uuid.eq(self.uuid)).filter(twofactor::data.eq(self.data)))
+                .execute(conn)
+                .map(|deleted| deleted == 1)
+                .map_res("Error deleting twofactor")
+        })
+        .await
+    }
+
+    /// Replaces the data, unless it changed since it was read as `seen`, or the row is gone. Then it returns `false`.
+    pub async fn replace_data(&self, seen: &str, data: &str, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::update(twofactor::table)
+                .filter(twofactor::uuid.eq(&self.uuid))
+                .filter(twofactor::data.eq(seen))
+                .set(twofactor::data.eq(data))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error saving twofactor")
+        })
+        .await
+    }
+
+    /// Raises the last used time step. `false` when this or a later one was used before, or the factor is gone.
+    pub async fn use_time_step(&self, time_step: i64, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::update(twofactor::table)
+                .filter(twofactor::uuid.eq(&self.uuid))
+                .filter(twofactor::last_used.lt(time_step))
+                .set(twofactor::last_used.eq(time_step))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error saving twofactor")
+        })
+        .await
+    }
+
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
         Self::try_find_by_user(user_uuid, conn).await.expect("Error loading twofactor")
     }
@@ -187,19 +226,13 @@ impl TwoFactor {
     /// How often to load a row again that others keep changing. Each time one of them got its change done.
     pub const MAX_TRIES: usize = 20;
 
-    /// Replaces the data, unless another server or request has changed or deleted it since this was loaded. Returns
-    /// whether it did. If not, nothing is stored, so the caller has to start over from what is stored now.
-    fn replace_data(&self, data: &str, conn: &mut DbConnInner) -> Result<bool, Error> {
+    /// Like `replace_data`, for the conversions at the start.
+    fn convert_data(&self, data: &str, conn: &mut DbConnInner) -> Result<bool, Error> {
         diesel::update(twofactor::table.filter(twofactor::uuid.eq(&self.uuid)).filter(twofactor::data.eq(&self.data)))
             .set(twofactor::data.eq(data))
             .execute(conn)
             .map(|updated| updated != 0)
             .map_res("Error saving twofactor")
-    }
-
-    /// The same for a request.
-    pub async fn update_data(&self, data: &str, conn: &DbConn) -> Result<bool, Error> {
-        conn.run(move |conn| self.replace_data(data, conn)).await
     }
 
     /// Runs `convert` until it has converted every row, which it returns. Only a server without the lock, such as an older
@@ -307,7 +340,7 @@ impl TwoFactor {
                         return Ok(false);
                     }
                 }
-                if !u2f.replace_data(&data, conn)? {
+                if !u2f.convert_data(&data, conn)? {
                     return Ok(false);
                 }
                 diesel::insert_into(twofactor::table)
@@ -339,7 +372,7 @@ impl TwoFactor {
             }
 
             let regs = regs.into_iter().map(Into::into).collect::<Vec<WebauthnRegistration>>();
-            complete &= webauthn_factor.replace_data(&serde_json::to_string(&regs)?, conn)?;
+            complete &= webauthn_factor.convert_data(&serde_json::to_string(&regs)?, conn)?;
         }
 
         Ok(complete)
@@ -570,11 +603,11 @@ mod tests {
                     fixtures::insert(conn, "user", TwoFactorType::Webauthn, &fixtures::v3())
                 })
                 .await;
-            assert!(loaded.update_data("[1]", &conn).await.unwrap());
-            assert!(!loaded.update_data("[2]", &conn).await.unwrap());
+            assert!(loaded.replace_data(&loaded.data, "[1]", &conn).await.unwrap());
+            assert!(!loaded.replace_data(&loaded.data, "[2]", &conn).await.unwrap());
             assert_eq!(conn.run(|conn| rows("user", conn)).await, [(7, json!([1]))]);
             conn.run(|conn| diesel::delete(twofactor::table).execute(conn).unwrap()).await;
-            assert!(!loaded.update_data("[3]", &conn).await.unwrap());
+            assert!(!loaded.replace_data(&loaded.data, "[3]", &conn).await.unwrap());
             assert_eq!(conn.run(|conn| rows("user", conn)).await, []);
         });
     }

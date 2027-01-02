@@ -185,6 +185,41 @@ impl AuthRequest {
         .await
     }
 
+    /// Stores the approval. `false` when the request was answered before, or is gone.
+    pub async fn approve(&self, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::update(auth_requests::table)
+                .filter(auth_requests::uuid.eq(&self.uuid))
+                .filter(auth_requests::approved.is_null())
+                .set((
+                    auth_requests::approved.eq(self.approved),
+                    auth_requests::enc_key.eq(&self.enc_key),
+                    auth_requests::master_password_hash.eq(&self.master_password_hash),
+                    auth_requests::response_device_id.eq(&self.response_device_id),
+                    auth_requests::response_date.eq(self.response_date),
+                ))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error saving auth_request")
+        })
+        .await
+    }
+
+    /// Deletes the request. `false` when it was answered before, or is gone.
+    pub async fn deny(&self, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::delete(
+                auth_requests::table
+                    .filter(auth_requests::uuid.eq(&self.uuid))
+                    .filter(auth_requests::approved.is_null()),
+            )
+            .execute(conn)
+            .map(|deleted| deleted == 1)
+            .map_res("Error deleting auth request")
+        })
+        .await
+    }
+
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
             diesel::delete(auth_requests::table.filter(auth_requests::user_uuid.eq(user_uuid)))

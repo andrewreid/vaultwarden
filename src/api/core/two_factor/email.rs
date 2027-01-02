@@ -10,14 +10,15 @@ use crate::{
             two_factor::{VerificationTokenData, generate_recover_code},
         },
     },
-    auth::{ClientHeaders, Headers, two_factor},
+    auth::{
+        ClientHeaders, Headers,
+        state::{self, AuthenticationStateStore, ChallengeKind},
+        two_factor,
+    },
     crypto,
     db::{
         DbConn,
-        models::{
-            AuthRequest, AuthRequestId, DeviceId, EventType, TwoFactor, TwoFactorIncomplete, TwoFactorType, User,
-            UserId,
-        },
+        models::{AuthRequestId, DeviceId, EventType, TwoFactor, TwoFactorType, User, UserId},
     },
     error::{Error, MapResult},
     mail,
@@ -88,9 +89,7 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
             let Some(code) = &data.auth_request_access_code else {
                 err!("no auth request access code")
             };
-            let Some(auth_request) = AuthRequest::find_by_uuid_and_user(auth_request_id, &user.uuid, &conn)
-                .await
-                .map_err(Error::auth_storage)?
+            let Some(auth_request) = state::store(&conn).find_auth_request_of_user(auth_request_id, &user.uuid).await?
             else {
                 err!("AuthRequest doesn't exist", "Invalid auth request or does not belong to user")
             };
@@ -119,11 +118,7 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
         } else if let Some(device_identifier) = &data.device_identifier {
             // iOS/Android SSO logins send the email and device id but no password hash,
             // so accept a device that has a pending 2FA login for this user
-            if TwoFactorIncomplete::find_by_user_and_device(&user.uuid, device_identifier, &conn)
-                .await
-                .map_err(Error::auth_storage)?
-                .is_none()
-            {
+            if !state::store(&conn).is_second_factor_pending(&user.uuid, device_identifier).await? {
                 err!(
                     "Username or password is incorrect. Try again",
                     format!("IP: {}. Username: {}.", client_headers.ip.ip, email.escape_debug())
@@ -161,16 +156,16 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
 
 /// Generate the token, save the data for later verification and send email to user
 pub async fn send_token(user_id: &UserId, conn: &DbConn) -> EmptyResult {
-    let mut twofactor = TwoFactor::try_find_by_user_and_type(user_id, TwoFactorType::Email, conn)
-        .await?
-        .map_res("Two factor not found")?;
+    let store = state::store(conn);
+    let mut twofactor =
+        store.find_challenge(user_id, ChallengeKind::EmailCode).await?.map_res("Two factor not found")?;
 
     let generated_token = crypto::generate_email_token(CONFIG.email_token_size());
 
     let mut twofactor_data = EmailTokenData::from_json(&twofactor.data)?;
     twofactor_data.set_token(generated_token);
     twofactor.data = twofactor_data.to_json();
-    twofactor.save(conn).await?;
+    store.save_challenge(&twofactor).await?;
 
     mail::send_token(&twofactor_data.email, &twofactor_data.last_token.map_res("Token is empty")?).await?;
 
@@ -306,9 +301,8 @@ pub async fn validate_email_code_str(
     conn: &DbConn,
 ) -> ApiResult<i64> {
     let mut email_data = EmailTokenData::from_json(data)?;
-    let mut twofactor = TwoFactor::try_find_by_user_and_type(user_id, TwoFactorType::Email, conn)
-        .await?
-        .map_res("Two factor not found")?;
+    let store = state::store(conn);
+    let twofactor = store.find_challenge(user_id, ChallengeKind::EmailCode).await?.map_res("Two factor not found")?;
     let Some(issued_token) = &email_data.last_token else {
         err!(
             format!("No token available! IP: {ip}"),
@@ -323,8 +317,8 @@ pub async fn validate_email_code_str(
         if email_data.attempts >= u64::from(CONFIG.email_attempts_limit()) {
             email_data.reset_token();
         }
-        twofactor.data = email_data.to_json();
-        twofactor.save(conn).await?;
+        // An attempt that was checked with the same data and came first stays as it is
+        store.update_challenge(&twofactor, data, &email_data.to_json()).await?;
 
         err!(
             format!("Token is invalid! IP: {ip}"),
@@ -335,8 +329,15 @@ pub async fn validate_email_code_str(
     }
 
     email_data.reset_token();
-    twofactor.data = email_data.to_json();
-    twofactor.save(conn).await?;
+    // The code can have been used, or another attempt counted, since it was read
+    if !store.update_challenge(&twofactor, data, &email_data.to_json()).await? {
+        err!(
+            format!("No token available! IP: {ip}"),
+            ErrorEvent {
+                event: EventType::UserFailedLogIn2fa
+            }
+        )
+    }
 
     let dt = DateTime::from_timestamp(email_data.token_sent, 0).expect("Email token timestamp invalid.").naive_utc();
     let max_time = i64::from(CONFIG.email_expiration_time());

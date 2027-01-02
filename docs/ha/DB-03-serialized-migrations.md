@@ -170,7 +170,8 @@ same on one server and on two:
 | Two logins with `a`, stored in their order | Both accepted, 3 | The same |
 | The same, the later one stored first | Both accepted, **back to 2** | 3, and the earlier one is refused, as the count has passed it |
 | A login with `a`, then one with `b` | Both accepted, **that of `a` is lost** | Both accepted and stored |
-| One signature sent twice | **Both accepted** | The second is refused |
+| One signature sent twice | **Both accepted** | The second is refused, as the challenge is used up |
+| A login with `a`, then one with a copy of `a` that has the same count | Both accepted | The second is refused |
 | `a` is removed, then a login with it is stored | Accepted, **`a` is back** | Refused |
 | `b` is removed, then a login with `a` is stored | Accepted, **`b` is back** | Accepted, `b` stays removed |
 | A login with `a`, then the removal or the addition of another key is stored | Accepted, **its count is lost** | Accepted and stored |
@@ -182,12 +183,11 @@ That is an accepted login with the password and a signature for a challenge, of 
 change of the keys by someone who is logged in and confirmed it. A login with the password alone, or none, stores nothing
 in this row. Before that the login passes the usual limit of attempts for each address.
 
-Known limits, for **IAM-05**:
+A key that doesn't count always sends 0, so there is nothing to compare. One signature of it still can't be used twice, as
+the challenge of a login is good for [one answer](IAM-03-authentication-state-store.md#atomic-consumption).
 
-| Condition | Effect |
-|---|---|
-| A key that doesn't count, and always sends 0. One signature of it is sent twice at the same moment | Both are accepted |
-| An account has no keys yet, and two are added at the same moment | One of them can be missing afterwards |
+Known limit, for **IAM-05**: if an account has no keys yet, and two are added at the same moment, one of them can be missing
+afterwards.
 
 ## Failures and version skew
 
@@ -475,9 +475,9 @@ Each of these changes of the source was made alone, and makes the named tests fa
 | The end of a round counts as a failed connection, so that retries run out | M `one waits for longer than a round` |
 | A login writes the whole row after it compared it | M `a login doesn't undo what happened on another server since it began`; K `a key is added while another logs in, on 1 server`, `a key is added while another logs in, on 2 servers` and 14 more |
 | A login counts as stored although the row has changed | M `a login doesn't undo what happened on another server since it began`; K `a key is added while another logs in, on 1 server`, `a key is added while another logs in, on 2 servers` and 16 more |
-| A count that equals the stored one is accepted | K `one signature sent twice, on 1 server`, `one signature sent twice, on 2 servers` |
+| A count that equals the stored one is accepted | K `a login with a key and one with a copy of it, on 1 server`, `a login with a key and one with a copy of it, on 2 servers` |
 | A login that starts over brings a removed key back | M `a login doesn't undo what happened on another server since it began`; K `a key is removed while another logs in, on 1 server`, `a key is removed while another logs in, on 2 servers` and 6 more |
-| The count is not compared with the stored one | K `one signature sent twice, on 1 server`, `one signature sent twice, on 2 servers` and 2 more |
+| The count is not compared with the stored one | K `a login with a key and one with a copy of it, on 1 server`, `a login with a key and one with a copy of it, on 2 servers` and 2 more |
 | A passkey conversion that found another row counts as complete | M `a WebAuthn key that changes while it is converted` |
 | A U2F conversion that found another row counts as complete | M `a U2F key that changes while it is converted` |
 | A removal reads the keys without locking the row | K `a key is removed while another logs in, on 1 server`, `a key is removed while another logs in, on 2 servers` and 2 more |
@@ -526,7 +526,7 @@ Each of these changes of the source was made alone, and makes the named tests fa
   readiness, for which the check for unknown versions could run again at re-entry.
 - **DB-07** Check that the server is the writer before it asks for the lock, and again after it waited. The lock says
   nothing about that, and neither protects a standby nor survives a failover.
-- **IAM-05** The two [known limits](#security-keys) of security keys. And when several logins of one account with a
+- **IAM-05** The [known limit](#security-keys) of security keys. And when several logins of one account with a
   security key start at the same time, some get an error 400. The account has one challenge at a time. It was so before, and
   with a single server.
 - **OBS-03** Which versions may overlap. Until something is tested, [none](#upgrades).

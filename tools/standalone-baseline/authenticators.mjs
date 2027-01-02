@@ -57,6 +57,16 @@ export class Authenticator {
         this.origin = origin;
     }
 
+    // Another device with the same key and counter
+    copy() {
+        const copy = new Authenticator(this.origin);
+        copy.#keys = this.#keys;
+        copy.#id = this.#id;
+        copy.#counter = this.#counter;
+        copy.#userHandle = this.#userHandle;
+        return copy;
+    }
+
     #clientData(type, challenge) {
         return Buffer.from(JSON.stringify({ type, challenge, origin: this.origin, crossOrigin: false }));
     }

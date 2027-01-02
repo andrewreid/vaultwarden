@@ -20,7 +20,7 @@ const STORES_KEYS = /^UPDATE "twofactor"/;
 // devices that the account trusts.
 const LOCKS_ACCOUNT = /^SELECT "users"\."uuid" FROM "users" .*FOR UPDATE/;
 const FORGETS_DEVICES = /^UPDATE "devices"/;
-const TAKES_CHALLENGE = /^DELETE FROM "twofactor" WHERE \(?"twofactor"\."uuid" = \$1\)?$/;
+const TAKES_CHALLENGE = /^DELETE FROM "twofactor" WHERE .*"uuid" = \$1.*"data" = \$2/;
 
 // Sends a request and waits until it is about to run a statement that matches `pattern`. Others can then be held as well.
 async function hold({ proxy }, pattern, send) {
@@ -132,6 +132,15 @@ describe("requests at the same time that change the security keys of an account"
             const [releaseFirst, releaseSecond] = await twoLogins(account, servers, ["a", "b"]);
             const statuses = statusesOf([await releaseFirst(), await releaseSecond()]);
             assert.deepEqual({ statuses, counters: await account.counters() }, { statuses: [200, 200], counters: { a: 2, b: 2 } });
+        });
+
+        scenario("a login with a key and one with a copy of it", ["a"], async (account, one, other) => {
+            const copy = account.keys.a.copy();
+            const releaseFirst = await hold(one, STORES_KEYS, await account.login(one, "a"));
+            account.keys.a = copy;
+            const releaseSecond = await hold(other, STORES_KEYS, await account.login(other, "a"));
+            const statuses = statusesOf([await releaseFirst(), await releaseSecond()]);
+            assert.deepEqual({ statuses, counters: await account.counters() }, { statuses: [200, 400], counters: { a: 2 } });
         });
 
         // Both have read the challenge before either takes it

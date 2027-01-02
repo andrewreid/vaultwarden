@@ -25,7 +25,10 @@ use crate::{
         ApiResult, EmptyResult, JsonResult, PasswordOrOtpData,
         core::two_factor::webauthn::{PublicKeyCredentialCopy, RegisterPublicKeyCredentialCopy},
     },
-    auth::{self, Headers, JWT_WEBAUTHN_ISSUER},
+    auth::{
+        self, Headers, JWT_WEBAUTHN_ISSUER,
+        state::{self, AuthenticationStateStore},
+    },
     db::{
         DbConn,
         models::{User, UserId, WebauthnCredential, WebauthnCredentialId, WebauthnPrfStatus},
@@ -224,7 +227,7 @@ async fn assert_credential(
     };
     passkey.update_credential(&result);
 
-    if !credential.use_challenge(issued_at, &passkey, conn).await? {
+    if !state::store(conn).consume_passkey_challenge(&credential, issued_at, &passkey).await? {
         err!("Invalid credential", format!("IP: {ip}."))
     }
     Ok((user, credential))

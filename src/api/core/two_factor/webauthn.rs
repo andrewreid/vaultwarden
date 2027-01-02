@@ -29,7 +29,11 @@ use crate::{
             two_factor::{VerificationTokenData, generate_recover_code},
         },
     },
-    auth::{Headers, two_factor},
+    auth::{
+        Headers,
+        state::{self, AuthenticationStateStore, ChallengeKind},
+        two_factor,
+    },
     crypto::ct_eq,
     db::{
         DbConn,
@@ -180,7 +184,9 @@ async fn generate_webauthn_challenge(data: Json<VerificationTokenData>, headers:
     state["rs"]["extensions"].as_object_mut().unwrap().clear();
 
     let type_ = TwoFactorType::WebauthnRegisterChallenge;
-    TwoFactor::new(user.uuid.clone(), type_, serde_json::to_string(&state)?).save(&conn).await?;
+    state::store(&conn)
+        .save_challenge(&TwoFactor::new(user.uuid.clone(), type_, serde_json::to_string(&state)?))
+        .await?;
 
     // Because for this flow we abuse the passkeys as 2FA, and use it more like a securitykey
     // we need to modify some of the default settings defined by `start_passkey_registration()`.
@@ -303,11 +309,12 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: Headers, con
     two_factor::validate_webauthn(&data.user_verification_token, &user.uuid, &keys, !keys.is_empty())?;
 
     // Retrieve and delete the saved challenge state
-    let state = if let Some(tf) =
-        TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::WebauthnRegisterChallenge, &conn).await
-    {
+    let store = state::store(&conn);
+    let state = if let Some(tf) = store.find_challenge(&user.uuid, ChallengeKind::WebauthnRegistration).await? {
         let state: PasskeyRegistration = serde_json::from_str(&tf.data)?;
-        tf.delete(&conn).await?;
+        if !store.consume_challenge(tf).await? {
+            err!("Can't recover challenge")
+        }
         state
     } else {
         err!("Can't recover challenge")
@@ -484,7 +491,7 @@ async fn change_registrations<T>(
 
         let data = serde_json::to_string(&registrations)?;
         let done = if let Some(stored) = stored {
-            stored.update_data(&data, conn).await?
+            stored.replace_data(&stored.data, &data, conn).await?
         } else {
             TwoFactor::new(user_id.clone(), TwoFactorType::Webauthn, data).save(conn).await?;
             true
@@ -529,8 +536,12 @@ pub async fn generate_webauthn_login(user_id: &UserId, conn: &DbConn) -> JsonRes
         .appid = Some(app_id);
 
     // Save the challenge state for later validation
-    TwoFactor::new(user_id.clone(), TwoFactorType::WebauthnLoginChallenge, serde_json::to_string(&state)?)
-        .save(conn)
+    state::store(conn)
+        .save_challenge(&TwoFactor::new(
+            user_id.clone(),
+            TwoFactorType::WebauthnLoginChallenge,
+            serde_json::to_string(&state)?,
+        ))
         .await?;
 
     // Return challenge to the clients
@@ -538,13 +549,17 @@ pub async fn generate_webauthn_login(user_id: &UserId, conn: &DbConn) -> JsonRes
 }
 
 pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &DbConn) -> EmptyResult {
-    let mut state = if let Some(tf) =
-        TwoFactor::try_find_by_user_and_type(user_id, TwoFactorType::WebauthnLoginChallenge, conn)
-            .await
-            .map_err(Error::auth_storage)?
-    {
+    let store = state::store(conn);
+    let mut state = if let Some(tf) = store.find_challenge(user_id, ChallengeKind::WebauthnLogin).await? {
         let state: PasskeyAuthentication = serde_json::from_str(&tf.data)?;
-        tf.delete(conn).await?;
+        if !store.consume_challenge(tf).await? {
+            err!(
+                "Can't recover login challenge",
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn2fa
+                }
+            )
+        }
         state
     } else {
         err!(
