@@ -3,7 +3,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { createServer } from "node:net";
@@ -76,6 +76,11 @@ function sortKeys(value) {
     return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortKeys(value[key])]));
 }
 
+// Nothing holds the port until the server binds it, so another process can take it in between. The server then exits with
+// this, and is started again on another port.
+const PORT_TAKEN = "Address already in use";
+const PORT_ATTEMPTS = 5;
+
 async function freePort() {
     const server = createServer();
     await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
@@ -119,17 +124,25 @@ export class Server {
             server.url = EXTERNAL_URL;
             return server;
         }
-        server.port = await freePort();
-        server.url = `http://127.0.0.1:${server.port}`;
         server.#dataFolder = mkdtempSync(join(tmpdir(), "vw-baseline-"));
         dataFolders.add(server.#dataFolder);
         try {
-            await server.#launch(env);
+            for (let attempt = 1; ; attempt++) {
+                server.port = await freePort();
+                server.url = `http://127.0.0.1:${server.port}`;
+                try {
+                    await server.#launch(env);
+                    return server;
+                } catch (e) {
+                    if (attempt === PORT_ATTEMPTS || !server.log.includes(PORT_TAKEN)) throw e;
+                }
+                rmSync(server.#dataFolder, { recursive: true, force: true });
+                mkdirSync(server.#dataFolder);
+            }
         } catch (e) {
             await server.stop();
             throw e;
         }
-        return server;
     }
 
     async #launch(env) {
@@ -149,16 +162,23 @@ export class Server {
             stdio: ["ignore", "pipe", "pipe"],
         });
         this.#child = child;
-        child.on("error", (e) => (this.log += e));
+        // What an earlier process still had in its pipes doesn't belong to the log of this one
+        const record = (data) => this.#child === child && (this.log += data);
+        child.on("error", record);
         children.add(child);
         child.once("exit", () => children.delete(child));
-        child.stdout.on("data", (data) => (this.log += data));
-        child.stderr.on("data", (data) => (this.log += data));
+        // Only after this is all that it wrote in the log
+        const closed = new Promise((resolve) => child.once("close", resolve));
+        child.stdout.on("data", record);
+        child.stderr.on("data", record);
 
         await until("the server answers", async () => {
             if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) {
+                await closed;
                 throw new Error(`The server exited:\n${this.log}`);
             }
+            // Whatever answers at the address may be another process that has the port, until this one says that it does
+            if (!this.log.includes("Rocket has launched from ")) return false;
             const prefix = env.DOMAIN ? new URL(env.DOMAIN).pathname.replace(/\/$/, "") : "";
             return fetch(`${this.url}${prefix}/alive`, { signal: AbortSignal.timeout(TIMEOUT_MS) }).then((r) => r.ok, () => false);
         }, 60_000).catch((e) => {
