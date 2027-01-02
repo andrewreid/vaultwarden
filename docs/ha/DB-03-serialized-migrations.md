@@ -225,7 +225,7 @@ changed what it uses
 **CFG-05 turns that into a refusal for a managed server**, where an older version on a newer schema must stay unready. The
 code is there: with `Incompatible::Refuse` instead of `Warn` as the argument of `DbPool::from_config`, the server
 changes nothing, names the migrations in an error, and ends with exit code 12, that of FND-05 for incompatible versions.
-Nothing but a test passes it, and no setting does.
+Nothing but a test passes it there. A managed server does the same in `bootstrap::admit`, before it has a config.
 
 **Every** unknown migration counts, and not only one that is later than all known ones. Migrations come with branches
 that took long, so their dates say little: 17 of those for PostgreSQL were added when a later one was there already.

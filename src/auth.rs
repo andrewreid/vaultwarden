@@ -92,6 +92,14 @@ pub async fn initialize_keys() -> Result<(), Error> {
         Err(e) => return Err(e.into()),
     };
 
+    if let Some(report) = crate::provider::report()
+        && let Err(reason) =
+            check_signing_key(priv_key_buffer.as_ref().map(opendal::Buffer::to_vec), &report.signing_key)
+    {
+        error!("{reason}");
+        std::process::exit(12);
+    }
+
     let (priv_key, priv_key_buffer) = if let Some(priv_key_buffer) = priv_key_buffer {
         let pem = priv_key_buffer.to_vec();
         (rsa_from_pem(&String::from_utf8_lossy(pem.as_slice()))?, pem)
@@ -118,6 +126,18 @@ pub async fn initialize_keys() -> Result<(), Error> {
         err!("PRELOGIN_KDF_KEY must only be initialized once")
     }
     Ok(())
+}
+
+/// A managed server only starts with the key that its release names, and never creates one. With another key it would refuse
+/// the tokens of its peers, and they would refuse those that it issues.
+fn check_signing_key(pem: Option<Vec<u8>>, pinned: &str) -> Result<(), &'static str> {
+    match pem {
+        None => Err("signing key: no file at rsa_key_filename, and a managed server doesn't create one"),
+        Some(pem) if format!("sha256:{}", crate::crypto::sha256_hex(&pem)) != pinned => {
+            Err("signing key: the file at rsa_key_filename isn't the one that the release names")
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 /// Returns an index in `0..len` derived from the email, the same for every request
@@ -1663,6 +1683,19 @@ mod tests {
 
     fn ip(s: &str) -> Option<IpAddr> {
         Some(s.parse().unwrap())
+    }
+
+    #[test]
+    fn a_managed_server_needs_the_signing_key_of_its_release() {
+        let pinned = format!("sha256:{}", "0".repeat(64));
+        let digest = format!("sha256:{}", crate::crypto::sha256_hex(b"marker"));
+        assert_eq!(check_signing_key(Some(b"marker".to_vec()), &digest), Ok(()));
+        for (pem, pin) in [(&b"marker"[..], &pinned), (b"marker\n", &digest), (b"", &digest)] {
+            let reason = check_signing_key(Some(pem.to_vec()), pin).unwrap_err();
+            assert_eq!(reason, "signing key: the file at rsa_key_filename isn't the one that the release names");
+        }
+        let reason = check_signing_key(None, &digest).unwrap_err();
+        assert_eq!(reason, "signing key: no file at rsa_key_filename, and a managed server doesn't create one");
     }
 
     #[test]

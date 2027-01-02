@@ -84,18 +84,22 @@ mod admission {
     /// A new key, and a certificate that it signed for itself, both as DER.
     fn certificate() -> (Vec<u8>, Vec<u8>) {
         let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+        (signed(b"synthetic", &key, b"synthetic", &key, &[]), key.to_pkcs8v1().unwrap().as_ref().to_vec())
+    }
+
+    fn signed(name: &[u8], key: &EcdsaKeyPair, issuer: &[u8], issuer_key: &EcdsaKeyPair, extensions: &[u8]) -> Vec<u8> {
         let public_key: PublicKeyX509Der<'_> = key.public_key().as_der().unwrap();
         // 1.2.840.10045.4.3.2 is ecdsa-with-SHA256, and 2.5.4.3 the common name
         let algorithm = der(0x30, &[&der(0x06, &[&[0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2]])]);
-        let name =
-            der(0x30, &[&der(0x31, &[&der(0x30, &[&der(0x06, &[&[0x55, 4, 3]]), &der(0x0c, &[b"synthetic"])])])]);
+        let [name, issuer] = [name, issuer]
+            .map(|name| der(0x30, &[&der(0x31, &[&der(0x30, &[&der(0x06, &[&[0x55, 4, 3]]), &der(0x0c, &[name])])])]));
         let validity = der(0x30, &[&der(0x17, &[b"200101000000Z"]), &der(0x17, &[b"491231235959Z"])]);
         let version = der(0xa0, &[&der(0x02, &[&[2]])]);
-        let content = [&version, &der(0x02, &[&[1]]), &algorithm, &name, &validity, &name, public_key.as_ref()];
+        let serial = der(0x02, &[&[1]]);
+        let content = [&version, &serial, &algorithm, &issuer, &validity, &name, public_key.as_ref(), extensions];
         let content = der(0x30, &content);
-        let signature = key.sign(&SystemRandom::new(), &content).unwrap();
-        let certificate = der(0x30, &[&content, &algorithm, &der(0x03, &[&[0], signature.as_ref()])]);
-        (certificate, key.to_pkcs8v1().unwrap().as_ref().to_vec())
+        let signature = issuer_key.sign(&SystemRandom::new(), &content).unwrap();
+        der(0x30, &[&content, &algorithm, &der(0x03, &[&[0], signature.as_ref()])])
     }
 
     /// A folder with PEM files.
@@ -140,6 +144,8 @@ mod admission {
                 ("text.pem", "marker".to_owned()),
             ] {
                 fs::write(folder.join(name), content).unwrap();
+                #[cfg(unix)]
+                fs::set_permissions(folder.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
             }
             Self(folder)
         }
@@ -165,6 +171,8 @@ mod admission {
     }
 
     const TLS: &str = "sslmode=verify-full&sslrootcert=system";
+    const NO_DEFAULTS: &str = "&gssencmode=disable&passfile=/dev/null/pgpass&sslcrl=/dev/null/root.crl";
+    const NO_CERTIFICATE: &str = "&sslcert=/dev/null/postgresql.crt";
     const CLIENT: &str = "sslcert={}/client.pem&sslkey={}/key.pem";
 
     // The URLs have passwords, so a failed test only shows the name of its case
@@ -447,12 +455,17 @@ mod admission {
             let effective = files.parse(&url).unwrap().for_libpq(limit);
             let effective = effective.text();
             let added = effective.strip_prefix(&url).unwrap();
-            assert_eq!(added, format!("&gssencmode=disable&connect_timeout={seconds}"), "{limit:?}");
+            assert_eq!(added, format!("{NO_DEFAULTS}{NO_CERTIFICATE}&connect_timeout={seconds}"), "{limit:?}");
         }
         let url = format!("{url}&connect%5Ftimeout=7");
         let effective = files.parse(&url).unwrap().for_libpq(Duration::from_secs(30));
         let effective = effective.text();
-        assert_eq!(effective.strip_prefix(&url).unwrap(), "&gssencmode=disable");
+        assert_eq!(effective.strip_prefix(&url).unwrap(), format!("{NO_DEFAULTS}{NO_CERTIFICATE}"));
+
+        // The certificate that is configured stays
+        let url = files.parse(&format!("postgresql://user@db/vault?{TLS}&{CLIENT}&connect_timeout=7")).unwrap();
+        let effective = url.for_libpq(Duration::from_secs(30));
+        assert!(effective.text().ends_with(&format!("/key.pem&connect_timeout=7{NO_DEFAULTS}")));
 
         for parameter in ["gssencmode=prefer", "gssencmode=disable", "gss%65ncmode=require"] {
             let error = files.error(&format!("postgresql://user:marker@db/vault?{parameter}&{TLS}"));
@@ -569,6 +582,296 @@ mod admission {
 
         drop(listener);
         assert_eq!(connect_within(&url, Duration::from_secs(30)).err(), Some(ConnectError::Failed));
+    }
+
+    /// Another try must not start while the driver still works on the last.
+    #[cfg(postgresql)]
+    #[test]
+    fn a_driver_that_does_not_give_up() {
+        use std::{net::TcpListener, time::Instant};
+
+        use super::bootstrap::{ConnectError, connect_within};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let connect = |timeout: u32| {
+            let url = format!("postgresql://user:marker@{address}/vault?sslmode=disable&connect_timeout={timeout}");
+            let started = Instant::now();
+            let error = connect_within(&WriterUrl::parse(&url).unwrap(), Duration::from_millis(300)).err();
+            (error, started.elapsed())
+        };
+        let (error, elapsed) = connect(3);
+        assert_eq!(error, Some(ConnectError::TimedOut));
+        assert!(elapsed > Duration::from_millis(1900), "returned while the driver was connecting: {elapsed:?}");
+        let (error, elapsed) = connect(60);
+        assert_eq!(error, Some(ConnectError::Unfinished));
+        assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    }
+
+    /// Counts the connections to a server that closes each at once.
+    #[cfg(postgresql)]
+    #[test]
+    fn attempts_to_reach_the_database() {
+        use std::{
+            net::TcpListener,
+            num::NonZeroU32,
+            sync::{
+                Arc,
+                atomic::{AtomicU32, Ordering},
+            },
+            thread,
+        };
+
+        use super::bootstrap::admit;
+        use crate::provider::Independent;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("postgresql://user:marker@{}/vault?sslmode=disable", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&connections);
+        thread::spawn(move || {
+            for connection in listener.incoming() {
+                drop(connection);
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        for attempts in [1, 3] {
+            connections.store(0, Ordering::SeqCst);
+            let refusal = admit(&Independent {
+                deployment_id: "synthetic-1".to_owned(),
+                site_id: "site-1".to_owned(),
+                policy_revision: None,
+                database: WriterUrl::parse(&url).unwrap(),
+                db_attempts: NonZeroU32::new(attempts).unwrap(),
+                db_timeout: Duration::from_secs(5),
+            })
+            .unwrap_err();
+            assert_eq!((refusal.code, refusal.reason.as_str()), (1, "database: unavailable"));
+            assert_eq!(connections.load(Ordering::SeqCst), attempts);
+        }
+    }
+
+    /// What libpq takes from the home directory if the URL doesn't have it. Each case is there for a standalone server too,
+    /// which shows that libpq finds the files.
+    #[cfg(all(unix, sqlite, postgresql))]
+    #[test]
+    fn nothing_comes_from_the_home_directory() {
+        use std::{os::unix::fs::PermissionsExt, path::Path};
+
+        use super::{
+            bootstrap::{connect, connect_within},
+            sqlite::isolated,
+        };
+        use crate::db::DbConnType;
+
+        // It is the working directory of this process, which is only for this test
+        isolated(&[("HOME", ".")], async || {
+            let folder = std::env::current_dir().unwrap();
+            let write = |name: &str, content: &str| {
+                fs::write(folder.join(name), content).unwrap();
+                fs::set_permissions(folder.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+            };
+            fs::create_dir(folder.join(".postgresql")).unwrap();
+            let [ca_key, server_key] = [0, 1].map(|_| EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap());
+            // 2.5.29.19 says that it is a CA
+            let extension = der(0x30, &[&der(0x06, &[&[0x55, 0x1d, 19]]), &der(0x04, &[&[0x30, 3, 1, 1, 0xff]])]);
+            let extensions = der(0xa3, &[&der(0x30, &[&extension])]);
+            let ca = pem("CERTIFICATE", "", &signed(b"synthetic CA", &ca_key, b"synthetic CA", &ca_key, &extensions));
+            let server = signed(b"localhost", &server_key, b"synthetic CA", &ca_key, &[]);
+            let (client, client_key) = certificate();
+            write("ca.pem", &ca);
+            for name in ["client", ".postgresql/postgresql"] {
+                write(&format!("{name}.crt"), &pem("CERTIFICATE", "", &client));
+                write(&format!("{name}.key"), &pem("PRIVATE KEY", "", &client_key));
+            }
+            write(".pgpass", "*:*:*:*:home\n");
+
+            let (port, logins) = tls::server(server, server_key.to_pkcs8v1().unwrap().as_ref().to_vec());
+            let path = |name: &str| Path::new(&folder).join(name).to_str().unwrap().to_owned();
+            let tls = format!("localhost:{port}/vault?sslmode=verify-full&sslrootcert={}", path("ca.pem"));
+            let with_password = format!("postgresql://user:configured@{tls}");
+            let with_certificate =
+                format!("postgresql://user@{tls}&sslcert={}&sslkey={}", path("client.crt"), path("client.key"));
+            let standalone = |url: &str| {
+                assert!(connect(&DbConnType::Postgresql, url).is_err());
+                logins.recv().unwrap()
+            };
+            let managed = |url: &str| {
+                assert!(connect_within(&WriterUrl::parse(url).unwrap(), Duration::from_secs(10)).is_err());
+                logins.recv().unwrap()
+            };
+            let login = |has_certificate, password: Option<&str>| tls::Login {
+                is_trusted: true,
+                has_certificate,
+                password: password.map(str::to_owned),
+            };
+            assert_eq!(standalone(&with_password), login(true, Some("configured")));
+            assert_eq!(managed(&with_password), login(false, Some("configured")));
+            assert_eq!(standalone(&with_certificate), login(true, Some("home")));
+            assert_eq!(managed(&with_certificate), login(true, None));
+
+            // Once there is a file, each issuer needs a list in it. OpenSSL also loads one that only has a certificate.
+            write(".postgresql/root.crl", &ca);
+            assert!(!standalone(&with_password).is_trusted);
+            assert_eq!(managed(&with_password), login(false, Some("configured")));
+        });
+    }
+
+    /// A PostgreSQL server that only tells how somebody logs in.
+    #[cfg(all(unix, sqlite, postgresql))]
+    mod tls {
+        use std::{
+            io::{Read, Write},
+            net::{TcpListener, TcpStream},
+            sync::{
+                Arc,
+                mpsc::{Receiver, channel},
+            },
+            thread,
+        };
+
+        use rustls::{
+            DigitallySignedStruct, DistinguishedName, Error, ServerConfig, ServerConnection, SignatureScheme, Stream,
+            client::danger::HandshakeSignatureValid,
+            crypto::aws_lc_rs,
+            pki_types::{CertificateDer, PrivatePkcs8KeyDer, UnixTime},
+            server::danger::{ClientCertVerified, ClientCertVerifier},
+        };
+
+        #[derive(Debug, Eq, PartialEq)]
+        pub(super) struct Login {
+            /// Whether the client accepted the certificate of the server
+            pub(super) is_trusted: bool,
+            pub(super) has_certificate: bool,
+            pub(super) password: Option<String>,
+        }
+
+        /// Asks for a certificate, and takes any or none.
+        #[derive(Debug)]
+        struct AnyCertificate;
+
+        impl ClientCertVerifier for AnyCertificate {
+            fn client_auth_mandatory(&self) -> bool {
+                false
+            }
+
+            fn root_hint_subjects(&self) -> &[DistinguishedName] {
+                &[]
+            }
+
+            fn verify_client_cert(
+                &self,
+                _: &CertificateDer<'_>,
+                _: &[CertificateDer<'_>],
+                _: UnixTime,
+            ) -> Result<ClientCertVerified, Error> {
+                Ok(ClientCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                aws_lc_rs::default_provider().signature_verification_algorithms.supported_schemes()
+            }
+        }
+
+        /// Returns its port on localhost, and a login for each connection.
+        pub(super) fn server(certificate: Vec<u8>, key: Vec<u8>) -> (u16, Receiver<Login>) {
+            let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(Arc::new(AnyCertificate))
+                .with_single_cert(vec![certificate.into()], PrivatePkcs8KeyDer::from(key).into())
+                .unwrap();
+            let config = Arc::new(config);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (sender, receiver) = channel();
+            thread::spawn(move || {
+                for connection in listener.incoming() {
+                    let mut login = Login {
+                        is_trusted: false,
+                        has_certificate: false,
+                        password: None,
+                    };
+                    // It fails wherever the client gives up
+                    let _ended = serve(connection.unwrap(), Arc::clone(&config), &mut login);
+                    sender.send(login).unwrap();
+                }
+            });
+            (port, receiver)
+        }
+
+        fn serve(mut connection: TcpStream, config: Arc<ServerConfig>, login: &mut Login) -> std::io::Result<()> {
+            // The request for TLS has no content but its code
+            connection.read_exact(&mut [0; 8])?;
+            connection.write_all(b"S")?;
+            let mut tls = ServerConnection::new(config).unwrap();
+            let mut stream = Stream::new(&mut tls, &mut connection);
+            let _startup = message(&mut stream)?;
+            login.is_trusted = true;
+            login.has_certificate = stream.conn.peer_certificates().is_some_and(|chain| !chain.is_empty());
+
+            // AuthenticationCleartextPassword
+            stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3])?;
+            stream.flush()?;
+            stream.read_exact(&mut [0; 1])?;
+            let password = message(&mut stream)?;
+            login.password = Some(String::from_utf8(password).unwrap().trim_end_matches('\0').to_owned());
+            Ok(())
+        }
+
+        /// The length is first, and includes itself.
+        fn message(stream: &mut impl Read) -> std::io::Result<Vec<u8>> {
+            let mut length = [0; 4];
+            stream.read_exact(&mut length)?;
+            let mut content = vec![0; u32::from_be_bytes(length) as usize - 4];
+            stream.read_exact(&mut content)?;
+            Ok(content)
+        }
+    }
+
+    /// libpq would only say so in the text of a failed connection, which isn't shown.
+    #[cfg(unix)]
+    #[test]
+    fn keys_that_others_can_read() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        const OPEN: &str = "DATABASE_URL parameter sslkey must be a file that only its owner can access, or that belongs \
+            to root and its group can read";
+
+        let files = Files::new();
+        let key = files.path("key.pem");
+        let root = fs::metadata(&key).unwrap().uid() == 0;
+        for (mode, accepted) in [
+            (0o600, true),
+            (0o400, true),
+            (0o640, root),
+            (0o660, false),
+            (0o610, false),
+            (0o604, false),
+            (0o601, false),
+        ] {
+            fs::set_permissions(&key, fs::Permissions::from_mode(mode)).unwrap();
+            let error = files.error(&format!("postgresql://user@db/vault?{TLS}&{CLIENT}"));
+            assert_eq!(error.as_deref(), (!accepted).then_some(OPEN), "{mode:o}");
+        }
     }
 }
 
@@ -701,6 +1004,10 @@ mod pool_of_a_deployment {
         });
     }
 
+    /// What keeps libpq away from Kerberos and the home directory.
+    const ADDED: &str = "&gssencmode=disable&passfile=/dev/null/pgpass&sslcrl=/dev/null/root.crl\
+        &sslcert=/dev/null/postgresql.crt";
+
     /// Diesel tells its instrumentation what it gives to libpq.
     #[test]
     fn the_pool_connects_with_the_url_for_libpq() {
@@ -730,9 +1037,9 @@ mod pool_of_a_deployment {
             };
 
             DbPool::open_deployment(&writer, ID).err().unwrap();
-            recorded("&gssencmode=disable&connect_timeout=2");
+            recorded(&format!("{ADDED}&connect_timeout=2"));
             bootstrap::connect_within(&writer, Duration::from_secs(7)).err().unwrap();
-            recorded("&gssencmode=disable&connect_timeout=7");
+            recorded(&format!("{ADDED}&connect_timeout=7"));
             DbPool::open(&url).err().unwrap();
             recorded("");
         });
@@ -859,8 +1166,6 @@ fn assert_bootstraps_without_config(url: &str) {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     let conn_type = DbConnType::from_url(url).unwrap();
-    assert_eq!(conn_type.capabilities(), []);
-
     assert_statements_of_new_connections(&conn_type, url);
 
     // The migrations have to succeed. The start stops at the first that doesn't.
@@ -963,7 +1268,7 @@ fn bootstrap_of_a_database_server_without_config() {
     assert_bootstraps_without_config(&std::env::var("VW_BASELINE_DATABASE_URL").unwrap());
 }
 
-/// No server gets there yet, so it takes this process for one. tools/standalone-baseline/migrations.test.mjs runs it, with a
+/// A managed server refuses in `bootstrap::admit` already, so this takes its process for one. tools/standalone-baseline/migrations.test.mjs runs it, with a
 /// `DATABASE_URL` whose database has an unknown migration or no advisory locks, and looks at the exit code.
 #[test]
 #[ignore = "needs a PostgreSQL database at DATABASE_URL, and ends the process"]
@@ -1201,10 +1506,11 @@ mod postgresql {
     use crate::db::{
         bootstrap::{
             Incompatible::{Refuse, Warn},
-            connect, exclusively, migrate, postgresql_lock,
+            admit, connect, exclusively, migrate, postgresql_lock,
         },
         models::{TwoFactor, TwoFactorType},
     };
+    use crate::provider::Independent;
 
     fn patient(incompatible: Incompatible) -> Turns {
         Turns::new(Duration::from_secs(60), incompatible)
@@ -1496,6 +1802,119 @@ mod postgresql {
 
         database.bootstrap(Warn).unwrap();
         assert_eq!(database.applied(), [before, vec![last]].concat());
+    }
+
+    /// The settings of a managed server, for this database.
+    fn independent(database: &Database, attempts: u32) -> Independent {
+        Independent {
+            deployment_id: "synthetic-1".to_owned(),
+            site_id: "site-1".to_owned(),
+            policy_revision: None,
+            database: WriterUrl::parse(&format!("{}?sslmode=disable", database.url)).unwrap(),
+            db_attempts: attempts.try_into().unwrap(),
+            db_timeout: Duration::from_secs(10),
+        }
+    }
+
+    fn enroll(database: &Database, deployment: &str) {
+        let comment = format!("COMMENT ON DATABASE {} IS 'vaultwarden deployment {deployment}'", database.name);
+        database.raw().batch_execute(&comment).unwrap();
+    }
+
+    fn has_migrations(database: &Database) -> bool {
+        sql::<Bool>("SELECT to_regclass('__diesel_schema_migrations') IS NOT NULL")
+            .get_result(&mut database.raw())
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+    fn a_managed_server_is_only_admitted_to_its_deployment() {
+        let database = Database::new();
+        let refused = || admit(&independent(&database, 1)).unwrap_err();
+        let missing = refused();
+        assert_eq!(missing.code, 12);
+        assert_eq!(
+            missing.reason,
+            "deployment: the database has no deployment identity. If it is the right one, its owner can set it with\n  \
+            COMMENT ON DATABASE <database> IS 'vaultwarden deployment synthetic-1';"
+        );
+        enroll(&database, "synthetic-2");
+        let mismatch = refused();
+        assert_eq!(mismatch.code, 12);
+        assert_eq!(mismatch.reason, "deployment: the database belongs to another deployment");
+        assert!(!has_migrations(&database));
+
+        enroll(&database, "synthetic-1");
+        admit(&independent(&database, 1)).unwrap();
+        assert_eq!(database.applied(), versions());
+        assert!(!database.is_locked());
+        // There is nothing left to do
+        admit(&independent(&database, 1)).unwrap();
+
+        // The same goes for a database that has the whole schema
+        enroll(&database, "synthetic-2");
+        assert_eq!(refused().reason, mismatch.reason);
+
+        // Such as a standby. There is nothing to migrate, but the step that finds this out needs to write.
+        enroll(&database, "synthetic-1");
+        let read_only = format!("ALTER DATABASE {} SET default_transaction_read_only = on", database.name);
+        database.raw().batch_execute(&read_only).unwrap();
+        let failed = refused();
+        assert_eq!((failed.code, failed.reason.as_str()), (1, "migration: failed"));
+    }
+
+    /// The database is the right one when the server connects, and another when it gets its turn.
+    #[test]
+    #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+    fn the_deployment_is_checked_with_the_lock() {
+        let database = Database::new();
+        enroll(&database, "synthetic-1");
+        scope(|scope| {
+            let waiting = exclusively(&mut database.connect(), &mut patient(Refuse), |_| {
+                let waiting = scope.spawn(|| admit(&independent(&database, 1)));
+                sleep(Duration::from_millis(1500));
+                assert!(!waiting.is_finished());
+                enroll(&database, "synthetic-2");
+                Ok(waiting)
+            });
+            let refusal = waiting.unwrap().join().unwrap().unwrap_err();
+            assert_eq!(refusal.code, 12);
+            assert_eq!(refusal.reason, "deployment: the database belongs to another deployment");
+        });
+        assert!(!has_migrations(&database));
+    }
+
+    /// Nothing of what PostgreSQL said is part of any of these.
+    #[test]
+    #[ignore = "needs a database server at VW_BASELINE_DATABASE_URL"]
+    fn a_managed_server_refuses_a_schema_that_it_cannot_serve() {
+        for (name, change, code, reason) in [
+            (
+                "newer",
+                "INSERT INTO __diesel_schema_migrations (version) VALUES ('29990101000000'), ('20190101000000')",
+                12,
+                "migration: the database has migrations this version doesn't know: 20190101000000, 29990101000000",
+            ),
+            (
+                "without locks",
+                "ALTER FUNCTION pg_catalog.pg_try_advisory_xact_lock(bigint) RENAME TO no_advisory_lock",
+                12,
+                "migration: the database has no advisory locks, which servers need to share it",
+            ),
+            ("conflict", "CREATE TABLE sends_otp (marker TEXT)", 1, "migration: failed"),
+        ] {
+            let database = Database::at(40);
+            enroll(&database, "synthetic-1");
+            database.raw().batch_execute(change).unwrap();
+            let before = database.applied();
+            let refusal = admit(&independent(&database, 2)).unwrap_err();
+            assert_eq!((refusal.code, refusal.reason.as_str()), (code, reason), "{name}");
+            if code == 12 {
+                assert_eq!(database.applied(), before, "{name}");
+            }
+            assert!(!database.is_locked(), "{name}");
+        }
     }
 
     /// As a database without advisory locks says it, either because it has no such function or because it has one that only

@@ -4,6 +4,12 @@
 
 CFG-05 selects providers before reading policy and defines admission for immutable JSON releases. The package spans six PRs. The selection model resolves the bootstrap inputs and reports refusals before the store opens. Managed startup, admin integration and PostgreSQL bus activation each have their own delivery step.
 
+| PR | Status |
+|---|---|
+| 1 Selection model, 2 Release assembly, 3 Database admission helpers | Merged |
+| 4 Managed startup | Built, see [Managed startup](#11-managed-startup-pr-4). `VW_HA_CONFIG_MODE=managed` starts on PostgreSQL. |
+| 5 Admin in managed mode, 6 Bus activation | Open |
+
 ## Decisions
 
 | # | Question | Decision | Reason |
@@ -51,11 +57,11 @@ Selection validation runs before any store opens.
 6. Implemented.
 7. Capability gate.
 
-A selection that passes these checks can read the independent database locator and connection limits (section 2). PR 1 still refuses managed mode after those inputs are read. PR 4 connects the managed path and converts the locator to the `WriterUrl` type from PR 3.
+A selection that passes these checks can read the independent database locator and connection limits (section 2). The locator is parsed as a `WriterUrl` there, and a `PG*` variable is refused right after.
 
 ### Capability gate
 
-- Each implementation supplies a static capability declaration. PR 1 records the declarations in [selection](../../src/provider.rs) because it does not change the adapters. At integration, use each implementation's `pub(crate) const CAPABILITIES: &'static [Capability]` for both selection and `capabilities(&self)`.
+- Each implementation supplies a static capability declaration. [Selection](../../src/provider.rs) and `capabilities(&self)` both use the `pub(crate) const CAPABILITIES: &'static [Capability]` of the implementation. `Availability` is the exception: its module is only compiled for tests until AVL-03, so the selection has an empty declaration for `standalone`.
 - A boundary must meet its FND-05 HA column if the profile is HA or the boundary's selection is non-default.
 - If any PostgreSQL extension is selected, the database must declare D S W.
 - `ManagedJsonRelease` declares `[Managed]`.
@@ -73,7 +79,7 @@ pub(crate) enum AvailabilityProvider { Standalone, Verified }
 pub(crate) struct Independent {
     pub deployment_id: String, pub site_id: String,
     pub policy_revision: Option<Revision>,          // Some iff managed
-    pub database: crate::db::bootstrap::WriterUrl,  // PR 4 replaces PR 1’s locator string
+    pub database: crate::db::bootstrap::WriterUrl,
     pub db_attempts: NonZeroU32, pub db_timeout: Duration,
 }
 pub(crate) struct Selection { pub profile: Profile, pub config_mode: ConfigMode, pub config: ConfigProvider,
@@ -99,14 +105,14 @@ Steps 2–6 run inside the `CONFIG` initialiser thread.
 2. `ConfigBuilder::from_env` checks encoding, loads dotenv and calls `provider::resolve()`. Selection errors go to stderr and exit 12.
 3. Legacy bootstrap continues through its existing config load.
 4. Independent bootstrap calls `db::bootstrap::admit(&independent)` (section 3). It connects with a bounded attempt, verifies the deployment, takes the DB-03 lock, verifies again, migrates and converts, then closes the connection.
-5. In managed mode, read the release, check its digest and `$release` metadata, validate keys, merge local overrides, build the configuration and run `validate_config`. Independent bootstrap with standalone config mode uses the legacy load and refuses saved JSON containing Bootstrap keys.
+5. In managed mode, read the release, check its digest and `$release` metadata, validate keys, merge local overrides, build the configuration and run `validate_config`. Independent bootstrap with standalone config mode is refused. No selection gets that far before PR 6, which adds the legacy load and its refusal of saved JSON containing Bootstrap keys.
 6. Activate the snapshot and record `provider::Report`.
-7. `main` activates logging and runs the data folder, key, web vault and temporary directory checks.
-8. `DbPool::open(url)` opens the pool with `db_attempts`. Migrations have already completed.
+7. `main` activates logging and runs the data folder, key, web vault and temporary directory checks. The key has to be the one that the release names.
+8. `DbPool::open_deployment(url, id)` opens the pool with `db_attempts`. Migrations have already completed.
 9. If the PostgreSQL bus is selected, call `api::start_bus(...)` and wait for the subscription.
 10. Log `Managed release … active`, then `schedule_jobs`, then `launch_rocket`.
 
-`parse_args` sets `provider::OFFLINE_COMMAND` for `--version` and `backup`. Step 4 is then skipped, so those commands never connect or migrate.
+`parse_args` sets `provider::OFFLINE_COMMAND` for `--version` and `backup`. Step 4 is then skipped, so those commands never connect or migrate. Both still need the pinned release, as `--version` prints that of the web vault in the configured folder. `--version` skips the validation of the settings, as it does for a standalone server.
 
 ### Standalone evidence
 
@@ -179,8 +185,10 @@ pub(crate) fn admit(i: &Independent) -> Result<(), Refusal>;
 
 1. Connect on a helper thread with `recv_timeout(db_timeout)`.
 2. Verify once before the lock (fail fast).
-3. Run `exclusively(conn, MIGRATION_WAIT, |c| { verify; migrate; conversions })` from #29.
+3. Run each migration, and then the conversions, in an `exclusively` of its own from #29. Each of these transactions takes the lock, verifies and then changes something.
 4. Drop the connection.
+
+An attempt that only found the lock taken doesn't count as one of `DB_CONNECTION_RETRIES`. The first of these doesn't wait, so the message about it comes at once.
 
 **Where it is checked:**
 
@@ -253,6 +261,7 @@ Refusals before logger activation use the provider guard's stderr format, `Error
 | deployment | `Missing` | 12 | `deployment: the database has no deployment identity` plus the `COMMENT` statement |
 | deployment | `Mismatch` | 12 | `deployment: the database belongs to another deployment` |
 | migration | `Newer(v)` | 12 | `migration: the database has migrations this version doesn't know: <v>` |
+| migration | No advisory locks | 12 | `migration: the database has no advisory locks, which servers need to share it` |
 | migration | `Failed`, or a conversion fails | 1 | `migration: failed` |
 | migration | `Held` | wait | `Another server is migrating the database, waiting until it is done`, repeated each `MIGRATION_WAIT` |
 | policy | Release not found | 12 | `policy: no release at the configured location` |
@@ -261,12 +270,18 @@ Refusals before logger activation use the provider guard's stderr format, `Error
 | policy | Invalid JSON, missing or invalid `$release`, unknown metadata field, or a deployment, profile, provider or contract pin mismatch | 12 | `policy: release pins bus=postgresql, this server selected local` |
 | policy | Unknown, Bootstrap or generated key, null value, or missing explicit path field | 12 | `policy: attachments_folder must be stated in a release` |
 | policy | Shared field in the environment or invalid local value | 12 | `policy: SIGNUPS_ALLOWED is shared policy and can't be set in the environment` |
-| policy | Unsupported `s3://` path, proxy variable set while `http_request_block_non_global_ips` is true, or a `validate_config` error | 12 | `policy: HTTPS_PROXY would bypass http_request_block_non_global_ips` |
+| policy | Unsupported `s3://` path, or proxy variable set while `http_request_block_non_global_ips` is true | 12 | `policy: HTTPS_PROXY would bypass http_request_block_non_global_ips` |
+| policy | A `validate_config` error, or an invalid `log_level` | 12 | `policy: invalid effective configuration: <setting>` |
+| key | No file at `rsa_key_filename` | 12 | `signing key: no file at rsa_key_filename, and a managed server doesn't create one` |
+| key | Digest ≠ `$release.signing_key` | 12 | `signing key: the file at rsa_key_filename isn't the one that the release names` |
+| key | Storage error, or a file that isn't a key | 1 | `Error creating/reading private key 'rsa_key_filename'` |
 | bus | Identity mismatch at start | 12 | `error!`, then exit |
 | bus | No subscription within the BUS-03 deadline | 1 | `Bus postgresql unavailable` |
 | pool | Open fails after `db_attempts` | 1 | Existing `Error creating database pool` |
 
-**The DB-03 switch.** Managed admission refuses unknown newer migrations. The legacy path warns and continues. PR 4 applies this distinction at the admission call. CFG-05 takes no dependency on the transaction-pooler redesign. A new lock incompatibility maps to exit 12.
+**The DB-03 switch.** Managed admission refuses unknown newer migrations. The legacy path warns and continues. The same goes for a database without advisory locks. CFG-05 takes no dependency on the transaction-pooler redesign.
+
+The two rows about the key are logged, and not written to stderr, as the logger is active by then.
 
 **Release `$release` object** (`#[serde(deny_unknown_fields)]`, all fields required):
 
@@ -274,8 +289,11 @@ Refusals before logger activation use the provider guard's stderr format, `Error
 { "format": 1, "deployment": "prod-eu",
   "profile": "standalone",
   "providers": { "config": "json", "bus": "local", "jobs": "local", "availability": "standalone" },
-  "contracts": { "config": 1, "database": 1, "bus": 1, "jobs": 1, "auth_state": 1, "availability": 1 } }
+  "contracts": { "config": 1, "database": 1, "bus": 1, "jobs": 1, "auth_state": 1, "availability": 1 },
+  "signing_key": "sha256:<hex>" }
 ```
+
+`signing_key` is the SHA-256 of the exact bytes of the PEM file at `rsa_key_filename`, as `sha256sum` prints it. The bytes count and not only the key, because the server derives another key from them.
 
 **Admin surface in managed mode:**
 
@@ -338,7 +356,7 @@ pub(super) fn assemble(release: Release, env: ConfigBuilder, boot: &Independent)
 | AVL-03 | Enable `availability`, build `Availability` from `selection().availability` and read `provider::report()` for readiness. |
 | DB-07 | `DbConnType::Postgresql` declares D S W in all builds. The writer check may require `target_session_attrs=read-write`. |
 | IAM-05 | The auth-state store declares D S C |
-| NET-02 | Add `signing_key` and `web_release` to `$release` and refuse key creation under independent bootstrap. |
+| NET-02 | Add `web_release` to `$release`. PR 4 already added `signing_key` and the refusal to create a key. |
 | OBS-02/03 | Add `$release.builds` and export `Report`. |
 
 ## 8. Hand-off ledger
@@ -375,7 +393,7 @@ pub(super) fn assemble(release: Release, env: ConfigBuilder, boot: &Independent)
 | FIL-02 | Uniform attachment and Send limits | By construction (Shared) |
 | FIL-02 | `s3://` on a build without S3 | PR 2 for managed mode. Standalone is unchanged. |
 | AVL-01 | Block managed edits | PR 5 |
-| AVL-01 row K | PEM identity, web release, compatible build and schema | Deployment and contracts in CFG-05. PEM and web release are NET-02. Build and schema are OBS-03. |
+| AVL-01 row K | PEM identity, web release, compatible build and schema | Deployment and contracts in CFG-05. PEM in PR 4. Web release is NET-02. Build and schema are OBS-03. |
 | AVL-02 | Construct `Availability` from the selector | Selector parsed in PR 1. Construction is deferred to AVL-03, because the module is `#[cfg(test)]` on `main` and nothing consumes it. |
 | OBS-01 | Intended versus applied release; non-secret fingerprint apart from local settings | `Report` and the `ha` object (PR 4, PR 5) |
 | CFG-04, CFG-05 | Name the setting that failed effective-configuration validation, reject non-Unicode Shared environment input, and retain the `client_kdf_iter` warning | PR 4 |
@@ -405,7 +423,7 @@ PRs 1, 2 and 3 can merge independently. PR 4 joins their interfaces once DB-03 l
 | Risk | Mitigation |
 |---|---|
 | A clone that carries the comment passes identity | Follow the DB-02 operator procedure and require DB-07 writer evidence. |
-| The managed path creates a per-node RSA key before NET-02 | Lab deployments pre-provision the key. NET-02 adds the refusal before qualification. |
+| A replica signs with another key than its peers | The release names the digest of the key, and a managed server never creates one. |
 | Two drivers with different TLS behaviour | One URL, the matrix, and the driver-acceptance test |
 | #29 changes shape (opt-in refusal, pooler handling) | Use exhaustive matches in `admit` for the DB-03 API. |
 | Secrets in the release file | Apply the same handling as for `config.json` and keep the release mount read-only (O2). |
@@ -435,3 +453,116 @@ PRs 1, 2 and 3 can merge independently. PR 4 joins their interfaces once DB-03 l
 | O8 | `log_level` replica-local (FND-05) or Shared (CFG-04)? | Shared for now. | Local control eases debugging one replica; the syntax can enable credential-bearing traces. |
 | O9 | HTTP status for refused save and reset | 409. | 403 or 405 are equally workable; it is only a contract for tests and the admin page. |
 | O10 | When does an unknown newer migration block startup? | Managed admission refuses. Standalone and other legacy startup warn and continue. PR 4 owns this mapping. | An old standalone server can start against a newer schema after warning. |
+
+## 11. Managed startup (PR 4)
+
+### What it does
+
+A managed server needs PostgreSQL, a release, and the signing key. To try one:
+
+1. The owner of the database enrols it with the `COMMENT` statement of section 3.
+2. Create the key, for example with `openssl genrsa -out rsa_key.pem 2048`, and give every replica the same file.
+3. Write the release, with the digest of the key in `$release`.
+4. Start each replica with `VW_HA_CONFIG_MODE=managed`, `VW_HA_DEPLOYMENT_ID`, `VW_HA_SITE_ID`, `VW_HA_POLICY_REVISION=sha256:<digest of the release>`, `CONFIG_FILE` and `DATABASE_URL`.
+
+Once it is admitted it logs this, before it schedules a job or opens its port:
+
+```
+[vaultwarden::provider][INFO] Managed release sha256:… active: deployment prod-eu, site west, policy sha256:…, set locally: database_max_conns
+[vaultwarden::provider][WARN] Managed mode isn't qualified for production yet, see REL-01
+```
+
+| Part | Where |
+|---|---|
+| The branch for an independent bootstrap, and the checks of its environment | `Config::load` and `ConfigBuilder::from_env`, `src/config/release.rs` `start` and `check_environment` |
+| Admission to the database | `src/db/bootstrap.rs` `admit`. `Turns::of_deployment` has the identity that each turn checks. |
+| `Report`, `OFFLINE_COMMAND` and the log line | `src/provider.rs` |
+| The signing key | `src/auth.rs` `initialize_keys` |
+| The pool | `src/main.rs` `create_db_pool`, `DbPool::open_deployment` |
+
+### Decisions
+
+- **The signing key is pinned by the release.** FND-05 asks for its exact identity against a trusted input, and the release is the only one that all replicas share. The design left this to NET-02. Without it a missing key could be refused, but not another one. The format stays 1, as no start ever accepted a release without the field.
+- **The environment is read strictly.** A standalone server ignores a variable that isn't valid Unicode, panics on `KEY` next to `KEY_FILE`, and lets dotenv replace the first. A managed one refuses each of these, for every setting, `CONFIG_FILE` and `ENV_FILE`. It looks for values that aren't Unicode before dotenv, and reports them after, as PR 1 does for the nine inputs.
+- **Nothing comes from the home directory.** libpq gets `passfile`, `sslcrl` and, unless the URL has a client certificate, `sslcert`, each with a path below `/dev/null`. Nothing can be there on a Unix, and libpq takes that for a file that is missing. This works with every version, where `sslcertmode=disable` needs libpq 16 and an older one refuses it. The listener doesn't read the home directory. Neither driver checks a revocation list.
+- **One attempt at a time.** After `DATABASE_TIMEOUT` the admission waits until the driver has given up, and only then counts the attempt as failed. If that takes more than `DATABASE_TIMEOUT` and five seconds in addition, it ends with `database: unavailable` instead of trying again.
+- **The key file of a client certificate** has to be one that libpq accepts: a file that only its owner can access, or that belongs to root and that its group can read. Otherwise the refusal names `sslkey`.
+- **A refusal never has the text of the driver, of a storage service, or a value.** Messages about the data folder and the key have the name of the setting in place of the path, as an `s3://` path can have credentials. `Config::database_url` returns `postgresql://***`.
+- **The setting that isn't valid is named**, which comes from the text of the error that `validate_config` returns. A test has each of its checks, so that a new text without a name shows up there only if its check is added too.
+
+### Compatibility
+
+A standalone server behaves as before, with the same output, files, statements and connections. `tests/fixtures` and `tools/standalone-baseline/expected` are unchanged. `VW_HA_CONFIG_MODE=managed` was refused with exit code 12 until now.
+
+### Limits
+
+- **A release with a wrong pin is only found after the migration.** The order of section 1 puts the admission first. A replica that is new, but deployed with the wrong release, has then migrated the database. Reading and checking the release first would avoid that, and needs no database.
+- **`DATABASE_CONN_INIT` doesn't apply to the admission.** It is a Shared setting, so it is only known once the release is read.
+- There is no limit on a statement once the server is connected, other than those that DB-03 sets for each step.
+- A standby, or a database that is read-only, gives `migration: failed`, also if nothing is left to migrate. DB-07 adds the check for the writer.
+- A wrong password looks like a database that can't be reached: `database: unavailable`, after all attempts.
+- An error in the dotenv file itself is reported as by a standalone server, with the line. That is before anything says that the server is managed.
+- Each replica runs the local jobs, as standalone servers on one database do. JOB-03 and JOB-04 change that.
+- `/admin` still shows the form, and a save fails with the error of the store. PR 5 replaces both.
+- The paths below `/dev/null` are only known to be absent on a Unix.
+
+### Evidence
+
+Integration tests in `tests/managed_startup.rs` (M), unit tests (U), tests with a database in `src/db/tests.rs` (D), which `tools/standalone-baseline/migrations.test.mjs` runs, and two or more servers on PostgreSQL in `tools/fault-environment/cfg-05.test.mjs` (F), which the workflow of the fault environment runs.
+
+| What | Test |
+|---|---|
+| Two servers that start at once on an empty and on a part-migrated database: each migration runs once, both serve, with the same fingerprint, `/api/config`, sessions and items | F `two servers start at once…` |
+| The identity is the first thing asked, and again in each step. One connection at a time until the admission is done. | F the same |
+| A server that waits says so at once, and doesn't serve | F `a server waits for the migrations of another…` |
+| Another deployment, or none: one connection, one statement, no table | F `a server that isn't for this database…`, D `a_managed_server_is_only_admitted_to_its_deployment` |
+| The deployment changes while the server waits for the lock | D `the_deployment_is_checked_with_the_lock` |
+| Newer schema, no advisory locks, failed migration | D `a_managed_server_refuses_a_schema_that_it_cannot_serve`, F `a schema that this version can't serve` |
+| A failed conversion, which panics in a standalone server | F the same |
+| Missing and different signing key. None is created, and the pool isn't opened. | F `a signing key that is missing…`, U `a_managed_server_needs_the_signing_key_of_its_release` |
+| Shared setting and `PG*` variable in the environment | M `an_environment_that_is_not_for_a_managed_server`, F `an environment that isn't for this deployment` |
+| Values that aren't Unicode, with and without dotenv | M the same, and `dotenv_does_not_replace_what_is_not_unicode` |
+| Each refusal about the release | M `a_release_that_is_not_the_pinned_one`, U in `src/config/tests/release.rs` |
+| The setting is named for each check of `validate_config`, without its value | U `a_refused_configuration_names_the_setting`, M `a_release_whose_settings_are_not_valid` |
+| `--version` and `backup` don't connect | M `offline_commands_do_not_connect` |
+| Retries | U `attempts_to_reach_the_database`, `a_driver_that_does_not_give_up` |
+| `~/.pgpass`, `~/.postgresql/postgresql.crt` and `~/.postgresql/root.crl` are used by libpq for a standalone server, and not for a managed one | U `nothing_comes_from_the_home_directory` |
+| Key files that libpq refuses | U `keys_that_others_can_read` |
+| The fingerprint changes with the shared policy only | F `the fingerprint is that of the shared policy` |
+| No password, role, URL, key or secret of the release in what any of these servers wrote, also at level `trace` with the query logger | F `after`, M in each test |
+
+### Mutants
+
+32 faults, each built and run alone. None survived. The letter says where a test is, as above. Most faults fail other tests too.
+
+| Mutant | Killed by |
+|---|---|
+| The migrations run before the deployment is verified | D `a_managed_server_is_only_admitted_to_its_deployment`, D `the_deployment_is_checked_with_the_lock`, F `two servers start at once…`, F `a server that isn't for this database…` |
+| The deployment is verified outside the lock only | D `the_deployment_is_checked_with_the_lock`, F `two servers start at once…` |
+| The pool is opened for another deployment | D `each_new_connection_is_checked`, which was there before |
+| The jobs and the pool start before the key is refused | F `a signing key that is missing…` |
+| The text of the driver is on stderr | D `a_managed_server_is_only_admitted_to_its_deployment`, D `a_managed_server_refuses_a_schema_that_it_cannot_serve`, F `a schema that this version can't serve` |
+| `--version` connects | M `offline_commands_do_not_connect` |
+| `backup` connects | M `offline_commands_do_not_connect`, `a_release_whose_settings_are_not_valid` |
+| `--version` validates the configuration | M `offline_commands_do_not_connect` |
+| The panic of a conversion shows its text | F `a schema that this version can't serve` |
+| Unknown migrations only warn | D `a_managed_server_refuses_a_schema_that_it_cannot_serve`, F `a schema that this version can't serve` |
+| Waiting for the lock counts as a failed attempt | D `the_deployment_is_checked_with_the_lock`, F `two servers start at once…`, F `a server waits for the migrations of another…` |
+| A wait isn't reported at once | F `a server waits for the migrations of another…` |
+| One attempt too many | U `attempts_to_reach_the_database` |
+| An attempt that timed out isn't waited for | U `a_driver_that_does_not_give_up` |
+| An attempt that is still under way is tried again | U `a_driver_that_does_not_give_up` |
+| The password file, the client certificate or the revocation list comes from the home directory (three) | U `nothing_comes_from_the_home_directory` |
+| The permissions of the key file aren't checked | U `keys_that_others_can_read` |
+| A missing signing key is created | U `a_managed_server_needs_the_signing_key_of_its_release` |
+| Another signing key is accepted | U `a_managed_server_needs_the_signing_key_of_its_release` |
+| The signing key isn't checked at the start | F `a signing key that is missing…` |
+| `PG*` variables are ignored | M `an_environment_that_is_not_for_a_managed_server` |
+| `_FILE` of a Shared setting is ignored | M `an_environment_that_is_not_for_a_managed_server` |
+| Values that aren't Unicode are looked for after dotenv, or ignored (two) | M `dotenv_does_not_replace_what_is_not_unicode` |
+| The refusal has the value of the setting | U `a_refused_configuration_names_the_setting` |
+| `log_level` isn't validated | U `a_refused_configuration_names_the_setting` |
+| No warning about `client_kdf_iter` | M `a_release_whose_settings_are_not_valid` |
+| The pool has no query logger | F `nothing secret is logged at any level` |
+| The line with the report isn't logged | F `two servers start at once…`, F `the fingerprint is that of the shared policy` |
+| `Config::database_url` has another text | M `offline_commands_do_not_connect` |

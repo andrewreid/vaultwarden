@@ -29,8 +29,9 @@ const POSTGRESQL_JOBS: &str = if cfg!(postgresql) {
     "JobStore postgresql requires feature postgresql"
 };
 const DATABASE_FEATURE: &str = "Database postgresql requires feature postgresql";
+/// For `configure_managed`. What comes after the selection is in tests/managed_startup.rs.
 const MANAGED_REFUSAL: &str = if cfg!(postgresql) {
-    "ConfigStore managed is not implemented"
+    "database: PGSERVICE must not be set, as only DATABASE_URL may describe the connection"
 } else {
     DATABASE_FEATURE
 };
@@ -290,7 +291,7 @@ fn selectors_refuse_precisely_in_both_input_forms() {
             assert_server_rejected(reason, |fixture| {
                 fixture.command.envs(IDENTITIES).env("DATABASE_URL", DATABASE_URL);
                 if value == "managed" {
-                    fixture.command.env("VW_HA_POLICY_REVISION", REVISION);
+                    fixture.command.env("VW_HA_POLICY_REVISION", REVISION).env("PGSERVICE", "marker");
                 }
                 if from_file {
                     fixture.write("input", format!("  {value} \n"));
@@ -386,7 +387,7 @@ fn identity_forms_grammar_and_usage() {
     });
 
     assert_server_rejected(MANAGED_REFUSAL, |fixture| {
-        fixture.command.env("VW_HA_CONFIG_MODE", "managed");
+        fixture.command.env("VW_HA_CONFIG_MODE", "managed").env("PGSERVICE", "marker");
         for (key, value) in
             IDENTITIES.into_iter().chain([("VW_HA_POLICY_REVISION", REVISION), ("DATABASE_URL", DATABASE_URL)])
         {

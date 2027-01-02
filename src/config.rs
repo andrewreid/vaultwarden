@@ -19,7 +19,6 @@ use crate::{
 };
 
 mod manager;
-#[allow(dead_code, reason = "pending managed startup integration")]
 mod release;
 #[allow(dead_code, reason = "metadata for managed configuration, pending provider integration")]
 pub(crate) mod schema;
@@ -29,9 +28,8 @@ mod tests;
 
 use manager::ConfigManager;
 pub use store::ConfigFileStatus;
-use store::JsonFileConfigStore;
-#[allow(unused_imports, reason = "pending provider integration")]
-pub(crate) use store::ManagedJsonRelease;
+use store::SelectedConfigStore;
+pub(crate) use store::{JsonFileConfigStore, ManagedJsonRelease};
 
 pub static SKIP_CONFIG_VALIDATION: AtomicBool = AtomicBool::new(false);
 
@@ -55,7 +53,7 @@ pub static CONFIG: LazyLock<Config> = LazyLock::new(|| {
 });
 
 pub struct Config {
-    manager: ConfigManager<JsonFileConfigStore>,
+    manager: ConfigManager<SelectedConfigStore>,
     templates: Handlebars<'static>,
     rocket_shutdown_handle: Mutex<Option<rocket::Shutdown>>,
 }
@@ -179,7 +177,6 @@ macro_rules! make_config {
             $none_action:ident $(, $default:expr)?;
         )+},
     )+) => {
-        #[allow(dead_code, reason = "pending provider integration")]
         pub(crate) const FIELD_METADATA: &[schema::Field] = &[
             $($(schema::Field {
                 name: stringify!($name),
@@ -298,8 +295,16 @@ macro_rules! make_config {
             fn from_env() -> Self {
                 // dotenv replaces variables that aren't valid Unicode, but its own errors come first
                 let encoding = crate::provider::check_input_encoding();
+                let garbled = release::garbled_input();
                 load_dotenv();
-                if let Err(refusal) = encoding.and_then(|()| crate::provider::resolve()) {
+                // A managed server takes nothing from a variable that it can't read, where a standalone one ignores it
+                let environment = encoding.and_then(|()| crate::provider::resolve()).and_then(|selection| {
+                    if selection.independent.is_some() {
+                        release::check_environment(garbled)?;
+                    }
+                    Ok(())
+                });
+                if let Err(refusal) = environment {
                     crate::provider::refuse(refusal);
                 }
 
@@ -387,7 +392,6 @@ macro_rules! make_config {
         struct ConfigItems { $($( $name: make_config! {@type $ty, $none_action}, )+)+ }
 
         impl ConfigItems {
-            #[allow(dead_code, reason = "pending managed startup integration")]
             fn fingerprint_values(&self) -> std::collections::BTreeMap<&'static str, serde_json::Value> {
                 let mut values = std::collections::BTreeMap::new();
                 $($(make_config! { @insert_policy $scope, values, $name, self.$name, $sensitivity, $none_action })+)+
@@ -1012,6 +1016,12 @@ fn check_iterations(iterations: i32, key: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// The format of `LOG_LEVEL` in lower case: a level, and then the levels of single targets.
+pub fn log_level_format() -> Result<regex::Regex, regex::Error> {
+    let levels = log::LevelFilter::iter().map(|lvl| lvl.as_str().to_lowercase()).collect::<Vec<String>>().join("|");
+    regex::Regex::new(&format!("^({levels})((,[^,=]+=({levels}))*)$"))
+}
+
 fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
     // Validate connection URL is valid and DB feature is enabled
     #[cfg(sqlite)]
@@ -1598,9 +1608,17 @@ impl Config {
     pub async fn load() -> Result<Self, Error> {
         // Loading from env and file
         let env = ConfigBuilder::from_env();
-        let data_folder = get_env("DATA_FOLDER").unwrap_or_else(|| String::from("data"));
-        let path = get_env("CONFIG_FILE").unwrap_or_else(|| storage::join_path(&data_folder, "config.json"));
-        let manager = ConfigManager::load(env, JsonFileConfigStore::new(path.clone()), &path).await?;
+        let selection = crate::provider::selection();
+        let manager = if let Some(independent) = &selection.independent {
+            release::start(&env, selection, independent)
+                .await
+                .unwrap_or_else(|refusal| crate::provider::refuse(refusal))
+        } else {
+            let data_folder = get_env("DATA_FOLDER").unwrap_or_else(|| String::from("data"));
+            let path = get_env("CONFIG_FILE").unwrap_or_else(|| storage::join_path(&data_folder, "config.json"));
+            let store = SelectedConfigStore::Json(JsonFileConfigStore::new(path.clone()));
+            ConfigManager::load(env, store, &path).await?
+        };
 
         Ok(Self {
             templates: load_templates(&manager.active().config.templates_folder),

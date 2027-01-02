@@ -17,6 +17,8 @@ use crate::{
     crypto::sha256_hex,
 };
 
+const SIGNING_KEY: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 fn fixture() -> Value {
     json!({
         "$release": {
@@ -24,7 +26,8 @@ fn fixture() -> Value {
             "deployment": "fixture",
             "profile": "standalone",
             "providers": {"config": "json", "bus": "local", "jobs": "local", "availability": "standalone"},
-            "contracts": {"config": 1, "database": 1, "bus": 1, "jobs": 1, "auth_state": 1, "availability": 1}
+            "contracts": {"config": 1, "database": 1, "bus": 1, "jobs": 1, "auth_state": 1, "availability": 1},
+            "signing_key": SIGNING_KEY
         },
         "domain": "https://fixture.example",
         "signups_allowed": false,
@@ -148,7 +151,10 @@ fn release_rejects_missing_malformed_and_extended_metadata() {
     positional_providers["$release"]["providers"] = json!(["json", "local", "local", "standalone"]);
     let mut positional_header = fixture();
     let header = &fixture()["$release"];
-    positional_header["$release"] = json!([1, "fixture", "standalone", header["providers"], header["contracts"]]);
+    positional_header["$release"] =
+        json!([1, "fixture", "standalone", header["providers"], header["contracts"], SIGNING_KEY]);
+    let mut no_signing_key = fixture();
+    no_signing_key["$release"].as_object_mut().unwrap().remove("signing_key");
 
     for document in [
         no_header,
@@ -159,6 +165,7 @@ fn release_rejects_missing_malformed_and_extended_metadata() {
         positional_contracts,
         positional_providers,
         positional_header,
+        no_signing_key,
     ] {
         assert_refusal(decode(&serde_json::to_vec(&document).unwrap()), 12, malformed);
     }
@@ -175,6 +182,11 @@ fn release_checks_every_pin_without_echoing_unknown_values() {
         ("/providers/bus", json!("postgresql"), "release pins bus=postgresql, this server selected local"),
         ("/providers/jobs", json!("fixture-secret"), "release pins a different jobs provider"),
         ("/providers/availability", json!("fixture-secret"), "release pins a different availability provider"),
+        (
+            "/signing_key",
+            json!("sha256:fixture-secret"),
+            "signing_key in $release must be sha256: followed by 64 lowercase hex digits",
+        ),
     ] {
         let mut changed = valid.clone();
         *changed["$release"].pointer_mut(pointer).unwrap() = replacement;
@@ -200,7 +212,7 @@ fn release_rejects_unknown_null_bootstrap_generated_and_invalid_fields() {
         ("signups_allowed", Value::Null, "signups_allowed can't be null in a release"),
         ("domain_set", json!(true), "domain_set is generated and can't be part of a release"),
         ("_icon_service_url", json!("fixture-secret"), "_icon_service_url is generated and can't be part of a release"),
-        ("job_poll_interval_ms", json!("fixture-secret"), "invalid configuration field value"),
+        ("job_poll_interval_ms", json!("fixture-secret"), "job_poll_interval_ms has an invalid value"),
     ] {
         let mut changed = valid.clone();
         changed[field] = value;
@@ -413,8 +425,102 @@ async fn activation_validates_the_assembled_builder_without_rereading_the_store(
     assert_refusal(
         ConfigManager::activate(invalid, store(), ConfigFileStatus::Loaded),
         12,
-        "invalid effective configuration",
+        "invalid effective configuration: passkey_login_extra_origins",
     );
+}
+
+/// A value that isn't valid, for each check of `validate_config`. The refusal has the setting, and nothing of the value.
+#[test]
+fn a_refused_configuration_names_the_setting() {
+    const SECRET: &str = "fixture-secret";
+    let smtp = json!({"smtp_host": "mail.example", "smtp_from": "fixture@mail.example"});
+    let sso = json!({
+        "sso_enabled": true,
+        "sso_client_id": "fixture",
+        "sso_client_secret": SECRET,
+        "sso_authority": "https://sso.example",
+    });
+    let push = json!({"push_enabled": true, "push_installation_id": "fixture", "push_installation_key": SECRET});
+    let none = json!({});
+    for (setting, base, changes) in [
+        ("ip_header_trusted_proxies", &none, json!({"ip_header_trusted_proxies": SECRET})),
+        ("database_max_conns", &none, json!({"database_max_conns": 0})),
+        ("database_min_conns", &none, json!({"database_min_conns": 300})),
+        ("database_min_conns", &none, json!({"database_min_conns": 3, "database_max_conns": 2})),
+        ("database_idle_timeout", &none, json!({"database_idle_timeout": 0})),
+        ("log_file", &none, json!({"log_file": "missing-folder/fixture-secret"})),
+        ("log_level", &none, json!({"log_level": SECRET})),
+        ("domain", &none, json!({"domain": SECRET})),
+        ("fill_assist_rules_url", &none, json!({"fill_assist_rules_url": "https://fixture-secret@rules.example"})),
+        ("allowed_connect_src", &none, json!({"allowed_connect_src": SECRET})),
+        ("signups_domains_whitelist", &none, json!({"signups_domains_whitelist": "fixture-secret,,"})),
+        ("passkey_login_extra_origins", &none, json!({"passkey_login_extra_origins": "https://domain/fixture-secret"})),
+        ("org_creation_users", &none, json!({"org_creation_users": SECRET})),
+        ("push_installation_id", &none, json!({"push_enabled": true})),
+        ("push_relay_uri", &push, json!({"push_relay_uri": SECRET})),
+        ("push_relay_uri", &push, json!({"push_relay_uri": "https://fixture-secret:x"})),
+        ("push_identity_uri", &push, json!({"push_identity_uri": SECRET})),
+        ("experimental_client_feature_flags", &none, json!({"experimental_client_feature_flags": SECRET})),
+        ("user_attachment_limit", &none, json!({"user_attachment_limit": -1})),
+        ("org_attachment_limit", &none, json!({"org_attachment_limit": -1})),
+        ("user_send_limit", &none, json!({"user_send_limit": -1})),
+        ("duo_host", &none, json!({"duo_ikey": SECRET})),
+        ("sso_client_id", &none, json!({"sso_enabled": true})),
+        ("sso_authority", &sso, json!({"sso_authority": SECRET})),
+        ("sso_master_password_policy", &sso, json!({"sso_master_password_policy": "[\"fixture-secret\"]"})),
+        ("sso_master_password_policy", &sso, json!({"sso_master_password_policy": "{fixture-secret"})),
+        ("yubico_client_id", &none, json!({"yubico_secret_key": SECRET})),
+        ("yubico_server", &none, json!({"yubico_server": SECRET})),
+        ("smtp_security", &smtp, json!({"smtp_security": SECRET})),
+        ("sendmail_command", &smtp, json!({"use_sendmail": true, "sendmail_command": SECRET})),
+        ("sendmail_command", &smtp, json!({"use_sendmail": true, "sendmail_command": "/missing/fixture-secret"})),
+        ("smtp_host", &none, json!({"smtp_host": "mail.example"})),
+        ("smtp_username", &smtp, json!({"smtp_password": SECRET})),
+        ("smtp_from", &smtp, json!({"smtp_from": SECRET})),
+        ("email_token_size", &smtp, json!({"email_token_size": 5})),
+        ("_enable_email_2fa", &none, json!({"_enable_email_2fa": true})),
+        ("email_2fa_enforce_on_verified_invite", &none, json!({"email_2fa_enforce_on_verified_invite": true})),
+        ("email_2fa_auto_fallback", &none, json!({"email_2fa_auto_fallback": true})),
+        ("http_request_block_regex", &none, json!({"http_request_block_regex": "fixture-secret("})),
+        ("icon_service", &none, json!({"icon_service": SECRET})),
+        ("icon_service", &none, json!({"icon_service": "https://fixture-secret.example"})),
+        ("icon_redirect_code", &none, json!({"icon_redirect_code": 200})),
+        ("invitation_expiration_hours", &none, json!({"invitation_expiration_hours": 0})),
+        ("two_factor_remember_days", &none, json!({"two_factor_remember_days": 0})),
+        ("send_purge_schedule", &none, json!({"send_purge_schedule": SECRET})),
+        ("trash_purge_schedule", &none, json!({"trash_purge_schedule": SECRET})),
+        ("incomplete_2fa_schedule", &none, json!({"incomplete_2fa_schedule": SECRET})),
+        (
+            "emergency_notification_reminder_schedule",
+            &none,
+            json!({"emergency_notification_reminder_schedule": SECRET}),
+        ),
+        ("emergency_request_timeout_schedule", &none, json!({"emergency_request_timeout_schedule": SECRET})),
+        ("event_cleanup_schedule", &none, json!({"event_cleanup_schedule": SECRET})),
+        ("auth_request_purge_schedule", &none, json!({"auth_request_purge_schedule": SECRET})),
+        ("duo_context_purge_schedule", &none, json!({"duo_context_purge_schedule": SECRET})),
+        ("purge_incomplete_sso_auth", &none, json!({"purge_incomplete_sso_auth": SECRET})),
+        ("purge_sends_otp", &none, json!({"purge_sends_otp": SECRET})),
+        ("login_ratelimit_seconds", &none, json!({"login_ratelimit_seconds": 0})),
+        ("login_ratelimit_max_burst", &none, json!({"login_ratelimit_max_burst": 0})),
+        ("admin_ratelimit_seconds", &none, json!({"admin_ratelimit_seconds": 0})),
+        ("admin_ratelimit_max_burst", &none, json!({"admin_ratelimit_max_burst": 0})),
+        ("unauthenticated_ratelimit_seconds", &none, json!({"unauthenticated_ratelimit_seconds": 0})),
+        ("unauthenticated_ratelimit_max_burst", &none, json!({"unauthenticated_ratelimit_max_burst": 0})),
+        ("admin_token", &none, json!({"admin_token": "$argon2id$v=fixture-secret"})),
+    ] {
+        let mut fields = serde_json::to_value(assemble_fixture(&ConfigBuilder::default(), &[]).unwrap()).unwrap();
+        for (name, value) in base.as_object().unwrap().iter().chain(changes.as_object().unwrap()) {
+            fields[name] = value.clone();
+        }
+        let builder = serde_json::from_value(fields).unwrap();
+        let store = ManagedJsonRelease::new("unused.json".to_owned(), expectations(&fixture_bytes()));
+        assert_refusal(
+            ConfigManager::activate(builder, store, ConfigFileStatus::Loaded),
+            12,
+            &format!("invalid effective configuration: {setting}"),
+        );
+    }
 }
 
 #[tokio::test]
@@ -496,7 +602,7 @@ fn managed_activation_refuses_invalid_feature_flags_without_printing_values() {
             assert_refusal(
                 ConfigManager::activate(builder, store, ConfigFileStatus::Loaded),
                 12,
-                "invalid effective configuration",
+                "invalid effective configuration: experimental_client_feature_flags",
             );
         },
     );
