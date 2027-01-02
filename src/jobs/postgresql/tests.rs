@@ -6,7 +6,6 @@ use std::{
     },
 };
 
-use diesel::Connection;
 use tokio::{sync::Barrier, task::JoinSet, time::timeout};
 
 use super::*;
@@ -110,7 +109,11 @@ impl Fixture {
 
     fn with_options(options: &str) -> Self {
         let url = std::env::var("VW_JOB03_TEST_DATABASE_URL").expect("required disposable PostgreSQL test database");
-        let mut admin = connection(&url);
+        Self::at(&url, options)
+    }
+
+    fn at(url: &str, options: &str) -> Self {
+        let mut admin = connection(url);
         let schema = format!("job03_{}", Uuid::new_v4().simple());
         // The name of a function is looked up in pg_catalog first, unless that is further back. So the fixture can have a
         // clock of its own, which is that of PostgreSQL until `set_clock` is called.
@@ -123,7 +126,7 @@ impl Fixture {
             ))
             .unwrap();
         // Build the fixture before migration so its Drop cleans up after a broken migration too.
-        let mut url = url::Url::parse(&url).expect("valid test PostgreSQL URL");
+        let mut url = url::Url::parse(url).expect("valid test PostgreSQL URL");
         url.query_pairs_mut().append_pair("options", &format!("-csearch_path={schema},pg_catalog{options}"));
         let pool = test_pool(&url.to_string().replace('+', "%20"));
         let mut fixture = Self {

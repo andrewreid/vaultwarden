@@ -4,12 +4,12 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, TimeDelta, TimeZone, Utc};
 use diesel::{
-    OptionalExtension, QueryableByName, RunQueryDsl,
+    Connection, OptionalExtension, QueryableByName, RunQueryDsl,
     connection::SimpleConnection,
     pg::{PgConnection, sql_state},
     result::QueryResult,
     sql_query,
-    sql_types::{BigInt, Bool, Double, Integer, Nullable, Text, Timestamptz},
+    sql_types::{Array, BigInt, Bool, Double, Integer, Nullable, Text, Timestamptz},
 };
 use job_scheduler_ng::Schedule;
 use rocket::http::Status;
@@ -291,22 +291,35 @@ impl JobStore for PostgresJobStore {
         self.finish(claim, "failed").await
     }
 
-    /// Takes a run that nobody works on any more, or else ends what still does. So an earlier holder can't keep a run for
-    /// longer than its claim lasts, whatever state it is in.
+    /// Takes the run that expired first, and ends what still works on it. So an earlier holder can't keep a run for longer
+    /// than its claim lasts, whatever state it is in, and runs that expire later don't come first. If one can't be taken, the
+    /// next one is, as it would otherwise be in the way of all the others.
     async fn recover(&self, job: Job) -> Result<Option<Claim>, JobStoreError> {
         let (owner, length) = (self.owner, self.times.length);
-        let taken = self
+        let (taken, failed) = self
             .transaction(move |conn| {
-                let free = take_over(conn, job, None, owner, length)?;
-                if free.is_some() {
-                    return Ok(free);
+                let (mut tried, mut failed) = (Vec::new(), None);
+                while let Some(expired) = first_expired(conn, job, &tried)? {
+                    let taken = conn.transaction(|conn| {
+                        end_handlers(conn, job, expired.id)?;
+                        take_over(conn, expired.id, owner, length)
+                    });
+                    match taken {
+                        Ok(taken) => return Ok((taken, None)),
+                        Err(error) => {
+                            let error = classify(error);
+                            warn!("Could not take over scheduled job {job:?} of {}: {error:?}", expired.occurrence);
+                            tried.push(expired.id);
+                            failed.get_or_insert(error);
+                        }
+                    }
                 }
-                let Some(id) = end_handlers(conn, job)? else {
-                    return Ok(None);
-                };
-                take_over(conn, job, Some(id), owner, length)
+                Ok((None, failed))
             })
             .await?;
+        if let Some(error) = failed {
+            return Err(error);
+        }
         Ok(taken.map(|taken| {
             info!(
                 "Taking over scheduled job {job:?} of {} from process {} as generation {}",
@@ -405,70 +418,37 @@ fn lock_held(
     Ok(held.is_some_and(|row| row.held))
 }
 
-/// Claims the expired run of this job that is the first to have expired, out of those that nobody has locked. Or the one
-/// with this ID, after waiting for its lock. No transaction of an earlier holder is open once this has the lock.
-fn take_over(
-    conn: &mut PgConnection,
-    job: Job,
-    id: Option<i32>,
-    owner: Uuid,
-    length: Duration,
-) -> QueryResult<Option<Taken>> {
-    let wait = if id.is_some() {
-        ""
-    } else {
-        "SKIP LOCKED"
-    };
-    sql_query(format!(
-        "WITH expired AS MATERIALIZED (
-             SELECT id, owner FROM job_runs
-              WHERE job = $1 AND outcome IS NULL AND lease_expires_at <= clock_timestamp() AND ($4::integer IS NULL OR id = $4)
-              ORDER BY lease_expires_at LIMIT 1 FOR UPDATE {wait})
-         UPDATE job_runs AS run
-            SET owner = $2::uuid, generation = run.generation + 1, claimed_at = clock_timestamp(),
-                lease_expires_at = clock_timestamp() + make_interval(secs => $3)
-           FROM expired
-          WHERE run.id = expired.id
-         RETURNING run.occurrence, run.partition, run.generation, expired.owner::text AS previous_owner"
-    ))
-    .bind::<Text, _>(job.key())
-    .bind::<Text, _>(owner.to_string())
-    .bind::<Double, _>(length.as_secs_f64())
-    .bind::<Nullable<Integer>, _>(id)
-    .get_result::<Taken>(conn)
-    .optional()
+#[derive(QueryableByName)]
+struct Expired {
+    #[diesel(sql_type = Integer)]
+    id: i32,
+    #[diesel(sql_type = Timestamptz)]
+    occurrence: DateTime<Utc>,
 }
 
-/// Has PostgreSQL close the sessions in which a handler still has a transaction open, for the run of this job that is the
-/// first to have expired. That rolls them back, whether they run a statement, wait for a lock or for a worker that is gone.
-/// Returns the run, which is locked for `take_over`.
-///
-/// The steps have to be in this order, each in a statement of its own:
-/// 1. Lock the run. This doesn't wait for handlers, but for a renewal that is under way, and keeps any other out. So if the
-///    claim has expired once this has the lock, it has for good.
-/// 2. Look for the transactions that are marked with this run. Their marks end with them, so nothing else is ever found.
-///    The view isn't a part of the snapshot, and one that is read before the lock could be out of date by then.
-///
-/// A transaction can still end between being found and being closed. Its session then waits in `let_go` for this lock.
-fn end_handlers(conn: &mut PgConnection, job: Job) -> QueryResult<Option<i32>> {
-    #[derive(QueryableByName)]
-    struct Stuck {
-        #[diesel(sql_type = Integer)]
-        id: i32,
-    }
-    let stuck = sql_query(
-        "SELECT id FROM job_runs WHERE job = $1 AND outcome IS NULL AND lease_expires_at <= clock_timestamp()
+/// Locks the run of this job that is the first to have expired, but for those that were tried. This doesn't wait for
+/// handlers, but for a renewal that is under way, and keeps any other out. So if the claim has expired once this has the
+/// lock, it has for good.
+fn first_expired(conn: &mut PgConnection, job: Job, tried: &[i32]) -> QueryResult<Option<Expired>> {
+    sql_query(
+        "SELECT id, occurrence FROM job_runs
+          WHERE job = $1 AND outcome IS NULL AND lease_expires_at <= clock_timestamp() AND id <> ALL($2)
           ORDER BY lease_expires_at LIMIT 1 FOR NO KEY UPDATE",
     )
     .bind::<Text, _>(job.key())
-    .get_result::<Stuck>(conn)
-    .optional()?;
-    let Some(Stuck {
-        id,
-    }) = stuck
-    else {
-        return Ok(None);
-    };
+    .bind::<Array<Integer>, _>(tried)
+    .get_result(conn)
+    .optional()
+}
+
+/// Has PostgreSQL close the sessions in which a handler still has a transaction open for this run. That rolls them back,
+/// whether they run a statement, wait for a lock or for a worker that is gone.
+///
+/// The run has to be locked by `first_expired`, in a statement before this one. `pg_locks` isn't a part of the snapshot, and
+/// could be out of date if it was read before the lock. The marks end with their transactions, so nothing else is ever found.
+///
+/// A transaction can still end between being found and being closed. Its session then waits in `let_go` for this lock.
+fn end_handlers(conn: &mut PgConnection, job: Job, id: i32) -> QueryResult<()> {
     let ended = sql_query(
         "SELECT pg_terminate_backend(pid) FROM pg_locks
           WHERE locktype = 'advisory' AND classid = 'job_runs'::regclass::oid AND objid = $1::oid AND objsubid = 2
@@ -479,7 +459,28 @@ fn end_handlers(conn: &mut PgConnection, job: Job) -> QueryResult<Option<i32>> {
     if ended > 0 {
         warn!("Ended {ended} database session(s) of scheduled job {job:?}, whose claim has expired");
     }
-    Ok(Some(id))
+    Ok(())
+}
+
+/// Claims a run that `first_expired` has locked. This waits for a stronger lock, so no transaction of an earlier holder is
+/// open once it has it.
+fn take_over(conn: &mut PgConnection, id: i32, owner: Uuid, length: Duration) -> QueryResult<Option<Taken>> {
+    sql_query(
+        "WITH expired AS MATERIALIZED (
+             SELECT id, owner FROM job_runs
+              WHERE id = $1 AND outcome IS NULL AND lease_expires_at <= clock_timestamp() FOR UPDATE)
+         UPDATE job_runs AS run
+            SET owner = $2::uuid, generation = run.generation + 1, claimed_at = clock_timestamp(),
+                lease_expires_at = clock_timestamp() + make_interval(secs => $3)
+           FROM expired
+          WHERE run.id = expired.id
+         RETURNING run.occurrence, run.partition, run.generation, expired.owner::text AS previous_owner",
+    )
+    .bind::<Integer, _>(id)
+    .bind::<Text, _>(owner.to_string())
+    .bind::<Double, _>(length.as_secs_f64())
+    .get_result(conn)
+    .optional()
 }
 
 #[derive(QueryableByName)]

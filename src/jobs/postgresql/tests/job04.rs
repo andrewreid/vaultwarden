@@ -844,7 +844,70 @@ async fn job04_a_takeover_waits_for_a_session_that_ends_late() {
     assert_eq!(db.effects(), [""; 0]);
 }
 
-/// A session can be closed by its own role, and else by one with `pg_signal_backend`
+/// Adds a run that nobody works on, whose claim expired this many milliseconds after that of `run`
+fn lose_later(db: &mut Fixture, name: &str, later: i32) -> Run {
+    db.admin
+        .batch_execute(&format!(
+            "INSERT INTO job_runs (job, occurrence, partition, owner, lease_expires_at)
+             SELECT job, occurrence, '{name}', owner, lease_expires_at + {later} * interval '1 ms'
+               FROM job_runs WHERE job = 'purge-sends' AND partition IS NULL"
+        ))
+        .unwrap();
+    Run {
+        partition: Some(name.to_owned()),
+        ..run(Job::PurgeSends)
+    }
+}
+
+/// Runs that are free are no reason to leave the first one to a holder that is stuck, however many more there are
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job04_a_stuck_holder_is_not_passed_over_for_later_runs() {
+    let mut db = Fixture::without_limits().and_effects();
+    let peer = db.peer();
+    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+    let conn = handler_conn(&db.store, &claim).await;
+    let (tell, backend) = tokio::sync::oneshot::channel();
+    let holder = tokio::spawn(async move {
+        let stuck = conn.transaction(RevisionScope::Users(Vec::new()), async || {
+            effect(&conn, "stuck").await?;
+            tell.send(conn.run(session_state).await.0).unwrap();
+            conn.run(|conn| conn.batch_execute("SELECT pg_sleep(3600)")).await?;
+            Ok(())
+        });
+        stuck.await.is_ok()
+    });
+    let pid = backend.await.unwrap();
+    let sleeps = format!("EXISTS (SELECT FROM pg_stat_activity WHERE pid = {pid} AND wait_event = 'PgSleep')");
+    db.until("the holder is stuck", 5, &sleeps).await;
+    let mut later = vec![lose_later(&mut db, "0", 1)];
+    assert_eq!(peer.recover(Job::PurgeSends).await, Ok(None), "none has expired");
+
+    db.set_clock("2026-06-15 10:02:00+00");
+    let mut order = Vec::new();
+    for poll in 1..=8 {
+        later.push(lose_later(&mut db, &poll.to_string(), poll + 1));
+        let taken = peer.recover(Job::PurgeSends).await.unwrap().unwrap();
+        assert_eq!(taken.generation, 2);
+        order.push(taken.run.clone());
+        // This one has the expiry that the later ones go by
+        if taken.run.partition.is_none() {
+            db.admin
+                .batch_execute(&format!(
+                    "UPDATE job_runs SET lease_expires_at = '{EXPIRED}', outcome = 'completed', finished_at = now()
+                      WHERE partition IS NULL"
+                ))
+                .unwrap();
+        }
+    }
+    later.insert(0, run(Job::PurgeSends));
+    assert_eq!(order, later[..8]);
+    assert!(!holder.await.unwrap());
+    assert_eq!(db.effects(), [""; 0]);
+}
+
+/// A session can be closed by its own role, and else by one with `pg_signal_backend`. A run that can't be taken without it
+/// is tried first each time, and doesn't keep those that expired later from being taken, be they free or not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL test database"]
 async fn job04_a_takeover_says_if_it_may_not_end_a_session() {
@@ -859,15 +922,99 @@ async fn job04_a_takeover_says_if_it_may_not_end_a_session() {
     let conn = handler_conn(&db.store, &claim).await;
     let result = conn.transaction(RevisionScope::Users(Vec::new()), async || {
         effect(&conn, "open").await?;
-        db.set_clock(EXPIRED);
+        let stuck = lose_later(&mut db, "stuck", 1);
+        let free = lose_later(&mut db, "free", 2);
+        let id = db.count("(SELECT generate_series(1, id) FROM job_runs WHERE partition = 'stuck') AS id");
+        let mut own = connection(&url);
+        own.batch_execute(&format!(
+            "BEGIN; SELECT pg_advisory_xact_lock_shared('job_runs'::regclass::oid::integer, {id});
+             SELECT 1 FROM job_runs WHERE id = {id} FOR KEY SHARE"
+        ))
+        .unwrap();
+        db.set_clock("2026-06-15 10:02:00+00");
+        for later in [stuck, free] {
+            assert_eq!(other.recover(Job::PurgeSends).await.unwrap().unwrap().run, later);
+        }
+        assert!(own.batch_execute("SELECT 1").is_err(), "the session of its own role is closed");
         assert_eq!(other.recover(Job::PurgeSends).await, Err(JobStoreError::NotPermitted));
         conn.run(|conn| conn.batch_execute("SELECT 1")).await.expect("it is still open");
         db.admin.batch_execute(&format!("GRANT pg_signal_backend TO {role}")).unwrap();
-        assert_eq!(other.recover(Job::PurgeSends).await.unwrap().unwrap().generation, 2);
+        let taken = other.recover(Job::PurgeSends).await.unwrap().unwrap();
+        assert_eq!((taken.run, taken.generation), (run(Job::PurgeSends), 2));
         Ok(())
     });
     assert!(result.await.is_err());
     assert_eq!(db.effects(), [""; 0]);
+}
+
+/// The same if the session was asked to end and doesn't, which a takeover finds out after ten seconds
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job04_a_session_that_does_not_end_keeps_only_its_own_run() {
+    let mut db = Fixture::without_limits().and_effects();
+    let peer = db.peer();
+    db.admin
+        .batch_execute(
+            "CREATE FUNCTION pg_terminate_backend(pid INTEGER) RETURNS boolean LANGUAGE sql AS 'SELECT true'",
+        )
+        .unwrap();
+    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+    let mut holder = connection(&db.url);
+    holder.batch_execute("BEGIN; SELECT 1 FROM job_runs FOR KEY SHARE").unwrap();
+    let free = lose_later(&mut db, "free", 1);
+    db.set_clock("2026-06-15 10:02:00+00");
+    assert_eq!(peer.recover(Job::PurgeSends).await.unwrap().unwrap().run, free);
+    holder.batch_execute("COMMIT").unwrap();
+    assert_eq!(peer.recover(Job::PurgeSends).await.unwrap().unwrap().run, claim.run);
+}
+
+/// A server whose database has become that of another deployment gets no connection. So it takes nothing and ends nothing,
+/// and is in nobody's way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job04_a_server_of_another_deployment_takes_nothing() {
+    // The identity is that of a whole database, so this has one of its own
+    let mut outer = Fixture::new();
+    let database = format!("{}_deployment", outer.schema);
+    outer.admin.batch_execute(&format!("CREATE DATABASE {database}")).unwrap();
+    let mut url = url::Url::parse(&outer.url).unwrap();
+    url.set_path(&database);
+    url.set_query(Some("sslmode=disable"));
+    {
+        let mut db = Fixture::at(url.as_str(), "").and_effects();
+        let mut open = |deployment: &str| {
+            db.admin
+                .batch_execute(&format!(
+                    "COMMENT ON DATABASE {database} IS 'vaultwarden deployment {deployment}';
+                     ALTER DATABASE {database} SET search_path = {}, pg_catalog",
+                    db.schema
+                ))
+                .unwrap();
+            PostgresJobStore {
+                pool: DbPool::open_deployment(&bootstrap::WriterUrl::parse(url.as_str()).unwrap(), deployment).unwrap(),
+                ..db.peer()
+            }
+        };
+        let (stranger, peer) = (open("before"), open("after"));
+        let of_stranger = stranger.pool.get().await.unwrap().run(session_state).await.0;
+        let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+        let conn = handler_conn(&db.store, &claim).await;
+        let result = conn.transaction(RevisionScope::Users(Vec::new()), async || {
+            effect(&conn, "open").await?;
+            let free = lose_later(&mut db, "free", 1);
+            db.set_clock("2026-06-15 10:02:00+00");
+            db.admin.batch_execute(&format!("SELECT pg_catalog.pg_terminate_backend({of_stranger})")).unwrap();
+            assert_eq!(stranger.recover(Job::PurgeSends).await, Err(JobStoreError::Unavailable));
+            conn.run(|conn| conn.batch_execute("SELECT 1")).await.expect("it is still open");
+            for next in [run(Job::PurgeSends), free] {
+                assert_eq!(peer.recover(Job::PurgeSends).await.unwrap().unwrap().run, next);
+            }
+            Ok(())
+        });
+        assert!(result.await.is_err());
+        assert_eq!(db.effects(), [""; 0]);
+    }
+    outer.admin.batch_execute(&format!("DROP DATABASE {database} WITH (FORCE)")).unwrap();
 }
 
 /// So a worker that hangs can't keep the others from a run or from a job for longer
@@ -903,7 +1050,7 @@ async fn job04_a_renewal_and_a_takeover_wait_for_each_other() {
         db.set_clock(EXPIRED);
         let (taker, job) = (peer.clone(), claim.run.job);
         let takeover = tokio::spawn(async move { taker.recover(job).await });
-        db.until_it_waits("SELECT id FROM job_runs").await;
+        db.until_it_waits("SELECT id, occurrence FROM job_runs").await;
         renewal.batch_execute("COMMIT").unwrap();
         assert_eq!(takeover.await.unwrap(), Ok(None));
         Ok(())
