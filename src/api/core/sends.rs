@@ -66,10 +66,18 @@ pub async fn purge_sends(pool: DbPool) {
     debug!("Purging sends");
     if let Ok(conn) = pool.get().await {
         // Like upstream's `DeleteSendsJob`, the deletions are logged, as done by the server
-        for send in Send::find_by_past_deletion_date(&conn).await {
-            if send.delete(&conn).await.is_ok() {
-                let event_type = send_event_type(&send, EventType::SendDeletedText, EventType::SendDeletedFile);
-                log_send_event(event_type, &send, DeviceType::Server as i32, None, &conn).await;
+        let cutoff = Utc::now().naive_utc();
+        for listed in Send::find_by_past_deletion_date(&conn).await {
+            match listed.delete_if_due(cutoff, &conn).await {
+                Ok(Some(send)) => {
+                    if let Err(error) = send.delete_file().await {
+                        warn!("Scheduled Send byte cleanup failed: {error}");
+                    }
+                    let event_type = send_event_type(&send, EventType::SendDeletedText, EventType::SendDeletedFile);
+                    log_send_event(event_type, &send, DeviceType::Server as i32, None, &conn).await;
+                }
+                Ok(None) => {}
+                Err(error) => warn!("Scheduled Send deletion failed: {error}"),
             }
         }
     } else {
@@ -399,7 +407,8 @@ async fn post_send_file_v2_data(
     let size = data.data.len();
     if size != send_data.size {
         // Like upstream, a file of another size than announced deletes its Send, which is logged
-        send.delete(&conn).await?;
+        send.delete_rows(&conn).await?;
+        let cleanup = send.delete_file().await;
         nt.send_send_update(
             UpdateType::SyncSendDelete,
             &send,
@@ -409,6 +418,7 @@ async fn post_send_file_v2_data(
         )
         .await;
         log_send_event(EventType::SendDeletedFile, &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
+        cleanup?;
         err!("Send file size does not match.", format!("Expected a file size of {} got {size}", send_data.size));
     }
 
@@ -673,7 +683,8 @@ async fn delete_send(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify
         err_code!("Resource not found.", "Invalid send uuid, or does not belong to user", 404)
     };
 
-    send.delete(&conn).await?;
+    send.delete_rows(&conn).await?;
+    let cleanup = send.delete_file().await;
     nt.send_send_update(
         UpdateType::SyncSendDelete,
         &send,
@@ -685,7 +696,7 @@ async fn delete_send(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify
     let event_type = send_event_type(&send, EventType::SendDeletedText, EventType::SendDeletedFile);
     log_send_event(event_type, &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
 
-    Ok(())
+    cleanup
 }
 
 #[put("/sends/<send_id>/remove-password")]

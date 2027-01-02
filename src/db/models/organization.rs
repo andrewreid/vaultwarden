@@ -1078,7 +1078,14 @@ impl Membership {
     }
 
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+        let scope = RevisionScope::user(&self.user_uuid);
+        #[cfg(postgresql)]
+        let scope = if crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Postgresql) {
+            RevisionScope::organization(&self.org_uuid, std::slice::from_ref(&self.user_uuid))
+        } else {
+            scope
+        };
+        conn.transaction(scope, async || {
             // The legacy `access_all` flag reaches every collection, which a Custom role may only do through its
             // permissions, so it must never be stored on one. `set_type` takes care of this.
             if self.has_type(MembershipType::Custom) && self.access_all {
@@ -1300,17 +1307,8 @@ impl Membership {
         assert!(conn.in_transaction());
         db_run! { conn:
             postgresql {
-                let member = users_organizations::table.filter(users_organizations::user_uuid.eq(user))
-                    .filter(users_organizations::org_uuid.eq(org)).for_share().first::<Self>(conn).optional()?;
-                if let Some(member) = &member {
-                    let group_ids = groups_users::table.filter(groups_users::users_organizations_uuid.eq(&member.uuid))
-                        .select(groups_users::groups_uuid);
-                    groups::table.filter(groups::uuid.eq_any(group_ids)).order(groups::uuid)
-                        .select(groups::uuid).for_share().load::<GroupId>(conn)?;
-                    groups_users::table.filter(groups_users::users_organizations_uuid.eq(&member.uuid))
-                        .select(groups_users::groups_uuid).for_share().load::<GroupId>(conn)?;
-                }
-                QueryResult::Ok(member)
+                users_organizations::table.filter(users_organizations::user_uuid.eq(user))
+                    .filter(users_organizations::org_uuid.eq(org)).first::<Self>(conn).optional()
             }
             mysql, sqlite {
                 users_organizations::table.filter(users_organizations::user_uuid.eq(user))

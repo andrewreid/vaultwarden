@@ -37,8 +37,9 @@ use super::{
     organization::{ORG_ADMIN_ATYPES, custom_edit_any_collection},
 };
 
-#[derive(Identifiable, Queryable, Insertable, AsChangeset)]
+#[derive(Identifiable, Queryable, QueryableByName, Insertable, AsChangeset)]
 #[diesel(table_name = ciphers)]
+#[cfg_attr(postgresql, diesel(check_for_backend(diesel::pg::Pg)))]
 #[diesel(treat_none_as_null = true)]
 #[diesel(primary_key(uuid))]
 pub struct Cipher {
@@ -163,8 +164,85 @@ impl Cipher {
     /// access and writes it; an old model must never be upserted after a concurrent deletion.
     pub(crate) async fn lock(uuid: &CipherId, user: &UserId, conn: &DbConn) -> Result<Option<Self>, Error> {
         assert!(conn.in_transaction());
+        #[cfg(postgresql)]
+        let planned = conn.authority_orgs();
+        #[cfg(postgresql)]
+        let connection = conn;
         let cipher = db_run! { conn:
-            mysql, postgresql { ciphers::table.find(uuid).for_update().first::<Self>(conn).optional() }
+            postgresql {
+                if planned.is_some() {
+                    ciphers::table.find(uuid).for_update().first::<Self>(conn).optional()
+                } else {
+                    #[derive(QueryableByName)]
+                    #[diesel(check_for_backend(diesel::pg::Pg))]
+                    struct FencedCipher {
+                        #[diesel(embed)]
+                        cipher: Cipher,
+                        #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Text>)]
+                        authority_orgs: Vec<OrganizationId>,
+                    }
+                    let ids = connection.authority_cipher_ids(uuid);
+                    #[derive(QueryableByName)]
+                    #[diesel(check_for_backend(diesel::pg::Pg))]
+                    struct Candidate {
+                        #[diesel(embed)]
+                        cipher: Cipher,
+                        #[diesel(sql_type = diesel::sql_types::Bool)]
+                        personal_locked: bool,
+                        #[diesel(sql_type = diesel::sql_types::Bool)]
+                        shared_candidate: bool,
+                    }
+                    // The personal branch never even references the membership table. If a concurrent
+                    // transfer changes its predicate while we wait, no row is returned and the request aborts.
+                    let candidate = diesel::sql_query(
+                        "WITH selected AS MATERIALIZED (SELECT * FROM ciphers WHERE uuid = $1),
+                         shared AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM ciphers planned
+                             WHERE planned.uuid = ANY($3) AND planned.organization_uuid IS NOT NULL) AS needed),
+                         personal AS MATERIALIZED (SELECT ciphers.* FROM ciphers, selected, shared
+                             WHERE ciphers.uuid = selected.uuid AND ciphers.user_uuid = $2
+                             AND ciphers.organization_uuid IS NULL AND selected.user_uuid = $2
+                             AND selected.organization_uuid IS NULL AND NOT shared.needed FOR UPDATE OF ciphers)
+                         SELECT personal.*, true AS personal_locked, false AS shared_candidate FROM personal
+                         UNION ALL SELECT selected.*, false AS personal_locked, true AS shared_candidate
+                             FROM selected, shared WHERE selected.organization_uuid IS NOT NULL OR shared.needed
+                         UNION ALL SELECT selected.*, false AS personal_locked, false AS shared_candidate
+                             FROM selected, shared WHERE selected.user_uuid = $2 AND selected.organization_uuid IS NULL
+                             AND NOT shared.needed AND NOT EXISTS (SELECT 1 FROM personal)")
+                        .bind::<diesel::sql_types::Text, _>(uuid.as_ref())
+                        .bind::<diesel::sql_types::Text, _>(user.as_ref())
+                        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&ids)
+                        .get_result::<Candidate>(conn).optional()?;
+                    match candidate {
+                        Some(candidate) if candidate.personal_locked => {
+                            connection.set_authority_orgs(Vec::new());
+                            return Ok(Some(candidate.cipher));
+                        }
+                        Some(candidate) if !candidate.shared_candidate => {
+                            return Err(diesel::result::Error::DatabaseError(
+                                diesel::result::DatabaseErrorKind::SerializationFailure,
+                                Box::new("Cipher ownership changed during lock acquisition".to_owned())));
+                        }
+                        None => return Ok(None),
+                        Some(_) => {}
+                    }
+                    let row = diesel::sql_query(
+                        "WITH authority AS MATERIALIZED (SELECT uuid, org_uuid FROM users_organizations
+                         WHERE user_uuid = $1 AND EXISTS (SELECT 1 FROM ciphers WHERE uuid = ANY($2)
+                         AND organization_uuid IS NOT NULL) ORDER BY uuid FOR NO KEY UPDATE)
+                         SELECT item.*, COALESCE(fence.authority_orgs, '{}'::text[]) AS authority_orgs
+                         FROM (SELECT count(*) AS n, array_agg(org_uuid) AS authority_orgs FROM authority) fence
+                         CROSS JOIN LATERAL (SELECT * FROM ciphers WHERE uuid = $3 AND fence.n >= 0 FOR UPDATE) item")
+                        .bind::<diesel::sql_types::Text, _>(user.as_ref())
+                        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&ids)
+                        .bind::<diesel::sql_types::Text, _>(uuid.as_ref())
+                        .get_result::<FencedCipher>(conn).optional()?;
+                    if let Some(row) = row {
+                        connection.set_authority_orgs(row.authority_orgs);
+                        Ok(Some(row.cipher))
+                    } else { Ok(None) }
+                }
+            }
+            mysql { ciphers::table.find(uuid).for_update().first::<Self>(conn).optional() }
             sqlite { ciphers::table.find(uuid).first::<Self>(conn).optional() }
         }
         .map_res("Error locking cipher")?;
@@ -174,44 +252,19 @@ impl Cipher {
         Ok(cipher)
     }
 
-    /// Hold the rows on which organization access depends until commit. InnoDB already
-    /// serializes the revision scope before any read; SQLite holds its writer lock. PostgreSQL
-    /// uses shared row locks so independent edits do not serialize on a user's entire vault.
+    /// The membership fence is acquired before any cipher lock, and retained through commit.
     pub(crate) async fn lock_access(&self, user: &UserId, conn: &DbConn) -> EmptyResult {
         assert!(conn.in_transaction());
         #[cfg(postgresql)]
-        if let Some(org) = &self.organization_uuid {
-            db_run! { conn:
-                postgresql {
-                    users_organizations::table.filter(users_organizations::org_uuid.eq(org))
-                        .filter(users_organizations::user_uuid.eq(user))
-                        .select(users_organizations::uuid).for_share().load::<super::MembershipId>(conn)?;
-                    let member_ids = users_organizations::table.filter(users_organizations::org_uuid.eq(org))
-                        .filter(users_organizations::user_uuid.eq(user)).select(users_organizations::uuid);
-                    let group_ids = groups_users::table.filter(groups_users::users_organizations_uuid.eq_any(member_ids))
-                        .select(groups_users::groups_uuid);
-                    groups::table.filter(groups::uuid.eq_any(group_ids)).order(groups::uuid)
-                        .select(groups::uuid).for_share().load::<super::GroupId>(conn)?;
-                    groups_users::table.filter(groups_users::users_organizations_uuid.eq_any(member_ids))
-                        .select((groups_users::groups_uuid, groups_users::users_organizations_uuid))
-                        .for_share().load::<(super::GroupId, super::MembershipId)>(conn)?;
-                    let collection_ids = ciphers_collections::table.filter(ciphers_collections::cipher_uuid.eq(&self.uuid))
-                        .select(ciphers_collections::collection_uuid);
-                    collections::table.filter(collections::uuid.eq_any(collection_ids)).order(collections::uuid)
-                        .select(collections::uuid).for_share().load::<CollectionId>(conn)?;
-                    users_collections::table.filter(users_collections::user_uuid.eq(user))
-                        .filter(users_collections::collection_uuid.eq_any(collection_ids))
-                        .select(users_collections::collection_uuid).for_share().load::<CollectionId>(conn)?;
-                    collections_groups::table.filter(collections_groups::collections_uuid.eq_any(collection_ids))
-                        .select((collections_groups::collections_uuid, collections_groups::groups_uuid))
-                        .for_share().load::<(CollectionId, super::GroupId)>(conn)?;
-                    QueryResult::Ok(())
-                }
-                mysql, sqlite { let _ = conn; Ok(()) }
-            }.map_res("Error locking cipher access")?;
+        if crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Postgresql)
+            && self
+                .organization_uuid
+                .as_ref()
+                .is_some_and(|org| !conn.authority_orgs().is_some_and(|orgs| orgs.contains(org)))
+        {
+            return Err(Error::new_msg("Cipher is not accessible. Please resync before retrying."));
         }
-        #[cfg(not(postgresql))]
-        let _ = (user, conn);
+        let _ = user;
         Ok(())
     }
 
@@ -746,7 +799,11 @@ impl Cipher {
     /// Purges the organization vault like upstream's `Cipher_DeleteByOrganizationId`: the items stored in a
     /// member's My Items collection are kept, they are only removed from the shared collections. Commit the SQL
     /// changes before deleting attachment files so slow object storage does not hold database locks.
-    pub async fn purge_organization(org_uuid: &OrganizationId, actor: &UserId, conn: &DbConn) -> EmptyResult {
+    pub async fn purge_organization(
+        org_uuid: &OrganizationId,
+        actor: &UserId,
+        conn: &DbConn,
+    ) -> Result<Vec<Attachment>, Error> {
         let attachments = conn
             .transaction(RevisionScope::organization(org_uuid, std::slice::from_ref(actor)), async || {
                 if !Membership::lock_by_user_and_org(actor, org_uuid, conn).await?.is_some_and(|member| {
@@ -783,7 +840,7 @@ impl Cipher {
                 Ok(attachments)
             })
             .await?;
-        Self::delete_attachment_files(attachments).await
+        Ok(attachments)
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
@@ -809,8 +866,28 @@ impl Cipher {
             error!("Unable to calculate trash purge date!");
             return;
         };
-        for cipher in Self::find_deleted_before(&dt, conn).await {
-            cipher.delete(conn).await.ok();
+        for listed in Self::find_deleted_before(&dt, conn).await {
+            let result = conn
+                .transaction(RevisionScope::for_cipher(&listed, None), async || {
+                    let actor = listed.user_uuid.clone().unwrap_or_else(|| String::new().into());
+                    let Some(current) = Self::lock(&listed.uuid, &actor, conn).await? else {
+                        return Ok(Vec::new());
+                    };
+                    if current.deleted_at.is_none_or(|deleted| deleted >= dt) {
+                        return Ok(Vec::new());
+                    }
+                    let (_, attachments) = current.delete_rows(conn).await?;
+                    Ok(attachments)
+                })
+                .await;
+            match result {
+                Ok(attachments) => {
+                    if let Err(error) = Self::delete_attachment_files(attachments).await {
+                        warn!("Scheduled cipher byte cleanup failed: {error}");
+                    }
+                }
+                Err(error) => warn!("Scheduled cipher deletion failed: {error}"),
+            }
         }
     }
 

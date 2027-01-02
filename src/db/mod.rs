@@ -157,6 +157,10 @@ pub struct DbConn {
 struct RevisionTransaction {
     /// Users whose revision the outer transaction writes before COMMIT.
     pending: Vec<UserId>,
+    #[cfg(postgresql)]
+    authority_orgs: Option<Vec<OrganizationId>>,
+    #[cfg(postgresql)]
+    authority_cipher_ids: Vec<CipherId>,
     #[cfg(mysql)]
     prelocked: Option<Vec<UserId>>,
 }
@@ -492,13 +496,13 @@ impl DbConnType {
 /// before it writes fixes a read snapshot, and upgrading it after another connection has
 /// committed fails immediately with "database is locked" instead of waiting out
 /// `busy_timeout`. `BEGIN IMMEDIATE` acquires the lock before the first read, so contention
-/// waits. MySQL and PostgreSQL have no such snapshot-upgrade failure and keep plain `BEGIN`.
+/// waits. MySQL keeps plain `BEGIN`; PostgreSQL also sets a transaction-local lock deadline in the same round trip.
 fn begin_transaction_stmt(conn: &DbConnInner) -> &'static str {
     match conn {
         #[cfg(mysql)]
         DbConnInner::Mysql(_) => "BEGIN",
         #[cfg(postgresql)]
-        DbConnInner::Postgresql(_) => "BEGIN",
+        DbConnInner::Postgresql(_) => "BEGIN; SET LOCAL lock_timeout = '5s'",
         #[cfg(sqlite)]
         DbConnInner::Sqlite(_) => "BEGIN IMMEDIATE",
     }
@@ -537,10 +541,36 @@ mod transaction_error_tests {
             assert_eq!(mapped.get_code(), 400);
             assert_eq!(mapped.to_string(), body);
         }
+        assert_eq!(transaction_error(Error::from(DbError::NotFound)).get_code(), 400);
+        assert_eq!(transaction_error(Error::from(DbError::BrokenTransactionManager)).get_code(), 503);
+        let pool_driver =
+            diesel::r2d2::Error::ConnectionError(diesel::ConnectionError::BadConnection("test unavailable".into()));
+        assert_eq!(transaction_error(Error::from(pool_driver)).get_code(), 503);
         for kind in [Kind::ClosedConnection, Kind::SerializationFailure, Kind::ReadOnlyTransaction] {
             let error = Error::from(DbError::DatabaseError(kind, Box::new("temporary fault".to_owned())));
             assert_eq!(transaction_error(error).get_code(), 503);
         }
+    }
+    #[derive(Debug)]
+    struct UnavailablePool;
+    impl diesel::r2d2::ManageConnection for UnavailablePool {
+        type Connection = ();
+        type Error = std::io::Error;
+        fn connect(&self) -> Result<(), Self::Error> {
+            Err(std::io::Error::other("test unavailable"))
+        }
+        fn is_valid(&self, _: &mut ()) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn has_broken(&self, _: &mut ()) -> bool {
+            false
+        }
+    }
+    #[test]
+    fn checkout_failure_is_transient() {
+        let pool = Pool::builder().max_size(1).build_unchecked(UnavailablePool);
+        let error = pool.get_timeout(Duration::from_millis(1)).unwrap_err();
+        assert_eq!(transaction_error(Error::from(error)).get_code(), 503);
     }
 }
 
@@ -664,7 +694,83 @@ impl DbConn {
         }
         #[cfg(not(mysql))]
         let _ = scope;
-        self.begin_transaction().await
+        self.begin_transaction().await?;
+        #[cfg(postgresql)]
+        self.prepare_postgres_authority(scope).await?;
+        Ok(())
+    }
+
+    #[cfg(postgresql)]
+    async fn prepare_postgres_authority(&self, scope: &RevisionScope) -> Result<(), Error> {
+        match scope {
+            RevisionScope::Users(_) => return Ok(()),
+            RevisionScope::Cipher(id, _) => {
+                self.revision_transaction().as_mut().expect("transaction opened").authority_cipher_ids =
+                    vec![id.clone()];
+                return Ok(());
+            }
+            RevisionScope::Ciphers(ids, _) => {
+                self.revision_transaction().as_mut().expect("transaction opened").authority_cipher_ids = ids.clone();
+                return Ok(());
+            }
+            _ => {}
+        }
+        let connection = self;
+        let orgs = crate::db_run! { connection:
+            postgresql {
+                use diesel::prelude::*;
+                use schema::{organizations, collections, users_organizations};
+                // The parent lock closes the membership-insertion gap through its foreign key.
+                // Existing editors never lock this parent, so they can drain through their membership fence.
+                let orgs = match scope {
+                    RevisionScope::Organization(org, _) => organizations::table.filter(organizations::uuid.eq(org))
+                        .order(organizations::uuid).select(organizations::uuid).for_update().load::<OrganizationId>(connection)?,
+                    RevisionScope::Collection(id, _) => organizations::table.filter(organizations::uuid.eq_any(
+                        collections::table.find(id).select(collections::org_uuid)))
+                        .order(organizations::uuid).select(organizations::uuid).for_update().load::<OrganizationId>(connection)?,
+                    RevisionScope::Membership(id) => organizations::table.filter(organizations::uuid.eq_any(
+                        users_organizations::table.find(id).select(users_organizations::org_uuid)))
+                        .order(organizations::uuid).select(organizations::uuid).for_update().load::<OrganizationId>(connection)?,
+                    RevisionScope::All => organizations::table.order(organizations::uuid).select(organizations::uuid)
+                        .for_update().load::<OrganizationId>(connection)?,
+                    _ => unreachable!(),
+                };
+                if let RevisionScope::Membership(id) = scope {
+                    users_organizations::table.find(id).select(users_organizations::uuid)
+                        .for_no_key_update().load::<MembershipId>(connection)?;
+                    QueryResult::Ok(Vec::new())
+                } else {
+                    users_organizations::table.filter(users_organizations::org_uuid.eq_any(&orgs))
+                        .order(users_organizations::uuid).select(users_organizations::uuid)
+                        .for_no_key_update().load::<MembershipId>(connection)?;
+                    QueryResult::Ok(orgs)
+                }
+            }
+            mysql, sqlite { let _ = connection; diesel::QueryResult::Ok(Vec::<OrganizationId>::new()) }
+        }.map_res("Error fencing organization authority")?;
+        self.revision_transaction().as_mut().expect("transaction opened").authority_orgs = Some(orgs);
+        Ok(())
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn authority_orgs(&self) -> Option<Vec<OrganizationId>> {
+        self.revision_transaction().as_ref().and_then(|tx| tx.authority_orgs.clone())
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn authority_cipher_ids(&self, fallback: &CipherId) -> Vec<String> {
+        let tx = self.revision_transaction();
+        let ids = &tx.as_ref().expect("transaction opened").authority_cipher_ids;
+        if ids.is_empty() {
+            vec![fallback.to_string()]
+        } else {
+            ids.iter().map(ToString::to_string).collect()
+        }
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn set_authority_orgs(&self, orgs: Vec<OrganizationId>) {
+        self.revision_transaction().as_mut().expect("transaction opened").authority_orgs = Some(orgs);
     }
 
     #[cfg(mysql)]

@@ -160,23 +160,34 @@ impl GroupUser {
 impl Group {
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
         self.revision_date = Utc::now().naive_utc();
+        #[cfg(postgresql)]
+        if crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Postgresql) {
+            return conn
+                .transaction(RevisionScope::organization(&self.organizations_uuid, &[]), async || {
+                    self.save_row(conn).await
+                })
+                .await;
+        }
+        self.save_row(conn).await
+    }
 
+    async fn save_row(&self, conn: &DbConn) -> EmptyResult {
         db_run! { conn:
             mysql {
                 diesel::insert_into(groups::table)
-                    .values(&*self)
+                    .values(self)
                     .on_conflict(diesel::dsl::DuplicatedKeys)
                     .do_update()
-                    .set(&*self)
+                    .set(self)
                     .execute(conn)
                     .map_res("Error saving group")
             }
             postgresql, sqlite {
                 diesel::insert_into(groups::table)
-                    .values(&*self)
+                    .values(self)
                     .on_conflict(groups::uuid)
                     .do_update()
-                    .set(&*self)
+                    .set(self)
                     .execute(conn)
                     .map_res("Error saving group")
             }
@@ -301,6 +312,7 @@ impl Group {
     }
 
     async fn update_revision_impl(uuid: &GroupId, date: &NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        let tries = conn.max_tries(10);
         conn.run(move |conn| {
             crate::util::retry(
                 || {
@@ -308,7 +320,7 @@ impl Group {
                         .set(groups::revision_date.eq(date))
                         .execute(conn)
                 },
-                10,
+                tries,
             )
             .map_res("Error updating group revision")
         })

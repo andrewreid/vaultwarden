@@ -1106,9 +1106,6 @@ async fn put_cipher_impl(
             // cipher itself, so the user shouldn't need write access to change these.
             // Interestingly, upstream Bitwarden doesn't properly handle this either.
 
-            if cipher.deleted_at.is_some() {
-                err!("Cipher has been deleted")
-            }
             if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, &conn).await {
                 err!("Cipher is not write accessible")
             }
@@ -1117,6 +1114,9 @@ async fn put_cipher_impl(
             validate_encrypted_by_user(&data, &headers.user, cipher.organization_uuid.is_some())?;
 
             // Moving a cipher into an organization is only possible through the share endpoints
+            if cipher.deleted_at.is_some() {
+                err!("Cipher has been deleted")
+            }
             if cipher.organization_uuid != data.organization_id {
                 err!("Organization mismatch. Please resync the client before updating the cipher")
             }
@@ -1181,9 +1181,6 @@ async fn put_cipher_partial(
                 err!("Cipher does not exist")
             };
 
-            if cipher.deleted_at.is_some() {
-                err!("Cipher has been deleted")
-            }
             if !cipher.is_accessible_to_user(&headers.user.uuid, CipherAccessScope::User, &conn).await {
                 err!("Cipher does not exist", "Cipher is not accessible for the current user")
             }
@@ -1734,9 +1731,6 @@ async fn share_cipher_by_uuid(
             } else {
                 err!("Cipher doesn't exist")
             };
-            if cipher.deleted_at.is_some() {
-                err!("Cipher has been deleted")
-            }
             if !cipher.is_write_accessible_to_user(&headers.user.uuid, CipherAccessScope::User, conn).await {
                 err!("Cipher is not write accessible")
             }
@@ -1962,9 +1956,6 @@ async fn post_attachment_v2(
                 err!("Cipher doesn't exist")
             };
 
-            if cipher.deleted_at.is_some() {
-                err!("Cipher has been deleted")
-            }
             if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, &conn).await {
                 err!("Cipher is not write accessible")
             }
@@ -2043,9 +2034,6 @@ async fn save_attachment(
                 err!("Cipher doesn't exist")
             };
 
-            if cipher.deleted_at.is_some() {
-                err!("Cipher has been deleted")
-            }
             if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, &conn).await {
                 err!("Cipher is not write accessible")
             }
@@ -2549,9 +2537,6 @@ async fn move_cipher_selected(
                 let Some(cipher) = Cipher::lock(&id, user_id, &conn).await? else {
                     err!("Cipher doesn't exist")
                 };
-                if cipher.deleted_at.is_some() {
-                    err!("Cipher has been deleted")
-                }
                 if !cipher.is_accessible_to_user(user_id, CipherAccessScope::User, &conn).await {
                     err!("Cipher is not accessible for the current user")
                 }
@@ -2619,7 +2604,8 @@ async fn purge_org_vault(
 
     data.validate(&mut user, &conn).await?;
 
-    Cipher::purge_organization(&organization.org_id, &user.uuid, &conn).await?;
+    let attachments = Cipher::purge_organization(&organization.org_id, &user.uuid, &conn).await?;
+    let cleanup = Cipher::delete_attachment_files(attachments).await;
     nt.send_user_update(UpdateType::SyncVault, &user, headers.device.push_uuid.as_ref(), &conn).await;
 
     log_event(
@@ -2633,7 +2619,7 @@ async fn purge_org_vault(
     )
     .await;
 
-    Ok(())
+    cleanup
 }
 
 #[post("/ciphers/purge", data = "<data>")]
@@ -2667,10 +2653,10 @@ async fn purge_personal_vault(
         })
         .await?;
     user.updated_at = revision;
-    Cipher::delete_attachment_files(attachments).await?;
+    let cleanup = Cipher::delete_attachment_files(attachments).await;
     nt.send_user_update(UpdateType::SyncVault, &user, headers.device.push_uuid.as_ref(), &conn).await;
 
-    Ok(())
+    cleanup
 }
 
 #[put("/ciphers/<cipher_id>/archive")]
@@ -2796,8 +2782,12 @@ async fn finish_cipher_changes(
     conn: &DbConn,
     nt: &Notify<'_>,
 ) -> EmptyResult {
+    let mut cleanup_error = None;
     for change in changes {
-        Cipher::delete_attachment_files(std::mem::take(&mut change.attachments)).await?;
+        if let Err(error) = Cipher::delete_attachment_files(std::mem::take(&mut change.attachments)).await {
+            warn!("Attachment cleanup failed after cipher deletion: {error}");
+            cleanup_error.get_or_insert(error);
+        }
         let cipher = &change.cipher;
         if single {
             let ut = if action == CipherMutation::Delete {
@@ -2817,7 +2807,7 @@ async fn finish_cipher_changes(
             log_event(event, &cipher.uuid, org, &headers.user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
         }
     }
-    Ok(())
+    cleanup_error.map_or(Ok(()), Err)
 }
 
 async fn delete_cipher_by_uuid(
@@ -2866,9 +2856,9 @@ async fn delete_multiple_ciphers(
     };
     let mut changes =
         mutate_ciphers(data.into_inner().ids.into_iter().collect(), action, false, &headers, scope, &conn).await?;
-    finish_cipher_changes(&mut changes, action, &headers, false, &conn, &nt).await?;
+    let cleanup = finish_cipher_changes(&mut changes, action, &headers, false, &conn, &nt).await;
     nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
-    Ok(())
+    cleanup
 }
 
 async fn restore_cipher_by_uuid(

@@ -11,10 +11,10 @@ The inventory starts at DB-04 on `origin/main`, before this package.
 | Operation | DB-04 boundary | DB-06 boundary and contention checks |
 |---|---|---|
 | Personal cipher create | One transaction for cipher, attachment metadata, folder, favorite, archive and revisions | Retained; folder validation and ownership checks run inside it. A failed companion rolls back the cipher. |
-| Cipher update, including attachment keys/names, folder and favorite | Writes atomic; existence, access and stale-revision checks outside the transaction | Lock and reload the cipher, protect its authorization rows, then validate and write in the same transaction. A missing or trashed cipher is rejected. |
+| Cipher update, including attachment keys/names, folder and favorite | Writes atomic; existence, access and stale-revision checks outside the transaction | Lock and reload the cipher, protect its authorization rows, then validate and write in the same transaction. A missing cipher or full content edit of a trashed cipher is rejected after access checks. |
 | Create/share/move to organization | Each item atomic, including its collection links | Existing items are locked and reloaded; destination membership, collection and grant rows are protected through commit. Quota rejection rolls back sharing. |
 | Bulk share | Each individual share committed separately | One outer transaction for the batch; all item locks acquired in UUID order. Per-item events follow the batch commit; one existing general sync hint follows them. |
-| Collection assignment on an existing cipher | One transaction, including revisions | Lock the cipher before its authorization and assignment checks; protect destination collections and grants. |
+| Collection assignment on an existing cipher, including both bulk collection aliases | Single-item writes and revisions atomic; bulk access checks precede their transaction | Fence current confirmed membership and destination authority, then lock/reload sorted ciphers and recheck permissions inside the same transaction. |
 | Personal folder/favorite partial update | Writes atomic; checks before the transaction | Locked existence/access and folder checks join the writes. |
 | Bulk folder move | Writes atomic; selection and folder validation outside | Reload and authorize every item and validate the destination inside the transaction. A missing/inaccessible item rolls back the whole request. |
 | Personal import | One transaction for all folders, ciphers, relationships and revisions | Retained. Imported data validation still precedes the transaction; row-dependent checks join it. |
@@ -28,7 +28,9 @@ The inventory starts at DB-04 on `origin/main`, before this package.
 | Send create/reservation | Save and owner revision atomic (PostgreSQL CTE or transaction) | Policy and reservation checks join an outer transaction. |
 | Send edit / password removal | Save atomic but old model could overwrite a count or recreate a removed Send | Lock/reload in the write transaction. `access_count` is excluded from update changesets; only the conditional increment changes an existing count. |
 | Counted Send access | Conditional count+revision atomic; earlier validity/content reads outside | Reload under the Send row lock. Recheck current validity and file ID before consumption; the increment also predicates disabled, expiration and deletion state. |
-| Send deletion | Send+OTP rows atomic; file bytes removed before SQL | Commit Send+OTP deletion and owner revision first, then remove bytes. Object failure is returned. |
+| Send deletion | Send+OTP rows atomic; file bytes removed before SQL | Commit Send+OTP deletion and owner revision first, then remove bytes. Emit the committed deletion hint/event even on cleanup error; return that error. |
+| Scheduled trash/Send purge | Lists due models and later deletes them without rechecking | Lock/reload each current row and recheck its deadline before SQL deletion; clean bytes after commit. |
+| Bulk collection access/grants | Each collection and each group/direct grant saved in a separate transaction | One outer organization transaction reloads confirmed authority and all destinations; every grant and revision commits together, with collection audit events after commit. |
 | Organization and collection creation | Organization/membership/collection or collection/grants committed separately | One outer transaction for the related rows and revisions. The creation event follows commit. |
 
 ## Conflict and authorization contract
@@ -60,25 +62,42 @@ with the existing out-of-date/resync message. A client can resync and submit a n
 server. Imports ignore supplied old item revisions because they create new IDs. Omitted or malformed revisions retain
 the legacy unconditional-edit behavior; valid concurrent blind edits serialize with the later writer winning.
 
-A mutation first takes its cipher row lock, then protects the rows its authorization reads. On PostgreSQL these are
-shared row locks on the actor's membership, group memberships and groups, and the item's collections and direct/group
-grants. Destination collections receive the same protection. A missing direct grant needs more than an existing-row lock:
-inserting a direct read-only grant overrides group-derived write access. `CollectionUser::save` takes the target
-user's organization membership in `FOR NO KEY UPDATE` mode on PostgreSQL before insertion. It conflicts with the
-authorization's membership `SHARE` lock even when the direct grant does not exist, leaving unrelated members independent. A two-connection/proxy test pauses the bulk-access request after
-its earlier collection save, holds a group-authorized cipher edit at its write, and observes that the new direct grant
-waits until that edit commits. The next edit is refused. Reads after waiting see current committed rows at READ
-COMMITTED. Revocation that commits first is observed and denied; a mutation that already holds the required grants
-commits before a conflicting revocation can commit. Hard deletion removes the parent before an old edit can reload it.
-Soft deletion leaves a trashed parent and edits refuse it. Restoring is a separate, authorized mutation.
+PostgreSQL acquires authority fences before object locks. The global order is organization parent rows (administrative
+operations only), membership rows in membership UUID order, ciphers in cipher UUID order, then folders and child rows.
+Ordinary organization edits take `FOR NO KEY UPDATE` on all of the actor's existing memberships before the first
+cipher lock; the dependent CTE completes those fences before locking the cipher. Bulk plans inspect all requested
+cipher IDs before choosing the personal fast path. Personal-only edits query and lock only `ciphers`, with the same
+number of database round trips as before this fence change. If a transfer invalidates a selected personal row before
+its lock is obtained, the request rolls back with the exact temporary 503 response and can resync.
 
-SQLite uses DB-04's `BEGIN IMMEDIATE` writer lock. InnoDB keeps DB-04's ordered user-scope prelock before the first
+Organization/collection/group administration first locks organization parent rows with `FOR UPDATE`, then all
+memberships of those organizations with `FOR NO KEY UPDATE`. This intentionally costs O(organization members): it
+fences deleted and changed grants and groups without locking each grant chain. The parent gate also conflicts with
+the foreign-key lock required to insert a new membership, closing the absent-membership gap. Targeted membership
+operations take that organization gate and the target membership. Direct grant insertion/removal independently
+fences its target membership before changing a grant. Editors never lock the organization parent. Row ordering is
+independent of revision recipients, which remain deduplicated and ordered by user UUID.
+
+Reads after waiting see current committed rows at READ COMMITTED. A revocation/deletion that commits first is
+observed and denied. A mutation already holding its authority fence commits before conflicting revocation can
+commit; the next mutation is denied. Hard deletion cannot be undone by an old model. Full content edits refuse a
+trashed item after checking access; favorite/folder partial edits, moves, sharing and attachment operations retain
+their existing support for trashed items. Scheduled trash/Send purges lock and reload the listed row and recheck
+its current deadline, so an intervening restore or expiry extension survives.
+
+SQLite retains DB-04's `BEGIN IMMEDIATE` writer lock. InnoDB retains its ordered user-scope prelock before the first
 mutation read. `RevisionScope::Ciphers` resolves the union of owners, organization members and actor for mixed-item
-batches, preserving the prelock order rather than acquiring scopes item by item. PostgreSQL has no new user-wide
-prelock: the specific item and authorization rows express these invariants. Deadlocks and lock timeouts are possible
-when different operation classes take different row orders; the whole transaction rolls back and returns IAM-04's
-HTTP 503, `Retry-After: 5`, `{"error":"temporarily_unavailable"}`. The shared transaction boundary reuses that typed
-classification, preserving validation and other established permanent-error statuses. There is no automatic retry
+batches rather than extending the lock set item by item. PostgreSQL transactions batch `BEGIN` and
+`SET LOCAL lock_timeout = '5s'` in one round trip. The setting expires at commit/rollback, including pooled reuse.
+This is a per-lock acquisition deadline, not a statement or HTTP deadline. A request may wait for several distinct
+locks and make many transactions (the pre-existing bulk-access route updates each collection and assignment
+separately). `DbPool::get` also has a configured `DATABASE_TIMEOUT` for waiting on its permit and for native pool
+checkout; it provides no aggregate request budget. SQL execution, database I/O and the number of acquired locks are
+not bounded by this setting, so there is **no finite end-to-end latency guarantee under arbitrary contention**.
+A client deadline or disconnect must be reconciled as an uncertain outcome; automatic replay is still forbidden.
+A timeout or detected deadlock rolls back the whole operation and returns IAM-04's HTTP 503, `Retry-After: 5`,
+`{"error":"temporarily_unavailable"}` and no-store. Validation and permanent-error statuses are preserved.
+There is no automatic retry
 of a mutation or an uncertain commit. DB-04's bounded pre-write scope-growth retry is unchanged.
 
 ## Sends and bytes
@@ -96,6 +115,7 @@ bytes while another transaction deletes the row can leave orphaned bytes. Hard d
 new row-based access, then remove bytes. If SQL rolls back, cleanup never starts; if the process dies after commit,
 or object removal fails, unreferenced bytes can remain. Previously issued download URLs retain their existing expiry.
 Concurrent byte writes to the same reservation are not serialized by the completed metadata transaction.
+Bulk hard deletion attempts cleanup for every committed item even after a byte error, sends all committed item hints/events and the final sync hint, then reports the first cleanup error. Send deletion likewise emits its committed deletion hint/event even when cleanup fails.
 No object store, mail, push or notification call is made inside these SQL transaction bodies. Durable byte cleanup,
 reservation completion state and orphan reconciliation remain FIL-03/FIL-04 work; no SQL transaction can roll object
 storage back.
@@ -104,9 +124,9 @@ storage back.
 
 * Cipher revision checks use exact wire milliseconds, replacing the permissive two-second window. Concurrent clients
   with stale revisions must resync. Clients that omit a revision retain serialized unconditional edits.
-* Editing a trashed cipher is rejected until it is restored.
+* Full content editing of a trashed cipher is rejected until restore, after access checks. Partial favorite/folder, move, share and attachment routes retain trash compatibility.
 * Bulk operations are all or nothing, including invalid or inaccessible item IDs. The old personal move route could
-  move a subset and then return an error; it now leaves the entire batch unchanged. Duplicate item IDs are applied once. Bulk result ordering follows UUID
+  move a subset and then return an error; it now leaves the entire batch unchanged. ID-list trash/restore/archive/move batches deduplicate item IDs. Bulk result ordering follows UUID
   lock order where the old JSON set already supplied no stable order.
 * SQL outages and transient contention at these shared transaction boundaries return the IAM-04 503 shape instead
   of a misleading 400. SQLite's unknown storage errors retain IAM-04's conservative temporary classification.
@@ -351,3 +371,76 @@ including the unchanged scheduler fixture. The DB-06 focused suites also passed 
 (seven portable cases on each; five PostgreSQL-only cases skipped). Formatting, shellcheck, targeted typos and
 all-target clippy with the full CI feature set passed. No production logic or scheduler deadline changed in this
 follow-up. The pushed-head Linux/full-matrix checks remain the final CI gate.
+
+
+### Membership-fence review follow-up
+
+The first DB-06 implementation held PostgreSQL SHARE locks on groups, group memberships, collections and grants
+after locking the cipher. Review load exposed writer starvation and reversed lock orders. This round replaces that
+chain with the membership-before-object order above. Held-at-write tests prove waiting direct/group grant removal,
+member revocation/deletion, group/collection deletion, destination collection changes, folder deletion, and owner
+revocation during organization purge. Other barriers prove revocation before bulk collection assignment (both route
+aliases), current confirmed membership for save/import, deleted reservation reload, and new membership insertion.
+The timestamp conflict and general-fault ledger contracts are unchanged.
+
+Reviewer scripts were copied unchanged and run against standalone debug binaries with identical
+`sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode` flags and the same harness tree. PostgreSQL ran alone in
+Apple container, 2 CPUs / 1536 MiB. Base was `11988fa6`. Runs were sequential, alternating base/fixed, two repetitions
+of SWEEP and two of the 35-second mixed STRESS workload; the unseeded closed-loop workloads and host scheduling
+limit throughput comparisons.
+
+| SWEEP phase | Base group change p50 / max, ms (two runs) | Fixed group change p50 / max, ms (two runs) |
+|---|---|---|
+| 2 editor loops | 92/252; 14/214 | 22/144; 19/32 |
+| 6 loops, 100 ms think time | 126/297; 11/76 | 16/153; 12/77 |
+| 6 continuous loops | 125/440; 16/266 | 35/109; 28/343 |
+| 12 continuous loops over 6 members | 265/552; 30/120 | 85/210; 123/979 |
+
+Every phase completed with zero deadlocks, request timeouts or 503s. The administrative writer drained in both fixed
+runs; this does not establish identical throughput to base. The mixed workload completed with zero deadlocks on
+both base runs and both fixed runs, and zero 503s on fixed. Fixed group deletion completed 20 and 13 requests (all
+200), group edits 40 and 26 (all 200); the slowest requests were 8,710 and 13,019 ms. Base completed 793/435 group edits and 533/301 group deletions in the corresponding runs, all 200,
+versus fixed 40/26 edits and 20/13 deletions. Each broad authority mutation serializes on the organization gate and
+its membership fence, so closed owner loops make far fewer round trips through competing multi-transaction grant
+updates. Base recorded eight database-message 400s in each run (collection assignment: `Error adding cipher to collection`;
+bulk archive: `Error saving archive`). Fixed had zero such responses, panics or
+other BAD results. Serialization and all-or-nothing boundaries have a material throughput cost under this extreme
+18-loop mixed workload. These small local runs establish absence of the observed starvation/deadlock regression,
+not a capacity objective or a production latency guarantee.
+
+With one response-delay proxy, six human-paced editors and one group writer, at 10/20/40 ms database RTT, base group
+p50 was 872/1,386/2,312 ms; fixed was 876/1,681/2,841 ms. Both completed all phases without failures. The earlier
+review's uncoordinated single-run measurement of shared edits was 38 versus 27 RPCs and local medians about
+18/13.6 versus 10.9/12.5 ms; it remains a historical observation, not a new benchmark. Current proxy snapshots record
+the final statement sequences; personal edits explicitly assert 19 warm round trips and no membership lock.
+
+The permanent large-organization fixture inserts synthetic memberships to exactly 1,000 and 5,000 rows. Group-change
+fences lock one organization row and exactly those membership rows. Seven requests measured p50/max of 30.3/34.7 ms
+at 1,000 and 105.0/135.5 ms at 5,000 on this host. In both cases an editor arriving while the administrative write was
+held waited, then succeeded after commit. Ordinary organization edits lock only their actor's memberships (one in
+these fixtures); personal edits lock no membership. Broad administrative fence cost is O(members), intentionally
+paid on authority mutation to close missing/deleted-grant and membership-insertion races.
+
+
+### Organization-gate hand-offs
+
+A single pass over the organization handlers identified the following remaining repeated gate entries. These are
+explicit follow-up scope, not converted here. Counts are for successful mutation paths on PostgreSQL; `N` is the
+number of selected objects/members and `E` the number of eligible members actually changed. Rejections before a
+model write can reduce the count.
+
+| Route | Organization-gate transactions per request | Partial result and retry behavior |
+|---|---|---|
+| `DELETE /organizations/<org>/collections` | N, one `Collection::delete` transaction per collection | A later error leaves earlier collections deleted and later ones untouched. The identical retry **does not converge**: missing collections fail the permission/read helper or deletion helper before remaining IDs are reached. Retry must first reconcile and remove already-deleted IDs. |
+| `DELETE /organizations/<org>/groups` | N, one `Group::delete` transaction per group | Same partial outcome. The identical retry aborts at the first already-deleted group (`Group not found`), so later groups remain. SQL DELETE itself being idempotent does not make this HTTP batch idempotent. |
+| `POST /organizations/<org>/users/invite` | One organization transaction per invited email; additional user/invitation SQL and compensating deletion on mail failure | Earlier invitations can remain when a later address or mail submission fails. It is not a single batch commit. |
+| `DELETE /organizations/<org>/users`; `PUT .../users/revoke`; `PUT .../users/restore`; `POST .../users/confirm`; `POST .../users/reinvite` | Up to N membership-save/delete organization transactions | These routes deliberately return per-member error results. Confirmation/restoration may additionally provision My Items in a separate user-scope transaction, not another organization gate. Mail reinvites can perform no membership write. |
+| `PUT /organizations/<org>/policies/<type>` activating Single Organization / Two Factor policy | E membership-save organization gates during enforcement; policy save is separate SQL | A later enforcement failure can leave earlier members revoked. Policy/default-collection provisioning also has a separate boundary. This is a policy/account lifecycle follow-up. |
+
+The two bulk deletion routes log their `CollectionDeleted` / `GroupDeleted` audit events **before** the individual
+model deletion transaction. A SQL failure can therefore leave an event for an undeleted object; retrying only the
+remaining IDs can duplicate that event. An event-store failure is logged and does not prevent deletion, so a
+successful deletion can also lack its event. An identical retry stops at a missing object before generating another
+event for that object and cannot repair a lost event. Neither route issues an explicit notification call; model user
+revision changes commit per deletion. The follow-up must choose an atomic batch or explicit per-item results,
+reconcile retry semantics, and move audit events after the relevant commit. This package leaves those routes unchanged.

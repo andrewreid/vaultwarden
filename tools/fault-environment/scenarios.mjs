@@ -196,6 +196,8 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
     async function retryCipher(ledger, replica, marker, favorite = false) {
         expectStatus(await writeCipher(ledger, replica, { marker, favorite }), 200, "same request after recovery");
         assert.equal(await lab.db.sql(`SELECT count(*) FROM ciphers WHERE name = ${sqlLiteral(encrypted(marker))}`), "1");
+        if (favorite) assert.equal(await lab.db.sql(`SELECT count(*) FROM favorites
+            INNER JOIN ciphers ON ciphers.uuid = favorites.cipher_uuid WHERE ciphers.name = ${sqlLiteral(encrypted(marker))}`), "1");
     }
 
     // A separate session that blocks writes to a table until release() ends it. `ended` is true if the session was cut off.

@@ -334,7 +334,7 @@ impl Send {
         now < self.deletion_date
     }
 
-    pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+    pub(crate) async fn delete_rows(&self, conn: &DbConn) -> EmptyResult {
         let () = conn
             .transaction(RevisionScope::user(&self.user_uuid), async || {
                 User::try_update_uuid_revision(&self.user_uuid, conn).await?;
@@ -348,11 +348,38 @@ impl Send {
                 .await
             })
             .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete_file(&self) -> EmptyResult {
         if self.atype == SendType::File as i32 {
             let operator = CONFIG.opendal_operator_for_path_type(&PathType::Sends)?;
             operator.delete_with(&format!("{}/", self.uuid)).recursive(true).await?;
         }
         Ok(())
+    }
+
+    pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+        self.delete_rows(conn).await?;
+        self.delete_file().await
+    }
+
+    pub(crate) async fn delete_if_due(
+        &self,
+        cutoff: NaiveDateTime,
+        conn: &DbConn,
+    ) -> Result<Option<Self>, crate::Error> {
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+            let Some(current) = Self::lock(&self.uuid, conn).await? else {
+                return Ok(None);
+            };
+            if current.deletion_date >= cutoff {
+                return Ok(None);
+            }
+            current.delete_rows(conn).await?;
+            Ok(Some(current))
+        })
+        .await
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {

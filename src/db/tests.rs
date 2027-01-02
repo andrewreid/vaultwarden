@@ -1146,3 +1146,49 @@ mod sqlite {
         });
     }
 }
+
+/// The PostgreSQL write deadline belongs to a transaction, never to its pooled session.
+#[cfg(all(sqlite, postgresql))]
+#[test]
+#[ignore = "needs a PostgreSQL server at VW_BASELINE_DATABASE_URL"]
+fn compound_lock_timeout_does_not_escape_the_transaction() {
+    let url = std::env::var("VW_BASELINE_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL")).unwrap();
+    sqlite::isolated(&[("DATABASE_URL", &url), ("DATABASE_MAX_CONNS", "1"), ("DATABASE_MIN_CONNS", "1")], async || {
+        #[derive(diesel::QueryableByName)]
+        struct Setting {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            value: String,
+            #[diesel(sql_type = diesel::sql_types::Integer)]
+            pid: i32,
+        }
+        async fn setting(conn: &DbConn) -> Setting {
+            conn.run(|conn| {
+                diesel::sql_query("SELECT current_setting('lock_timeout') AS value, pg_backend_pid() AS pid")
+                    .get_result(conn)
+            })
+            .await
+            .unwrap()
+        }
+        let pool = DbPool::open(&url).unwrap();
+        let conn = pool.get().await.unwrap();
+        let initial = setting(&conn).await;
+        assert_eq!(initial.value, "0");
+        for rollback in [false, true] {
+            let result = conn
+                .transaction(RevisionScope::Users(vec![]), async || {
+                    assert_eq!(setting(&conn).await.value, "5s");
+                    if rollback {
+                        return Err(Error::new_msg("deliberate rollback"));
+                    }
+                    Ok(())
+                })
+                .await;
+            assert_eq!(result.is_err(), rollback);
+            let after = setting(&conn).await;
+            assert_eq!((after.value.as_str(), after.pid), ("0", initial.pid));
+        }
+        drop(conn);
+        let reused = setting(&pool.get().await.unwrap()).await;
+        assert_eq!((reused.value.as_str(), reused.pid), ("0", initial.pid));
+    });
+}

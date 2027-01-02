@@ -415,24 +415,18 @@ impl Collection {
         conn: &DbConn,
     ) -> Result<Option<Self>, crate::Error> {
         assert!(conn.in_transaction());
-        #[cfg(not(postgresql))]
         let _ = user;
         db_run! { conn:
             postgresql {
-                let collection = collections::table.filter(collections::uuid.eq(uuid)).filter(collections::org_uuid.eq(org))
-                    .for_share().first::<Self>(conn).optional()?;
-                users_collections::table.filter(users_collections::collection_uuid.eq(uuid))
-                    .filter(users_collections::user_uuid.eq(user)).select(users_collections::user_uuid)
-                    .for_share().load::<UserId>(conn)?;
-                collections_groups::table.filter(collections_groups::collections_uuid.eq(uuid))
-                    .select(collections_groups::groups_uuid).for_share().load::<super::GroupId>(conn)?;
-                QueryResult::Ok(collection)
+                collections::table.filter(collections::uuid.eq(uuid)).filter(collections::org_uuid.eq(org))
+                    .first::<Self>(conn).optional()
             }
             mysql, sqlite {
                 collections::table.filter(collections::uuid.eq(uuid)).filter(collections::org_uuid.eq(org))
                     .first::<Self>(conn).optional()
             }
-        }.map_res("Error locking collection")
+        }
+        .map_res("Error locking collection")
     }
 
     pub(crate) async fn try_find_by_uuid_and_org(
@@ -1082,6 +1076,17 @@ impl CollectionUser {
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
         conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+            let grant = &self;
+            db_run! { conn:
+                postgresql {
+                    let org = collections::table.find(&grant.collection_uuid).select(collections::org_uuid);
+                    users_organizations::table.filter(users_organizations::user_uuid.eq(&grant.user_uuid))
+                        .filter(users_organizations::org_uuid.eq_any(org)).order(users_organizations::uuid)
+                        .select(users_organizations::uuid).for_no_key_update().load::<MembershipId>(conn).map(|_| ())
+                }
+                mysql, sqlite { let _ = conn; QueryResult::Ok(()) }
+            }
+            .map_res("Error fencing collection grant deletion")?;
             User::try_update_uuid_revision(&self.user_uuid, conn).await?;
 
             conn.run(move |conn| {

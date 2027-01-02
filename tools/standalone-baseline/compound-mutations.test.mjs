@@ -321,3 +321,127 @@ test("DB-06 logical cipher revisions advance during bursts and future collection
     assert.ok(!warnings[0].includes(cipher.id));
     assert.ok(!warnings[0].includes(owner.account.email));
 });
+
+test("DB-06 partial updates and attachment deletion require current access", local, async (t) => {
+    const { owner, recorder } = await fixture(t);
+    const member = await signUp(recorder, "partial-member");
+    const { id: org } = await createOrganization(owner);
+    const [collection] = await collectionsOf(owner, org);
+    const [membership] = await join(owner, org, [collection], [member]);
+    const cipher = await owner.ok("POST", "/api/ciphers/create", {
+        cipher: login("protected metadata", { organizationId: org }), collectionIds: [collection],
+    });
+    const attachment = await owner.ok("POST", `/api/ciphers/${cipher.id}/attachment/v2`, {
+        fileName: encrypted("protected file"), fileSize: 10, key: encrypted("key"),
+    });
+    await member.ok("PUT", `/api/ciphers/${cipher.id}/partial`, { folderId: null, favorite: true });
+    await owner.ok("PUT", `/api/organizations/${org}/users/${membership}/revoke`);
+    assert.equal((await member.call("PUT", `/api/ciphers/${cipher.id}/partial`, { folderId: null, favorite: false })).status, 400);
+    assert.equal((await member.call("DELETE", `/api/ciphers/${cipher.id}/attachment/${attachment.attachmentId}`)).status, 400);
+    assert.equal((await member.call("PUT", "/api/ciphers/delete", { ids: [cipher.id] })).status, 400);
+    const saved = await current(owner, cipher.id);
+    assert.equal(saved.name, cipher.name);
+    assert.equal(saved.attachments.length, 1);
+    await owner.ok("PUT", `/api/organizations/${org}/users/${membership}/restore`);
+    assert.equal((await current(member, cipher.id)).favorite, true);
+    const memberRevision = await revision(member);
+    await owner.ok("PUT", "/api/ciphers/delete", { ids: [cipher.id] });
+    assert.ok(await revision(member) > memberRevision, "mixed-scope prelocks include organization recipients");
+    await owner.ok("PUT", "/api/ciphers/restore", { ids: [cipher.id] });
+});
+
+test("DB-06 trash metadata sharing reservation and bulk move retain standalone behavior", local, async (t) => {
+    const { owner, recorder } = await fixture(t);
+    const stranger = await signUp(recorder, "trash-stranger");
+    const target = await folder(owner, "trash destination");
+    const cipher = await item(owner, "trash metadata");
+    await owner.ok("PUT", `/api/ciphers/${cipher.id}/delete`);
+    await owner.ok("PUT", `/api/ciphers/${cipher.id}/partial`, { folderId: target.id, favorite: true });
+    await owner.ok("POST", "/api/ciphers/move", { ids: [cipher.id], folderId: null });
+    const reserved = await owner.ok("POST", `/api/ciphers/${cipher.id}/attachment/v2`, {
+        fileName: encrypted("trash file"), fileSize: fileContent.length, key: encrypted("key"),
+    });
+    assert.equal((await owner.upload(`/api${reserved.url}`, encrypted("trash file"), fileContent)).status, 200);
+    const { id: org } = await createOrganization(owner);
+    const [collection] = await collectionsOf(owner, org);
+    await owner.ok("PUT", `/api/ciphers/${cipher.id}/share`, {
+        cipher: login("shared trash", { organizationId: org, lastKnownRevisionDate: (await current(owner, cipher.id)).revisionDate }),
+        collectionIds: [collection],
+    });
+    const bulk = await item(owner, "bulk trash");
+    await owner.ok("PUT", `/api/ciphers/${bulk.id}/delete`);
+    await owner.ok("PUT", "/api/ciphers/share", { ciphers: [login("shared bulk trash", {
+        id: bulk.id, organizationId: org, lastKnownRevisionDate: (await current(owner, bulk.id)).revisionDate,
+    })], collectionIds: [collection] });
+    const denied = await stranger.call("PUT", `/api/ciphers/${cipher.id}`, login("unauthorized", { organizationId: org }));
+    assert.equal(denied.status, 400);
+    assert.ok(!denied.body.message.toLowerCase().includes("deleted"), "access is checked before trash status");
+    assert.ok((await current(owner, cipher.id)).deletedDate);
+});
+
+test("DB-06 personal purge removes attachment bytes after its row commit", local, async (t) => {
+    const { owner, server } = await fixture(t);
+    const cipher = await item(owner, "purge bytes");
+    const reserved = await owner.ok("POST", `/api/ciphers/${cipher.id}/attachment/v2`, {
+        fileName: encrypted("personal file"), fileSize: fileContent.length, key: encrypted("key"),
+    });
+    assert.equal((await owner.upload(`/api${reserved.url}`, encrypted("personal file"), fileContent)).status, 200);
+    const { readFile } = await import("node:fs/promises");
+    const { join: pathJoin } = await import("node:path");
+    const path = pathJoin(server.dataFolder, "attachments", cipher.id, reserved.attachmentId);
+    assert.equal(await readFile(path, "utf8"), fileContent);
+    const { PASSWORD_HASH } = await import("./lib.mjs");
+    await owner.ok("POST", "/api/ciphers/purge", { masterPasswordHash: PASSWORD_HASH });
+    assert.equal((await ownItems(owner)).length, 0);
+    await assert.rejects(readFile(path), { code: "ENOENT" });
+});
+
+
+test("DB-06 bulk share requires personal ownership and a current item revision", local, async (t) => {
+    const { owner } = await fixture(t);
+    const { id: org } = await createOrganization(owner);
+    const [collection] = await collectionsOf(owner, org);
+    const shared = await owner.ok("POST", "/api/ciphers/create", {
+        cipher: login("already organization owned", { organizationId: org }), collectionIds: [collection],
+    });
+    const share = (cipher, date) => owner.call("PUT", "/api/ciphers/share", {
+        ciphers: [login("must not overwrite", { id: cipher.id, organizationId: org, lastKnownRevisionDate: date })],
+        collectionIds: [collection],
+    });
+    assert.equal((await share(shared, shared.revisionDate)).status, 400);
+    assert.deepEqual(await current(owner, shared.id), shared);
+    const personal = await item(owner, "personal original");
+    const edited = await owner.ok("PUT", `/api/ciphers/${personal.id}`, login("newer", { lastKnownRevisionDate: personal.revisionDate }));
+    assert.equal((await share(edited, personal.revisionDate)).status, 400);
+    assert.deepEqual(await current(owner, edited.id), edited);
+    assert.equal((await share(edited, edited.revisionDate)).status, 200);
+});
+
+test("DB-06 bulk collection access updates roll back all grants on a later failure", local, async (t) => {
+    const { owner, recorder, server } = await fixture(t);
+    const member = await signUp(recorder, "grant-batch-member");
+    const { id: org } = await createOrganization(owner);
+    const [first] = await collectionsOf(owner, org);
+    const { id: second } = await owner.ok("POST", `/api/organizations/${org}/collections`, {
+        name: encrypted("second grant target"), externalId: null, groups: [], users: [],
+    });
+    const [membership] = await join(owner, org, [first, second], [member]);
+    const body = { collectionIds: [first, second], groups: [], users: [
+        { id: membership, readOnly: true, hidePasswords: true, manage: false },
+    ] };
+    const route = `/api/organizations/${org}/collections/bulk-access`;
+    const before = await Promise.all([first, second].map((id) => owner.ok("GET", `/api/organizations/${org}/collections/${id}/details`)));
+    const userRevision = await revision(member);
+    await rejecting(server, "users_collections", "INSERT", "collection_uuid", second,
+        () => owner.call("POST", route, body));
+    const after = await Promise.all([first, second].map((id) => owner.ok("GET", `/api/organizations/${org}/collections/${id}/details`)));
+    assert.deepEqual(after, before);
+    assert.equal(await revision(member), userRevision);
+    await owner.ok("POST", route, body);
+    const changed = await Promise.all([first, second].map((id) => owner.ok("GET", `/api/organizations/${org}/collections/${id}/details`)));
+    for (const item of changed) {
+        const grant = item.users.find((u) => u.id === membership);
+        assert.equal(grant.readOnly, true);
+        assert.equal(grant.hidePasswords, true);
+    }
+});
