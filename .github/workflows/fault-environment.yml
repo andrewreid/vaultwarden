@@ -15,6 +15,7 @@ on:
       - "tools/standalone-baseline/**"
       - "docs/ha/FND-04-fault-environment.md"
       - "docs/ha/FIL-02-shared-storage.md"
+      - "docs/ha/FIL-03-upload-delete-recovery.md"
       - "docs/ha/DB-07-writer-changes.md"
       - "playwright/docker-compose.yml"
       - "playwright/test.env"
@@ -85,6 +86,16 @@ jobs:
         env:
           VW_FAULT_STORAGE: s3
         run: tools/fault-environment/run.sh shared-storage
+
+      - name: Interrupted uploads and deletions, local files
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: tools/fault-environment/run.sh file-recovery
+
+      - name: Interrupted uploads and deletions, loopback S3
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          VW_FAULT_STORAGE: s3
+        run: tools/fault-environment/run.sh file-recovery
 
       - name: Authentication state across replicas
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

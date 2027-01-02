@@ -139,6 +139,7 @@ export class PostgresProxy {
     //   then what PostgreSQL said that it did.
     // - "fail": PostgreSQL answers with an error, and the connection stays. With `always`, to all that match from then on.
     // - "hold": it waits until `release()` is called. `held` resolves once it waits.
+    // - "hold-after": PostgreSQL runs the statement, and its answer waits in the same way.
     // Returns the fault. `fault.fired` tells whether it happened, `fault.at` at which statement. `clear()` takes it away, and releases it.
     interrupt(mode, sql, { skip = 0, always = false } = {}) {
         const fault = { mode, sql, skip, always, fired: false };
@@ -188,6 +189,8 @@ export class PostgresProxy {
         // The statement that is under way, and the fault whose answer must not reach the client
         let current;
         let swallow;
+        // The answer that waits
+        let delayed;
         server.on("data", messageReader((type, bytes) => {
             const { query } = connection;
             if (query) {
@@ -200,6 +203,15 @@ export class PostgresProxy {
             if (type === "C" && current) [current.result] = textOf(bytes);
             // It is done, and ready for the next
             if (type === "Z") connection.idle = String.fromCharCode(bytes[5]) === "I";
+            if (delayed) {
+                delayed.answer.push(bytes);
+                if (type !== "Z") return;
+                const { fault, answer } = delayed;
+                delayed = undefined;
+                fault.onHeld();
+                fault.released.then(() => client.write(Buffer.concat(answer)));
+                return;
+            }
             if (!swallow) return client.write(bytes);
             if (type === "Z") {
                 swallow.completed = current.result;
@@ -227,6 +239,7 @@ export class PostgresProxy {
             const fault = this.#matchingFault(current);
             if (fault?.mode === "cut") return cut();
             if (fault?.mode === "cut-after") swallow = fault;
+            if (fault?.mode === "hold-after") delayed = { fault, answer: [] };
             if (fault?.mode === "fail") return server.write(FAILING_QUERY);
             if (fault?.mode === "hold") {
                 fault.onHeld();

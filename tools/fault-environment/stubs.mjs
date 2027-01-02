@@ -207,13 +207,24 @@ function forward(endpoint, request, body, response) {
 // writes, multipart uploads and LIST. With `upstream`, an `s3://` folder on a real server, it only injects faults, and that
 // server decides everything else.
 //
-// The modes `drop` (acknowledges writes without storing them), `keep` (acknowledges deletions without removing anything)
-// and `unconditional` (ignores If-None-Match) are stores that lie, to prove that the checks notice.
+// The modes `drop` (acknowledges writes without storing them), `keep` (acknowledges deletions without removing anything),
+// `unconditional` (ignores If-None-Match), `unconditional-complete` (ignores it when a multipart upload is completed) and
+// `replace` (answers 412 and replaces the object anyway) are stores that lie, to prove that the checks notice.
+// How a held request can be refused, without an effect
+const OUTCOMES = { error: [500, "InternalError"], denied: [403, "AccessDenied"], conflict: [409, "ConditionalRequestConflict"],
+    // As other stores answer it, with a code that the client library doesn't know
+    contended: [409, "Conflict"], unsupported: [501, "NotImplemented"],
+    // With codes that the client library takes for final, whatever the status is
+    undecided: [409, "PreconditionFailed"], "no bucket, 409": [409, "NoSuchBucket"],
+    broken: [500, "PreconditionFailed"], "no bucket, 500": [500, "NoSuchBucket"] };
+
 export async function s3Stub(upstream) {
     const real = upstream && new ObjectStore(upstream);
     // `now` replaces the clock of the store. `conflicts` makes it refuse a conditional write with 409 when the object is
     // deleted meanwhile, as AWS does. Other stores let such a write in. `versioning` is the state of the bucket.
-    const stub = Object.assign(controls("drop", "keep", "unconditional"), { now: undefined, conflicts: true, versioning: undefined });
+    // `refuse(operation, key)` returns which of OUTCOMES to refuse a request with, if any.
+    const stub = Object.assign(controls("drop", "keep", "unconditional", "unconditional-complete", "replace"),
+        { now: undefined, conflicts: true, versioning: undefined, refuse: undefined });
     const objects = new Map();
     const uploads = new Map();
     const conditional = new Set();
@@ -222,7 +233,8 @@ export async function s3Stub(upstream) {
     let held;
     let uploadIds = 0;
     const server = httpServer(async (request, response) => {
-        const xml = (status, body = "", headers = {}) => response.writeHead(status, { "Content-Type": "application/xml",
+        let item;
+        const xml = (status, body = "", headers = {}) => (item && (item.status = status), response).writeHead(status, { "Content-Type": "application/xml",
             "Content-Length": Buffer.byteLength(body), ...headers }).end(request.method === "HEAD" ? undefined : body);
         const error = (status, code) => xml(status, `<Error><Code>${code}</Code><Message>Fixture</Message></Error>`);
         let pending;
@@ -243,18 +255,31 @@ export async function s3Stub(upstream) {
             }[request.method] ?? request.method;
             const key = (["LIST", "UPLOADS"].includes(operation) ? query.get("prefix") : decodeURIComponent(url.pathname).slice(bucket.length + 2)).slice(root.length);
             const condition = request.headers["if-none-match"];
-            const item = stub.record({ method: request.method, operation, key, condition });
+            item = stub.record({ method: request.method, operation, key, condition });
             pending = { key, conflict: false };
             if (condition) conditional.add(pending);
             if (held?.operation === operation && key.startsWith(held.prefix)) {
                 const gate = held;
                 held = undefined;
-                gate.item = item;
-                if (await gate.released.promise === "discard") return response.destroy();
+                if (gate.answered) {
+                    const end = response.end.bind(response);
+                    response.end = (...content) => {
+                        gate.item = item;
+                        gate.released.promise.then((outcome) => outcome === "discard" ? response.destroy() : end(...content));
+                        return response;
+                    };
+                } else {
+                    gate.item = item;
+                    const outcome = await gate.released.promise;
+                    if (outcome === "discard") return response.destroy();
+                    if (outcome) return error(...OUTCOMES[outcome]);
+                }
             }
             const { mode } = item;
             if (mode === "hang") return;
             if (mode === "fail") return error(403, "AccessDenied");
+            const refused = stub.refuse?.(operation, key);
+            if (refused) return error(...OUTCOMES[refused]);
             if (mode === "drop" && operation === "PUT") return xml(200, "", { ETag: `"${etag(body)}"` });
             if (mode === "drop" && operation === "COMPLETE") {
                 return xml(200, '<CompleteMultipartUploadResult><ETag>"dropped-1"</ETag></CompleteMultipartUploadResult>');
@@ -271,9 +296,12 @@ export async function s3Stub(upstream) {
 
             // Checked and applied in one step, as the store does for concurrent conditional writes
             const write = (bytes, tag, answer) => {
-                if (condition === "*" && mode !== "unconditional") {
+                if (condition === "*" && mode !== "unconditional" && !(mode === "unconditional-complete" && operation === "COMPLETE")) {
                     if (pending.conflict && stub.conflicts) return error(409, "ConditionalRequestConflict");
-                    if (objects.has(key)) return error(412, "PreconditionFailed");
+                    if (objects.has(key)) {
+                        if (mode === "replace") objects.set(key, bytes);
+                        return error(412, "PreconditionFailed");
+                    }
                 }
                 objects.set(key, bytes);
                 xml(200, answer, { ETag: `"${tag}"` });
@@ -357,16 +385,20 @@ export async function s3Stub(upstream) {
         ...(real && { default_storage_class: real.storageClass }),
     });
     // Holds the next matching request after it arrived in full and before it takes effect. Release it to let it
-    // continue, or release("discard") to lose it.
-    const hold = (operation, prefix) => {
+    // continue, release("discard") to lose it, or release with one of OUTCOMES to refuse it.
+    // With `answered` it takes effect first and only its answer is held, which release("discard") loses. Not for a real server.
+    const hold = (operation, prefix, { answered = false } = {}) => {
         if (held) throw new Error("Another S3 request is already being held");
-        const gate = { operation, prefix, released: Promise.withResolvers() };
+        if (answered && real) throw new Error("The answer of a real server isn't held");
+        const gate = { operation, prefix, answered, released: Promise.withResolvers() };
         held = gate;
         return {
             arrived: () => until(`S3 ${operation} ${prefix} arrives`, () => gate.item, 10_000).catch((error) => {
                 held = undefined;
                 throw error;
             }),
+            // `status` is what it was answered with, once it was
+            get item() { return gate.item; },
             release(outcome) {
                 if (held === gate) held = undefined;
                 gate.released.resolve(outcome);

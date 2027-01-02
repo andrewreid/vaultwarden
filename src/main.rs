@@ -93,6 +93,11 @@ async fn main() -> Result<(), Error> {
 
     let pool = create_db_pool().await;
     provider::announce();
+    if let Err(reason) = storage::check::at_start().await {
+        error!("{reason}");
+        // Trying again can't help
+        exit(12);
+    }
     jobs::schedule_jobs(pool.clone());
     // Where several servers can share the database, `create_db_pool` has done this already
     if !db::ACTIVE_DB_TYPE.get().is_some_and(db::DbConnType::serializes_migrations) {

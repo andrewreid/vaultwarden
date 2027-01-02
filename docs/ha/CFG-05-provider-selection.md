@@ -316,7 +316,7 @@ Refusals before logger activation use the provider guard's stderr format, `Error
 |---|---|
 | `POST /admin/config`, `POST /admin/config/delete` | HTTP 409 with the existing error JSON shape and message `Configuration is managed by release <revision>. Deploy a new release to change it.` |
 | `GET /admin` | Settings form, Save and Reset not rendered. A panel shows deployment, site, revision, fingerprint and providers. No setting values in the HTML. |
-| `GET /admin/diagnostics` | Managed diagnostics add an `ha` object with mode, profile, IDs, revision, fingerprint, providers and names of locally set fields. |
+| `GET /admin/diagnostics` | Managed diagnostics add an `ha` object with mode, profile, IDs, revision, fingerprint, providers, names of locally set fields and the verdict of the [file storage check](FIL-03-upload-delete-recovery.md#startup-check). |
 | `GET /admin/diagnostics/config` | Secret fields become `***` or null. DerivedSensitive fields use the privacy mask. |
 | `POST /admin/config/backup_db`, `POST /admin/test/smtp`, user and organisation routes | Unchanged |
 

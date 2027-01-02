@@ -329,6 +329,7 @@ describe("CFG-05 managed startup", { timeout: 420_000 }, () => {
             applied_revision: revision,
             policy_fingerprint: fingerprint,
             local_settings: ["database_max_conns", "database_min_conns", "tmp_folder"],
+            file_storage: { attachments: "verified", sends: "verified" },
             providers: { config: "json", bus: "local", jobs: "local", availability: "standalone" },
         });
         assert.match(page, /<h3>Managed configuration<\/h3>/);

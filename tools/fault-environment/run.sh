@@ -2,17 +2,17 @@
 # Run isolated two-replica fault scenarios. See docs/ha/FND-04-fault-environment.md.
 #
 # Usage: tools/fault-environment/run.sh [<suite>]
-# The suite is `scenarios` (FND-04, the default), `shared-storage` (docs/ha/FIL-02-shared-storage.md), `auth-state`
-# (docs/ha/IAM-03-authentication-state-store.md), `compound` (docs/ha/DB-06-compound-mutations.md),
-# or `iam06` (docs/ha/IAM-06-offline-access.md).
+# The suite is `scenarios` (FND-04, the default), `shared-storage` (docs/ha/FIL-02-shared-storage.md), `file-recovery`
+# (docs/ha/FIL-03-upload-delete-recovery.md), `auth-state` (docs/ha/IAM-03-authentication-state-store.md), `compound`
+# (docs/ha/DB-06-compound-mutations.md), or `iam06` (docs/ha/IAM-06-offline-access.md).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "${here}/../.." && pwd)"
 suite="${1:-scenarios}"
 
-if [[ ! "${suite}" =~ ^(scenarios|shared-storage|auth-state|compound|iam06)$ ]]; then
-  echo "Usage: $0 [scenarios|shared-storage|auth-state|compound|iam06]" >&2
+if [[ ! "${suite}" =~ ^(scenarios|shared-storage|file-recovery|auth-state|compound|iam06)$ ]]; then
+  echo "Usage: $0 [scenarios|shared-storage|file-recovery|auth-state|compound|iam06]" >&2
   exit 2
 fi
 

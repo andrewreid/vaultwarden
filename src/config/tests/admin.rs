@@ -500,7 +500,8 @@ fn managed_admin_blocks_edits_and_projects_release_metadata_without_secrets() {
                     "applied_revision": revision,
                     "policy_fingerprint": fingerprint,
                     "providers": {"config": "json", "bus": "local", "jobs": "local", "availability": "standalone"},
-                    "local_settings": ["tmp_folder"]
+                    "local_settings": ["tmp_folder"],
+                    "file_storage": {"attachments": "not verified yet", "sends": "not verified yet"}
                 })
             );
 
