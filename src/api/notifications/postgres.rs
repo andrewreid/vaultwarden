@@ -4,7 +4,14 @@
 mod tests;
 mod wire;
 
-use std::{future::poll_fn, sync::Arc, time::Duration};
+use std::{
+    future::poll_fn,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::{
@@ -70,6 +77,7 @@ struct PostgresPublisher {
     origin: Uuid,
     outbound: mpsc::Sender<String>,
     overflow: Arc<Notify>,
+    lost: Arc<AtomicU64>,
 }
 
 #[allow(dead_code, reason = "pending provider integration")]
@@ -99,6 +107,7 @@ impl PostgresNotificationBus {
             origin,
             outbound,
             overflow,
+            lost: Arc::default(),
         };
         let delivery = publisher.clone();
         let draining = Arc::new(Notify::new());
@@ -109,7 +118,7 @@ impl PostgresNotificationBus {
             tokio::select! {
                 () = listen(&writer, &delivery, &ready, &refresh) => (),
                 () = refresh_local(&local, &refresh) => (),
-                () = publish(&writer, origin, incoming, &delivery.overflow, &worker_draining) => (),
+                () = publish(&writer, &delivery, incoming, &worker_draining) => (),
             }
         });
         let bus = Self {
@@ -167,8 +176,14 @@ impl NotificationBus for PostgresPublisher {
         envelope.origin = self.origin;
         match self.outbound.try_reserve() {
             Ok(slot) => slot.send(WireEnvelope::encode(&envelope)),
-            Err(mpsc::error::TrySendError::Full(())) => self.overflow.notify_one(),
-            Err(mpsc::error::TrySendError::Closed(())) => (),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.lost.fetch_add(1, Ordering::Relaxed);
+                self.overflow.notify_one();
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                let lost = self.lost.fetch_add(1, Ordering::Relaxed) + 1;
+                warn!("PostgreSQL notification publisher is stopped; {lost} hint(s) not confirmed since startup");
+            }
         }
         // Keep origin delivery independent of database latency and exclude its listener echo.
         self.local().publish(envelope);
@@ -341,11 +356,18 @@ async fn check_writer(client: &Client, subscribed: bool) -> Result<(), ()> {
 
 async fn publish(
     writer: &Writer,
-    origin: Uuid,
+    delivery: &PostgresPublisher,
     mut incoming: mpsc::Receiver<String>,
-    overflow: &Notify,
     draining: &Notify,
 ) {
+    let PostgresPublisher {
+        origin,
+        overflow,
+        lost,
+        ..
+    } = delivery;
+    let origin = *origin;
+    let mut reported = 0;
     let mut backoff = MIN_BACKOFF;
     let mut had_failure = false;
     let mut next_gap = Instant::now();
@@ -367,6 +389,15 @@ async fn publish(
                     }
                     if *gap {
                         next_gap = Instant::now() + GAP_INTERVAL;
+                        // Once per gap, which are at least GAP_INTERVAL apart, so a busy replica can't flood its log
+                        let total = lost.load(Ordering::Relaxed);
+                        if total > reported {
+                            warn!(
+                                "PostgreSQL notification hints not confirmed: {}, {total} since startup; broadcast refresh",
+                                total - reported
+                            );
+                            reported = total;
+                        }
                         if had_failure {
                             info!("PostgreSQL notification publishing restored; broadcast refresh");
                             had_failure = false;
@@ -382,9 +413,12 @@ async fn publish(
                 _ = connection => (),
             }
         }
-        if pending.is_none() {
+        let Some((_, gap)) = pending else {
             // An idle session can expire with no missing hint. The next event opens a fresh session.
             continue;
+        };
+        if !gap {
+            lost.fetch_add(1, Ordering::Relaxed);
         }
         if !had_failure {
             warn!("PostgreSQL notification publication failed; refresh pending");

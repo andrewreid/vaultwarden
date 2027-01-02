@@ -54,6 +54,7 @@ fn publisher() -> (PostgresPublisher, mpsc::Receiver<String>) {
         origin,
         outbound,
         overflow: Arc::new(Notify::new()),
+        lost: Arc::default(),
     };
     (sender, incoming)
 }
@@ -70,6 +71,7 @@ async fn postgres_bus_overflow_coalesces_without_waiting_for_capacity() {
         }));
     }
     assert_eq!(incoming.len(), PUBLISH_CAPACITY);
+    assert_eq!(sender.lost.load(Ordering::Relaxed), PUBLISH_CAPACITY as u64, "every hint without a slot is counted");
     let draining = Notify::new();
     let (gap, is_gap) =
         next_publication(sender.origin, &mut incoming, &sender.overflow, Instant::now(), &draining).await.unwrap();

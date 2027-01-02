@@ -56,12 +56,47 @@ function recording(recorder) {
     return { remember, normalize, wire };
 }
 
-export async function exercise(t, origin, push, { sockets = true } = {}) {
+// One subscription held on several replicas, which all have to receive the same bytes in the same order
+class Subscription {
+    static async connect(t, listeners, path) {
+        const subscription = new Subscription();
+        subscription.hubs = await Promise.all(listeners.map(({ url }) => Hub.connect(t, url + path)));
+        for (const { handshake } of subscription.hubs) assert.equal(handshake, subscription.handshake);
+        return subscription;
+    }
+
+    get handshake() {
+        return this.hubs[0].handshake;
+    }
+
+    get hasPendingFrame() {
+        return this.hubs.some((hub) => hub.hasPendingFrame);
+    }
+
+    sendFrame(frame) {
+        for (const hub of this.hubs) hub.sendFrame(frame);
+    }
+
+    async nextFrame(description, timeout) {
+        const [first, ...others] = await Promise.all(this.hubs.map((hub, index) =>
+            hub.nextFrame(description && `${description} on replica ${index + 1}`, timeout)));
+        for (const frame of others) assert.deepEqual(frame, first, `${description} with the same bytes on every replica`);
+        return first;
+    }
+
+    async next() {
+        return decodeMessage(await this.nextFrame());
+    }
+}
+
+// Every write goes to `origin`. The sockets are on the `listeners`: by default there too, as in a standalone installation.
+export async function exercise(t, origin, push, { sockets = true, listeners = [origin] } = {}) {
     const recorder = new Recorder(origin);
     const { remember, normalize, wire } = recording(recorder);
     const steps = {};
     const hubs = new Map();
     const pushEvents = [];
+    const authenticated = ({ token }) => Subscription.connect(t, listeners, `/notifications/hub?access_token=${token}`);
     function watch(label, hub, device) {
         assert.equal(Buffer.from(hub.handshake).toString("hex"), HANDSHAKE, `${label} handshake`);
         hubs.set(label, { hub, device: device?.id });
@@ -94,7 +129,7 @@ export async function exercise(t, origin, push, { sockets = true } = {}) {
         if (type) assert.equal((await device.login(PASSWORD_HASH, type)).status, 200, `${label} login`);
         remember(device.id, label);
         if (push && type) await registerPush(label, device, type);
-        if (sockets) watch(label, await device.hub(t), device);
+        if (sockets) watch(label, await authenticated(device), device);
     }
     const userId = async (device, label) => remember((await device.ok("GET", "/api/accounts/profile")).id, label);
     const aliceId = await userId(web, "alice");
@@ -103,9 +138,9 @@ export async function exercise(t, origin, push, { sockets = true } = {}) {
     const restrictedId = await userId(restricted, "restricted account");
 
     if (!sockets) {
-        const { status: authenticated } = await openSocket(t, `${origin.url}/notifications/hub?access_token=${web.token}`);
-        const { status: anonymous } = await openSocket(t, `${origin.url}/notifications/anonymous-hub?token=synthetic`);
-        matchesExpected(t, "bus-02.disabled-hubs", { authenticated, anonymous });
+        const { status: authenticatedHub } = await openSocket(t, `${origin.url}/notifications/hub?access_token=${web.token}`);
+        const { status: anonymousHub } = await openSocket(t, `${origin.url}/notifications/anonymous-hub?token=synthetic`);
+        matchesExpected(t, "bus-02.disabled-hubs", { authenticated: authenticatedHub, anonymous: anonymousHub });
     }
 
     async function delivered(label, recipients, type, { id, revision } = {}) {
@@ -234,7 +269,7 @@ export async function exercise(t, origin, push, { sockets = true } = {}) {
         await delivered(`${label} created`, alice, 15, { id });
         return id;
     }
-    const anonymous = (id, query) => Hub.connect(t, `${origin.url}/notifications/anonymous-hub?${query}=${id}`);
+    const anonymous = (id, query) => Subscription.connect(t, listeners, `/notifications/anonymous-hub?${query}=${id}`);
     const first = await request("approval A");
     const second = await request("approval B");
     const denied = await request("denied request");
