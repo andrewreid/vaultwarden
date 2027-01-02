@@ -2505,7 +2505,7 @@ struct BulkCollectionsData {
 async fn post_bulk_collections(data: Json<BulkCollectionsData>, headers: Headers, conn: DbConn) -> EmptyResult {
     let data: BulkCollectionsData = data.into_inner();
 
-    let revision_scope = RevisionScope::organization(&data.organization_id, std::slice::from_ref(&headers.user.uuid));
+    let revision_scope = RevisionScope::organization_actor(&data.organization_id, &headers.user.uuid);
     conn.transaction(revision_scope, async || {
         let Some(member) = Membership::lock_by_user_and_org(&headers.user.uuid, &data.organization_id, &conn)
             .await?

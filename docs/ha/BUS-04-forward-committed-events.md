@@ -184,6 +184,12 @@ password change and a failed removal as the current state, and now expects that 
 stops a replica after its commit held it at the push relay, which a cipher write no longer waits for. It now holds the
 replica with a table lock, which also works without push.
 
+DB-06 changes the final state of failed confirmation provisioning as well as its notification expectation:
+
+| Operation | Earlier final state | Current final state and reason |
+|---|---|---|
+| Confirm an accepted member when My Items provisioning fails | The member could remain confirmed despite the error | The member remains accepted with its previous key, no collection and no confirmation hint. Confirmation and its required collection now commit together. Mail, when enabled, remains outside the transaction. |
+
 ### Mutants
 
 Each mutant is the product with one change. All 31 were killed. The unchanged product passed in the same builds.
@@ -193,7 +199,7 @@ Each mutant is the product with one change. All 31 were killed. The unchanged pr
 | 1–4 | Password change, security stamp, email change, disabling: announce the failed save, as before | `password change`, `security stamp`, `email change`, `administrative disable` |
 | 5 | Deauthorization announced before its writes | `administrative deauth` |
 | 6 | Confirmation announced although its save failed | `member confirmation` |
-| 7 | A stored confirmation is not announced when the collection fails | `a confirmation that is stored is announced, …` |
+| 7 | Confirmation survives a failed My Items provision, or the rolled-back confirmation is announced | `a refused My Items provisioning rolls confirmation back and announces nothing` (DB-06 now rolls both row changes back) |
 | 8 | Removal announced before the delete | `member removal` |
 | 9 | Removal announced with the revision from before the delete | `member removal` |
 | 10 | Removal logged as an event before the delete | `member removal` |

@@ -788,6 +788,75 @@ test("DB-06 confirmation and My Items provisioning commit together under the adm
         ON c.org_uuid=m.org_uuid AND c.default_user_uuid=m.user_uuid WHERE m.uuid='${id}' AND m.status=2`), ["1"]);
 });
 
+for (const check of ["status", "policy"]) test(`DB-06 confirmation rechecks ${check} inside its transaction without mail`, needsPostgres, async (t) => {
+    const { a, owner, ownerB, org, collection } = await authorityFixture(t);
+    const newcomer = await signUp(a.recorder, `confirm-${check}`);
+    if (check === "policy") await owner.ok("PUT", `/api/organizations/${org}/policies/0`, { policy: { enabled: false, data: null } });
+    await invite(owner, org, [collection], [newcomer.account.email]);
+    const { data } = await owner.ok("GET", `/api/organizations/${org}/users`);
+    const id = data.find((m) => m.email === newcomer.account.email).id;
+    const state = () => sql(a.recorder.server, `SELECT status::text || ':' || akey FROM users_organizations WHERE uuid='${id}'`);
+    let before;
+    const answer = await held(t, a.proxy, /^BEGIN/,
+        () => owner.call("POST", `/api/organizations/${org}/users/${id}/confirm`, { key: encrypted("confirmed key") }),
+        async () => {
+            // No SMTP is configured: confirmation's preflight checks are skipped. Change the state before its BEGIN.
+            if (check === "status") await ownerB.ok("PUT", `/api/organizations/${org}/users/${id}/revoke`);
+            // Enabling via the API also revokes accepted members, which would mask a missing policy check.
+            // Commit only the policy row to exercise that guard independently of the status guard.
+            else await sql(a.recorder.server, `UPDATE org_policies SET enabled=true WHERE org_uuid='${org}' AND atype=0`);
+            before = await state();
+        });
+    assert.equal(answer.status, 400);
+    assert.match(answer.body.message, check === "status" ? /invalid state/ : /2FA is required/);
+    assert.deepEqual(await state(), before, "the refused confirmation does not change the membership or key");
+});
+
+test("DB-06 bulk assignment permits an unrelated member write while held", needsPostgres, async (t) => {
+    const f = await authorityFixture(t);
+    const { a, b, owner, member, org, cipher, collection } = f;
+    const other = await owner.ok("POST", "/api/ciphers/create", {
+        cipher: login("independent item", { organizationId: org }), collectionIds: [collection],
+    });
+    const destination = await owner.ok("POST", `/api/organizations/${org}/collections`, {
+        name: encrypted("batch destination"), externalId: null, groups: [], users: [],
+    });
+    const writer = Object.assign(b.recorder.device(member.account, member.name), { id: member.id, token: member.token });
+    const trips = await a.proxy.record(async () => {
+        const answer = await held(t, a.proxy, /^INSERT INTO "ciphers_collections"/,
+            () => owner.call("POST", "/api/ciphers/bulk-collections", {
+                organizationId: org, cipherIds: [cipher.id], collectionIds: [destination.id], removeCollections: false,
+            }),
+            async () => assert.equal((await writer.call("PUT", `/api/ciphers/${other.id}`,
+                login("independent edit", { organizationId: org }))).status, 200));
+        assert.equal(answer.status, 200);
+    });
+    assert.ok(!trips.some((q) => q.kind === "execute" && /FROM "organizations".*FOR NO KEY UPDATE/s.test(q.sql)),
+        "bulk assignment does not acquire the administrative gate");
+    assert.equal((await member.ok("GET", `/api/ciphers/${other.id}`)).name, encrypted("independent edit"));
+    assert.deepEqual(await sql(a.recorder.server, `SELECT count(*) FROM ciphers_collections
+        WHERE cipher_uuid='${cipher.id}' AND collection_uuid='${destination.id}'`), ["1"]);
+});
+
+test("DB-06 bulk assignment fences destination revocation until commit", needsPostgres, async (t) => {
+    const f = await authorityFixture(t);
+    const { a, owner, ownerB, member, org, membership, cipher } = f;
+    const destination = await owner.ok("POST", `/api/organizations/${org}/collections`, {
+        name: encrypted("batch destination"), externalId: null, groups: [],
+        users: [{ id: membership, readOnly: false, hidePasswords: false, manage: false }],
+    });
+    const assign = () => member.call("POST", "/api/ciphers/bulk-collections", {
+        organizationId: org, cipherIds: [cipher.id], collectionIds: [destination.id], removeCollections: false,
+    });
+    await writeMustFence(t, f, /^INSERT INTO "ciphers_collections"/, assign,
+        () => ownerB.call("PUT", `/api/organizations/${org}/collections/${destination.id}`, {
+            name: encrypted("revoked destination"), externalId: null, groups: [], users: [],
+        }));
+    assert.deepEqual(await sql(a.recorder.server, `SELECT count(*) FROM ciphers_collections
+        WHERE cipher_uuid='${cipher.id}' AND collection_uuid='${destination.id}'`), ["1"]);
+    assert.equal((await assign()).status, 404, "after revocation the actor cannot assign to this destination");
+});
+
 test("DB-06 member edits serialize with collection edits and bulk access", needsPostgres, async (t) => {
     const f = await authorityFixture(t);
     const { a, owner, ownerB, org, membership, collection, group } = f;
@@ -814,6 +883,8 @@ test("DB-06 item creation uses only actor memberships and fences administration"
     const f = await authorityFixture(t);
     const { a, member, ownerB, org, collection, membership } = f;
     const actorId = (await member.ok("GET", "/api/accounts/profile")).id;
+    await createOrganization(member);
+    assert.deepEqual(await sql(a.recorder.server, `SELECT count(*) FROM users_organizations WHERE user_uuid='${actorId}'`), ["2"]);
     const creating = () => member.call("POST", "/api/ciphers/create", {
         cipher: login("create under authority", { organizationId: org }), collectionIds: [collection],
     });
@@ -826,6 +897,7 @@ test("DB-06 item creation uses only actor memberships and fences administration"
     assert.ok(!locks.some((q) => /FROM "organizations"/.test(q.sql)), "item creation must not take the administrative gate");
     const fence = locks.find((q) => /FROM "users_organizations".*WHERE.*"user_uuid".*FOR NO KEY UPDATE/s.test(q.sql));
     assert.ok(fence.parameters.includes(actorId));
+    assert.match(fence.sql, /ORDER BY "users_organizations"\."uuid"(?: ASC)? FOR NO KEY UPDATE/);
 });
 
 test("DB-06 shared edits and mixed batches lock current items and every actor fence", needsPostgres, async (t) => {
@@ -1068,7 +1140,7 @@ test("DB-06 V2 upgrade writes follow the administrative gate and membership UUID
 });
 
 test("DB-06 sharing and import take only actor membership fences before writes", needsPostgres, async (t) => {
-    for (const kind of ["sharing", "import"]) await t.test(kind, async () => {
+    for (const kind of ["sharing", "bulk sharing", "import"]) await t.test(kind, async () => {
         const f = await authorityFixture(t);
         const { a, member, owner, ownerB, org, membership, collection } = f;
         const actorId = (await member.ok("GET", "/api/accounts/profile")).id;
@@ -1081,6 +1153,10 @@ test("DB-06 sharing and import take only actor membership fences before writes",
         const action = () => kind === "sharing"
             ? member.call("PUT", `/api/ciphers/${personal.id}/share`, {
                 cipher: login("actor shared", { organizationId: org, lastKnownRevisionDate: personal.revisionDate }),
+                collectionIds: [collection],
+            })
+            : kind === "bulk sharing" ? member.call("PUT", "/api/ciphers/share", {
+                ciphers: [{ ...login("bulk actor shared", { organizationId: org }), id: personal.id }],
                 collectionIds: [collection],
             })
             : member.call("POST", `/api/ciphers/import-organization?organizationId=${org}`, {

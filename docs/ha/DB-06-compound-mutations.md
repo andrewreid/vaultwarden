@@ -170,12 +170,13 @@ storage back.
 * Bulk operations are all or nothing, including invalid or inaccessible item IDs. The old personal move route could
   move a subset and then return an error; it now leaves the entire batch unchanged. ID-list trash/restore/archive/move batches deduplicate item IDs. Bulk result ordering follows UUID
   lock order where the old JSON set already supplied no stable order.
+* A failed My Items collection provision now rolls membership confirmation back: the member remains accepted with its previous key, rather than becoming confirmed despite the error. No confirmation hint is sent.
 * Bulk collection-access grants commit as one batch instead of one transaction per collection/grant. A later failure leaves all grants and revisions unchanged, and collection audit events follow the batch commit.
 * SQL outages and transient contention at these shared transaction boundaries return the IAM-04 503 shape instead
   of a misleading 400. SQLite's unknown storage errors retain IAM-04's conservative temporary classification.
 * A personal edit interrupted by an ownership transfer returns the temporary 503 response so a new request can plan current authority locks. A concurrent hard deletion retains the missing-item 400 response on both the waiting edit and retry.
 * Administration serializes per organization through its gate and membership fences; member writes wait while broad administration holds them.
-* A large organization purge can hold these locks longer than the five-second acquisition deadline and cause concurrent member writes to return the retryable IAM-04 503.
+* Large group, collection and bulk-access edits, and organization purge, can hold these locks longer than the five-second acquisition deadline and cause concurrent member writes to return the retryable IAM-04 503. Import can delay administration, which then holds up other members. Waiting requests retain pool connections, so pool exhaustion can also delay users in other organizations. Bulk collection assignment now fences only its actor and selected items on PostgreSQL.
 * File Send cleanup failure is reported after its SQL deletion, rather than ignored. A rollback preserves its bytes.
 * Ordinary success payloads, notification types, Send token lifetimes and database selection are unchanged. No public
   provider selector, migration, new dependency or protected configuration file was introduced.
@@ -192,10 +193,29 @@ Broad organization/collection/group administration takes the organization gate a
 While it owns those fences, other members of that organization cannot write organization items: ordinary editors,
 creators, sharing and import need their own conflicting membership fence. Administration serializes per organization.
 Targeted membership scope locks only its target, and ordinary item/import actor scopes do not themselves acquire
-this broad gate. On an unsaturated host, measured administrative lock spans for 1,000–5,000 memberships were tens
-of milliseconds to about 100 ms. This does not apply to organization purge: it retains the gate and every membership
-for its full item-dependent transaction, measured at 6.614 seconds for 3,000 items even on a quiet host. That is above
-the five-second per-lock wait, so a large purge can cause concurrent members to receive the retryable HTTP 503.
+this broad gate. The earlier tens-of-milliseconds to about 100 ms administrative measurements with 1,000–5,000
+memberships used small grant lists; they do not bound operations that change many grants. Reviewer's single debug-build
+runs at 1 ms database latency and at most 25% host CPU busy measured member pauses of 3.1 s for a group edit with
+1,000 members, 4.8 s for a collection edit with 1,000 users, 6.6 s and six 503s for a group edit with 2,000 members,
+and 10.2 s and six 503s for a collection edit with 2,000 users. The base left members unaffected in all four cells.
+Bulk-access edits use the same broad fence and per-grant work. Organization purge retains the gate and every
+membership for its full item-dependent transaction, measured at 6.614 seconds for 3,000 items on a quiet host.
+A single large administrative request can therefore exceed the five-second per-lock wait without host overload.
+
+Bulk collection assignment previously held the same broad fence. At `321d0de4`, the reviewer's four alternating
+runs per variant (500 items, 1 ms latency, 1,000 extra members, six paced writers, host 30–50% busy) produced
+503s in all four head runs, with 6–10 successful member writes, against 0/4 runs with 503 and 125–130 successes
+on base. Actor scope produced 0/4 runs with 503 and 121–127 successes. This round applies that scope: PostgreSQL
+holds only the actor's ordered memberships and selected cipher parents; destination authority still cannot change
+until commit. MySQL/MariaDB retain their ordered prelock of all organization revision-recipient accounts, and
+SQLite retains `BEGIN IMMEDIATE`. The PostgreSQL throughput improvement is not a claim of reduced writer
+serialization on those engines.
+
+Waiting writers keep pool connections. In the reviewer's pool-10 / 14-writer case, an unrelated user's folder read
+took up to 4.9 s on head against 16 ms on base. Exhaustion can affect other organizations sharing that process's pool;
+organization-level fences do not isolate pool capacity. A 1,000-item import at 1 ms took 12.8 s while one group edit
+returned a 503 after 5 s and some members waited up to 5 s; base administration took about 100 ms. These are
+bounded observations, not throughput or latency guarantees.
 
 Under host CPU saturation and continuous concurrent administration, waits compound into an organization-wide convoy.
 The bounded interleaved hunt reproduced a convoy in **five of eight head replays**, against **zero of four base
@@ -228,8 +248,8 @@ workloads, build, repetition and observed load. They are not a general starvatio
 five-second-plus holds at saturation was not isolated, and purge versus import versus host pressure was not separated.
 
 Follow-up: **Reduce long administrative lock scope** — dedicated gate-plus-actor purge scope with snapshot-scoped
-shared-link cleanup; actor fencing for bulk collection assignment; and an affected-cipher locking plan for collection
-deletion. Set-based purge/import work follows if measurements still justify it. The lock inventory and unimplemented
+shared-link cleanup; an affected-cipher locking plan for collection deletion; and reducing per-grant round trips.
+Actor fencing for bulk collection assignment is implemented in this round. Set-based purge/import work follows if measurements still justify it. The lock inventory and unimplemented
 options below are the hand-off. This package retains the proven current fences, atomicity and five-second lock deadline.
 
 ## Evidence
@@ -832,8 +852,8 @@ Nested `DbConn::transaction` calls reuse the outer coordinator and do not acquir
 | Coordinator | Explicit locks and writes | Invariant and duration |
 | --- | --- | --- |
 | Organization purge (`Cipher::purge_organization`) | Organization `FOR NO KEY UPDATE`; every existing organization membership `FOR NO KEY UPDATE` in membership UUID order; every selected cipher `FOR UPDATE` in cipher UUID order before deletion; deleted cipher children/attachments, then cipher DELETE; selected revision recipients' users `FOR NO KEY UPDATE` in UUID order, then revision UPDATE, last | Gate excludes administration and new membership insertion. Membership fences prevent concurrent editors/creators and authority changes. Cipher locks freeze edits, sharing, links and deletion; reload prevents resurrection. My Items classification follows cipher locks. The quiet 3,000-item purge previously measured 6.614 s; a loaded full-workload replay reached 7.891 s. Object deletion runs after commit. |
-| Organization import (`post_org_import`) | No organization gate and no all-member sweep. Only the actor's existing memberships `FOR NO KEY UPDATE`, UUID ordered; fresh membership read; inserted collections, optional Manage grants, folders, ciphers and companions; assigned folder references `FOR SHARE`; revision users last | Actor fences stabilize confirmed membership and collection/grant authority against administrators and factor-policy revocation. `Collection::lock` and `Membership::lock_by_user_and_org` are plain reads here; their protection comes from the coordinator fence, not additional collection/member locking SQL. Inserted-row locks grow with import size. A long importer can hold its membership while an administrator waits for it after obtaining the gate and some earlier memberships, propagating a convoy. Earlier isolated 3,000-item import measured 5.405 s with no member-edit 503; loaded replays also hit a 15 s client deadline, which does not establish whether the transaction later committed. |
-| Bulk collection assignment (both aliases) | Organization gate and all memberships as for purge; sorted selected ciphers `FOR UPDATE`; destination collection validation is a plain read; links changed under their cipher parent; revisions last | Whole-batch authorization and links are atomic. Work grows with selected ciphers and assignments. Gate/fences freeze destination authority; cipher locks serialize item-side assignment and deletion. Unrelated members are currently blocked for the whole batch. |
+| Organization import (`post_org_import`) | No organization gate and no all-member sweep. Only the actor's existing memberships `FOR NO KEY UPDATE`, UUID ordered; fresh membership read; inserted collections, optional Manage grants, folders, ciphers and companions; assigned folder references `FOR SHARE`; revision users last | Actor fences stabilize confirmed membership and collection/grant authority against administrators and factor-policy revocation. `Collection::lock` and `Membership::lock_by_user_and_org` are plain reads here; their protection comes from the coordinator fence, not additional collection/member locking SQL. Inserted-row locks grow with import size. A long importer can hold its membership while an administrator waits for it after obtaining the gate and some earlier memberships, propagating a convoy. Earlier isolated 3,000-item import measured 5.405 s with no member-edit 503; loaded replays also hit a 15 s client deadline, which does not establish whether the transaction later committed. In the reviewer's single 1 ms debug-build cell, a 1,000-item import took 12.8 s; one group edit timed out with 503 after 5 s and some members waited up to 5 s, against about 100 ms for base administration. |
+| Bulk collection assignment (both aliases) | Organization actor scope: only actor memberships, UUID ordered, on PostgreSQL; sorted selected ciphers `FOR UPDATE`; destination collection validation is a plain read; links changed under their cipher parent; revisions last. MySQL/MariaDB still prelock all organization recipient accounts; SQLite takes its writer transaction | Whole-batch authorization and links are atomic. Work grows with selected ciphers and assignments. Actor fences freeze destination authority because administrators must fence that membership; cipher locks serialize item-side assignment and deletion. Other PostgreSQL actors can write unrelated items during the batch. Same-actor writes, selected items and administration still contend. |
 | Collection deletion | Collection scope obtains the organization gate and all memberships; DELETE of matching cipher-collection links, direct/group grants and collection; users last | It does not lock each affected cipher first. The broad membership fence is what drains editors and freezes their authority before link removal. Dropping this fence alone would invalidate that protection. Work grows with link/grant count. Bulk collection deletion invokes these transactions separately. |
 | Bulk share, trash, restore, archive, hard delete and move | Actor memberships when shared items are involved, then selected cipher parents in UUID order; child writes; folder references after ciphers; users last. Bulk share uses actor scope. No organization gate/all-member sweep | Selected-item contention is inherent to all-or-nothing batch semantics. Ordinary edits of other ciphers need not wait on those cipher locks, although same-actor membership fences still conflict. No extra broad administrative lock is needed merely to count revisions. |
 | Personal import/purge and folder deletion | Personal import writes new rows in one user scope. Personal purge locks selected cipher parents, deletes children and folders, then users last. Folder delete locks its folder and removes its links. No organization gate | Size-dependent transactions remain atomic. The previously recorded personal-purge ordered-folder-set follow-up remains open; this phase makes no new folder-order claim. |
@@ -865,10 +885,14 @@ Unimplemented options, in increasing scope:
   and share keep links; selected-item edits/deletes cannot resurrect rows; My Items stay protected; owner revocation,
   revision recipients and the exact 503 contract remain correct. Reusing membership scope directly is insufficient:
   its PostgreSQL authority-org bookkeeping and MySQL recipient scope are different.
-- Separately move bulk collection assignment to actor authority fencing, keeping sorted cipher locks. Its link writes
-  already have selected parents, so it lacks purge's global-cleanup hazard, but needs destination revocation, both
-  aliases, multi-actor and revision tests. This does not make collection deletion safe to narrow: that coordinator
-  needs an affected-cipher locking plan before its link deletion can run concurrently with editors.
+- Give collection deletion an affected-cipher locking plan before its link deletion can run concurrently with editors.
+  Bulk collection assignment now uses actor authority fencing with its existing sorted cipher locks; unlike purge,
+  its link writes already have selected parents. This implemented change does not justify narrowing collection deletion.
+- Remove redundant nested per-grant membership locks under the administrative gate without weakening lower-level
+  callers. They cost a round trip per user: the reviewer's single 1 ms debug-build collection edit with 1,000 users
+  took 4.9 s on head against 3.4 s on base. Keep ordering and interruption proof when consolidating those queries.
+- Investigate the MySQL/MariaDB member-edit account prelock: it now locks every account in the organization to
+  preserve users-first ordering. Measure the resulting scope and design any narrowing together with revision accounting.
 - Reduce purge/import statement count with set-based database work while retaining one commit. This can reduce hold
   time but costs a larger model refactor: preserve My Items, audience accounting, bind limits, attachment-byte
   cleanup and every backend's failure behavior. It does not itself remove a broad membership fence.
@@ -876,7 +900,8 @@ Unimplemented options, in increasing scope:
 Removing import's actor fence would reopen access-revocation races; releasing it before commit is not a smaller
 safe change. Splitting purge/import into batch commits violates their current atomicity requirement. Actor-first
 reordering of an administrative all-membership sweep would conflict with the binding membership UUID order;
-no such exception was introduced. No proposed narrowing or performance tuning was implemented in this phase.
+no such exception was introduced. Bulk assignment actor scope is the only narrowing implemented in this round;
+the purge, collection-deletion and set-based options remain follow-up work.
 
 Final merged-source compilation passed all five feature configurations: main tests 297 passed/34 ignored for
 `sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode`, 289/34 for all three engines, 260/3 for SQLite,
