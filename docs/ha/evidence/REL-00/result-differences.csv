@@ -1,0 +1,86 @@
+backend,suite,test,baseline,head,classification,baselineSkipReason,headSkipReason,source
+sqlite,primary,OIDC SQL failures preserve the pending login and keep its provider proof,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:255:1
+sqlite,primary,OIDC access-token-only refresh retains the session when userinfo is unavailable,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:294:1
+sqlite,primary,OIDC dependency errors preserve a provider-backed session and genuine rejection ends it,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:181:1
+sqlite,primary,OIDC distinguishes provider rejections from an authorization callback outage,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:306:1
+sqlite,primary,"OIDC refuses a callback once there is an identity, without naming the state",fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:162:1
+sqlite,primary,a pool without a free connection,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:1468:1
+sqlite,primary,authentication guards and grants fail closed on an unavailable SQL lookup,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:1327:1
+sqlite,primary,invalid login identifiers are rejected uniformly and mail outages are retryable,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:835:1
+sqlite,primary,invalid login identifiers are rejected uniformly and mail outages are retryable > approval rejects NUL in the email,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+sqlite,primary,invalid login identifiers are rejected uniformly and mail outages are retryable > email factor rejects NUL in the email,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+sqlite,primary,required new-device mail blocks personal API-key login when delivery fails,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:646:1
+sqlite,primary,what a failing database looks like to a client,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:1219:1
+postgresql,primary,OIDC access-token-only refresh retains the session when userinfo is unavailable,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:294:1
+postgresql,primary,OIDC dependency errors preserve a provider-backed session and genuine rejection ends it,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:181:1
+postgresql,primary,OIDC distinguishes provider rejections from an authorization callback outage,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:306:1
+postgresql,primary,"OIDC refuses a callback once there is an identity, without naming the state",fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:162:1
+postgresql,primary,"SSO requires independent identity, email and approving-device lookups",fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:322:1
+postgresql,primary,"a challenge that can't be read is an outage, and still works after it",fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/auth-state.test.mjs:41:1
+postgresql,primary,best-effort new-device mail waits for the device save,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:1648:1
+postgresql,primary,concurrent factor removals enforce policy when the last provider goes away,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:1800:1
+postgresql,primary,interrupted between writes > Sends,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:507:5
+postgresql,primary,interrupted between writes > Sends > the only access to a text Send,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:536:17
+postgresql,primary,interrupted between writes > emergency contact that can't be read,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:786:5
+postgresql,primary,interrupted between writes > ownership and single-organization policy checks require membership reads,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:736:5
+postgresql,primary,interrupted between writes > policy dependency reads must succeed before changing Single Organization,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:679:5
+postgresql,primary,interrupted between writes > policy dependency reads must succeed before changing Single Organization > current policy read,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:693:17
+postgresql,primary,interrupted between writes > policy dependency reads must succeed before changing Single Organization > dependency read before enabling Fill Assist,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+postgresql,primary,interrupted between writes > policy dependency reads must succeed before changing Single Organization > dependency read before enabling account recovery,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+postgresql,primary,interrupted between writes > policy that can't be read,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:655:5
+postgresql,primary,interrupted between writes > queries that fail,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:548:5
+postgresql,primary,interrupted between writes > queries that fail > account of a login,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+postgresql,primary,interrupted between writes > queries that fail > authoritative profile read,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:595:17
+postgresql,primary,interrupted between writes > queries that fail > authoritative sync read from archives,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:581:21
+postgresql,primary,interrupted between writes > queries that fail > authoritative sync read from attachments,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:581:21
+postgresql,primary,interrupted between writes > queries that fail > authoritative sync read from ciphers_collections,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:581:21
+postgresql,primary,interrupted between writes > queries that fail > authoritative sync read from collections,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:581:21
+postgresql,primary,interrupted between writes > queries that fail > authoritative sync read from collections_groups,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:581:21
+postgresql,primary,interrupted between writes > queries that fail > authoritative sync read from favorites,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:581:21
+postgresql,primary,interrupted between writes > queries that fail > authoritative sync read from folders,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:581:21
+postgresql,primary,interrupted between writes > queries that fail > authoritative sync read from org_policies,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:581:21
+postgresql,primary,interrupted between writes > queries that fail > authoritative sync read from organizations,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:581:21
+postgresql,primary,interrupted between writes > queries that fail > authoritative sync read from sends,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:581:21
+postgresql,primary,interrupted between writes > queries that fail > authoritative sync read from users_collections,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:581:21
+postgresql,primary,interrupted between writes > queries that fail > devices of a refresh,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+postgresql,primary,interrupted between writes > queries that fail > devices of an authenticated request,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+postgresql,primary,interrupted between writes > queries that fail > folders of a sync,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:561:17
+postgresql,primary,interrupted between writes > queries that fail > organizations of a sync,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:568:17
+postgresql,primary,interrupted between writes > queries that fail > users of a refresh,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+postgresql,primary,interrupted between writes > queries that fail > users of an authenticated request,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+postgresql,primary,interrupted between writes > refresh that can't store its device,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:638:5
+postgresql,primary,interrupted between writes > refresh that can't store its device > the first time,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:643:21
+postgresql,primary,interrupted between writes > refresh that can't store its device > the second time,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/consistency.test.mjs:643:21
+postgresql,primary,invalid login identifiers are rejected uniformly and mail outages are retryable,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:835:1
+postgresql,primary,invalid login identifiers are rejected uniformly and mail outages are retryable > approval rejects NUL in the email,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+postgresql,primary,invalid login identifiers are rejected uniformly and mail outages are retryable > email factor rejects NUL in the email,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+postgresql,primary,login and factor operations keep required SQL failures separate from best-effort events,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:1566:1
+postgresql,primary,pool of a deployment,skip,pass,internal contract unavailable on baseline,needs VW_BASELINE_TEST_BIN,,
+postgresql,primary,required device mail delivery does not mask final save failure,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:1669:1
+postgresql,primary,required new-device mail blocks personal API-key login when delivery fails,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:646:1
+postgresql,primary,steps without the config,skip,pass,internal contract unavailable on baseline,needs VW_BASELINE_TEST_BIN,,
+postgresql,primary,the authentication state store,skip,pass,internal contract unavailable on baseline,needs VW_BASELINE_TEST_BIN,,
+mysql,primary,MySQL-family latin1 storage distinguishes permanent refusals from a lost connection,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:1732:1
+mysql,primary,OIDC access-token-only refresh retains the session when userinfo is unavailable,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:294:1
+mysql,primary,OIDC dependency errors preserve a provider-backed session and genuine rejection ends it,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:181:1
+mysql,primary,OIDC distinguishes provider rejections from an authorization callback outage,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:306:1
+mysql,primary,"OIDC refuses a callback once there is an identity, without naming the state",fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:162:1
+mysql,primary,first SSO login reports an unrepresentable latin1 name as permanent,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:363:1
+mysql,primary,invalid login identifiers are rejected uniformly and mail outages are retryable,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:835:1
+mysql,primary,invalid login identifiers are rejected uniformly and mail outages are retryable > approval rejects NUL in the email,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+mysql,primary,invalid login identifiers are rejected uniformly and mail outages are retryable > email factor rejects NUL in the email,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+mysql,primary,required new-device mail blocks personal API-key login when delivery fails,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:646:1
+mysql,primary,steps without the config,skip,pass,internal contract unavailable on baseline,needs VW_BASELINE_TEST_BIN,,
+mysql,primary,the authentication state store,skip,pass,internal contract unavailable on baseline,needs VW_BASELINE_TEST_BIN,,
+mariadb,primary,MySQL-family latin1 storage distinguishes permanent refusals from a lost connection,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:1732:1
+mariadb,primary,OIDC access-token-only refresh retains the session when userinfo is unavailable,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:294:1
+mariadb,primary,OIDC dependency errors preserve a provider-backed session and genuine rejection ends it,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:181:1
+mariadb,primary,OIDC distinguishes provider rejections from an authorization callback outage,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:306:1
+mariadb,primary,"OIDC refuses a callback once there is an identity, without naming the state",fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:162:1
+mariadb,primary,first SSO login reports an unrepresentable latin1 name as permanent,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/oidc.test.mjs:363:1
+mariadb,primary,invalid login identifiers are rejected uniformly and mail outages are retryable,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:835:1
+mariadb,primary,invalid login identifiers are rejected uniformly and mail outages are retryable > approval rejects NUL in the email,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+mariadb,primary,invalid login identifiers are rejected uniformly and mail outages are retryable > email factor rejects NUL in the email,not executed,pass,comparison unavailable: earlier assertion prevented this subtest,,,
+mariadb,primary,required new-device mail blocks personal API-key login when delivery fails,fail,pass,documented IAM-03/IAM-04 behavior,,,standalone-baseline/identity.test.mjs:646:1
+mariadb,primary,steps without the config,skip,pass,internal contract unavailable on baseline,needs VW_BASELINE_TEST_BIN,,
+mariadb,primary,the authentication state store,skip,pass,internal contract unavailable on baseline,needs VW_BASELINE_TEST_BIN,,

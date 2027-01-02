@@ -1,0 +1,78 @@
+[
+  {
+    "run": "head-unit",
+    "result": "ok",
+    "passed": 264,
+    "failed": 0,
+    "ignored": 7,
+    "measured": 0,
+    "filteredOut": 0,
+    "durationSeconds": 22.65,
+    "rawSha256": "23fe8a8592277c2ce4da597e5d9040d617821b542c166da4b359d4f44af624c2",
+    "ignoredTests": [
+      "test api::notifications::postgres::tests::postgres_bus_lab_replica ... ignored, launched as a server by tools/fault-environment/bus-03.test.mjs",
+      "test api::notifications::postgres::tests::postgres_bus_shutdown_drains_healthy_publications ... ignored, requires the fault lab PostgreSQL writer URL",
+      "test api::notifications::postgres::tests::postgres_bus_writer_probe_rejects_read_only ... ignored, requires the fault lab PostgreSQL writer URL",
+      "test api::notifications::tests::postgres_bus_satisfies_publish_contract ... ignored, requires the fault lab PostgreSQL writer URL",
+      "test auth::state::tests::sql_store_on_a_database ... ignored, needs a process of its own, and a database at DATABASE_URL",
+      "test db::tests::bootstrap_of_a_database_server_without_config ... ignored, needs a database server at VW_BASELINE_DATABASE_URL",
+      "test db::tests::pool_of_a_deployment::each_new_connection_is_checked ... ignored, needs a database server at VW_BASELINE_DATABASE_URL"
+    ]
+  },
+  {
+    "run": "head-s3-config",
+    "result": "ok",
+    "passed": 68,
+    "failed": 0,
+    "ignored": 0,
+    "measured": 0,
+    "filteredOut": 209,
+    "durationSeconds": 3.53,
+    "rawSha256": "445536856603ff1dd045dff6dcea64cd597d96bd7610d6165d3e6f80eb0571d0",
+    "ignoredTests": []
+  },
+  {
+    "run": "head-availability_api",
+    "result": "ok",
+    "passed": 1,
+    "failed": 0,
+    "ignored": 0,
+    "measured": 0,
+    "filteredOut": 0,
+    "durationSeconds": 0.45,
+    "rawSha256": "a55270fdaaf0704e7befe2dffa986045a801d10009cf3b36a9ee0389c3294ff6",
+    "ignoredTests": []
+  },
+  {
+    "run": "head-database_bootstrap",
+    "result": "ok",
+    "passed": 13,
+    "failed": 0,
+    "ignored": 0,
+    "measured": 0,
+    "filteredOut": 0,
+    "durationSeconds": 16.33,
+    "rawSha256": "3038c660d759f42ba7a57d32a5ced2723922d5c38a28705b4d1c61ca83b9596e",
+    "ignoredTests": []
+  },
+  {
+    "run": "head-provider_startup",
+    "result": "ok",
+    "passed": 27,
+    "failed": 0,
+    "ignored": 0,
+    "measured": 0,
+    "filteredOut": 0,
+    "durationSeconds": 6.68,
+    "rawSha256": "d8fe37a700b6bb8681805e8056cd502dcb88d387c8d5b28be8afbd9272d045d0",
+    "ignoredTests": []
+  },
+  {
+    "run": "runner-checks",
+    "passed": 18,
+    "failed": 0,
+    "skipped": 0,
+    "durationMs": 6916.335375,
+    "rawSha256": "9ea944912016df344834e4f32c581f9e4aadc888ab1096ed7acdbb8aee971c7d"
+  }
+]

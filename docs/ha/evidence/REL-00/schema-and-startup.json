@@ -1,0 +1,208 @@
+[
+  {
+    "backend": "sqlite",
+    "started": "2027-01-02T01:50:23.322Z",
+    "environment": [
+      "DATA_FOLDER",
+      "WEB_VAULT_ENABLED",
+      "ROCKET_ADDRESS",
+      "ROCKET_PORT"
+    ],
+    "stages": [
+      {
+        "stage": "baseline fresh",
+        "readyMs": 614,
+        "schemaHash": "b53ed48efe2c9e8fadca09530651191c0ddb8888db74a13136c648accffa00ab",
+        "migrations": 71,
+        "itemCreated": true
+      },
+      {
+        "stage": "baseline to head",
+        "readyMs": 136,
+        "schemaHash": "b53ed48efe2c9e8fadca09530651191c0ddb8888db74a13136c648accffa00ab",
+        "migrations": 71,
+        "exactItemResponse": true,
+        "refresh": true,
+        "sync": true
+      },
+      {
+        "stage": "head back to baseline",
+        "readyMs": 136,
+        "schemaHash": "b53ed48efe2c9e8fadca09530651191c0ddb8888db74a13136c648accffa00ab",
+        "migrations": 71,
+        "exactItemResponse": true,
+        "refresh": true,
+        "sync": true
+      },
+      {
+        "stage": "head fresh",
+        "readyMs": 671,
+        "schemaHash": "b53ed48efe2c9e8fadca09530651191c0ddb8888db74a13136c648accffa00ab",
+        "migrations": 71,
+        "sameAsBaseline": true
+      }
+    ],
+    "defaultFiles": [
+      "db.sqlite3",
+      "db.sqlite3-shm",
+      "db.sqlite3-wal",
+      "rsa_key.pem",
+      "tmp"
+    ],
+    "result": "pass",
+    "finished": "2027-01-02T01:50:25.406Z"
+  },
+  {
+    "backend": "postgresql",
+    "started": "2027-01-02T01:50:45.036Z",
+    "environment": [
+      "DATA_FOLDER",
+      "WEB_VAULT_ENABLED",
+      "ROCKET_ADDRESS",
+      "ROCKET_PORT",
+      "DATABASE_URL"
+    ],
+    "stages": [
+      {
+        "stage": "baseline fresh",
+        "readyMs": 717,
+        "schemaHash": "0daa8daac8ce85fd022a2bda45caa34c09594a1eb91de7aefb90f17a7a63c89d",
+        "migrations": 61,
+        "itemCreated": true
+      },
+      {
+        "stage": "baseline to head",
+        "readyMs": 137,
+        "schemaHash": "0daa8daac8ce85fd022a2bda45caa34c09594a1eb91de7aefb90f17a7a63c89d",
+        "migrations": 61,
+        "exactItemResponse": true,
+        "refresh": true,
+        "sync": true
+      },
+      {
+        "stage": "head back to baseline",
+        "readyMs": 142,
+        "schemaHash": "0daa8daac8ce85fd022a2bda45caa34c09594a1eb91de7aefb90f17a7a63c89d",
+        "migrations": 61,
+        "exactItemResponse": true,
+        "refresh": true,
+        "sync": true
+      },
+      {
+        "stage": "head fresh",
+        "readyMs": 733,
+        "schemaHash": "0daa8daac8ce85fd022a2bda45caa34c09594a1eb91de7aefb90f17a7a63c89d",
+        "migrations": 61,
+        "sameAsBaseline": true
+      }
+    ],
+    "defaultFiles": [
+      "rsa_key.pem",
+      "tmp"
+    ],
+    "result": "pass",
+    "finished": "2027-01-02T01:50:49.964Z"
+  },
+  {
+    "backend": "mysql",
+    "started": "2027-01-02T01:50:34.646Z",
+    "environment": [
+      "DATA_FOLDER",
+      "WEB_VAULT_ENABLED",
+      "ROCKET_ADDRESS",
+      "ROCKET_PORT",
+      "DATABASE_URL"
+    ],
+    "stages": [
+      {
+        "stage": "baseline fresh",
+        "readyMs": 1496,
+        "schemaHash": "65fc46fd767c7621e6dd6d34747e1b5ac65542cddd31294b12b406ad47db4c2f",
+        "migrations": 70,
+        "itemCreated": true
+      },
+      {
+        "stage": "baseline to head",
+        "readyMs": 139,
+        "schemaHash": "65fc46fd767c7621e6dd6d34747e1b5ac65542cddd31294b12b406ad47db4c2f",
+        "migrations": 70,
+        "exactItemResponse": true,
+        "refresh": true,
+        "sync": true
+      },
+      {
+        "stage": "head back to baseline",
+        "readyMs": 137,
+        "schemaHash": "65fc46fd767c7621e6dd6d34747e1b5ac65542cddd31294b12b406ad47db4c2f",
+        "migrations": 70,
+        "exactItemResponse": true,
+        "refresh": true,
+        "sync": true
+      },
+      {
+        "stage": "head fresh",
+        "readyMs": 1814,
+        "schemaHash": "65fc46fd767c7621e6dd6d34747e1b5ac65542cddd31294b12b406ad47db4c2f",
+        "migrations": 70,
+        "sameAsBaseline": true
+      }
+    ],
+    "defaultFiles": [
+      "rsa_key.pem",
+      "tmp"
+    ],
+    "result": "pass",
+    "finished": "2027-01-02T01:50:44.998Z"
+  },
+  {
+    "backend": "mariadb",
+    "started": "2027-01-02T01:50:25.457Z",
+    "environment": [
+      "DATA_FOLDER",
+      "WEB_VAULT_ENABLED",
+      "ROCKET_ADDRESS",
+      "ROCKET_PORT",
+      "DATABASE_URL"
+    ],
+    "stages": [
+      {
+        "stage": "baseline fresh",
+        "readyMs": 1361,
+        "schemaHash": "7159a20b8bc0f40d5d6b3675ad03460ea3638eca6d432c3aff4f3fa74d26c675",
+        "migrations": 70,
+        "itemCreated": true
+      },
+      {
+        "stage": "baseline to head",
+        "readyMs": 165,
+        "schemaHash": "7159a20b8bc0f40d5d6b3675ad03460ea3638eca6d432c3aff4f3fa74d26c675",
+        "migrations": 70,
+        "exactItemResponse": true,
+        "refresh": true,
+        "sync": true
+      },
+      {
+        "stage": "head back to baseline",
+        "readyMs": 164,
+        "schemaHash": "7159a20b8bc0f40d5d6b3675ad03460ea3638eca6d432c3aff4f3fa74d26c675",
+        "migrations": 70,
+        "exactItemResponse": true,
+        "refresh": true,
+        "sync": true
+      },
+      {
+        "stage": "head fresh",
+        "readyMs": 1191,
+        "schemaHash": "7159a20b8bc0f40d5d6b3675ad03460ea3638eca6d432c3aff4f3fa74d26c675",
+        "migrations": 70,
+        "sameAsBaseline": true
+      }
+    ],
+    "defaultFiles": [
+      "rsa_key.pem",
+      "tmp"
+    ],
+    "result": "pass",
+    "finished": "2027-01-02T01:50:34.603Z"
+  }
+]

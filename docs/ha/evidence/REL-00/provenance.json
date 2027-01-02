@@ -1,0 +1,64 @@
+{
+  "baseline": "8c567d959512e6bd6aa7a90a06a1bba93afd5e40",
+  "head": "a1d2bbb27308d4d0502031a9fe65112f7c7d123a",
+  "wiki": "546a9e2ca269231574d2c1893cc534f53d366050",
+  "host": "macOS 27.3 (26C62), arm64",
+  "rust": "1.100.1",
+  "node": "24.15.0",
+  "container": "1.8.0",
+  "libpq": "19.0",
+  "mariadbConnectorC": "3.4.12",
+  "cargoProfile": "dev",
+  "cargoProfileDevDebug": "0",
+  "cargoBuildJobs": 2,
+  "cargoIncremental": "0",
+  "containerCPUs": 2,
+  "containerMemory": "2G",
+  "images": [
+    {
+      "image": "docker.io/library/mariadb:12.3.3",
+      "indexDigest": "sha256:4aaf88b3106382c8c18e49f0cec60267be618fc22f858c4503afb2a2555afed3",
+      "alreadyPresent": true
+    },
+    {
+      "image": "docker.io/library/mysql:9.7.4",
+      "indexDigest": "sha256:5f4a2cb7e07ec00c119d129fea05b4f6013017ff1967eec9754c33dbb076be96",
+      "alreadyPresent": true
+    },
+    {
+      "image": "docker.io/library/postgres:18.7",
+      "indexDigest": "sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc",
+      "alreadyPresent": true
+    }
+  ],
+  "binaries": [
+    {
+      "name": "baseline-bin",
+      "source": "8c567d959512e6bd6aa7a90a06a1bba93afd5e40",
+      "features": "sqlite,mysql,postgresql",
+      "sha256": "a641952ece321b2875cad56990275fa12b40346b5b8761819fe88d4f6b86e9bc"
+    },
+    {
+      "name": "baseline-s3",
+      "source": "8c567d959512e6bd6aa7a90a06a1bba93afd5e40",
+      "features": "sqlite,mysql,postgresql,s3",
+      "sha256": "482f6414de24ddd0f7020da82f1448d8795a6843e542de7233de49fb3b674879"
+    },
+    {
+      "name": "head-bin",
+      "source": "a1d2bbb27308d4d0502031a9fe65112f7c7d123a",
+      "features": "sqlite,mysql,postgresql",
+      "sha256": "93edf3ee3703cc0fe81fe83c2daf30766f78ab8240f73488dd875e243de9db09"
+    },
+    {
+      "name": "head-s3",
+      "source": "a1d2bbb27308d4d0502031a9fe65112f7c7d123a",
+      "features": "sqlite,mysql,postgresql,s3",
+      "sha256": "021f754ba83b18c268e3ad912ab7fc72462eee17bdae8eb67888d7a35ae77a45"
+    }
+  ],
+  "sqliteVendorSourceVersion": "3.54.1",
+  "sqliteCrate": "libsqlite3-sys 0.40.0",
+  "sqliteCrateSha256": "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215",
+  "sqliteVendorSourceMatchesLockedArchive": true
+}
