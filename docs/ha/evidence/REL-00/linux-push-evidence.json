@@ -1,0 +1,132 @@
+{
+  "source": "GitHub Actions run metadata, checkout logs and per-database test output; independently inspected for this correction",
+  "candidateTreeEqualsPinnedCandidate": true,
+  "baselineProductionSourceEquivalent": true,
+  "baselineSourceDifferences": "Only src/config.rs adds #[cfg(test)] mod tests and three new test-only modules; Cargo.toml/Cargo.lock unchanged",
+  "baselineHarnessLimitation": "Older harness at 88d3fe37; test-equivalent application tree, not a build of the exact 8c567d95 commit. BUS-01 expectations unchanged; no baseline BUS-02 disabled-hubs push result.",
+  "runs": [
+    {
+      "scope": "candidate",
+      "runId": 53224675114,
+      "url": "https://github.com/andrewreid/vaultwarden/actions/runs/53224675114",
+      "conclusion": "success",
+      "event": "pull_request",
+      "workflow": ".github/workflows/standalone-baseline.yml",
+      "runAttempt": 1,
+      "prHeadSha": "049f53b74b1970ffbe29b913e7953c253cf1f3ce",
+      "checkedOutMergeSha": "73dd7ec55dac565920103bfbd7e21e3a41335e95",
+      "tree": "ae4e7408bb09c5f57023bfecda1e9782a3f49123",
+      "primaryCounts": {
+        "SQLite": {
+          "pass": 107,
+          "fail": 0,
+          "skipped": 16
+        },
+        "MariaDB": {
+          "pass": 102,
+          "fail": 0,
+          "skipped": 21
+        },
+        "MySQL": {
+          "pass": 102,
+          "fail": 0,
+          "skipped": 21
+        },
+        "PostgreSQL": {
+          "pass": 173,
+          "fail": 0,
+          "skipped": 14
+        }
+      },
+      "pushObservations": [
+        {
+          "database": "SQLite",
+          "fixture": "BUS-01 push submissions and process origin",
+          "result": "pass",
+          "observedAt": "2027-01-02T00:49:31.9683031Z"
+        },
+        {
+          "database": "SQLite",
+          "fixture": "BUS-02 push submissions with WebSockets disabled",
+          "result": "pass",
+          "observedAt": "2027-01-02T00:49:38.0024350Z"
+        },
+        {
+          "database": "MariaDB",
+          "fixture": "BUS-01 push submissions and process origin",
+          "result": "pass",
+          "observedAt": "2027-01-02T00:55:11.3675885Z"
+        },
+        {
+          "database": "MariaDB",
+          "fixture": "BUS-02 push submissions with WebSockets disabled",
+          "result": "pass",
+          "observedAt": "2027-01-02T00:55:17.2326975Z"
+        },
+        {
+          "database": "MySQL",
+          "fixture": "BUS-01 push submissions and process origin",
+          "result": "pass",
+          "observedAt": "2027-01-02T00:59:18.3677620Z"
+        },
+        {
+          "database": "MySQL",
+          "fixture": "BUS-02 push submissions with WebSockets disabled",
+          "result": "pass",
+          "observedAt": "2027-01-02T00:59:23.8182787Z"
+        },
+        {
+          "database": "PostgreSQL",
+          "fixture": "BUS-01 push submissions and process origin",
+          "result": "pass",
+          "observedAt": "2027-01-02T01:03:35.6497424Z"
+        },
+        {
+          "database": "PostgreSQL",
+          "fixture": "BUS-02 push submissions with WebSockets disabled",
+          "result": "pass",
+          "observedAt": "2027-01-02T01:03:41.3460605Z"
+        }
+      ]
+    },
+    {
+      "scope": "baseline",
+      "runId": 53133852840,
+      "url": "https://github.com/andrewreid/vaultwarden/actions/runs/53133852840",
+      "conclusion": "success",
+      "event": "pull_request",
+      "workflow": ".github/workflows/standalone-baseline.yml",
+      "runAttempt": 1,
+      "prHeadSha": "6f91ed56eddd26572eaaf38e3a2ead8fcf92e5da",
+      "checkedOutMergeSha": "88d3fe37d72610bcd6c599459e2aa7f898212a32",
+      "tree": "3b16b070f6a2ac434ebb87efe3255894434e55a5",
+      "primaryCounts": {},
+      "pushObservations": [
+        {
+          "database": "SQLite",
+          "fixture": "BUS-01 push submissions and process origin",
+          "result": "pass",
+          "observedAt": "2027-01-01T11:49:59.1471199Z"
+        },
+        {
+          "database": "MariaDB",
+          "fixture": "BUS-01 push submissions and process origin",
+          "result": "pass",
+          "observedAt": "2027-01-01T11:52:10.9975182Z"
+        },
+        {
+          "database": "MySQL",
+          "fixture": "BUS-01 push submissions and process origin",
+          "result": "pass",
+          "observedAt": "2027-01-01T11:53:31.0969024Z"
+        },
+        {
+          "database": "PostgreSQL",
+          "fixture": "BUS-01 push submissions and process origin",
+          "result": "pass",
+          "observedAt": "2027-01-01T11:54:47.3302774Z"
+        }
+      ]
+    }
+  ]
+}
