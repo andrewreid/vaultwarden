@@ -147,22 +147,21 @@ impl PostgresJobStore {
                 .bind::<Text, _>(job.key())
                 .get_result::<Cursor>(conn)
                 .optional()?;
-                let cursor = match cursor {
-                    Some(cursor) => cursor,
-                    None => {
-                        let initialized = sql_query(
-                            "INSERT INTO job_schedule_cursors (job, evaluated_through)
-                             VALUES ($1, clock_timestamp()) ON CONFLICT (job) DO NOTHING
-                             RETURNING evaluated_through, evaluated_through AS observed_at",
-                        )
-                        .bind::<Text, _>(job.key())
-                        .get_result::<Cursor>(conn)
-                        .optional()?;
-                        let Some(cursor) = initialized else {
-                            return Ok((None, None));
-                        };
-                        cursor
-                    }
+                let cursor = if let Some(cursor) = cursor {
+                    cursor
+                } else {
+                    let initialized = sql_query(
+                        "INSERT INTO job_schedule_cursors (job, evaluated_through)
+                         VALUES ($1, clock_timestamp()) ON CONFLICT (job) DO NOTHING
+                         RETURNING evaluated_through, evaluated_through AS observed_at",
+                    )
+                    .bind::<Text, _>(job.key())
+                    .get_result::<Cursor>(conn)
+                    .optional()?;
+                    let Some(cursor) = initialized else {
+                        return Ok((None, None));
+                    };
+                    cursor
                 };
                 if let Some(expired) = first_expired(conn, job)? {
                     let taken = replace_expired(conn, job, expired, owner, length)?;

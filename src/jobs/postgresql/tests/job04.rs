@@ -112,6 +112,7 @@ async fn job04_a_claim_lasts_until_its_expiry_by_the_database_clock() {
         ..run(job)
     };
     db.store.claim(part).await.unwrap().unwrap();
+    db.seed_cursor(job);
     let before = db.snapshot();
     assert_eq!(peer.recover(job).await, Ok(None));
     assert_eq!(db.snapshot(), before);
