@@ -105,7 +105,7 @@ same reservation can be refused, and why no state records which attempt won.
 | U4 | A file with a random name in `<folder>/.incomplete` | Parts above 5 MiB |
 | U5 | Synced, then `renameat2` with `RENAME_NOREPLACE` on Linux, or a hard link elsewhere. Then the folder of the item and the root folder are synced | `If-None-Match: *` on `PutObject` or `CompleteMultipartUpload` |
 | Something is there | 400 `File has already been uploaded.` | 412, the same |
-| Conflict | – | 409: 503, not repeated. AWS requires a new upload after it |
+| Conflict | – | 409, with any code: 503, not repeated. AWS requires a new upload after it |
 | Interrupted | The staged file stays | The parts stay |
 
 A publication that failed or was refused is aborted once, which removes the staged file or the parts. If that fails too it is logged, and the
@@ -121,8 +121,8 @@ answer stays that of the first error. There is no fallback to another way of wri
 | Succeeded | Absent, and the removal fails temporarily or takes more than 30 seconds | Unreferenced, logged | 503 |
 | Succeeded | Absent, and the removal is refused | Unreferenced, logged | 400 or 404 |
 | Refused, something is there | Not asked | Untouched | 400 |
-| Failed temporarily | Not asked | Unknown, untouched | 503 |
-| Failed for good | Not asked | Unknown, untouched | 400, as before |
+| Failed, and it isn't a [proven refusal](#failures) | Not asked | Unknown, untouched | 503 |
+| Refused for another reason | Not asked | Untouched | 400, as before |
 
 - Only a request whose own publication succeeded may remove the object, and only after Absent. A failure says nothing about what is at the key: another
   upload may be there.
@@ -133,11 +133,33 @@ answer stays that of the first error. There is no fallback to another way of wri
 
 ### Failures
 
-In HA mode these are outages: a failed query in U1, U2, U6, in the quota sums, and in the lookup of a deletion. For the storage:
-what OpenDAL calls temporary, a timeout, a 409, a full disk or quota, and a folder that can't be synced. OpenDAL reports a 409 on
-completion and a full disk at the final rename as permanent, so those are recognized by their kind. Permissions, credentials, a
-missing bucket, and an item folder that is a mount of its own (`EXDEV`) stay 400. Access helpers that swallow an
-error can still turn an outage into a refusal, but never into a write or a removal.
+In HA mode a failed query in U1, U2, U6, in the quota sums, and in the lookup of a deletion is an outage. For the storage, **only an error that
+proves a refusal is answered as one. Everything else is an outage**, also if nothing is known about it: 503, and the object stays as it is. What
+OpenDAL calls permanent isn't such a proof. It says so for each failure of the final rename, and for most 409. This is the whole table, `Failure` in
+[storage/upload.rs](../../src/storage/upload.rs), from what the services of OpenDAL 0.60 for S3 and folders return while they publish:
+
+| OpenDAL reports | From | It means | Answer | Startup check |
+| --- | --- | --- | --- | --- |
+| Anything marked temporary | 429, 499, 500, 502 to 504, `SlowDown`, `RequestTimeout`, connections, timeouts, most errors of the system | Outage | 503 | Unreachable |
+| `ConditionNotMatch` | 412 `PreconditionFailed`, or the file exists | **Something is at the key** | 400 `File has already been uploaded.` | Incapable, except for the second writer, where it is required |
+| `Unsupported` | `EINVAL`, `ENOSYS`, `EOPNOTSUPP` of the conditional rename | Can't be done | 400 | Incapable |
+| `PermissionDenied`, `ConfigInvalid`, `NotFound`, `NotADirectory`, `IsADirectory` | 401, 403, 404, `NoSuchBucket`, no S3 in the build, `EACCES`, `ENOENT`, `ENOTDIR`, `EISDIR` | Refused | 400 | Incapable |
+| `Unexpected`, with the status 301, 400, 405, 411, 413 or 501 | Another region, an invalid request, a store without the header or the operation | Refused | 400 | Incapable |
+| `Unexpected`, caused by an error of the system about the folder: `EXDEV`, `EACCES`, `EEXIST`, `ENOTDIR`, `EISDIR`, `EMLINK`, `ENAMETOOLONG`, `EFBIG`, `EINVAL`, `ENOTSUP` | The final rename, and the folders that OpenDAL creates when it is set up | Refused | 400 | Incapable |
+| `Conflict`, or `Unexpected` with the status 409 | `ConditionalRequestConflict`, `OperationAborted`, or any other code | The store didn't decide | 503 | Unreachable |
+| `Unexpected`, caused by any other error of the system | Full disk, quota, timeout, `EROFS`, `EIO`, `ESTALE` at the final rename | Outage | 503 | Unreachable |
+| Any error about the staged file that is left after a hard link | Not on Linux | It **was** published | 503 | Unreachable |
+| Anything else | `NoSuchUpload` for a completion, which may have been done, `ChecksumMismatch`, 412 with another code, no credentials | Unknown | 503 | Unreachable |
+
+**How a create-only conflict is told from any other 409.** The loser's 400 needs the kind `ConditionNotMatch`. OpenDAL has it only if the store evaluated the
+condition of this request and found it false, so something is at the key for certain. A 409 says that another request was in the way and that the condition was not
+decided: the key can be empty, and the same upload can succeed later. It never becomes `ConditionNotMatch`, whatever its code is, and never "already uploaded".
+
+OpenDAL has the status only in the text of its error, in the part that it writes itself before the answer of the store. It is used only to recognize a refusal, so if that text
+changes, a refusal becomes an outage and not the other way round. Missing credentials are an outage, since OpenDAL reports the same if the service that issues them can't be reached. Credentials that the
+store rejects are a refusal. An item folder that is a mount of its own is `EXDEV`.
+
+A folder that can't be synced, and a file in `TMP_FOLDER` that can't be read, are 503 too. Access helpers that swallow an error can still turn an outage into a refusal, but never into a write or a removal.
 
 ### Interrupted uploads (HA mode)
 
@@ -219,8 +241,8 @@ of a folder has 60 seconds.
 | Verdict | When | At the start | In the background |
 | --- | --- | --- | --- |
 | **Capable** | All as required. If only the removal in step 5 fails temporarily there is a warning | Serves | Ends |
-| **Incapable** | B succeeds, the object isn't A, the operation or the sync isn't supported, or an error that isn't temporary, also for the abort or the deletion | **Exit code 12** | Logged once. **The server keeps running**, reservations and uploads stay 503, and the next start exits |
-| **Unreachable** | A temporary error, a 409, or the time limit | Serves. Reservations and uploads to that folder answer 503. Links, downloads and deletions are not held back | Checked again after 15 seconds, then doubling up to 300 |
+| **Incapable** | B succeeds, the object isn't A, the operation or the sync isn't supported, or a [proven refusal](#failures), also for the abort, the deletion, and the folders that have to be created | **Exit code 12** | Logged once. **The server keeps running**, reservations and uploads stay 503, and the next start exits |
+| **Unreachable** | Any other error, such as a 409 or a disk that is too full to create `.incomplete`, or the time limit | Serves. Reservations and uploads to that folder answer 503. Links, downloads and deletions are not held back | Checked again after 15 seconds, then doubling up to 300 |
 
 A late verdict doesn't stop the server, because that would take the vault down on all replicas at once for something that only uploads need. The verdict of each folder is `file_storage` in
 the `ha` object of the admin diagnostics: `verified`, `not verified yet` or `incapable`.
@@ -276,8 +298,8 @@ database and the file storage from the same point in time.
 | `a second write replaced an existing object` | The store ignores `If-None-Match` on `PutObject` |
 | `a second multipart completion replaced an existing object` | The store ignores it on `CompleteMultipartUpload` |
 | `conditional publication is not supported by this filesystem` | A network mount, see above |
-| `directories cannot be synced` | The filesystem, or Windows |
-| `the check object could not be written, read back or deleted (permissions or configuration)` | Permissions, the bucket, credentials, or a build without S3 |
+| `directories cannot be synced` | Permissions, the filesystem, or Windows |
+| `the check object could not be written, read back or deleted (permissions or configuration)` | Permissions, the bucket, credentials that are rejected, or a build without S3 |
 
 ## Compatibility
 
@@ -310,6 +332,7 @@ that is down, the queries and their number, no startup check and no staging. Wha
 | [Failures](#failures) of dependencies | 503 instead of 400, 404 or 500 |
 | Legacy share | 400 |
 | Startup check | Exit code 12, or 503 for reservations and uploads until it passes. `.probe/` |
+| The test seeder, only in builds with `unsafe_test_mode`, refuses items with attachments: it writes to the final key whatever is there, and saves a size that nothing has checked | 400 `Attachments can't be seeded in high-availability mode. Upload them instead`. No drill or lab seeds any: the live tests of the SDK run a standalone server |
 
 No migration, setting, dependency or protected file changes.
 
@@ -324,7 +347,7 @@ No migration, setting, dependency or protected file changes.
 | L5 | Same length and other bytes, after restores that don't match or from before the cutover | – | FIL-05, LAB-01 |
 | L6 | Reservations of one owner at the same time, for different items or Sends, can exceed the limit | The sum of those in flight, each up to 525 MB. The same as before on PostgreSQL. Uploads of attachments to an owner who is over the limit are refused until something is deleted | LAB-01 measures it |
 | L7 | After a 503 that followed a publication the upload may be complete, and a retry gets 400 | One reservation | NET-03 |
-| L8 | Staged files, parts, objects of the check and files in `TMP_FOLDER` stay after a kill | Lifecycle rules | FIL-04 (skips `.incomplete/` and `.probe/` as keys, and cleans them), LAB-01 |
+| L8 | Staged files, parts, objects of the check and files in `TMP_FOLDER` stay after a kill. So does a staged file of the check that the system only creates after the time limit | Lifecycle rules | FIL-04 (skips `.incomplete/` and `.probe/` as keys, and cleans them), LAB-01 |
 | L9 | The [startup check](#startup-check) isn't a qualification | – | LAB-01, AVL-03 |
 | L10 | The legacy share is refused in HA mode, and can lose the old attachment in standalone | No official caller | Upstream, if one appears |
 | L11 | A process that dies between a commit and its hint or event loses them. Hints are recovered from the revision, events aren't | As before | BUS-05, OBS-02 |
@@ -332,16 +355,19 @@ No migration, setting, dependency or protected file changes.
 | L13 | A store that is found incapable after the start leaves the server running without uploads | Until the restart | AVL-03 |
 | L14 | G2 is a procedure | – | AVL-03, OBS-03 |
 | L15 | A failed legacy upload leaves its row, as before | Listed after the next sync, and can be deleted | – |
+| L16 | That a published file survives a loss of power is implemented, with a synced file and synced folders, and **not verified here** | What the disk and the filesystem promise | **LAB-01** |
 
 ## Refinements of the design
 
-The design was ruled on before it was implemented. These three points are stated differently here, each with the reason:
+The design was ruled on before it was implemented. These points are stated differently here, each with the reason:
 
 1. **The keys of the check are drawn for each run**, not once for each process. A run that timed out can have a write on its way. If it took effect during the next
    run with the same key, it would condemn a store that is capable.
 2. **Absent needs that there is no attachment row, in addition to no item that can be locked.** The lock also finds nothing for an item that now belongs to another user. If the row still names it, that is Failed: removing the file would lose it.
 3. **That both writers of the check are open before the first is closed is asserted on the filesystem only**: two staged files, and nothing at the key. An S3 writer sends nothing before it is closed, not even the start of a multipart
    upload of this size, so its requests can't show it. They don't need to either, as S3 evaluates the condition when it handles the last one.
+4. **A failure is a refusal only if that is proven**, not whenever OpenDAL doesn't mark it as temporary. That also moves missing credentials and a transient error of the folder sync in the startup check from Incapable
+   to Unreachable.
 
 ## Drills
 
@@ -370,11 +396,11 @@ VW_BASELINE_FILE_STORAGE=s3 node --test tools/standalone-baseline/fil-03.test.mj
 | 10 | An upload killed after its checks, before and after the commit of the confirmation | `SIGKILL` at the statement |
 | 11 | Each deletion cut at its commit, killed before and after its bytes, and with bytes that can't be removed | Proxy, `DELETE` held, 500, 403, folder permissions |
 | 12 | Bytes first, on purpose. No path asks S3 to delete before its commit | Bytes removed by the test, then the commit is cut |
-| 13 | The startup check | Seven stores that aren't capable, folders that can't be written, an outage, and a kill during the check |
+| 13 | The startup check | Eight stores that aren't capable, folders that can't be written, an outage with 500 and one with a 409 of an unknown code, and a kill during the check |
 | 14 | Each leftover is removed twice, and by several at once | – |
 | 15 | The row is deleted during the upload, by attachment, item, purge and Send deletion | Upload held before its publication |
 | 16 | The item is moved, shared or rotated during the upload. Nothing is removed if the uploader can't lock it any more | Same, and the owner changed in SQL |
-| 17 | Each dependency in turn: 503 with its header and body, and no row changes. 400 for a refusal | Proxy, and 500, 403 and 409 from S3 |
+| 17 | Each dependency in turn: 503 with its header and body, and no row changes. 400 for a refusal | Proxy, and 500, 501, 403 and 409 from S3, the last with two codes |
 | 18 | Standalone is unchanged: requests to S3, sizes, replacement, hints | None. The build before this change and this one also sent the same SQL to PostgreSQL and the same requests to S3 for 27 uploads, reservations, shares and deletions |
 | 19 | S3 handles a request after its process died: refused if something is there, Unreferenced after a deletion | Request released after the kill |
 
@@ -383,13 +409,15 @@ request. Sync and try again.`, as the rotation has ended the session that sent i
 Nothing was acknowledged, and the same deletion succeeds after a new login. This was observed in a trial merge with the head `80ee6ab0` of #42. That pull request is still being changed, so the drill has to
 run again on what is merged.
 
-That a writer reports `Unsupported`, and which errors are outages, is covered by unit tests in `src/storage`.
+Unit tests in `src/storage` cover each row of the [table of failures](#failures), for the answer and for the startup check, a check that its time limit ends while it writes, a folder that can't be set up, and
+an upload whose folder can't be synced. That a full disk keeps the server running was also tried once by hand, with a volume of 2 MiB that had no room for `.incomplete`.
 
 **Not verified by these**
 
 - The S3 stub implements the condition as AWS documents it. What a store does with two writes at the same moment, its 409, versioned buckets and lifecycle rules need a real one: `qualify-object-store.mjs`, `real-store.sh`, LAB-01.
 - Interruptions on MySQL, MariaDB or a standalone PostgreSQL. The baseline covers those without faults.
-- Network filesystems, Windows, and power failures. That the folders are synced is tested, not that a disk keeps them.
+- Network filesystems and Windows.
+- **Durability after a loss of power.** The tests show that an upload isn't acknowledged if its folders can't be synced, not that a disk keeps what was synced. This is handed to **LAB-01**.
 - A failover of the writer during an upload, which needs the lab of DB-07. Files of 525 MB, uploads of more than two parts, and clocks that differ.
 - The Android and iOS clients were read, not run.
 - The drain of JOB-05 on the leftovers of drill 4. It isn't merged, and has to run that drill when it is.
