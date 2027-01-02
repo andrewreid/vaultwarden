@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
-import { admin, sql } from "./database.mjs";
-import { EXTERNAL_URL, Recorder, Server, encrypted, signUp } from "./lib.mjs";
+import { admin, sql, withRowLock } from "./database.mjs";
+import { EXTERNAL_URL, Recorder, Server, encrypted, signUp, until } from "./lib.mjs";
 import { collectionsOf, createOrganization, fileContent, fileSendData, importData, join, login, sendData, sync } from "./through-proxy.mjs";
 
 const local = { skip: EXTERNAL_URL && "requires an isolated database and server" };
@@ -465,4 +466,58 @@ test("DB-06 bulk assignment cannot link a cipher to another organization", local
     const current = await owner.ok("GET", `/api/ciphers/${cipher.id}`);
     assert.equal(current.organizationId, first);
     assert.deepEqual(current.collectionIds, [source]);
+});
+
+test("DB-08 InnoDB disjoint member edits do not prelock unrelated accounts", {
+    skip: (EXTERNAL_URL || backend !== "mysql") && "needs an isolated InnoDB server",
+}, async (t) => {
+    const server = await Server.start({ JOB_POLL_INTERVAL_MS: "0", ORG_GROUPS_ENABLED: "true" });
+    t.after(() => server.stop());
+    const recorder = new Recorder(server);
+    const owner = await signUp(recorder, "db08-innodb-owner");
+    const secondAdmin = await signUp(recorder, "db08-innodb-admin");
+    const firstTarget = await signUp(recorder, "db08-innodb-first");
+    const secondTarget = await signUp(recorder, "db08-innodb-second");
+    const { id: org } = await createOrganization(owner);
+    const [collection] = await collectionsOf(owner, org);
+    const [adminMember, firstMember, secondMember] = await join(owner, org, [], [secondAdmin, firstTarget, secondTarget]);
+    const edit = (actor, member, type = 2, collections = []) => actor.call("PUT", `/api/organizations/${org}/users/${member}`,
+        { type, collections, groups: [], permissions: {} });
+    assert.equal((await edit(owner, adminMember, 1)).status, 200);
+    const firstBefore = await revision(firstTarget);
+    const secondBefore = await revision(secondTarget);
+    const actorBefore = await revision(secondAdmin);
+    const firstId = (await sync(firstTarget)).profile.id;
+    const secondId = (await sync(secondTarget)).profile.id;
+    let first;
+    await withRowLock(`SELECT uuid FROM users WHERE uuid='${firstId}' FOR UPDATE`, async () => {
+        first = edit(owner, firstMember, 2, [{ id: collection }]);
+        await Promise.race([
+            until("first member edit waits on its target account", async () => {
+                const [count] = await sql(server, "SELECT COUNT(*) FROM information_schema.PROCESSLIST " +
+                    "WHERE ID <> CONNECTION_ID() AND INFO LIKE 'SELECT uuid FROM users%FOR UPDATE'");
+                return Number(count) > 0;
+            }, 5_000),
+            first.then(({ status }) => { throw new Error(`first edit passed the held user row: ${status}`); }),
+        ]);
+        const other = edit(secondAdmin, secondMember, 2, [{ id: collection }]);
+        const response = await Promise.race([other, delay(3_500, null, { ref: false })]);
+        if (!response) {
+            const locks = await admin(`SELECT r.OBJECT_NAME, r.INDEX_NAME, r.LOCK_DATA, b.LOCK_DATA
+                FROM performance_schema.data_lock_waits w
+                JOIN performance_schema.data_locks r ON r.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                JOIN performance_schema.data_locks b ON b.ENGINE_LOCK_ID=w.BLOCKING_ENGINE_LOCK_ID;
+`);
+            assert.fail(`disjoint edit waited for a row lock: ${locks.join(", ")}`);
+        }
+        assert.equal(response.status, 200, JSON.stringify(response.body));
+        assert.deepEqual(await sql(server, `SELECT user_uuid FROM users_collections WHERE collection_uuid='${collection}'
+            AND user_uuid IN ('${firstId}', '${secondId}')`), [secondId]);
+        assert.ok(await revision(secondTarget) > secondBefore);
+    });
+    assert.equal((await first).status, 200);
+    assert.ok(await revision(firstTarget) > firstBefore);
+    assert.equal(await revision(secondAdmin), actorBefore);
+    assert.deepEqual(await sql(server, `SELECT COUNT(*) FROM users_collections WHERE collection_uuid='${collection}'
+        AND user_uuid IN ('${firstId}', '${secondId}')`), ["2"]);
 });

@@ -38,6 +38,9 @@ use crate::{
     jobs::{self, Lease},
 };
 
+#[cfg(postgresql)]
+use models::{GroupId, MembershipStatus, MembershipType};
+
 // These changes are based on Rocket 0.5-rc wrapper of Diesel: https://github.com/SergioBenitez/Rocket/blob/v0.5-rc/contrib/sync_db_pools
 // A wrapper around spawn_blocking that propagates panics to the calling code.
 pub async fn run_blocking<F, R>(job: F) -> R
@@ -198,11 +201,99 @@ pub(crate) enum RevisionScope {
     Users(Vec<UserId>),
     Organization(OrganizationId, Vec<UserId>),
     OrganizationActor(OrganizationId, UserId),
+    OrganizationPurge(OrganizationId, UserId),
+    MemberEdit(OrganizationId, [UserId; 2]),
     Collection(CollectionId, Vec<UserId>),
+    CollectionGrant(CollectionId, UserId),
+    #[cfg(postgresql)]
+    OrganizationGrants(OrganizationId, UserId, GrantFence),
     Cipher(CipherId, UserId),
     Ciphers(Vec<CipherId>, UserId),
     Membership(MembershipId),
     All,
+}
+
+/// Grant rows can be absent. Fence their old and posted recipients by membership under the organization gate.
+#[cfg(postgresql)]
+pub(crate) enum GrantFence {
+    Group {
+        id: GroupId,
+        collections: Vec<CollectionId>,
+        members: Vec<MembershipId>,
+        access_all: bool,
+    },
+    Collections {
+        touched: Vec<CollectionId>,
+        groups: Vec<GroupId>,
+        members: Vec<MembershipId>,
+    },
+}
+
+#[cfg(postgresql)]
+impl GrantFence {
+    fn lock(
+        &self,
+        org: &OrganizationId,
+        actor: &UserId,
+        conn: &mut diesel::pg::PgConnection,
+    ) -> diesel::QueryResult<()> {
+        use diesel::sql_types::{Array, Bool, Integer, Nullable, Text};
+
+        let (old_group, touched, groups, members, access_all): (Option<&str>, &[_], &[_], _, _) = match self {
+            Self::Group {
+                id,
+                collections,
+                members,
+                access_all,
+            } => (Some(id.as_ref()), collections, &[], members, *access_all),
+            Self::Collections {
+                touched,
+                groups,
+                members,
+            } => (None, touched, groups, members, false),
+        };
+        diesel::sql_query(
+            r#"WITH touched AS (
+                   SELECT unnest($6::text[]) AS id
+                   UNION SELECT collections_uuid FROM collections_groups WHERE groups_uuid = $4
+               )
+               SELECT "users_organizations"."uuid"
+               FROM "users_organizations"
+               WHERE org_uuid = $1 AND (
+                   user_uuid = $2 OR uuid = ANY($3)
+                   OR $7 OR EXISTS (SELECT 1 FROM groups WHERE uuid = $4 AND organizations_uuid = $1 AND access_all)
+                   OR EXISTS (SELECT 1 FROM groups_users gu
+                              WHERE gu.users_organizations_uuid = "users_organizations"."uuid"
+                                AND (gu.groups_uuid = $4 OR gu.groups_uuid = ANY($5)
+                                  OR EXISTS (SELECT 1 FROM collections_groups cg
+                                             WHERE cg.collections_uuid IN (SELECT id FROM touched)
+                                               AND cg.groups_uuid = gu.groups_uuid)))
+                   OR EXISTS (SELECT 1 FROM users_collections uc
+                              WHERE uc.collection_uuid IN (SELECT id FROM touched)
+                                AND uc.user_uuid = "users_organizations"."user_uuid")
+                   OR (status = $8 AND (
+                       access_all OR atype = ANY($9)
+                       OR (atype = $10 AND edit_any_collection)
+                       OR EXISTS (SELECT 1 FROM groups_users gu JOIN groups g ON g.uuid = gu.groups_uuid
+                                  WHERE gu.users_organizations_uuid = "users_organizations"."uuid"
+                                    AND g.organizations_uuid = $1 AND g.access_all)
+                   ))
+               )
+               ORDER BY "users_organizations"."uuid" FOR NO KEY UPDATE"#,
+        )
+        .bind::<Text, _>(org.as_ref())
+        .bind::<Text, _>(actor.as_ref())
+        .bind::<Array<Text>, _>(members.iter().map(|id| id.as_str()).collect::<Vec<_>>())
+        .bind::<Nullable<Text>, _>(old_group)
+        .bind::<Array<Text>, _>(groups.iter().map(|id| id.as_str()).collect::<Vec<_>>())
+        .bind::<Array<Text>, _>(touched.iter().map(|id| id.as_str()).collect::<Vec<_>>())
+        .bind::<Bool, _>(access_all)
+        .bind::<Integer, _>(MembershipStatus::Confirmed as i32)
+        .bind::<Array<Integer>, _>(vec![MembershipType::Owner as i32, MembershipType::Admin as i32])
+        .bind::<Integer, _>(MembershipType::Custom as i32)
+        .execute(conn)?;
+        Ok(())
+    }
 }
 
 impl RevisionScope {
@@ -923,12 +1014,13 @@ impl DbConn {
         if self.mysql.is_some() {
             const ATTEMPTS: usize = 8;
             let dynamic = !matches!(scope, RevisionScope::Users(_));
+            let member_edit = matches!(scope, RevisionScope::MemberEdit(..));
             for _ in 0..ATTEMPTS {
                 // An autocommit read here leaves the transaction's first consistent snapshot for
                 // after the locking read, even at REPEATABLE READ with statement-based logging.
                 let planned = self.resolve_mysql_users(scope).await?;
                 self.begin_transaction().await?;
-                self.prelock_mysql_users(&planned).await?;
+                self.prelock_mysql_users(&planned, member_edit).await?;
                 if !dynamic
                     || self.resolve_mysql_users(scope).await?.iter().all(|user| Self::contains_user(&planned, user))
                 {
@@ -975,9 +1067,12 @@ impl DbConn {
                 // Administrative coordinators share this gate; NO KEY UPDATE permits child foreign-key checks.
                 // Existing editors finish before their membership fence is acquired; later editors wait for administration.
                 let orgs = match scope {
-                    RevisionScope::Organization(org, _) => organizations::table.filter(organizations::uuid.eq(org))
+                    RevisionScope::Organization(org, _)
+                    | RevisionScope::OrganizationPurge(org, _)
+                    | RevisionScope::MemberEdit(org, _)
+                    | RevisionScope::OrganizationGrants(org, _, _) => organizations::table.filter(organizations::uuid.eq(org))
                         .order(organizations::uuid).select(organizations::uuid).for_no_key_update().load::<OrganizationId>(connection)?,
-                    RevisionScope::Collection(id, _) => organizations::table.filter(organizations::uuid.eq_any(
+                    RevisionScope::Collection(id, _) | RevisionScope::CollectionGrant(id, _) => organizations::table.filter(organizations::uuid.eq_any(
                         collections::table.find(id).select(collections::org_uuid)))
                         .order(organizations::uuid).select(organizations::uuid).for_no_key_update().load::<OrganizationId>(connection)?,
                     RevisionScope::Membership(id) => organizations::table.filter(organizations::uuid.eq_any(
@@ -987,15 +1082,28 @@ impl DbConn {
                         .for_no_key_update().load::<OrganizationId>(connection)?,
                     _ => unreachable!(),
                 };
-                if let RevisionScope::Membership(id) = scope {
-                    users_organizations::table.find(id).select(users_organizations::uuid)
-                        .for_no_key_update().load::<MembershipId>(connection)?;
-                    QueryResult::Ok(Vec::new())
-                } else {
-                    users_organizations::table.filter(users_organizations::org_uuid.eq_any(&orgs))
-                        .order(users_organizations::uuid).select(users_organizations::uuid)
-                        .for_no_key_update().load::<MembershipId>(connection)?;
-                    QueryResult::Ok(orgs)
+                let memberships = users_organizations::table.filter(users_organizations::org_uuid.eq_any(&orgs))
+                    .order(users_organizations::uuid).select(users_organizations::uuid);
+                match scope {
+                    RevisionScope::Membership(id) => {
+                        memberships.filter(users_organizations::uuid.eq(id))
+                            .for_no_key_update().load::<MembershipId>(connection)?;
+                        QueryResult::Ok(Vec::new())
+                    }
+                    RevisionScope::CollectionGrant(..) => QueryResult::Ok(Vec::new()),
+                    RevisionScope::OrganizationPurge(_, actor) => {
+                        memberships.filter(users_organizations::user_uuid.eq(actor))
+                            .for_no_key_update().load::<MembershipId>(connection)?;
+                        QueryResult::Ok(orgs)
+                    }
+                    RevisionScope::OrganizationGrants(org, actor, fence) => {
+                        fence.lock(org, actor, connection)?;
+                        QueryResult::Ok(orgs)
+                    }
+                    _ => {
+                        memberships.for_no_key_update().load::<MembershipId>(connection)?;
+                        QueryResult::Ok(orgs)
+                    }
                 }
             }
             mysql, sqlite { let _ = connection; diesel::QueryResult::Ok(Vec::<OrganizationId>::new()) }
@@ -1120,7 +1228,13 @@ impl DbConn {
                 let (org, mut extra) = match scope {
                     RevisionScope::Users(users) => return Ok(users.clone()),
                     RevisionScope::Organization(org, extra) => (Some(org.clone()), extra.clone()),
-                    RevisionScope::OrganizationActor(org, actor) => (Some(org.clone()), vec![actor.clone()]),
+                    RevisionScope::OrganizationActor(org, actor) | RevisionScope::OrganizationPurge(org, actor) => {
+                        (Some(org.clone()), vec![actor.clone()])
+                    }
+                    RevisionScope::MemberEdit(_, users) => return Ok(users.to_vec()),
+                    RevisionScope::CollectionGrant(_, user) => return Ok(vec![user.clone()]),
+                    #[cfg(postgresql)]
+                    RevisionScope::OrganizationGrants(..) => unreachable!("PostgreSQL grant scope on MySQL"),
                     RevisionScope::Collection(collection, extra) => {
                         let mut extra = extra.clone();
                         // Include existing direct grants, including stale ones from older data.
@@ -1197,7 +1311,7 @@ impl DbConn {
     }
 
     #[cfg(mysql)]
-    async fn prelock_mysql_users(&self, users: &[UserId]) -> Result<(), Error> {
+    async fn prelock_mysql_users(&self, users: &[UserId], member_edit: bool) -> Result<(), Error> {
         if self.revision_transaction().as_ref().expect("transaction has a revision queue").prelocked.is_some() {
             err!("The transaction already locked its user rows")
         }
@@ -1212,6 +1326,20 @@ impl DbConn {
                 }
 
                 let mut locked = Vec::with_capacity(users.len());
+                if member_edit {
+                    // With two candidates, the optimizer can scan the entire primary index on a small
+                    // table even with FORCE INDEX. Use ordered point reads to lock just the two accounts.
+                    for uuid in users {
+                        locked.extend(
+                            diesel::sql_query("SELECT uuid FROM users WHERE uuid = ? FOR UPDATE")
+                                .bind::<Text, _>(uuid)
+                                .load::<LockedUser>(conn)?
+                                .into_iter()
+                                .map(|row| row.uuid),
+                        );
+                    }
+                    return Ok(locked);
+                }
                 // Use the primary index for lock acquisition. Process disjoint batches in UUID order.
                 for batch in users.chunks(10_000) {
                     let mut query =

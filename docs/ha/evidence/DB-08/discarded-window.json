@@ -1,0 +1,18 @@
+{
+  "reason": "External Spotlight contamination; no measurement accepted",
+  "start_load": [
+    3.244140625,
+    1.92822265625,
+    1.68798828125
+  ],
+  "end_load": [
+    3.078125,
+    2.6044921875,
+    2.00537109375
+  ],
+  "maximum_sampled_one_minute_load": 5.01611328125,
+  "external_process_observation": {
+    "corespotlightd_cpu_percent": 148.7,
+    "spotlightknowledged.updater_cpu_percent": 12.6
+  }
+}

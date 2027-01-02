@@ -35,6 +35,9 @@ use crate::{
 
 use super::accounts::{AuthenticationData, UnlockData, V2UpgradeTokenData};
 
+#[cfg(postgresql)]
+use crate::db::{ACTIVE_DB_TYPE, DbConnType, GrantFence};
+
 pub fn routes() -> Vec<Route> {
     routes![
         get_organization,
@@ -185,6 +188,100 @@ struct CollectionMembershipData {
     read_only: bool,
     #[serde(default)]
     manage: bool,
+}
+
+fn collection_grant_scope(
+    org: &OrganizationId,
+    actor: &UserId,
+    replacing: Option<&CollectionId>,
+    touched: &[CollectionId],
+    groups: &[CollectionGroupData],
+    users: &[CollectionMembershipData],
+) -> RevisionScope {
+    #[cfg(postgresql)]
+    if ACTIVE_DB_TYPE.get() == Some(&DbConnType::Postgresql) {
+        return RevisionScope::OrganizationGrants(
+            org.clone(),
+            actor.clone(),
+            GrantFence::Collections {
+                touched: touched.to_vec(),
+                groups: groups.iter().map(|group| group.id.clone()).collect(),
+                members: users.iter().map(|user| user.id.clone()).collect(),
+            },
+        );
+    }
+    let _ = (touched, groups, users);
+    match replacing {
+        Some(id) => RevisionScope::Collection(id.clone(), vec![actor.clone()]),
+        None => RevisionScope::organization(org, std::slice::from_ref(actor)),
+    }
+}
+
+async fn collection_grant_recipients(
+    org: &OrganizationId,
+    users: &[CollectionMembershipData],
+    conn: &DbConn,
+) -> ApiResult<Vec<Option<UserId>>> {
+    #[cfg(postgresql)]
+    if ACTIVE_DB_TYPE.get() == Some(&DbConnType::Postgresql) {
+        if users.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<_> = users.iter().map(|user| user.id.clone()).collect();
+        let members: HashMap<_, _> = Membership::collection_grant_recipients(org, &ids, conn)
+            .await?
+            .into_iter()
+            .map(|(id, user, access_all)| (id, (!access_all).then_some(user)))
+            .collect();
+        return users
+            .iter()
+            .map(|user| {
+                members.get(&user.id).cloned().ok_or_else(|| Error::new_msg("User is not part of organization"))
+            })
+            .collect();
+    }
+    let mut recipients = Vec::with_capacity(users.len());
+    for user in users {
+        let Some(member) = Membership::find_by_uuid_and_org(&user.id, org, conn).await else {
+            err!("User is not part of organization")
+        };
+        recipients.push((!member.access_all).then_some(member.user_uuid));
+    }
+    Ok(recipients)
+}
+
+async fn save_direct_grants(
+    collection: &CollectionId,
+    users: &[CollectionMembershipData],
+    recipients: &[Option<UserId>],
+    conn: &DbConn,
+) -> EmptyResult {
+    let grants = users
+        .iter()
+        .zip(recipients)
+        .filter_map(|(grant, user)| {
+            Some(CollectionUser {
+                user_uuid: user.as_ref()?.clone(),
+                collection_uuid: collection.clone(),
+                read_only: grant.read_only,
+                hide_passwords: grant.hide_passwords,
+                manage: grant.manage,
+            })
+        })
+        .collect();
+    CollectionUser::save_under_grant_fence(grants, conn).await
+}
+
+async fn save_group_grants(
+    org: &OrganizationId,
+    collection: &CollectionId,
+    groups: &[CollectionGroupData],
+    conn: &DbConn,
+) -> EmptyResult {
+    let grants = groups.iter().map(|group| {
+        CollectionGroup::new(collection.clone(), group.id.clone(), group.read_only, group.hide_passwords, group.manage)
+    });
+    CollectionGroup::save_under_grant_fence(grants.collect(), org, conn).await
 }
 
 #[derive(Deserialize)]
@@ -570,42 +667,12 @@ async fn post_organization_collections(
         err!("The Name field is required.")
     };
     let collection = Collection::new(org_id.clone(), name, data.external_id);
-    conn.transaction(RevisionScope::organization(&org_id, std::slice::from_ref(&headers.user.uuid)), async || {
+    let scope = RevisionScope::organization(&org_id, std::slice::from_ref(&headers.user.uuid));
+    conn.transaction(scope, async || {
         collection.save(&conn).await?;
-
-        for group in data.groups {
-            CollectionGroup::new(
-                collection.uuid.clone(),
-                group.id,
-                group.read_only,
-                group.hide_passwords,
-                group.manage,
-            )
-            .save(&org_id, &conn)
-            .await?;
-        }
-
-        for user in data.users {
-            let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
-                err!("User is not part of organization")
-            };
-
-            if member.access_all {
-                continue;
-            }
-
-            CollectionUser::save(
-                &member.user_uuid,
-                &collection.uuid,
-                user.read_only,
-                user.hide_passwords,
-                user.manage,
-                &conn,
-            )
-            .await?;
-        }
-
-        Ok(())
+        save_group_grants(&org_id, &collection.uuid, &data.groups, &conn).await?;
+        let recipients = collection_grant_recipients(&org_id, &data.users, &conn).await?;
+        save_direct_grants(&collection.uuid, &data.users, &recipients, &conn).await
     })
     .await?;
     log_event(
@@ -642,8 +709,10 @@ async fn post_bulk_access_collections(
     }
     let data: BulkCollectionAccessData = data.into_inner();
 
+    let scope =
+        collection_grant_scope(&org_id, &headers.user.uuid, None, &data.collection_ids, &data.groups, &data.users);
     let changed = conn
-        .transaction(RevisionScope::organization(&org_id, std::slice::from_ref(&headers.user.uuid)), async || {
+        .transaction(scope, async || {
             let Some(actor_member) = Membership::lock_by_user_and_org(&headers.user.uuid, &org_id, &conn)
                 .await?
                 .filter(|member| member.status == MembershipStatus::Confirmed as i32)
@@ -698,49 +767,23 @@ async fn post_bulk_access_collections(
                 )
             }
 
-            let mut members = Vec::with_capacity(data.users.len());
-            for user in &data.users {
-                let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
-                    err!("User is not part of organization")
-                };
-                members.push(member);
-            }
+            let recipients = collection_grant_recipients(&org_id, &data.users, &conn).await?;
 
             let mut changed = Vec::with_capacity(collections.len());
             for collection in collections {
-                let col_id = collection.uuid.clone();
-                // update collection modification date
-                collection.save(&conn).await?;
-
-                changed.push(col_id.clone());
-
-                for group in &data.groups {
-                    CollectionGroup::new(
-                        col_id.clone(),
-                        group.id.clone(),
-                        group.read_only,
-                        group.hide_passwords,
-                        group.manage,
-                    )
-                    .save(&org_id, &conn)
-                    .await?;
+                // Bulk access changes grants only. Keep the same revision audience without rewriting collection keys.
+                #[cfg(postgresql)]
+                let revisions_only = ACTIVE_DB_TYPE.get() == Some(&DbConnType::Postgresql);
+                #[cfg(not(postgresql))]
+                let revisions_only = false;
+                if revisions_only {
+                    collection.update_users_revision(&conn).await?;
+                } else {
+                    collection.save(&conn).await?;
                 }
-
-                for (user, member) in data.users.iter().zip(&members) {
-                    if member.access_all {
-                        continue;
-                    }
-
-                    CollectionUser::save(
-                        &member.user_uuid,
-                        &col_id,
-                        user.read_only,
-                        user.hide_passwords,
-                        user.manage,
-                        &conn,
-                    )
-                    .await?;
-                }
+                save_group_grants(&org_id, &collection.uuid, &data.groups, &conn).await?;
+                save_direct_grants(&collection.uuid, &data.users, &recipients, &conn).await?;
+                changed.push(collection.uuid);
             }
 
             Ok(changed)
@@ -787,42 +830,51 @@ async fn put_organization_collection_update(
         err!("You cannot edit a collection with the type as DefaultUserCollection.")
     }
 
-    // A former My Items collection is shown by its former owner's email address, its name stays as it is
-    if collection.default_user_collection_email.is_none()
-        && let Some(name) = data.name.filter(|n| !n.trim().is_empty())
-    {
-        collection.name = name;
-    }
-    collection.external_id = data.external_id.filter(|e| !e.trim().is_empty());
+    let scope = collection_grant_scope(
+        &org_id,
+        &headers.user.uuid,
+        Some(&col_id),
+        std::slice::from_ref(&col_id),
+        &data.groups,
+        &data.users,
+    );
+    conn.transaction(scope, async || {
+        #[cfg(postgresql)]
+        let postgres = ACTIVE_DB_TYPE.get() == Some(&DbConnType::Postgresql);
+        #[cfg(not(postgresql))]
+        let postgres = false;
+        if postgres {
+            let Some(current) = Collection::find_by_uuid_and_org(&col_id, &org_id, &conn).await else {
+                err!("Collection not found")
+            };
+            if current.is_default_user_collection() {
+                err!("You cannot edit a collection with the type as DefaultUserCollection.")
+            }
+            collection = current;
+        }
 
-    // In one transaction, since the access is removed and added again row by row: a failure must not leave it half
-    // replaced. Like upstream, the update is only logged once it is stored.
-    conn.transaction(RevisionScope::Collection(col_id.clone(), vec![headers.user.uuid.clone()]), async || {
+        // A former My Items collection keeps its name and displays its former owner's email address.
+        if collection.default_user_collection_email.is_none()
+            && let Some(name) = data.name.filter(|n| !n.trim().is_empty())
+        {
+            collection.name = name;
+        }
+        collection.external_id = data.external_id.filter(|e| !e.trim().is_empty());
+        #[cfg(postgresql)]
+        if postgres {
+            collection.update_metadata(&conn).await?;
+        } else {
+            collection.save(&conn).await?;
+        }
+        #[cfg(not(postgresql))]
         collection.save(&conn).await?;
 
         CollectionGroup::delete_all_by_collection(&col_id, &org_id, &conn).await?;
-
-        for group in data.groups {
-            CollectionGroup::new(col_id.clone(), group.id, group.read_only, group.hide_passwords, group.manage)
-                .save(&org_id, &conn)
-                .await?;
-        }
+        save_group_grants(&org_id, &col_id, &data.groups, &conn).await?;
 
         CollectionUser::delete_all_by_collection(&col_id, &conn).await?;
-
-        for user in data.users {
-            let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
-                err!("User is not part of organization")
-            };
-
-            if member.access_all {
-                continue;
-            }
-
-            CollectionUser::save(&member.user_uuid, &col_id, user.read_only, user.hide_passwords, user.manage, &conn)
-                .await?;
-        }
-        Ok(())
+        let recipients = collection_grant_recipients(&org_id, &data.users, &conn).await?;
+        save_direct_grants(&col_id, &data.users, &recipients, &conn).await
     })
     .await?;
 
@@ -1957,7 +2009,7 @@ async fn edit_member(
     // In one transaction, since the access is removed and added again row by row: a failure must not leave the member
     // half updated. Like upstream, the update is only logged once it is stored.
     conn.transaction(
-        RevisionScope::organization(&org_id, &[headers.user.uuid.clone(), member_to_edit.user_uuid.clone()]),
+        RevisionScope::MemberEdit(org_id.clone(), [headers.user.uuid.clone(), member_to_edit.user_uuid.clone()]),
         async || {
             // Delete all the odd collections, but keep the member's My Items
             CollectionUser::delete_all_but_my_items_by_user_and_org(&member_to_edit.user_uuid, &org_id, &conn).await?;
@@ -3417,15 +3469,13 @@ impl GroupRequest {
         Group::new(org_uuid.clone(), self.name.clone(), self.access_all.unwrap_or(false), self.external_id.clone())
     }
 
-    pub fn update_group(&self, mut group: Group) -> Group {
+    pub fn update_group(&self, group: &mut Group) {
         group.name.clone_from(&self.name);
         if let Some(access_all) = self.access_all {
             group.access_all = access_all;
         }
         // Group Updates do not support changing the external_id
         // These input fields are in a disabled state, and can only be updated/added via ldap_import
-
-        group
     }
 
     /// Validate if all the collections and members belong to the provided organization
@@ -3498,9 +3548,7 @@ async fn post_groups(
     let group = group_request.to_group(&org_id);
     let group_id = group.uuid.clone();
 
-    let response =
-        add_update_group(group, group_request.collections, group_request.users, org_id.clone(), &headers, &conn)
-            .await?;
+    let response = add_update_group(group, group_request, false, &org_id, &headers, &conn).await?;
 
     log_event(
         EventType::GroupCreated,
@@ -3541,17 +3589,7 @@ async fn put_group(
     }
     group_request.validate(&org_id, &conn).await?;
 
-    let updated_group = group_request.update_group(group);
-
-    let response = add_update_group(
-        updated_group,
-        group_request.collections,
-        group_request.users,
-        org_id.clone(),
-        &headers,
-        &conn,
-    )
-    .await?;
+    let response = add_update_group(group, group_request, true, &org_id, &headers, &conn).await?;
 
     log_event(
         EventType::GroupUpdated,
@@ -3569,38 +3607,61 @@ async fn put_group(
 
 async fn add_update_group(
     mut group: Group,
-    collections: Vec<CollectionData>,
-    members: Vec<MembershipId>,
-    org_id: OrganizationId,
+    request: GroupRequest,
+    updating: bool,
+    org_id: &OrganizationId,
     headers: &ManageGroupsHeaders,
     conn: &DbConn,
 ) -> JsonResult {
-    // In one transaction, since the access is removed and added again row by row: a failure must not leave the group
-    // half replaced. Like upstream, the changes are only logged once they are stored.
-    conn.transaction(RevisionScope::organization(&org_id, std::slice::from_ref(&headers.user.uuid)), async || {
+    let scope = RevisionScope::organization(org_id, std::slice::from_ref(&headers.user.uuid));
+    #[cfg(postgresql)]
+    let postgres = ACTIVE_DB_TYPE.get() == Some(&DbConnType::Postgresql);
+    #[cfg(not(postgresql))]
+    let postgres = false;
+    #[cfg(postgresql)]
+    let scope = if postgres {
+        RevisionScope::OrganizationGrants(
+            org_id.clone(),
+            headers.user.uuid.clone(),
+            GrantFence::Group {
+                id: group.uuid.clone(),
+                collections: request.collections.iter().map(|collection| collection.id.clone()).collect(),
+                members: request.users.clone(),
+                access_all: request.access_all == Some(true),
+            },
+        )
+    } else {
+        scope
+    };
+    conn.transaction(scope, async || {
+        if postgres {
+            if updating {
+                let Some(current) = Group::find_by_uuid_and_org(&group.uuid, org_id, conn).await else {
+                    err!("Group not found", "Group uuid is invalid or does not belong to the organization")
+                };
+                group = current;
+            }
+            request.validate(org_id, conn).await?;
+        }
+        if updating {
+            request.update_group(&mut group);
+        }
         group.save(conn).await?;
 
-        CollectionGroup::delete_all_by_group(&group.uuid, &org_id, conn).await?;
-        GroupUser::delete_all_by_group(&group.uuid, &org_id, conn).await?;
+        CollectionGroup::delete_all_by_group(&group.uuid, org_id, conn).await?;
+        GroupUser::delete_all_by_group(&group.uuid, org_id, conn).await?;
 
-        for col_selection in collections {
-            let collection_group = col_selection.to_collection_group(group.uuid.clone());
-            collection_group.save(&org_id, conn).await?;
-        }
-
-        for assigned_member in &members {
-            let user_entry = GroupUser::new(group.uuid.clone(), assigned_member.clone());
-            user_entry.save(conn).await?;
-        }
-        Ok(())
+        let grants = request.collections.iter().map(|collection| collection.to_collection_group(group.uuid.clone()));
+        CollectionGroup::save_under_grant_fence(grants.collect(), org_id, conn).await?;
+        GroupUser::save_under_grant_fence(&group.uuid, &request.users, conn).await
     })
     .await?;
 
-    for assigned_member in members {
+    for assigned_member in request.users {
         log_event(
             EventType::OrganizationUserUpdatedGroups,
             &assigned_member,
-            &org_id,
+            org_id,
             &headers.user.uuid,
             headers.device.atype,
             &headers.ip.ip,
@@ -4549,10 +4610,11 @@ mod tests {
                 assert!(!Collection::can_access_collection(&member, &collection.uuid, &conn).await);
                 assert!(!member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await.unwrap());
             }
-            let group = Group::new(org.uuid.clone(), "Group".into(), true, None);
+            let mut group = Group::new(org.uuid.clone(), "Group".into(), true, None);
             let omitted: GroupRequest =
                 serde_json::from_value(json!({"name":"Group","collections":[],"users":[member.uuid]})).unwrap();
-            assert!(omitted.update_group(group).access_all);
+            omitted.update_group(&mut group);
+            assert!(group.access_all);
         });
     }
 

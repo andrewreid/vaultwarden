@@ -1,0 +1,742 @@
+{
+  "purpose": "Single diagnostic pair, excluded from final acceptance series",
+  "head_binary_phase": "Before removing redundant purge parent relocks",
+  "fixture_limit": "Importer also ran ordinary writes on its own account; corrected for final series",
+  "rows": [
+    {
+      "name": "group",
+      "size": 1000,
+      "pool": 24,
+      "role": "base",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 3452,
+        "start": 3372.498416,
+        "end": 6824.866291
+      },
+      "affected": {
+        "statuses": {
+          "200": 3
+        },
+        "p50": 3525,
+        "p95": 3531,
+        "max": 3531
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 3
+        },
+        "p50": 3424,
+        "p95": 3458,
+        "max": 3458
+      },
+      "outsider": {
+        "statuses": {
+          "200": 55
+        },
+        "p50": 12,
+        "p95": 16,
+        "max": 25
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 0
+      },
+      "lockTimeouts": 0,
+      "hostBusy": 7
+    },
+    {
+      "name": "collection",
+      "size": 1000,
+      "pool": 24,
+      "role": "base",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 7161,
+        "start": 8125.600125,
+        "end": 15286.891583
+      },
+      "affected": {
+        "statuses": {
+          "200": 5,
+          "503": 3
+        },
+        "p50": 1746,
+        "p95": 1848,
+        "max": 1848
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 5,
+          "503": 3
+        },
+        "p50": 1740,
+        "p95": 1781,
+        "max": 1781
+      },
+      "outsider": {
+        "statuses": {
+          "200": 116
+        },
+        "p50": 12,
+        "p95": 14,
+        "max": 14
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 6
+      },
+      "lockTimeouts": 6,
+      "hostBusy": 7
+    },
+    {
+      "name": "bulk access",
+      "size": 1000,
+      "pool": 24,
+      "role": "base",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 5294,
+        "start": 16542.460125,
+        "end": 21836.136625
+      },
+      "affected": {
+        "statuses": {
+          "200": 2,
+          "503": 3
+        },
+        "p50": 137,
+        "p95": 139,
+        "max": 139
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 1,
+          "503": 3
+        },
+        "p50": 136,
+        "p95": 136,
+        "max": 136
+      },
+      "outsider": {
+        "statuses": {
+          "200": 86
+        },
+        "p50": 12,
+        "p95": 13,
+        "max": 14
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 6
+      },
+      "lockTimeouts": 6,
+      "hostBusy": 6
+    },
+    {
+      "name": "group",
+      "size": 2000,
+      "pool": 24,
+      "role": "base",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 6768,
+        "start": 25407.561166,
+        "end": 32175.823708
+      },
+      "affected": {
+        "statuses": {
+          "200": 3,
+          "503": 3
+        },
+        "p50": 1587,
+        "p95": 1647,
+        "max": 1647
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 3,
+          "503": 3
+        },
+        "p50": 1473,
+        "p95": 1506,
+        "max": 1506
+      },
+      "outsider": {
+        "statuses": {
+          "200": 109
+        },
+        "p50": 12,
+        "p95": 14,
+        "max": 19
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 6
+      },
+      "lockTimeouts": 6,
+      "hostBusy": 6
+    },
+    {
+      "name": "collection",
+      "size": 2000,
+      "pool": 24,
+      "role": "base",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 14234,
+        "start": 33507.375333,
+        "end": 47741.387083
+      },
+      "affected": {
+        "statuses": {
+          "200": 6,
+          "503": 6
+        },
+        "p50": 142,
+        "p95": 3716,
+        "max": 3716
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 5,
+          "503": 6
+        },
+        "p50": 3540,
+        "p95": 3646,
+        "max": 3646
+      },
+      "outsider": {
+        "statuses": {
+          "200": 231
+        },
+        "p50": 12,
+        "p95": 14,
+        "max": 18
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 12
+      },
+      "lockTimeouts": 12,
+      "hostBusy": 6
+    },
+    {
+      "name": "bulk access",
+      "size": 2000,
+      "pool": 24,
+      "role": "base",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 10634,
+        "start": 49038.45775,
+        "end": 59672.5165
+      },
+      "affected": {
+        "statuses": {
+          "200": 3,
+          "503": 6
+        },
+        "p50": 128,
+        "p95": 131,
+        "max": 131
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 3,
+          "503": 6
+        },
+        "p50": 96,
+        "p95": 155,
+        "max": 155
+      },
+      "outsider": {
+        "statuses": {
+          "200": 173
+        },
+        "p50": 12,
+        "p95": 14,
+        "max": 15
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 12
+      },
+      "lockTimeouts": 12,
+      "hostBusy": 6
+    },
+    {
+      "name": "group during unrelated import",
+      "size": 2000,
+      "pool": 24,
+      "role": "base",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 16433,
+        "start": 61175.813541,
+        "end": 77608.5095
+      },
+      "affected": {
+        "statuses": {
+          "200": 22,
+          "503": 7
+        },
+        "p50": 153,
+        "p95": 3001,
+        "max": 3042
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 5,
+          "503": 8
+        },
+        "p50": 641,
+        "p95": 3144,
+        "max": 3144
+      },
+      "outsider": {
+        "statuses": {
+          "200": 267
+        },
+        "p50": 12,
+        "p95": 14,
+        "max": 19
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 15
+      },
+      "lockTimeouts": 15,
+      "hostBusy": 6,
+      "import": {
+        "status": 200,
+        "ms": 3183.457209,
+        "start": 60920.682916,
+        "end": 64104.140125
+      }
+    },
+    {
+      "name": "purge",
+      "size": 2000,
+      "pool": 24,
+      "role": "base",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 49036,
+        "start": 79332.4075,
+        "end": 128368.24675
+      },
+      "affected": {
+        "statuses": {
+          "200": 3,
+          "400": 3,
+          "503": 27
+        },
+        "p50": 52,
+        "p95": 60,
+        "max": 60
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 6,
+          "503": 27
+        },
+        "p50": 20,
+        "p95": 1990,
+        "max": 1990
+      },
+      "outsider": {
+        "statuses": {
+          "200": 908
+        },
+        "p50": 4,
+        "p95": 4,
+        "max": 7
+      },
+      "createsCompletedDuringPurge": 2,
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 54
+      },
+      "lockTimeouts": 54,
+      "hostBusy": 11
+    },
+    {
+      "name": "group",
+      "size": 1000,
+      "pool": 24,
+      "role": "head",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 159,
+        "start": 3458.4565,
+        "end": 3617.198042
+      },
+      "affected": {
+        "statuses": {
+          "200": 3
+        },
+        "p50": 199,
+        "p95": 234,
+        "max": 234
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 3
+        },
+        "p50": 90,
+        "p95": 121,
+        "max": 121
+      },
+      "outsider": {
+        "statuses": {
+          "200": 3
+        },
+        "p50": 11,
+        "p95": 13,
+        "max": 13
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 0
+      },
+      "lockTimeouts": 0,
+      "hostBusy": 8
+    },
+    {
+      "name": "collection",
+      "size": 1000,
+      "pool": 24,
+      "role": "head",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 184,
+        "start": 4879.281708,
+        "end": 5063.697042
+      },
+      "affected": {
+        "statuses": {
+          "200": 2
+        },
+        "p50": 135,
+        "p95": 142,
+        "max": 142
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 1
+        },
+        "p50": 78,
+        "p95": 78,
+        "max": 78
+      },
+      "outsider": {
+        "statuses": {
+          "200": 3
+        },
+        "p50": 12,
+        "p95": 12,
+        "max": 12
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 0
+      },
+      "lockTimeouts": 0,
+      "hostBusy": 8
+    },
+    {
+      "name": "bulk access",
+      "size": 1000,
+      "pool": 24,
+      "role": "head",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 99,
+        "start": 6247.899,
+        "end": 6346.505458
+      },
+      "affected": {
+        "statuses": {
+          "200": 2
+        },
+        "p50": 129,
+        "p95": 132,
+        "max": 132
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 1
+        },
+        "p50": 101,
+        "p95": 101,
+        "max": 101
+      },
+      "outsider": {
+        "statuses": {
+          "200": 2
+        },
+        "p50": 9,
+        "p95": 9,
+        "max": 9
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 0
+      },
+      "lockTimeouts": 0,
+      "hostBusy": 10
+    },
+    {
+      "name": "group",
+      "size": 2000,
+      "pool": 24,
+      "role": "head",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 200,
+        "start": 9865.296458,
+        "end": 10065.3125
+      },
+      "affected": {
+        "statuses": {
+          "200": 3
+        },
+        "p50": 248,
+        "p95": 250,
+        "max": 250
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 3
+        },
+        "p50": 91,
+        "p95": 115,
+        "max": 115
+      },
+      "outsider": {
+        "statuses": {
+          "200": 4
+        },
+        "p50": 10,
+        "p95": 12,
+        "max": 12
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 0
+      },
+      "lockTimeouts": 0,
+      "hostBusy": 8
+    },
+    {
+      "name": "collection",
+      "size": 2000,
+      "pool": 24,
+      "role": "head",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 298,
+        "start": 11360.962792,
+        "end": 11658.902042
+      },
+      "affected": {
+        "statuses": {
+          "200": 5
+        },
+        "p50": 140,
+        "p95": 145,
+        "max": 145
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 4
+        },
+        "p50": 85,
+        "p95": 114,
+        "max": 114
+      },
+      "outsider": {
+        "statuses": {
+          "200": 5
+        },
+        "p50": 10,
+        "p95": 12,
+        "max": 12
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 0
+      },
+      "lockTimeouts": 0,
+      "hostBusy": 10
+    },
+    {
+      "name": "bulk access",
+      "size": 2000,
+      "pool": 24,
+      "role": "head",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 246,
+        "start": 12926.946083,
+        "end": 13173.370083
+      },
+      "affected": {
+        "statuses": {
+          "200": 3
+        },
+        "p50": 154,
+        "p95": 163,
+        "max": 163
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 4
+        },
+        "p50": 99,
+        "p95": 107,
+        "max": 107
+      },
+      "outsider": {
+        "statuses": {
+          "200": 4
+        },
+        "p50": 9,
+        "p95": 12,
+        "max": 12
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 0
+      },
+      "lockTimeouts": 0,
+      "hostBusy": 9
+    },
+    {
+      "name": "group during unrelated import",
+      "size": 2000,
+      "pool": 24,
+      "role": "head",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 223,
+        "start": 14633.16475,
+        "end": 14856.237042
+      },
+      "affected": {
+        "statuses": {
+          "200": 3
+        },
+        "p50": 272,
+        "p95": 274,
+        "max": 274
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 3
+        },
+        "p50": 83,
+        "p95": 4960,
+        "max": 4960
+      },
+      "outsider": {
+        "statuses": {
+          "200": 4
+        },
+        "p50": 9,
+        "p95": 11,
+        "max": 11
+      },
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 0
+      },
+      "lockTimeouts": 0,
+      "hostBusy": 7,
+      "import": {
+        "status": 200,
+        "ms": 5105.668416,
+        "start": 14377.987042,
+        "end": 19483.655458
+      }
+    },
+    {
+      "name": "purge",
+      "size": 2000,
+      "pool": 24,
+      "role": "head",
+      "run": "1",
+      "admin": {
+        "status": 200,
+        "ms": 55792,
+        "start": 21110.102208,
+        "end": 76902.461667
+      },
+      "affected": {
+        "statuses": {
+          "200": 2,
+          "400": 3,
+          "503": 30
+        },
+        "p50": 70,
+        "p95": 72,
+        "max": 72
+      },
+      "unaffected": {
+        "statuses": {
+          "200": 771
+        },
+        "p50": 15,
+        "p95": 32,
+        "max": 39
+      },
+      "outsider": {
+        "statuses": {
+          "200": 1054
+        },
+        "p50": 2,
+        "p95": 3,
+        "max": 6
+      },
+      "createsCompletedDuringPurge": 771,
+      "deadlocks": 0,
+      "sqlStates": {
+        "40P01": 0,
+        "55P03": 30
+      },
+      "lockTimeouts": 30,
+      "hostBusy": 11
+    }
+  ]
+}

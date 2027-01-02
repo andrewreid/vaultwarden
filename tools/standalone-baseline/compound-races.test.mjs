@@ -168,7 +168,7 @@ test("DB-06 an absent direct grant cannot revoke a group edit past its authoriza
         a.proxy.clear();
         const blocked = async () => {
             const rows = await a.proxy.query("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' " +
-                "AND query LIKE 'SELECT%users_organizations%FOR NO KEY UPDATE%'");
+                `AND query LIKE '%FROM "users_organizations"%'`);
             return Number(rows[0]?.[0]) > 0;
         };
         const { until } = await import("./lib.mjs");
@@ -266,9 +266,9 @@ async function authorityFixture(t) {
     return { a, b, bApplication, owner, ownerB, member, org, collection, membership, group, cipher };
 }
 
-async function writeMustFence(t, fixture, pattern, write, revoke) {
+async function writeMustFence(t, fixture, pattern, write, revoke, options) {
     const { a, b } = fixture;
-    const hold = a.proxy.interrupt("hold", pattern);
+    const hold = a.proxy.interrupt("hold", pattern, options);
     const writing = write();
     let revoking;
     let settled = false;
@@ -294,9 +294,9 @@ test("DB-06 held writes fence direct group member and collection revocations", n
         await t.test(kind, async (t) => {
             const f = await authorityFixture(t);
             const { owner, ownerB, member, org, collection, membership, group, cipher } = f;
-            if (kind !== "direct") await owner.ok("PUT", `/api/organizations/${org}/collections/${collection}`, {
-                name: encrypted("group only"), externalId: null, users: [],
-                groups: [{ id: group.id, readOnly: false, hidePasswords: false, manage: false }],
+            await owner.ok("PUT", `/api/organizations/${org}/collections/${collection}`, {
+                name: encrypted("one grant"), externalId: null, users: kind === "direct" ? [{ id: membership }] : [],
+                groups: kind === "direct" ? [] : [{ id: group.id, readOnly: false, hidePasswords: false, manage: false }],
             });
             const revoke = {
                 direct: () => ownerB.call("PUT", `/api/organizations/${org}/collections/${collection}`, {
@@ -467,7 +467,7 @@ test("DB-06 PostgreSQL membership lock timeout returns temporary failure and per
             const response = route === "member revoke"
                 ? await ownerB.call("PUT", `/api/organizations/${org}/users/${membership}/revoke`)
                 : await ownerB.call("POST", `/api/organizations/${org}/groups`, {
-                    name: "lock timeout group", externalId: null, users: [], collections: [],
+                    name: "lock timeout group", externalId: null, users: [membership], collections: [],
                 });
             assert.equal(response.status, 503, route);
             assert.deepEqual(response.body, { error: "temporarily_unavailable" });
@@ -539,7 +539,7 @@ test("DB-06 authority fence cost at 1000 and 5000 organization members", needsPo
         const memberB = Object.assign(b.recorder.device(member.account, member.name), { id: member.id, token: member.token });
         await writeMustFence(t, f, /^INSERT INTO "groups"/, change,
             () => memberB.call("PUT", `/api/ciphers/${cipher.id}`, login("after large fence", { organizationId: org })));
-        t.diagnostic(`administrative fence: ${size} membership rows plus one organization row; group change n=7 p50=${timings[3].toFixed(1)} max=${timings[6].toFixed(1)}ms; concurrent editor waits and succeeds`);
+        t.diagnostic(`organization has ${size} memberships; group change n=7 p50=${timings[3].toFixed(1)} max=${timings[6].toFixed(1)}ms; affected editor waits and succeeds`);
     });
 });
 
@@ -1210,4 +1210,263 @@ test("DB-06 demotion restoration and ownership policy provision My Items atomica
         assert.deepEqual(await sql(a.recorder.server, `SELECT count(*) FROM collections WHERE org_uuid='${org}'
             AND default_user_uuid=(SELECT user_uuid FROM users_organizations WHERE uuid='${membership}')`), ["1"]);
     });
+});
+
+test("DB-08 grant replacement fences affected writers and permits other imports", needsPostgres, async (t) => {
+    for (const kind of ["group", "collection", "bulk access"]) await t.test(kind, async (t) => {
+        const f = await authorityFixture(t);
+        const { a, b, owner, member, org, membership, collection, group, cipher } = f;
+        const independent = await signUp(b.recorder, "independent-importer");
+        const { id: other } = await owner.ok("POST", `/api/organizations/${org}/collections`, {
+            name: encrypted("untouched"), users: [], groups: [],
+        });
+        const [otherMember] = await join(owner, org, [other], [independent]);
+        await owner.ok("PUT", `/api/organizations/${org}/collections/${other}`, {
+            name: encrypted("untouched"), users: [{ id: otherMember, manage: true }], groups: [],
+        });
+        const editor = Object.assign(b.recorder.device(member.account, member.name), { id: member.id, token: member.token });
+        const grant = { id: membership, readOnly: false };
+        const action = {
+            group: () => owner.call("PUT", `/api/organizations/${org}/groups/${group.id}`, {
+                name: "group replacement", users: [membership], collections: [{ id: collection, readOnly: true }, { id: collection }],
+            }),
+            collection: () => owner.call("PUT", `/api/organizations/${org}/collections/${collection}`, {
+                name: encrypted("collection replacement"), users: [grant, { ...grant, readOnly: true }], groups: [],
+            }),
+            "bulk access": () => owner.call("POST", `/api/organizations/${org}/collections/bulk-access`, {
+                collectionIds: [collection], users: [grant, { ...grant, readOnly: true }], groups: [],
+            }),
+        }[kind];
+        let affected;
+        let settled = false;
+        const trips = await a.proxy.record(async () => {
+            const response = await held(t, a.proxy, kind === "group" ? /^INSERT INTO "groups_users"/ : /^INSERT INTO "users_collections"/,
+                action, async () => {
+                    affected = editor.call("PUT", `/api/ciphers/${cipher.id}`,
+                        login("affected editor", { organizationId: org })).finally(() => { settled = true; });
+                    await Promise.race([
+                        until("affected editor waits at its membership", async () => {
+                            const [count] = await sql(b.recorder.server, `SELECT count(*) FROM pg_stat_activity
+                                WHERE application_name = '${f.bApplication}' AND wait_event_type = 'Lock'
+                                  AND query LIKE '%FOR NO KEY UPDATE%'`);
+                            return Number(count) > 0;
+                        }, 4_000),
+                        affected.then(({ status }) => { throw new Error(`affected editor overtook grant commit: ${status}`); }),
+                    ]);
+                    await independent.ok("POST", `/api/ciphers/import-organization?organizationId=${org}`, {
+                        ...importData(1), collections: [{ id: other, name: encrypted("untouched") }],
+                        collectionRelationships: [{ key: 0, value: 0 }],
+                    });
+                    assert.equal(settled, false, "affected editor stayed fenced while the other importer committed");
+                });
+            assert.equal(response.status, 200);
+        });
+        assertAdministrativeOrder(trips);
+        const result = await affected;
+        assert.equal(result.status, kind === "group" ? 200 : 400);
+        if (kind === "group") {
+            assert.deepEqual(await sql(a.recorder.server, `SELECT read_only FROM collections_groups
+                WHERE collections_uuid='${collection}' AND groups_uuid='${group.id}'`), ["f"]);
+        } else {
+            assert.deepEqual(await sql(a.recorder.server, `SELECT uc.read_only FROM users_collections uc
+                JOIN users_organizations m ON m.user_uuid=uc.user_uuid
+                WHERE m.uuid='${membership}' AND uc.collection_uuid='${collection}'`), ["t"]);
+            assert.equal(trips.filter((trip) => trip.kind === "execute" && /FROM "users_organizations".*FOR NO KEY UPDATE/s.test(trip.sql)).length, 1);
+            if (kind === "collection") {
+                const metadata = trips.find(({ kind, sql }) => kind === "execute" && /^UPDATE "collections"/.test(sql));
+                assert.match(metadata?.sql ?? "", /^UPDATE "collections" SET "name" = .*"external_id" = .* WHERE /);
+                assert.doesNotMatch(metadata.sql, /SET .*"(org_uuid|default_user_uuid)"/);
+            }
+        }
+    });
+});
+
+test("DB-08 purge keeps post-selection creates and shares linked", needsPostgres, async (t) => {
+    const f = await authorityFixture(t);
+    const { a, b, owner, member, org, membership, collection, cipher } = f;
+    const editor = Object.assign(b.recorder.device(member.account, member.name), { id: member.id, token: member.token });
+    const personal = await member.ok("POST", "/api/ciphers", login("share during purge"));
+    for (const policy of [3, 5]) await owner.ok("PUT", `/api/organizations/${org}/policies/${policy}`, {
+        policy: { enabled: true, data: null }, metadata: { defaultUserCollectionName: encrypted("My Items") },
+    });
+    const [myItems] = await sql(a.recorder.server, `SELECT c.uuid FROM collections c JOIN users_organizations m
+        ON c.org_uuid=m.org_uuid AND c.default_user_uuid=m.user_uuid WHERE m.uuid='${membership}'`);
+    const kept = await member.ok("POST", "/api/ciphers/create", {
+        cipher: login("protected with shared link", { organizationId: org }), collectionIds: [myItems, collection],
+    });
+    let created, selectedEdit;
+    const trips = await a.proxy.record(async () => {
+        const response = await held(t, a.proxy, /^DELETE FROM "ciphers"/,
+            () => owner.call("POST", `/api/ciphers/purge?organizationId=${org}`, { masterPasswordHash: PASSWORD_HASH }),
+            async () => {
+            created = await editor.ok("POST", "/api/ciphers/create", {
+                cipher: login("created after selection", { organizationId: org }), collectionIds: [collection],
+            });
+            await editor.ok("PUT", `/api/ciphers/${personal.id}/share`, {
+                cipher: login("shared after selection", { organizationId: org }), collectionIds: [collection],
+            });
+            selectedEdit = editor.call("PUT", `/api/ciphers/${cipher.id}`,
+                login("cannot resurrect", { organizationId: org }));
+            await Promise.race([
+                until("selected edit waits on purge cipher", async () => {
+                    const [count] = await sql(b.recorder.server, `SELECT count(*) FROM pg_stat_activity
+                        WHERE application_name='${f.bApplication}' AND wait_event_type='Lock' AND query LIKE '%ciphers%'`);
+                    return Number(count) > 0;
+                }, 4_000),
+                selectedEdit.then(({ status }) => { throw new Error(`selected edit overtook purge: ${status}`); }),
+            ]);
+            });
+        assert.equal(response.status, 200);
+    });
+    const snapshots = trips.filter(({ kind, sql }) => kind === "execute" &&
+        /FROM "ciphers" WHERE .*"organization_uuid".* ORDER BY "ciphers"\."uuid"(?: ASC)? FOR UPDATE/.test(sql));
+    assert.equal(snapshots.length, 1, "purge locks the complete cipher snapshot in UUID order before deleting companions");
+    assert.ok(!trips.some(({ kind, sql }) => kind === "execute" && /^SELECT "ciphers"\."uuid" FROM "ciphers".*FOR UPDATE/s.test(sql)),
+        "purge does not relock each parent after locking its snapshot");
+    assert.equal((await selectedEdit).status, 400);
+    for (const [id, expected] of [[created.id, [collection]], [personal.id, [collection]], [kept.id, [myItems]], [cipher.id, []]]) {
+        assert.deepEqual(await sql(a.recorder.server, `SELECT collection_uuid FROM ciphers_collections WHERE cipher_uuid='${id}'`), expected);
+    }
+});
+
+test("DB-08 bulk access waits for a grantless organization-wide writer and revises the new reader", needsPostgres, async (t) => {
+    const f = await authorityFixture(t);
+    const { a, owner, ownerB, member, membership, org, collection } = f;
+    const reader = await signUp(a.recorder, "new-reader");
+    const [recipient] = await join(owner, org, [], [reader]);
+    await sql(a.recorder.server, `UPDATE users_organizations SET access_all=true WHERE uuid='${membership}'`);
+    await sql(a.recorder.server, `DELETE FROM users_collections WHERE collection_uuid='${collection}'
+        AND user_uuid=(SELECT user_uuid FROM users_organizations WHERE uuid='${membership}')`);
+    await sql(a.recorder.server, `DELETE FROM groups_users WHERE users_organizations_uuid='${membership}'`);
+    const before = await reader.ok("GET", "/api/accounts/revision-date");
+    await writeMustFence(t, f, /(?:^SELECT "users"\."uuid".*FOR NO KEY UPDATE|^UPDATE "users")/s,
+        () => member.call("POST", "/api/ciphers/create", {
+            cipher: login("grantless writer's item", { organizationId: org }), collectionIds: [collection],
+        }),
+        () => ownerB.call("POST", `/api/organizations/${org}/collections/bulk-access`, {
+            collectionIds: [collection], users: [{ id: recipient }], groups: [],
+        }));
+    assert.ok(await reader.ok("GET", "/api/accounts/revision-date") > before);
+    assert.ok((await sync(reader)).ciphers.some(({ name }) => name === encrypted("grantless writer's item")));
+});
+
+test("DB-08 deletion of an empty collection drains a writer creating its first link", needsPostgres, async (t) => {
+    const f = await authorityFixture(t);
+    const { a, owner, ownerB, member, org, membership } = f;
+    const { id: destination } = await owner.ok("POST", `/api/organizations/${org}/collections`, {
+        name: encrypted("empty for deletion"), users: [{ id: membership }], groups: [],
+    });
+    await writeMustFence(t, f, /^INSERT INTO "ciphers_collections"/,
+        () => member.call("POST", "/api/ciphers/create", {
+            cipher: login("formerly empty destination", { organizationId: org }), collectionIds: [destination],
+        }),
+        () => ownerB.call("DELETE", `/api/organizations/${org}/collections/${destination}`));
+    assert.deepEqual(await sql(a.recorder.server, `SELECT count(*) FROM ciphers_collections WHERE collection_uuid='${destination}'`), ["0"]);
+    assert.equal((await member.call("POST", "/api/ciphers/create", {
+        cipher: login("removed destination", { organizationId: org }), collectionIds: [destination],
+    })).status, 400);
+});
+
+test("DB-08 bulk access leaves collection keys untouched in the opposite link order", needsPostgres, async (t) => {
+    const f = await authorityFixture(t);
+    const { a, b, owner, ownerB, org, collection } = f;
+    const { id: other } = await owner.ok("POST", `/api/organizations/${org}/collections`, {
+        name: encrypted("other destination"), users: [], groups: [],
+    });
+    const grant = { id: f.membership, manage: true };
+    const trips = await b.proxy.record(async () => {
+        await writeMustFence(t, f, /^INSERT INTO "ciphers_collections"/,
+            () => owner.call("POST", `/api/ciphers/import-organization?organizationId=${org}`, {
+                ...importData(2),
+                collections: [{ id: collection, name: encrypted("first") }, { id: other, name: encrypted("second") }],
+                collectionRelationships: [{ key: 0, value: 0 }, { key: 1, value: 1 }],
+            }),
+            () => ownerB.call("POST", `/api/organizations/${org}/collections/bulk-access`, {
+                collectionIds: [other, collection], users: [grant], groups: [],
+            }), { skip: 1 });
+    });
+    assertAdministrativeOrder(trips);
+    assert.ok(!trips.some(({ kind, sql }) => kind === "execute" && /^(?:INSERT INTO|UPDATE) "collections"\s/.test(sql)),
+        "bulk access may write grants and revisions, but it must not take a collection write lock");
+    assert.deepEqual(await sql(a.recorder.server, `SELECT count(*) FROM ciphers_collections WHERE collection_uuid='${other}'`), ["1"]);
+});
+
+test("DB-08 group replacement plans from the state after waiting for the gate", needsPostgres, async (t) => {
+    const f = await authorityFixture(t);
+    const { a, b, owner, ownerB, member, membership, org, cipher } = f;
+    const { id: group } = await owner.ok("POST", `/api/organizations/${org}/groups`, {
+        name: "concurrent group", users: [], collections: [],
+    });
+    const path = `/api/organizations/${org}/groups/${group}`;
+    const commit = a.proxy.interrupt("hold", /^COMMIT/);
+    const add = owner.call("PUT", path, { name: "add member", users: [membership], collections: [] });
+    const changing = b.proxy.interrupt("hold", /^INSERT INTO "groups"/);
+    let remove, writing;
+    try {
+        await Promise.race([commit.held, add.then(({ status }) => { throw new Error(`group add missed commit barrier: ${status}`); })]);
+        remove = ownerB.call("PUT", path, { name: "remove member", users: [], collections: [] });
+        await Promise.race([
+            until("second group edit waits for the gate", async () => {
+                const [count] = await sql(b.recorder.server, `SELECT count(*) FROM pg_stat_activity
+                    WHERE application_name='${f.bApplication}' AND wait_event_type='Lock' AND query LIKE '%FROM "organizations"%'`);
+                return Number(count) > 0;
+            }, 4_000),
+            remove.then(({ status }) => { throw new Error(`second group edit overtook the gate: ${status}`); }),
+        ]);
+        a.proxy.clear();
+        await Promise.race([changing.held, remove.then(({ status }) => { throw new Error(`group edit missed write barrier: ${status}`); })]);
+        writing = member.call("PUT", `/api/ciphers/${cipher.id}`, login("formerly assigned member", { organizationId: org }));
+        await Promise.race([
+            until("newly visible old group member is fenced", async () => {
+                const [count] = await sql(a.recorder.server, `SELECT count(*) FROM pg_stat_activity
+                    WHERE wait_event_type='Lock' AND query LIKE '%WITH authority AS MATERIALIZED%'`);
+                return Number(count) > 0;
+            }, 4_000),
+            writing.then(({ status }) => { throw new Error(`old group member escaped the fence: ${status}`); }),
+        ]);
+    } finally {
+        a.proxy.clear();
+        b.proxy.clear();
+    }
+    for (const request of [add, remove, writing]) assert.equal((await request).status, 200);
+    assert.deepEqual(await sql(a.recorder.server, `SELECT count(*) FROM groups_users WHERE groups_uuid='${group}'`), ["0"]);
+});
+
+test("DB-08 access-all group changes keep the broad membership fence", needsPostgres, async (t) => {
+    const f = await authorityFixture(t);
+    const { owner, ownerB, member, org, cipher } = f;
+    const request = { name: "access all", users: [], collections: [], accessAll: true };
+    const create = () => ownerB.call("POST", `/api/organizations/${org}/groups`, request);
+    const write = () => member.call("PUT", `/api/ciphers/${cipher.id}`, login("fenced by access-all change", { organizationId: org }));
+    await writeMustFence(t, f, /^INSERT INTO "ciphers"/, write, create);
+    const added = await owner.ok("POST", `/api/organizations/${org}/groups`, request);
+    await writeMustFence(t, f, /^INSERT INTO "ciphers"/, write,
+        () => ownerB.call("PUT", `/api/organizations/${org}/groups/${added.id}`, { ...request, accessAll: false }));
+});
+
+test("DB-08 purge does not revise the organization for post-selection My Items", needsPostgres, async (t) => {
+    const f = await authorityFixture(t);
+    const { a, b, owner, member, org, membership, collection } = f;
+    const observer = await signUp(b.recorder, "purge-unaffected-observer");
+    await join(owner, org, [], [observer]);
+    for (const policy of [3, 5]) await owner.ok("PUT", `/api/organizations/${org}/policies/${policy}`, {
+        policy: { enabled: true, data: null }, metadata: { defaultUserCollectionName: encrypted("My Items") },
+    });
+    const [myItems] = await sql(a.recorder.server, `SELECT c.uuid FROM collections c JOIN users_organizations m
+        ON c.org_uuid=m.org_uuid AND c.default_user_uuid=m.user_uuid WHERE m.uuid='${membership}'`);
+    const editor = Object.assign(b.recorder.device(member.account, member.name), { id: member.id, token: member.token });
+    let created, before;
+    const response = await held(t, a.proxy,
+        /^SELECT "ciphers_collections".*INNER JOIN "collections".*"default_user_uuid" IS NOT NULL/s,
+        () => owner.call("POST", `/api/ciphers/purge?organizationId=${org}`, { masterPasswordHash: PASSWORD_HASH }),
+        async () => {
+            created = await editor.ok("POST", "/api/ciphers/create", {
+                cipher: login("post-selection protected item", { organizationId: org }), collectionIds: [myItems, collection],
+            });
+            before = await observer.ok("GET", "/api/accounts/revision-date");
+        });
+    assert.equal(response.status, 200);
+    assert.equal(await observer.ok("GET", "/api/accounts/revision-date"), before);
+    assert.deepEqual((await sql(a.recorder.server, `SELECT collection_uuid FROM ciphers_collections
+        WHERE cipher_uuid='${created.id}' ORDER BY collection_uuid`)), [myItems, collection].sort());
 });

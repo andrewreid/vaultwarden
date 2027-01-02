@@ -1445,6 +1445,25 @@ impl Membership {
         .await
     }
 
+    #[cfg(postgresql)]
+    pub(crate) async fn collection_grant_recipients(
+        org: &OrganizationId,
+        members: &[MembershipId],
+        conn: &DbConn,
+    ) -> Result<Vec<(MembershipId, UserId, bool)>, Error> {
+        db_run! { conn:
+            postgresql {
+                users_organizations::table
+                    .filter(users_organizations::org_uuid.eq(org))
+                    .filter(users_organizations::uuid.eq_any(members))
+                    .select((users_organizations::uuid, users_organizations::user_uuid, users_organizations::access_all))
+                    .load::<(MembershipId, UserId, bool)>(conn)
+            }
+            mysql, sqlite { let _ = conn; unreachable!("PostgreSQL grant batch") }
+        }
+        .map_res("Error resolving direct grant recipients")
+    }
+
     // Get all users which are either owner or admin, or a manager which can manage/access all
     // A Custom member with Edit any collection is not listed: the Admin Console sends this list back when a collection
     // is saved, which would assign them to it for good, while the others are skipped there for their access_all.

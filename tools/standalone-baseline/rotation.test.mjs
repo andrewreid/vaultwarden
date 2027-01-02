@@ -11,7 +11,7 @@ import { startRelay } from "./bus-01-relay.mjs";
 import { pushSkip } from "./bus-01-scenario.mjs";
 import { refusal } from "./bus-04-scenario.mjs";
 import { admin, sql, withRowLock } from "./database.mjs";
-import { EXTERNAL_URL, Recorder, Server, until } from "./lib.mjs";
+import { EXTERNAL_URL, PASSWORD_HASH, Recorder, Server, until } from "./lib.mjs";
 import { MailSink } from "./mail.mjs";
 import { MysqlProxy } from "./mysql-proxy.mjs";
 import { PostgresProxy } from "./pg-proxy.mjs";
@@ -830,5 +830,42 @@ describe("a key rotation and another session", { ...ownServer, concurrency: 5 },
             await vault.snapshot();
             assert.equal((await vault.device.login(vault.masterPasswordHash)).status, 200);
         }
+    });
+});
+
+test("DB-08 organization purge and another member rotation serialize in both orders", needsPostgres, async (t) => {
+    for (const rotationFirst of [false, true]) await t.test(rotationFirst ? "rotation first" : "purge first", async (t) => {
+        const { server, proxy, recorder } = await start(t);
+        const vault = await Vault.create(recorder, "purge-rotation");
+        const collection = await vault.collection();
+        const item = await vault.device.ok("POST", "/api/ciphers/create", {
+            cipher: vault.sharedItemData("purged organization item"), collectionIds: [collection],
+        });
+        const replica = await start(t, { RSA_KEY_FILENAME: join(server.dataFolder, "rsa_key") });
+        const rotating = await vault.session("rotating", replica.recorder);
+        const rotation = await vault.keyRotation(rotating);
+        const purge = () => vault.owner.device.call("POST", `/api/ciphers/purge?organizationId=${vault.organizationId}`,
+            { masterPasswordHash: PASSWORD_HASH });
+        const held = rotationFirst ? replica.proxy : proxy;
+        const fault = held.interrupt("hold", rotationFirst ? /^SELECT .* FROM "users" .* FOR NO KEY UPDATE/s : /^DELETE FROM "ciphers"/);
+        let first, second;
+        try {
+            first = rotationFirst ? rotation.send() : purge();
+            await Promise.race([fault.held, first.then(({ status }) => { throw new Error(`missed purge/rotation barrier: ${status}`); })]);
+            second = rotationFirst ? purge() : rotation.send();
+            await pause(150);
+        } finally { held.clear(); }
+        const answers = await Promise.all([first, second]);
+        assert.deepEqual(answers.map(({ status }) => status), rotationFirst ? [409, 200] : [200, 200]);
+        if (rotationFirst) {
+            // Purge revised this member after the rotation request authenticated: its old snapshot must be refused.
+            await vault.snapshot();
+            assert.equal((await rotating.login(vault.masterPasswordHash)).status, 200);
+            const fresh = await vault.keyRotation(rotating);
+            assert.equal((await fresh.send()).status, 200);
+            fresh.done();
+        } else rotation.done();
+        await vault.snapshot();
+        assert.deepEqual(await sql(server, `SELECT count(*) FROM ciphers WHERE uuid='${item.id}'`), ["0"]);
     });
 });

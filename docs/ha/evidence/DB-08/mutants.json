@@ -1,0 +1,544 @@
+[
+  {
+    "mutant": "ignore-stale-revision",
+    "result": "killed",
+    "test": "cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "assertion failed: validate_cipher_update(&cipher, &data, &headers, &conn,"
+    ]
+  },
+  {
+    "mutant": "second-resolution-conflicts",
+    "result": "killed",
+    "test": "cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "assertion failed: validate_cipher_update(&cipher, &data, &headers, &conn,"
+    ]
+  },
+  {
+    "mutant": "clock-may-regress",
+    "result": "killed",
+    "test": "cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "assertion failed: cipher.updated_at.and_utc().timestamp_millis() >"
+    ]
+  },
+  {
+    "mutant": "edit-overwrites-count",
+    "result": "killed",
+    "test": "stale_send_models_cannot_lose_counts_or_consume_invalid_sends",
+    "phase": "initial scope implementation"
+  },
+  {
+    "mutant": "disabled-counted",
+    "result": "killed",
+    "test": "stale_send_models_cannot_lose_counts_or_consume_invalid_sends",
+    "phase": "initial scope implementation"
+  },
+  {
+    "mutant": "expired-counted",
+    "result": "killed",
+    "test": "stale_send_models_cannot_lose_counts_or_consume_invalid_sends",
+    "phase": "initial scope implementation"
+  },
+  {
+    "mutant": "deleted-counted",
+    "result": "killed",
+    "test": "stale_send_models_cannot_lose_counts_or_consume_invalid_sends",
+    "phase": "initial scope implementation"
+  },
+  {
+    "mutant": "stale-counter-increment",
+    "result": "killed",
+    "test": "stale_send_models_cannot_lose_counts_or_consume_invalid_sends",
+    "phase": "initial scope implementation"
+  },
+  {
+    "mutant": "one-extra-use",
+    "result": "killed",
+    "test": "stale_send_models_cannot_lose_counts_or_consume_invalid_sends",
+    "phase": "initial scope implementation"
+  },
+  {
+    "mutant": "ignore-maximum",
+    "result": "killed",
+    "test": "Send use is at most once",
+    "binary_sha256": "3d6e9b4aab6a6735212485645b20d5c582063ec888823cedc9bce935bead7074",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+    ]
+  },
+  {
+    "mutant": "bulk-no-transaction",
+    "result": "killed",
+    "test": "bulk deletion restoration",
+    "binary_sha256": "f13d66084701006cc75c7c819785e2b0b3adbdf75011c452a7f61e3176bb3480",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: PUT /api/ciphers/delete: 500 \"<!DOCTYPE html>\\n<html lang=\\\"en\\\">\\n<head>\\n    <meta charset=\\\"utf-8\\\">\\n    <meta name=\\\"color-scheme\\\" content=\\\"light dark\\\">\\n    <title>500 Internal Server Error</title>\\n</head>\\n<body align=\\\"center\\\">\\n    <div role=\\\"main\\\" align=\\\"center\\\">\\n        <h1>500: Internal Server Error</h1>\\n        <p>The"
+    ]
+  },
+  {
+    "mutant": "skip-folder-companion",
+    "result": "killed",
+    "test": "compound create and edit",
+    "binary_sha256": "8d401dea0f976d8f941350b1010f0990cc24840d1c6c88dce2e2a8e5770be166",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: fault must fail the request: 200"
+    ]
+  },
+  {
+    "mutant": "skip-favorite-companion",
+    "result": "killed",
+    "test": "compound create and edit",
+    "binary_sha256": "eafc3ef50f592b86e34fa0e0e8b9635ca098af79297d1e004f41e3d9c93f9ea2",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: fault must fail the request: 200"
+    ]
+  },
+  {
+    "mutant": "skip-attachment-metadata",
+    "result": "killed",
+    "test": "compound create and edit",
+    "binary_sha256": "6b80fc5b79ab972b12e29483920bf4684a443f33466e5f5246f05547475b4a8e",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: fault must fail the request: 200"
+    ]
+  },
+  {
+    "mutant": "absent-direct-grant-unfenced",
+    "result": "killed",
+    "test": "DB-06 an absent direct grant",
+    "binary_sha256": "9635241695cd6ad1dd5636d5f63abb5194b0abe5525582dd31a5653e31b751c6",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: restriction passed the held authorization (200)"
+    ]
+  },
+  {
+    "mutant": "purge-stale-personal-owner",
+    "result": "killed",
+    "test": "DB-06 waiting purges",
+    "binary_sha256": "678aee7caf6f5737bafeebf9b13dc72fa2ed2fcea200d755a7924940607c7681",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: GET /api/ciphers/f7f045e4-339a-4efe-aedd-aa4397107111: 400 {\"error\":\"\",\"errorModel\":{\"message\":\"Cipher doesn't exist\",\"object\":\"error\"},\"error_description\":\"\",\"exceptionMessage\":null,\"exceptionStackTrace\":null,\"innerExceptionMessage\":null,\"message\":\"Cipher doesn't exist\",\"object\":\"error\",\"validationErrors\":{\"\":[\"Cipher doesn't exist\"]}}"
+    ]
+  },
+  {
+    "mutant": "edit-trashed-item",
+    "result": "killed",
+    "test": "revocation and deletion fence later edits",
+    "binary_sha256": "6e9b09e87179adbb5c4c909796fa109ca25322cc5cc07145eeefa788cf0ce130",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+    ]
+  },
+  {
+    "mutant": "editor-membership-fence",
+    "result": "killed",
+    "test": "DB-06 held writes fence",
+    "binary_sha256": "7724f66eb50e33a708a80b470be62e5b4eb6312016653e202659b5db4c62d9bd",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: revocation did not wait: 200"
+    ]
+  },
+  {
+    "mutant": "admin-membership-fence",
+    "result": "killed",
+    "test": "DB-06 held writes fence",
+    "binary_sha256": "b18ee2a54ded06b4aa26f4984ea669bc043c6fb8f928902b72a2bb1178f3c429",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: revocation did not wait: 200"
+    ]
+  },
+  {
+    "mutant": "membership-insertion-parent-gate",
+    "result": "killed",
+    "test": "DB-06 a new administrative membership waits",
+    "binary_sha256": "a2eae748157439bfab22dcdf7484a2ea8895f2a46badc072a61603ee35d874d5",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: revocation did not wait: 200"
+    ]
+  },
+  {
+    "mutant": "destination-authority-fence",
+    "result": "killed",
+    "test": "DB-06 destination collection authority",
+    "binary_sha256": "4c29471e7e77bf344d959dc5b75c16d4eeb7e4fe9fa03e122cf60188be79c609",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: revocation did not wait: 200"
+    ]
+  },
+  {
+    "mutant": "folder-assignment-fence",
+    "result": "killed",
+    "test": "DB-06 folder references",
+    "binary_sha256": "7f368889400773c8ee1fd5b6f1ff2f13f439c8dfe9f8ab0942260cdc82f217be",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: revocation did not wait: 200"
+    ]
+  },
+  {
+    "mutant": "bulk-collection-permission",
+    "result": "killed",
+    "test": "bulk collection routes",
+    "binary_sha256": "eb0ae6d6524fe481a38917cef385d0fd7720a2e4416d7da1de5cf8a6a77fa035",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+    ]
+  },
+  {
+    "mutant": "bulk-collection-order",
+    "result": "killed",
+    "test": "DB-06 bulk share move",
+    "binary_sha256": "5b2d9173b7a5e78046341bdb8fcc8f402345009013d4c560b30409f0a462cbef",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:"
+    ]
+  },
+  {
+    "mutant": "bulk-share-order",
+    "result": "killed",
+    "test": "DB-06 bulk share move",
+    "binary_sha256": "03913dc6169fdafe69690ff7d501947327336ce0a496447f80c7dda72d3765f0",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:"
+    ]
+  },
+  {
+    "mutant": "bulk-share-ownership",
+    "result": "killed",
+    "test": "DB-06 bulk share requires",
+    "binary_sha256": "99e115cc41bbc4c11385f61cdce85ab29df9f3174e1f503b8ada0ec49bf877ce",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+    ]
+  },
+  {
+    "mutant": "attachment-reservation-reload",
+    "result": "killed",
+    "test": "DB-06 upload reloads",
+    "binary_sha256": "773a60c9937a18a110287eb11e5bde00d3b2efd4da91d8c1b8b0adfe3cb0fec8",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+    ]
+  },
+  {
+    "mutant": "partial-access-check",
+    "result": "killed",
+    "test": "DB-06 partial updates and attachment deletion",
+    "binary_sha256": "116b63d33bf31afe489263567581b6269f93642c602b1afc678c17728624949c",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+    ]
+  },
+  {
+    "mutant": "attachment-delete-access-check",
+    "result": "killed",
+    "test": "DB-06 partial updates and attachment deletion",
+    "binary_sha256": "f961606f68873f1db5018ce1892615a44431d3586dcf5e2bec26a922593b0d90",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+    ]
+  },
+  {
+    "mutant": "save-confirmed-membership",
+    "result": "survived",
+    "test": "DB-06 waiting saves and empty-item imports",
+    "binary_sha256": "469c846ced5efe373165e2adc32ea0fa2ee5ad71a935139f74333aa3c44053b5",
+    "assessment": "Current API paths also require confirmed status in can_edit_any_collection, has_custom_permission, write accessibility, or the enclosing collection-bearing coordinator under the same membership fence.",
+    "phase": "initial scope implementation"
+  },
+  {
+    "mutant": "import-confirmed-membership",
+    "result": "killed",
+    "test": "DB-06 waiting saves and empty-item imports",
+    "binary_sha256": "2809b2d1525381040c02497cd26b89078fa813daffa64cc5e52b31d3884e97d5",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: import"
+    ]
+  },
+  {
+    "mutant": "personal-purge-byte-cleanup",
+    "result": "killed",
+    "test": "DB-06 personal purge removes",
+    "binary_sha256": "a45c3460e5632cbf374a31b026cc1e6309397e2fb794b275a33f8b823b38cafb",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Missing expected rejection."
+    ]
+  },
+  {
+    "mutant": "mysql-bulk-org-recipient-prelock",
+    "result": "killed",
+    "test": "DB-06 partial updates and attachment deletion",
+    "binary_sha256": "d2ceaf450a1bafc55c18e8fa951de4c869ccbc2ea0b049d21caf9d5a9ef019df",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: PUT /api/ciphers/delete: 400 {\"error\":\"\",\"errorModel\":{\"message\":\"The users affected by this change were not all locked. Please retry the request.\",\"object\":\"error\"},\"error_description\":\"\",\"exceptionMessage\":null,\"exceptionStackTrace\":null,\"innerExceptionMessage\":null,\"message\":\"The users affected by this change were not all locked. Please r"
+    ]
+  },
+  {
+    "mutant": "trash-purge-deadline-recheck",
+    "result": "killed",
+    "test": "DB-06 scheduled purges recheck",
+    "binary_sha256": "3abc2bf796076e4399daa905f3a38f16734ee0b30f5358e2b786e95b1ffa2804",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: GET /api/ciphers/608389c6-325c-419b-b7ce-091a1893f7a3: 400 {\"error\":\"\",\"errorModel\":{\"message\":\"Cipher doesn't exist\",\"object\":\"error\"},\"error_description\":\"\",\"exceptionMessage\":null,\"exceptionStackTrace\":null,\"innerExceptionMessage\":null,\"message\":\"Cipher doesn't exist\",\"object\":\"error\",\"validationErrors\":{\"\":[\"Cipher doesn't exist\"]}}"
+    ]
+  },
+  {
+    "mutant": "send-purge-deadline-recheck",
+    "result": "killed",
+    "test": "DB-06 scheduled purges recheck",
+    "binary_sha256": "a978bbaf02aa3c73da2906aa9b560f7af2ac37f348150313fd2617fd40f91c1b",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: GET /api/sends/9e944e11-6f16-4804-8239-af385d175fc0: 404 {\"error\":\"\",\"errorModel\":{\"message\":\"Resource not found.\",\"object\":\"error\"},\"error_description\":\"\",\"exceptionMessage\":null,\"exceptionStackTrace\":null,\"innerExceptionMessage\":null,\"message\":\"Resource not found.\",\"object\":\"error\",\"validationErrors\":{\"\":[\"Resource not found.\"]}}"
+    ]
+  },
+  {
+    "mutant": "bulk-cleanup-continues",
+    "result": "killed",
+    "test": "DB-06 bulk byte cleanup",
+    "binary_sha256": "a82ec8bc8fd9c8dda3f302cd7a29e9c201f9af820af8c955fc443d9e66645446",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: cleanup failure cannot suppress committed events"
+    ]
+  },
+  {
+    "mutant": "send-cleanup-emits-delete",
+    "result": "killed",
+    "test": "DB-06 bulk byte cleanup",
+    "binary_sha256": "1992d8c331a982fc2b95384eaac5426cb251c95a3238a8d0f24d80f48c8f21b3",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: notifications through the folder marker"
+    ]
+  },
+  {
+    "mutant": "bulk-access-intermediate-commit",
+    "result": "killed",
+    "test": "DB-06 bulk collection access updates",
+    "binary_sha256": "9d759daf7bbec4078f03e93edb1c927cf7b204f5b7e174b07c4cb178fd18ceeb",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:"
+    ]
+  },
+  {
+    "mutant": "db08-bulk-writes-collection",
+    "result": "killed",
+    "test": "DB-08 bulk access leaves collection keys untouched",
+    "binary_sha256": "9f6dddd2627933e0440d0955a13f343fd885aea8c3f8c5297acb107e24ff5adb",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: bulk access may write grants and revisions, but it must not take a collection write lock"
+    ]
+  },
+  {
+    "mutant": "db08-widen-grants",
+    "result": "killed",
+    "test": "DB-08 grant replacement fences",
+    "binary_sha256": "160f060642af96d2b0b6f613459ac6c3d77ba008a6c9136e212b37b1090c1a92",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: POST /api/ciphers/import-organization?organizationId=e118938a-16ff-4d3e-b81c-8d4c98810e30: 503 {\"error\":\"temporarily_unavailable\"}",
+      "Error: POST /api/ciphers/import-organization?organizationId=4cbe73df-fec6-448a-b649-60cd052d291b: 503 {\"error\":\"temporarily_unavailable\"}"
+    ]
+  },
+  {
+    "mutant": "db08-miss-old-group",
+    "result": "killed",
+    "test": "DB-08 group replacement plans",
+    "binary_sha256": "7da7e121782442c3a05dcb05d816d63d93b26bce95e647536dccdd9d69a411aa",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: old group member escaped the fence: 200"
+    ]
+  },
+  {
+    "mutant": "db08-miss-old-direct",
+    "result": "killed",
+    "test": "DB-06 held writes fence",
+    "binary_sha256": "2c14cae31efa6b9d16bcdb51b01e6ccf03b32ab9687d0a273392beb2559e06dd",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: revocation did not wait: 200"
+    ]
+  },
+  {
+    "mutant": "db08-miss-wide-writer",
+    "result": "killed",
+    "test": "DB-08 bulk access waits for a grantless",
+    "binary_sha256": "4a9add0bedc9a6bd5e929f508da904fafaf2a351b65ba728ea64b20a2269eda9",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: revocation did not wait: 200"
+    ]
+  },
+  {
+    "mutant": "db08-drop-direct-revision",
+    "result": "killed",
+    "test": "DB-08 bulk access waits for a grantless",
+    "binary_sha256": "a09f29b1884824349881289c68f83e56a3d389c6bd8404adecf0b1fcd8653244",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:"
+    ]
+  },
+  {
+    "mutant": "db08-first-direct-wins",
+    "result": "killed",
+    "test": "DB-08 grant replacement fences",
+    "binary_sha256": "75c3f62b7d7dd5c643b01eb3516fd5344c30891f808b2f215930d5a555d5c056",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+    ]
+  },
+  {
+    "mutant": "db08-first-group-grant-wins",
+    "result": "killed",
+    "test": "DB-08 grant replacement fences",
+    "binary_sha256": "a272acca2387b65d12b37b68defefa052f2fae45d817cff50b46aeae0b98eb1c",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:"
+    ]
+  },
+  {
+    "mutant": "db08-skip-access-all-fallback",
+    "result": "killed",
+    "test": "DB-08 access-all group changes",
+    "binary_sha256": "1e197f882bee44d817c2d31bbdb4261d536e3c8702dca9eb7e8269bfb3805027",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "Error: revocation did not wait: 200"
+    ]
+  },
+  {
+    "mutant": "db08-widen-mysql-member-edit",
+    "result": "killed",
+    "test": "DB-08 InnoDB disjoint member edits",
+    "binary_sha256": "6a71ca34b5bee6bf7155dfb13c89fc057446e4e1fd9b8d31e4aca809b908eb10",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: disjoint edit waited for a row lock: users\tPRIMARY\t'cd870503-2723-4962-b093-93fab45d17ab'\t'cd870503-2723-4962-b093-93fab45d17ab', users\tPRIMARY\t'5947973b-64b7-409c-b9b4-35b503b63923'\t'5947973b-64b7-409c-b9b4-35b503b63923'"
+    ]
+  },
+  {
+    "mutant": "db08-mysql-index-scan",
+    "result": "killed",
+    "test": "DB-08 InnoDB disjoint member edits",
+    "binary_sha256": "7c72105a6f34588bc20d712739439b49456405b8d2475d81d20439d021baea48",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: disjoint edit waited for a row lock: users\tPRIMARY\t'0110c1ae-e48c-4c7b-b701-5d23801814b9'\t'0110c1ae-e48c-4c7b-b701-5d23801814b9', users\tPRIMARY\t'0110c1ae-e48c-4c7b-b701-5d23801814b9'\t'0110c1ae-e48c-4c7b-b701-5d23801814b9', users\tPRIMARY\t'0110c1ae-e48c-4c7b-b701-5d23801814b9'\t'0110c1ae-e48c-4c7b-b701-5d23801814b9'"
+    ]
+  },
+  {
+    "mutant": "db08-collection-key-upsert",
+    "result": "killed",
+    "test": "DB-08 grant replacement fences",
+    "binary_sha256": "d1da3ea80dfd8d61d1211eda662660ef0d8c3fd2a4706eaef90bdaae7137694c",
+    "phase": "initial scope implementation",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /^UPDATE \"collections\" SET \"name\" = .*\"external_id\" = .* WHERE /. Input:"
+    ]
+  },
+  {
+    "mutant": "purge-revoked-owner",
+    "result": "killed",
+    "test": "DB-06 waiting purges",
+    "binary_sha256": "7c1fc034d70720000704d03ca6188df537cd5c693650f751c7ddedae584ebe10",
+    "phase": "after redundant purge lock removal",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+    ]
+  },
+  {
+    "mutant": "org-purge-authority-fence",
+    "result": "killed",
+    "test": "DB-06 organization purge keeps",
+    "binary_sha256": "04c72d926ce86028745eb4b307efc597d41433536a1cf95da936692c4abe4f1e",
+    "phase": "after redundant purge lock removal",
+    "failure_excerpt": [
+      "Error: revocation did not wait: 200"
+    ]
+  },
+  {
+    "mutant": "db08-purge-lock-all",
+    "result": "killed",
+    "test": "DB-08 purge keeps post-selection",
+    "binary_sha256": "345d787ea64d9caf3c6e1ae84e20c8dcf54c8c2b5d0d00e7c247bfc8e926984c",
+    "phase": "after redundant purge lock removal",
+    "failure_excerpt": [
+      "Error: POST /api/ciphers/create: 503 {\"error\":\"temporarily_unavailable\"}"
+    ]
+  },
+  {
+    "mutant": "db08-purge-relock-parents",
+    "result": "killed",
+    "test": "DB-08 purge keeps post-selection",
+    "binary_sha256": "48de160c7289f12061d26f3b20a42f2f9ca70dc533b77b469afe93616d3ea495",
+    "phase": "after redundant purge lock removal",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: purge does not relock each parent after locking its snapshot"
+    ]
+  },
+  {
+    "mutant": "db08-purge-global-revision",
+    "result": "killed",
+    "test": "DB-08 purge does not revise",
+    "binary_sha256": "f0d68611d16781f9750c8825e7bf684a1d138fb03d71ccd1a0d1a61102c2ce82",
+    "phase": "after redundant purge lock removal",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+    ]
+  },
+  {
+    "mutant": "db08-purge-global-cleanup",
+    "result": "killed",
+    "test": "DB-08 purge keeps post-selection",
+    "binary_sha256": "4ade1498f4bb6dfa62be583c776bf5d399725f29a5f9f27c6c883a13ea0f96c7",
+    "phase": "after redundant purge lock removal",
+    "failure_excerpt": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:"
+    ]
+  },
+  {
+    "mutant": "db08-purge-no-cipher-fence",
+    "result": "killed",
+    "test": "DB-08 purge keeps post-selection",
+    "binary_sha256": "d3cf7b8caabf4d4029270d392e0e5c40764ef08bd4802df85bdabe1729ce4113",
+    "phase": "after redundant purge lock removal",
+    "failure_excerpt": [
+      "Error: selected edit overtook purge: 200"
+    ]
+  }
+]
