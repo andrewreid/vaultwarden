@@ -119,7 +119,12 @@ async fn an_upload_whose_folder_cannot_be_synced_is_not_acknowledged() {
 
 /// As OpenDAL reports an answer of S3 that it has no kind for
 fn answer(status: &str) -> opendal::Error {
-    opendal::Error::new(ErrorKind::Unexpected, "S3Error { code: \"Other\" }")
+    answer_of_kind(ErrorKind::Unexpected, status)
+}
+
+/// As OpenDAL reports an answer of S3 whose code it knows, which decides the kind whatever the status is
+fn answer_of_kind(kind: ErrorKind, status: &str) -> opendal::Error {
+    opendal::Error::new(kind, "S3Error { code: \"Other\" }")
         .with_context("uri", "http://localhost/bucket/item/file")
         .with_context("response", format!("Parts {{ status: {status}, version: HTTP/1.1, headers: {{}} }}"))
 }
@@ -158,7 +163,19 @@ pub(in crate::storage) fn failures() -> Vec<(&'static str, opendal::Error, Failu
             error(ErrorKind::PermissionDenied).with_context("service_operation", "RemoveStagedFile"),
             Unavailable,
         ),
+        // Answers of S3 whose code decides the kind
+        ("412 PreconditionFailed", answer_of_kind(ErrorKind::ConditionNotMatch, "412"), Exists),
+        ("409 PreconditionFailed", answer_of_kind(ErrorKind::ConditionNotMatch, "409"), Unavailable),
+        ("409 NoSuchBucket", answer_of_kind(ErrorKind::ConfigInvalid, "409"), Unavailable),
+        ("500 PreconditionFailed", answer_of_kind(ErrorKind::ConditionNotMatch, "500"), Unavailable),
+        ("500 NoSuchBucket", answer_of_kind(ErrorKind::ConfigInvalid, "500"), Unavailable),
+        ("200 PreconditionFailed", answer_of_kind(ErrorKind::ConditionNotMatch, "200"), Unavailable),
+        ("404 NoSuchBucket", answer_of_kind(ErrorKind::ConfigInvalid, "404"), Refused),
+        ("403 AccessDenied", answer_of_kind(ErrorKind::PermissionDenied, "403"), Refused),
         // Answers of S3 without a kind
+        ("408", answer("408"), Unavailable),
+        ("429", answer("429"), Unavailable),
+        ("599", answer("599"), Unavailable),
         ("409 with another code", answer("409"), Unavailable),
         ("412 with another code", answer("412"), Unavailable),
         ("the multipart upload is gone, perhaps completed", answer("404"), Unavailable),
@@ -167,7 +184,7 @@ pub(in crate::storage) fn failures() -> Vec<(&'static str, opendal::Error, Failu
         ("no such method", answer("405"), Refused),
         ("no length", answer("411"), Refused),
         ("too large for the server", answer("413"), Refused),
-        ("not implemented", answer("501"), Refused),
+        ("not implemented", answer("501"), Unavailable),
         ("a status that is not known", answer("418"), Unavailable),
         // Errors of the system: of the final rename, which are all permanent, and of a folder that is created
         ("timeout", caused_by(io::ErrorKind::TimedOut), Unavailable),

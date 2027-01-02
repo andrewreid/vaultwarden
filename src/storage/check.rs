@@ -64,6 +64,14 @@ impl Root {
         }
     }
 
+    fn warn_unreachable(&self) {
+        warn!(
+            "File storage for {} could not be checked, it is temporarily unavailable. For S3 the credentials can also be \
+            missing, which looks the same. Uploads answer 503 until the check passes. It is repeated in the background.",
+            self.setting
+        );
+    }
+
     /// Returns whether the verdict is final.
     async fn check(&self) -> Result<bool, String> {
         let verdict = match CONFIG.storage_path(&self.path_type) {
@@ -106,11 +114,7 @@ pub(crate) async fn at_start() -> Result<(), String> {
             local.push(root.setting);
         }
         if !root.check().await? {
-            warn!(
-                "File storage for {} could not be checked, it is temporarily unavailable. Uploads answer 503 until the \
-                check passes. It is repeated in the background.",
-                root.setting
-            );
+            root.warn_unreachable();
             unreachable.push(root);
         }
     }
@@ -143,7 +147,10 @@ async fn repeat(mut unreachable: Vec<&'static Root>) {
         for root in unreachable {
             match root.check().await {
                 Ok(true) => {}
-                Ok(false) => remaining.push(root),
+                Ok(false) => {
+                    root.warn_unreachable();
+                    remaining.push(root);
+                }
                 Err(message) => error!("{message} Uploads stay unavailable, and the next start will fail."),
             }
         }

@@ -72,13 +72,12 @@ export async function startupDrills(t, { root, release, prepared, settings, unav
     });
 
     await t.test("storage that isn't capable", { skip: !S3 && process.getuid?.() === 0 && "folder permissions don't stop root" }, async () => {
-        const inFolder = (folder, operation, outcome = "denied") => (asked, key) => asked === operation && key.startsWith(folder) ? outcome : undefined;
+        const inFolder = (folder, operation) => (asked, key) => asked === operation && key.startsWith(folder) ? "denied" : undefined;
         const cases = S3 ? [
             ["ignored", { mode: "unconditional" }, "ATTACHMENTS_FOLDER", REPLACED],
             ["completion", { mode: "unconditional-complete" }, "ATTACHMENTS_FOLDER", "a second multipart completion replaced an existing object"],
             ["replaced", { mode: "replace" }, "ATTACHMENTS_FOLDER", REPLACED],
             ["write", { refuse: inFolder("attachments", "PUT") }, "ATTACHMENTS_FOLDER", REFUSED],
-            ["condition", { refuse: inFolder("attachments", "PUT", "unsupported") }, "ATTACHMENTS_FOLDER", REFUSED],
             ["sends", { refuse: inFolder("sends", "PUT") }, "SENDS_FOLDER", REFUSED],
             ["delete", { refuse: inFolder("attachments", "DELETE") }, "ATTACHMENTS_FOLDER", REFUSED, 1],
             ["abort", { refuse: inFolder("attachments", "ABORT") }, "ATTACHMENTS_FOLDER", REFUSED, 1],
@@ -135,14 +134,16 @@ export async function startupDrills(t, { root, release, prepared, settings, unav
         const expectGated = async (own) => {
             for (const answer of await Promise.all([...reservations(own), ...uploads(own)])) unavailable(answer, "during the outage");
         };
+        const warnings = ({ log }, setting) => log.split(`File storage for ${setting} could not be checked, it is temporarily unavailable. ` +
+            "For S3 the credentials can also be missing").length - 1;
         const files = { returns: await storage("returns"), late: await storage("late") };
         const servers = {};
         await Promise.all(Object.entries(files).map(async ([name, { store }]) => {
-            // A 409 isn't an answer to the question either, whatever its code is
-            const outcome = name === "late" ? "contended" : "error";
-            store.refuse = (operation) => WRITES.includes(operation) ? outcome : undefined;
+            // A 409 or a 5xx isn't an answer to the question, whatever its code is
+            const [attachments, sends] = name === "late" ? ["undecided", "contended"] : ["no bucket, 500", "error"];
+            store.refuse = (operation, key) => !WRITES.includes(operation) ? undefined : key.startsWith("attachments/") ? attachments : sends;
             servers[name] = await start(name, files[name]);
-            assert.match(servers[name].log, /File storage for SENDS_FOLDER could not be checked, it is temporarily unavailable/);
+            for (const setting of ["ATTACHMENTS_FOLDER", "SENDS_FOLDER"]) assert.equal(warnings(servers[name], setting), 1, servers[name].log);
             await expectGated(device(servers[name]));
         }));
 
@@ -155,7 +156,9 @@ export async function startupDrills(t, { root, release, prepared, settings, unav
         assert.deepEqual([download.status, Buffer.from(await download.arrayBuffer())], [200, fill("o")]);
 
         store.refuse = undefined;
-        Object.assign(files.late.store, { refuse: undefined, mode: "unconditional" });
+        // One of its folders stays unavailable
+        Object.assign(files.late.store, { refuse: (operation, key) => WRITES.includes(operation) && key.startsWith("attachments/") ? "undecided" : undefined,
+            mode: "unconditional" });
         await Promise.all([
             (async () => {
                 await until("the check passes by itself", () => servers.returns.log.includes(passed("SENDS_FOLDER")), 25_000);
@@ -171,6 +174,7 @@ export async function startupDrills(t, { root, release, prepared, settings, unav
                 const { late } = servers;
                 await until("the check fails", () => late.log.includes(failed("SENDS_FOLDER", REPLACED)), 25_000);
                 assert.ok(late.log.includes("Uploads stay unavailable, and the next start will fail."));
+                assert.equal(warnings(late, "ATTACHMENTS_FOLDER"), 2, "each check that fails to decide is logged");
                 assert.ok(late.pid, "the server keeps running");
             })(),
         ]);

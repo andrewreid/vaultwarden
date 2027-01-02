@@ -53,12 +53,15 @@ impl Failure {
     /// Only what proves a refusal is one. OpenDAL's own "permanent" doesn't: it also says so for each failure of the final
     /// rename, and for a 409, which means that the store did not decide.
     pub(super) fn of(error: &opendal::Error) -> Self {
-        if error.is_temporary() {
+        let status = http_status(error);
+        // OpenDAL lets a code in the answer that it knows decide the kind, whatever the status is: a 409 or a 500 with
+        // `PreconditionFailed` becomes `ConditionNotMatch`. So the status comes first
+        if error.is_temporary() || status.is_some_and(|status| matches!(status, 408 | 409 | 429 | 500..=599)) {
             return Self::Unavailable;
         }
         match error.kind() {
-            // 412, or the file exists. OpenDAL has this kind only for the condition of the caller, never for a 409
-            ErrorKind::ConditionNotMatch => Self::Exists,
+            // Only a 412 says that the store evaluated the condition. A local folder has no status, there the file exists
+            ErrorKind::ConditionNotMatch if status.is_none_or(|status| status == 412) => Self::Exists,
             ErrorKind::Unsupported => Self::Unsupported,
             // OpenDAL reports this after the file was published, if only the staged name of it is left
             _ if error.to_string().contains("service_operation: RemoveStagedFile") => Self::Unavailable,
@@ -67,7 +70,12 @@ impl Failure {
             | ErrorKind::ConfigInvalid
             | ErrorKind::IsADirectory
             | ErrorKind::NotADirectory => Self::Refused,
-            ErrorKind::Unexpected if is_refused_by_system(error) || is_refused_by_server(error) => Self::Refused,
+            // 401, 403 and 404 have a kind of their own
+            ErrorKind::Unexpected
+                if is_refused_by_system(error) || matches!(status, Some(301 | 400 | 405 | 411 | 413)) =>
+            {
+                Self::Refused
+            }
             _ => Self::Unavailable,
         }
     }
@@ -94,14 +102,9 @@ pub(super) fn is_refusal(error: &io::Error) -> bool {
     )
 }
 
-/// Whether an S3 server answered with a status that says that it won't take the request. 401, 403 and 404 have a kind of
-/// their own. OpenDAL has the status only in the text of the error.
-fn is_refused_by_server(error: &opendal::Error) -> bool {
-    error
-        .to_string()
-        .split_once("response: Parts { status: ")
-        .and_then(|(_, rest)| rest.get(..3))
-        .is_some_and(|status| matches!(status, "301" | "400" | "405" | "411" | "413" | "501"))
+/// The status that an S3 server answered with. OpenDAL has it only in the text of the error, before the answer itself.
+fn http_status(error: &opendal::Error) -> Option<u16> {
+    error.to_string().split_once("response: Parts { status: ")?.1.get(..3)?.parse().ok()
 }
 
 /// In HA mode a storage that is unavailable answers like any other dependency. Standalone it stays a 400.

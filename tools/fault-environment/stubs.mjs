@@ -211,7 +211,10 @@ function forward(endpoint, request, body, response) {
 // How a held request can be refused, without an effect
 const OUTCOMES = { error: [500, "InternalError"], denied: [403, "AccessDenied"], conflict: [409, "ConditionalRequestConflict"],
     // As other stores answer it, with a code that the client library doesn't know
-    contended: [409, "Conflict"], unsupported: [501, "NotImplemented"] };
+    contended: [409, "Conflict"], unsupported: [501, "NotImplemented"],
+    // With codes that the client library takes for final, whatever the status is
+    undecided: [409, "PreconditionFailed"], "no bucket, 409": [409, "NoSuchBucket"],
+    broken: [500, "PreconditionFailed"], "no bucket, 500": [500, "NoSuchBucket"] };
 
 export async function s3Stub(upstream) {
     const real = upstream && new ObjectStore(upstream);

@@ -135,28 +135,30 @@ answer stays that of the first error. There is no fallback to another way of wri
 
 In HA mode a failed query in U1, U2, U6, in the quota sums, and in the lookup of a deletion is an outage. For the storage, **only an error that
 proves a refusal is answered as one. Everything else is an outage**, also if nothing is known about it: 503, and the object stays as it is. What
-OpenDAL calls permanent isn't such a proof. It says so for each failure of the final rename, and for most 409. This is the whole table, `Failure` in
+OpenDAL calls permanent isn't such a proof. It says so for each failure of the final rename, and for most 409. Nor is its
+kind: it takes that from the code in the answer if it knows the code, whatever the status is, so a 500 with `PreconditionFailed` looks like a 412. **The HTTP status comes first.** This is the whole table, `Failure` in
 [storage/upload.rs](../../src/storage/upload.rs), from what the services of OpenDAL 0.60 for S3 and folders return while they publish:
 
 | OpenDAL reports | From | It means | Answer | Startup check |
 | --- | --- | --- | --- | --- |
-| Anything marked temporary | 429, 499, 500, 502 to 504, `SlowDown`, `RequestTimeout`, connections, timeouts, most errors of the system | Outage | 503 | Unreachable |
-| `ConditionNotMatch` | 412 `PreconditionFailed`, or the file exists | **Something is at the key** | 400 `File has already been uploaded.` | Incapable, except for the second writer, where it is required |
+| Anything with the status 408, 409, 429 or 5xx, whatever its kind and code are | `ConditionalRequestConflict`, `OperationAborted`, and also `PreconditionFailed` or `NoSuchBucket` with such a status | The store didn't decide, or an outage | 503 | Unreachable |
+| Anything marked temporary | 499, `SlowDown`, `RequestTimeout`, connections, timeouts, most errors of the system | Outage | 503 | Unreachable |
+| `ConditionNotMatch`, with the status 412 or from a local folder | `PreconditionFailed`, or the file exists | **Something is at the key** | 400 `File has already been uploaded.` | Incapable, except for the second writer, where it is required |
 | `Unsupported` | `EINVAL`, `ENOSYS`, `EOPNOTSUPP` of the conditional rename | Can't be done | 400 | Incapable |
 | `PermissionDenied`, `ConfigInvalid`, `NotFound`, `NotADirectory`, `IsADirectory` | 401, 403, 404, `NoSuchBucket`, no S3 in the build, `EACCES`, `ENOENT`, `ENOTDIR`, `EISDIR` | Refused | 400 | Incapable |
-| `Unexpected`, with the status 301, 400, 405, 411, 413 or 501 | Another region, an invalid request, a store without the header or the operation | Refused | 400 | Incapable |
+| `Unexpected`, with the status 301, 400, 405, 411 or 413 | Another region, or an invalid request | Refused | 400 | Incapable |
 | `Unexpected`, caused by an error of the system about the folder: `EXDEV`, `EACCES`, `EEXIST`, `ENOTDIR`, `EISDIR`, `EMLINK`, `ENAMETOOLONG`, `EFBIG`, `EINVAL`, `ENOTSUP` | The final rename, and the folders that OpenDAL creates when it is set up | Refused | 400 | Incapable |
-| `Conflict`, or `Unexpected` with the status 409 | `ConditionalRequestConflict`, `OperationAborted`, or any other code | The store didn't decide | 503 | Unreachable |
 | `Unexpected`, caused by any other error of the system | Full disk, quota, timeout, `EROFS`, `EIO`, `ESTALE` at the final rename | Outage | 503 | Unreachable |
 | Any error about the staged file that is left after a hard link | Not on Linux | It **was** published | 503 | Unreachable |
-| Anything else | `NoSuchUpload` for a completion, which may have been done, `ChecksumMismatch`, 412 with another code, no credentials | Unknown | 503 | Unreachable |
+| Anything else | `NoSuchUpload` for a completion, which may have been done, `ChecksumMismatch`, 412 with another code, `PreconditionFailed` with another status, no credentials | Unknown | 503 | Unreachable |
 
-**How a create-only conflict is told from any other 409.** The loser's 400 needs the kind `ConditionNotMatch`. OpenDAL has it only if the store evaluated the
-condition of this request and found it false, so something is at the key for certain. A 409 says that another request was in the way and that the condition was not
-decided: the key can be empty, and the same upload can succeed later. It never becomes `ConditionNotMatch`, whatever its code is, and never "already uploaded".
+**How a create-only conflict is told from any other 409.** The loser's 400 needs the status 412, or `EEXIST` from a local folder. Only then was the
+condition of this request evaluated and found false, so something is at the key. A 409 says that another request was in the way and that the condition was not
+decided: the key can be empty, and the same upload can succeed later. With the code `PreconditionFailed` OpenDAL does report it as `ConditionNotMatch`, so the kind alone isn't enough. A 409 is never "already uploaded".
 
-OpenDAL has the status only in the text of its error, in the part that it writes itself before the answer of the store. It is used only to recognize a refusal, so if that text
-changes, a refusal becomes an outage and not the other way round. Missing credentials are an outage, since OpenDAL reports the same if the service that issues them can't be reached. Credentials that the
+OpenDAL has the status only in the text of its error, in the part that it writes itself before the answer of the store. If that text
+changes, only the kind is left, and a 409 or 500 with one of those codes would be a refusal again. Drills 13 and 17 send such answers through the real client, so they fail then. A 501 is an outage like any other 5xx: a store that answers
+it to `If-None-Match` leaves the server running without uploads, and doesn't end it with exit code 12. Missing credentials are an outage, since OpenDAL reports the same if the service that issues them can't be reached. Credentials that the
 store rejects are a refusal. An item folder that is a mount of its own is `EXDEV`.
 
 A folder that can't be synced, and a file in `TMP_FOLDER` that can't be read, are 503 too. Access helpers that swallow an error can still turn an outage into a refusal, but never into a write or a removal.
@@ -242,7 +244,7 @@ of a folder has 60 seconds.
 | --- | --- | --- | --- |
 | **Capable** | All as required. If only the removal in step 5 fails temporarily there is a warning | Serves | Ends |
 | **Incapable** | B succeeds, the object isn't A, the operation or the sync isn't supported, or a [proven refusal](#failures), also for the abort, the deletion, and the folders that have to be created | **Exit code 12** | Logged once. **The server keeps running**, reservations and uploads stay 503, and the next start exits |
-| **Unreachable** | Any other error, such as a 409 or a disk that is too full to create `.incomplete`, or the time limit | Serves. Reservations and uploads to that folder answer 503. Links, downloads and deletions are not held back | Checked again after 15 seconds, then doubling up to 300 |
+| **Unreachable** | Any other error, such as a 409 or a disk that is too full to create `.incomplete`, or the time limit | Serves. Reservations and uploads to that folder answer 503. Links, downloads and deletions are not held back. A warning says so, and names missing S3 credentials as a possible cause | Checked again after 15 seconds, then doubling up to 300, with the same warning each time |
 
 A late verdict doesn't stop the server, because that would take the vault down on all replicas at once for something that only uploads need. The verdict of each folder is `file_storage` in
 the `ha` object of the admin diagnostics: `verified`, `not verified yet` or `incapable`.
@@ -396,11 +398,11 @@ VW_BASELINE_FILE_STORAGE=s3 node --test tools/standalone-baseline/fil-03.test.mj
 | 10 | An upload killed after its checks, before and after the commit of the confirmation | `SIGKILL` at the statement |
 | 11 | Each deletion cut at its commit, killed before and after its bytes, and with bytes that can't be removed | Proxy, `DELETE` held, 500, 403, folder permissions |
 | 12 | Bytes first, on purpose. No path asks S3 to delete before its commit | Bytes removed by the test, then the commit is cut |
-| 13 | The startup check | Eight stores that aren't capable, folders that can't be written, an outage with 500 and one with a 409 of an unknown code, and a kill during the check |
+| 13 | The startup check | Seven stores that aren't capable, folders that can't be written, outages with 500 and 409, each also with a code that OpenDAL takes for final, and a kill during the check |
 | 14 | Each leftover is removed twice, and by several at once | – |
 | 15 | The row is deleted during the upload, by attachment, item, purge and Send deletion | Upload held before its publication |
 | 16 | The item is moved, shared or rotated during the upload. Nothing is removed if the uploader can't lock it any more | Same, and the owner changed in SQL |
-| 17 | Each dependency in turn: 503 with its header and body, and no row changes. 400 for a refusal | Proxy, and 500, 501, 403 and 409 from S3, the last with two codes |
+| 17 | Each dependency in turn: 503 with its header and body, and no row changes. 400 for a refusal | Proxy, and 403, 409, 500 and 501 from S3, 409 and 500 also with the codes `PreconditionFailed` and `NoSuchBucket` |
 | 18 | Standalone is unchanged: requests to S3, sizes, replacement, hints | None. The build before this change and this one also sent the same SQL to PostgreSQL and the same requests to S3 for 27 uploads, reservations, shares and deletions |
 | 19 | S3 handles a request after its process died: refused if something is there, Unreferenced after a deletion | Request released after the kill |
 
