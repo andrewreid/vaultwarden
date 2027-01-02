@@ -1,0 +1,182 @@
+{
+  "base": "ac8d68d1",
+  "runtime": "Apple container",
+  "database_resources": {
+    "cpus": 2,
+    "memory": "2 GiB",
+    "one_at_a_time": true
+  },
+  "database_versions": {
+    "postgresql": "18.7",
+    "mysql": "9.7.4",
+    "mariadb": "12.3.3"
+  },
+  "build": {
+    "features": "sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode",
+    "dev_debug": 0,
+    "max_jobs": 4
+  },
+  "rust_units": {
+    "features": "sqlite,mysql,postgresql",
+    "passed": 310,
+    "failed": 0,
+    "ignored": 68
+  },
+  "clippy": {
+    "all_targets": true,
+    "warnings": "denied",
+    "result": "passed",
+    "repeated_after_purge_relock_change": "passed"
+  },
+  "correctness": {
+    "postgresql-db06-db08": {
+      "tests": 114,
+      "pass": 110,
+      "fail": 0,
+      "skipped": 4,
+      "log_sha256": "565fb83be363f46457cc87ba95d0064a811adb228ea0ec182fa08391ba193333"
+    },
+    "postgresql-snapshot-revision": {
+      "tests": 27,
+      "pass": 27,
+      "fail": 0,
+      "skipped": 0,
+      "log_sha256": "453ab859a6556e67d58478c1057c1c5bdfcc2b26468e7e41547087825615ea37"
+    },
+    "mysql-db06-db08-innodb": {
+      "tests": 96,
+      "pass": 41,
+      "fail": 0,
+      "skipped": 55,
+      "log_sha256": "324b307989bf42ebfb055f1eeff532439e9b0a8f0be45c4966e9e125d41c48a5"
+    },
+    "mysql-statement": {
+      "tests": 35,
+      "pass": 25,
+      "fail": 0,
+      "skipped": 10,
+      "log_sha256": "b2c836710f88d78dc604e3dfc2d4bbf33c88866a77a39a17a5fb23e02d2d0baa"
+    },
+    "mariadb-innodb": {
+      "tests": 41,
+      "pass": 29,
+      "fail": 0,
+      "skipped": 12,
+      "log_sha256": "1af9b5f5eb7a2488c1102264e9aefc9d5d3f46ed9ff853e8c0d723d8dc52d29f"
+    },
+    "mariadb-statement": {
+      "tests": 35,
+      "pass": 25,
+      "fail": 0,
+      "skipped": 10,
+      "log_sha256": "4494464186cd10df8b4a3741558210f335114e994659288121feff56bf646bbd"
+    },
+    "sqlite-db06": {
+      "tests": 80,
+      "pass": 37,
+      "fail": 0,
+      "skipped": 43,
+      "log_sha256": "ee928fae6268e05439511410f084488ba045e7f3bf20580d5ebf39bf0314bbb7"
+    },
+    "two-replica-compound": {
+      "tests": 1,
+      "pass": 1,
+      "fail": 0,
+      "skipped": 0,
+      "log_sha256": "abf8403a42e63095a460859c7440049e8df7dba3b0e5bf29c39c8b061d906e23"
+    },
+    "s3-mutation-control": {
+      "tests": 1,
+      "pass": 1,
+      "fail": 0,
+      "skipped": 0,
+      "log_sha256": "6defcdde06bf3dccf1d5423c9fe438371802a48383672c7a0837763ba4396de7"
+    },
+    "postgresql-after-purge-relock": {
+      "tests": 115,
+      "pass": 111,
+      "fail": 0,
+      "skipped": 4
+    },
+    "mysql-db06-after-purge-relock": {
+      "tests": 80,
+      "pass": 37,
+      "fail": 0,
+      "skipped": 43
+    },
+    "sqlite-db06-after-purge-relock": {
+      "tests": 80,
+      "pass": 37,
+      "fail": 0,
+      "skipped": 43
+    }
+  },
+  "source_sha256": {
+    "src/api/core/organizations.rs": "56bc980dde0214584c9b86812a2a9b2fb864c3bc1b235b3a8c3f8fabbd268270",
+    "src/db/mod.rs": "98ae0f989fbb9b2bfad61638d84de9e8d277726f36254622eb30f8ad92f520e4",
+    "src/db/models/cipher.rs": "a41e4287d930dbd642d32cec2ded19d0f32c6cec01aae1d1d2587bd834c8d489",
+    "src/db/models/collection.rs": "98e355fbf6a950d7d0d4fddae822342fdf10a28c9180cbf807543e5b8bf416fe",
+    "src/db/models/group.rs": "90db05d125b53ebee3272aeaaf692b3ec5cdb5bce43c6471d22213b0186e5e27",
+    "src/db/models/organization.rs": "b9cc061fe6fd42cea9741491eecee756d0ff4ee29cc84124538cfcbc041888c3"
+  },
+  "mutants": {
+    "written": 57,
+    "killed": 56,
+    "survived": 1,
+    "build_failed": 0,
+    "replayed_after_purge_relock_change": [
+      "db08-purge-global-cleanup",
+      "db08-purge-global-revision",
+      "db08-purge-lock-all",
+      "db08-purge-no-cipher-fence",
+      "db08-purge-relock-parents",
+      "org-purge-authority-fence",
+      "purge-revoked-owner"
+    ]
+  },
+  "load_measurement": "completed; passed with explicit purge waivers; environmental limitation and uniform median unaffected-latency rule",
+  "rotation_integration": "merged origin/main e5f9706a; both purge/rotation orders passed (stale rotation409 then fresh retry200 when purge revised its authenticated snapshot)",
+  "rust_units_after_purge_relock": {
+    "features": "sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode",
+    "passed": 318,
+    "failed": 0,
+    "ignored": 68
+  },
+  "measurement_binaries": {
+    "base": "d43270a3d6b90570c0603edbe5aa0219158d413b79e13fd7548aac60a963a7ef",
+    "head": "10b3c19569605536be826a22b67c0dc2d9c15f7de3023731b04c0ea4b8abfbea",
+    "test_carrier": "a81de6f9c6d2263b506e973f3e36664b75565c6c523a72c73bd7531e315986fa"
+  },
+  "measurement_harness_sha256": {
+    "tools/standalone-baseline/admin-lock-load.test.mjs": "6d4973109a506551aa3502949c297a7a27d6eb5085af47e1d61bafd902b81f11",
+    "tools/standalone-baseline/admin-lock-compare.mjs": "5a45a08d044f2df2b0b6027437686fc7691f1cfefe3b48d920245a3b2d55d7e0"
+  },
+  "final_carrier_pool_capsule": {
+    "runner_passed": 27,
+    "behavioral_cases": 1,
+    "failed": 0,
+    "skipped": 0
+  },
+  "merged_checks": {
+    "postgresql-db06-db08-rotation": {
+      "tests": 242,
+      "pass": 238,
+      "fail": 0,
+      "skipped": 4
+    },
+    "mysql-member-edit": {
+      "tests": 28,
+      "pass": 28,
+      "fail": 0,
+      "skipped": 0
+    },
+    "mysql-member-edit-statement": {
+      "tests": 28,
+      "pass": 28,
+      "fail": 0,
+      "skipped": 0
+    },
+    "clippy": "all targets/full features, warnings denied: passed"
+  },
+  "post_merge_measurement_disposition": "not repeated by explicit ruling; revision UPDATE RETURNING change common to base/head, unchanged lock order and round trips"
+}

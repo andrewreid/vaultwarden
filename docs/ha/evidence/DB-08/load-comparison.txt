@@ -1,0 +1,245 @@
+[
+  {
+    "cell": [
+      "group",
+      1000,
+      10
+    ],
+    "baseAdminMedianMs": 3524,
+    "headAdminMedianMs": 211,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "collection",
+      1000,
+      10
+    ],
+    "baseAdminMedianMs": 7148,
+    "headAdminMedianMs": 163,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "bulk access",
+      1000,
+      10
+    ],
+    "baseAdminMedianMs": 5349,
+    "headAdminMedianMs": 80,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "group",
+      2000,
+      10
+    ],
+    "baseAdminMedianMs": 6942,
+    "headAdminMedianMs": 158,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "collection",
+      2000,
+      10
+    ],
+    "baseAdminMedianMs": 14148,
+    "headAdminMedianMs": 379,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "bulk access",
+      2000,
+      10
+    ],
+    "baseAdminMedianMs": 10690,
+    "headAdminMedianMs": 205,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "group during unrelated import",
+      2000,
+      10
+    ],
+    "baseAdminMedianMs": 16544,
+    "headAdminMedianMs": 221,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "purge",
+      2000,
+      10
+    ],
+    "baseAdminMedianMs": 47936,
+    "headAdminMedianMs": 56219,
+    "allowedAdminFactor": 1.1,
+    "selectedEditors": {
+      "base": {
+        "count": 121,
+        "attempts": 159,
+        "share": 0.7610062893081762
+      },
+      "head": {
+        "count": 217,
+        "attempts": 260,
+        "share": 0.8346153846153846
+      }
+    }
+  },
+  {
+    "cell": [
+      "group",
+      1000,
+      24
+    ],
+    "baseAdminMedianMs": 3425,
+    "headAdminMedianMs": 165,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "collection",
+      1000,
+      24
+    ],
+    "baseAdminMedianMs": 7060,
+    "headAdminMedianMs": 183,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "bulk access",
+      1000,
+      24
+    ],
+    "baseAdminMedianMs": 5317,
+    "headAdminMedianMs": 109,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "group",
+      2000,
+      24
+    ],
+    "baseAdminMedianMs": 6575,
+    "headAdminMedianMs": 199,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "collection",
+      2000,
+      24
+    ],
+    "baseAdminMedianMs": 14150,
+    "headAdminMedianMs": 308,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "bulk access",
+      2000,
+      24
+    ],
+    "baseAdminMedianMs": 10636,
+    "headAdminMedianMs": 219,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "group during unrelated import",
+      2000,
+      24
+    ],
+    "baseAdminMedianMs": 16372,
+    "headAdminMedianMs": 241,
+    "allowedAdminFactor": 1
+  },
+  {
+    "cell": [
+      "purge",
+      2000,
+      24
+    ],
+    "baseAdminMedianMs": 48681,
+    "headAdminMedianMs": 55609,
+    "allowedAdminFactor": 1.1,
+    "selectedEditors": {
+      "base": {
+        "count": 81,
+        "attempts": 99,
+        "share": 0.8181818181818182
+      },
+      "head": {
+        "count": 90,
+        "attempts": 104,
+        "share": 0.8653846153846154
+      }
+    }
+  }
+]
+{
+  "state": "passed with waivers",
+  "waivers": [
+    {
+      "cell": [
+        "purge",
+        2000,
+        10
+      ],
+      "message": "[\"purge\",2000,10]: administrator median 47936 -> 56219 ms exceeds factor 1.1",
+      "disposition": "MEASURED, NOT MET, ACCEPTED BY ORCHESTRATOR RULING"
+    },
+    {
+      "cell": [
+        "purge",
+        2000,
+        10
+      ],
+      "message": "[\"purge\",2000,10]: selected-editor 503 count increased",
+      "disposition": "MEASURED, NOT MET, ACCEPTED BY ORCHESTRATOR RULING"
+    },
+    {
+      "cell": [
+        "purge",
+        2000,
+        10
+      ],
+      "message": "[\"purge\",2000,10]: selected-editor 503 share increased",
+      "disposition": "MEASURED, NOT MET, ACCEPTED BY ORCHESTRATOR RULING"
+    },
+    {
+      "cell": [
+        "purge",
+        2000,
+        24
+      ],
+      "message": "[\"purge\",2000,24]: administrator median 48681 -> 55609 ms exceeds factor 1.1",
+      "disposition": "MEASURED, NOT MET, ACCEPTED BY ORCHESTRATOR RULING"
+    },
+    {
+      "cell": [
+        "purge",
+        2000,
+        24
+      ],
+      "message": "[\"purge\",2000,24]: selected-editor 503 count increased",
+      "disposition": "MEASURED, NOT MET, ACCEPTED BY ORCHESTRATOR RULING"
+    },
+    {
+      "cell": [
+        "purge",
+        2000,
+        24
+      ],
+      "message": "[\"purge\",2000,24]: selected-editor 503 share increased",
+      "disposition": "MEASURED, NOT MET, ACCEPTED BY ORCHESTRATOR RULING"
+    }
+  ]
+}

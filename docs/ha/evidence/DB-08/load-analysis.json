@@ -1,0 +1,288 @@
+{
+  "environmental_disposition": "host not exclusively quiet; results are indicative for direction and order of magnitude, not a calibrated benchmark; the P0 load test owns calibrated numbers",
+  "host_cores": 15,
+  "outside_bursts": [
+    {
+      "time": "2027-01-02T19:26:32.388968+00:00",
+      "process": "mds_stores",
+      "cpu": 98.6,
+      "overlap": "24-1-base-start"
+    },
+    {
+      "time": "2027-01-02T19:32:33.244708+00:00",
+      "process": "corespotlightd",
+      "cpu": 116.7,
+      "overlap": "24-3-base-start"
+    },
+    {
+      "time": "2027-01-02T19:32:53.299266+00:00",
+      "process": "corespotlightd",
+      "cpu": 137.8,
+      "overlap": "24-3-base-start"
+    },
+    {
+      "time": "2027-01-02T19:35:53.763620+00:00",
+      "process": "T3 Code (Beta)",
+      "cpu": 66.9,
+      "overlap": "10-1-base-start"
+    },
+    {
+      "time": "2027-01-02T19:43:08.127615+00:00",
+      "process": "mediaanalysisd",
+      "cpu": 59.6,
+      "overlap": "10-2-head-start"
+    },
+    {
+      "time": "2027-01-02T19:43:08.169464+00:00",
+      "process": "mediaanalysisd",
+      "cpu": 59.6,
+      "overlap": "10-3-base-start"
+    },
+    {
+      "time": "2027-01-02T19:43:14.829526+00:00",
+      "process": "mediaanalysisd",
+      "cpu": 52.8,
+      "overlap": "10-3-base-start"
+    },
+    {
+      "time": "2027-01-02T19:43:54.931986+00:00",
+      "process": "mediaanalysisd",
+      "cpu": 100.0,
+      "overlap": "10-3-base-start"
+    },
+    {
+      "time": "2027-01-02T19:46:35.328682+00:00",
+      "process": "rustc",
+      "cpu": 98.2,
+      "overlap": "10-3-head-start"
+    },
+    {
+      "time": "2027-01-02T19:46:35.328682+00:00",
+      "process": "rustc",
+      "cpu": 67.2,
+      "overlap": "10-3-head-start"
+    },
+    {
+      "time": "2027-01-02T19:46:46.526704+00:00",
+      "process": "rustc",
+      "cpu": 65.1,
+      "overlap": "10-3-head-start"
+    },
+    {
+      "time": "2027-01-02T19:46:46.561965+00:00",
+      "process": "rustc",
+      "cpu": 65.1,
+      "overlap": "10-3-head-start"
+    }
+  ],
+  "affected_outliers": [
+    {
+      "cell": [
+        10,
+        1000,
+        "group"
+      ],
+      "role": "head",
+      "run": "2",
+      "value": 211,
+      "median_all": 211,
+      "median_without": 223.5
+    },
+    {
+      "cell": [
+        10,
+        1000,
+        "group"
+      ],
+      "role": "head",
+      "run": "3",
+      "value": 144,
+      "median_all": 211,
+      "median_without": 257.0
+    },
+    {
+      "cell": [
+        10,
+        1000,
+        "collection"
+      ],
+      "role": "base",
+      "run": "3",
+      "value": 6709,
+      "median_all": 7148,
+      "median_without": 7164.0
+    },
+    {
+      "cell": [
+        10,
+        1000,
+        "bulk access"
+      ],
+      "role": "head",
+      "run": "3",
+      "value": 67,
+      "median_all": 80,
+      "median_without": 85.5
+    },
+    {
+      "cell": [
+        10,
+        2000,
+        "group"
+      ],
+      "role": "head",
+      "run": "2",
+      "value": 148,
+      "median_all": 158,
+      "median_without": 196.0
+    },
+    {
+      "cell": [
+        10,
+        2000,
+        "group"
+      ],
+      "role": "head",
+      "run": "3",
+      "value": 234,
+      "median_all": 158,
+      "median_without": 153.0
+    },
+    {
+      "cell": [
+        10,
+        2000,
+        "collection"
+      ],
+      "role": "base",
+      "run": "3",
+      "value": 13443,
+      "median_all": 14148,
+      "median_without": 14195.0
+    },
+    {
+      "cell": [
+        10,
+        2000,
+        "collection"
+      ],
+      "role": "head",
+      "run": "2",
+      "value": 279,
+      "median_all": 379,
+      "median_without": 388.0
+    },
+    {
+      "cell": [
+        10,
+        2000,
+        "collection"
+      ],
+      "role": "head",
+      "run": "3",
+      "value": 379,
+      "median_all": 379,
+      "median_without": 338.0
+    },
+    {
+      "cell": [
+        10,
+        2000,
+        "bulk access"
+      ],
+      "role": "head",
+      "run": "2",
+      "value": 312,
+      "median_all": 205,
+      "median_without": 197.5
+    },
+    {
+      "cell": [
+        10,
+        2000,
+        "bulk access"
+      ],
+      "role": "head",
+      "run": "3",
+      "value": 205,
+      "median_all": 205,
+      "median_without": 251.0
+    },
+    {
+      "cell": [
+        10,
+        2000,
+        "group during unrelated import"
+      ],
+      "role": "head",
+      "run": "2",
+      "value": 276,
+      "median_all": 221,
+      "median_without": 216.0
+    },
+    {
+      "cell": [
+        10,
+        2000,
+        "group during unrelated import"
+      ],
+      "role": "head",
+      "run": "3",
+      "value": 211,
+      "median_all": 221,
+      "median_without": 248.5
+    },
+    {
+      "cell": [
+        10,
+        2000,
+        "purge"
+      ],
+      "role": "head",
+      "run": "3",
+      "value": 60622,
+      "median_all": 56219,
+      "median_without": 56175.5
+    },
+    {
+      "cell": [
+        24,
+        1000,
+        "collection"
+      ],
+      "role": "base",
+      "run": "1",
+      "value": 7680,
+      "median_all": 7060,
+      "median_without": 6849.5
+    },
+    {
+      "cell": [
+        24,
+        1000,
+        "collection"
+      ],
+      "role": "base",
+      "run": "3",
+      "value": 6639,
+      "median_all": 7060,
+      "median_without": 7370.0
+    }
+  ],
+  "single_repetition_exceedances": [
+    {
+      "cell": [
+        10,
+        2000,
+        "collection"
+      ],
+      "run": "3",
+      "metric": "p95",
+      "value": 299,
+      "limit": 250
+    }
+  ],
+  "median_latency_rule": "Clarified after run-3 p95=299ms was observed; applies uniformly to unaffected latency cells",
+  "waiver": "Purge administrator and selected-editor count/share: MEASURED, NOT MET, ACCEPTED BY ORCHESTRATOR RULING",
+  "post_merge": "Measured ac8d68d1 vs head-on-ac8d68d1; DB05 merge changes revision UPDATE to UPDATE RETURNING/account comparison, common to both sides, same lock order and round trips. Not remeasured by explicit ruling."
+}

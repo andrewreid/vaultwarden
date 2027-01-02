@@ -1,3 +1,6 @@
+#[cfg(postgresql)]
+use std::collections::HashSet;
+
 use chrono::{NaiveDateTime, Utc};
 use derive_more::{AsRef, Deref, Display, From};
 use diesel::prelude::*;
@@ -368,6 +371,50 @@ impl CollectionGroup {
         .await
     }
 
+    /// The caller holds the organization gate and the membership fences for these grants on PostgreSQL.
+    pub(crate) async fn save_under_grant_fence(grants: Vec<Self>, org: &OrganizationId, conn: &DbConn) -> EmptyResult {
+        #[cfg(postgresql)]
+        if crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Postgresql) {
+            use diesel::upsert::excluded;
+
+            assert!(conn.in_transaction());
+            let groups: Vec<_> = grants.iter().map(|grant| grant.groups_uuid.clone()).collect();
+            GroupUser::revise_groups(&groups, org, conn).await?;
+            let mut seen = HashSet::new();
+            let mut grants: Vec<_> = grants
+                .into_iter()
+                .rev()
+                .filter(|grant| seen.insert((grant.collections_uuid.clone(), grant.groups_uuid.clone())))
+                .collect();
+            grants.reverse();
+
+            return db_run! { conn:
+                postgresql {
+                    for batch in grants.chunks(500) {
+                        let _: () = diesel::insert_into(collections_groups::table)
+                            .values(batch)
+                            .on_conflict((collections_groups::collections_uuid, collections_groups::groups_uuid))
+                            .do_update()
+                            .set((
+                                collections_groups::read_only.eq(excluded(collections_groups::read_only)),
+                                collections_groups::hide_passwords.eq(excluded(collections_groups::hide_passwords)),
+                                collections_groups::manage.eq(excluded(collections_groups::manage)),
+                            ))
+                            .execute(conn)
+                            .map_res("Error adding group to collection")?;
+                    }
+                    Ok(())
+                }
+                mysql, sqlite { let _ = conn; unreachable!("PostgreSQL grant batch") }
+            };
+        }
+
+        for grant in grants {
+            grant.save(org, conn).await?;
+        }
+        Ok(())
+    }
+
     pub async fn find_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
             collections_groups::table
@@ -461,10 +508,7 @@ impl CollectionGroup {
 
     pub async fn delete_all_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
         conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
-            let group_users = GroupUser::find_by_group(group_uuid, org_uuid, conn).await;
-            for group_user in group_users {
-                group_user.update_user_revision(conn).await?;
-            }
+            GroupUser::revise_groups(std::slice::from_ref(group_uuid), org_uuid, conn).await?;
 
             conn.run(move |conn| {
                 diesel::delete(collections_groups::table)
@@ -483,14 +527,12 @@ impl CollectionGroup {
         conn: &DbConn,
     ) -> EmptyResult {
         conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
-            let collection_assigned_to_groups = Self::find_by_collection(collection_uuid, conn).await;
-            for collection_assigned_to_group in collection_assigned_to_groups {
-                let group_users =
-                    GroupUser::find_by_group(&collection_assigned_to_group.groups_uuid, org_uuid, conn).await;
-                for group_user in group_users {
-                    group_user.update_user_revision(conn).await?;
-                }
-            }
+            let groups: Vec<_> = Self::find_by_collection(collection_uuid, conn)
+                .await
+                .into_iter()
+                .map(|grant| grant.groups_uuid)
+                .collect();
+            GroupUser::revise_groups(&groups, org_uuid, conn).await?;
 
             conn.run(move |conn| {
                 diesel::delete(collections_groups::table)
@@ -534,6 +576,50 @@ impl GroupUser {
             }
         })
         .await
+    }
+
+    /// The caller holds the organization gate and membership fences for the posted group members on PostgreSQL.
+    pub(crate) async fn save_under_grant_fence(
+        group: &GroupId,
+        members: &[MembershipId],
+        conn: &DbConn,
+    ) -> EmptyResult {
+        #[cfg(postgresql)]
+        if crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Postgresql) {
+            assert!(conn.in_transaction());
+            let users = db_run! { conn:
+                postgresql {
+                    users_organizations::table
+                        .filter(users_organizations::uuid.eq_any(members))
+                        .select(users_organizations::user_uuid)
+                        .load::<UserId>(conn)
+                }
+                mysql, sqlite { let _ = conn; unreachable!("PostgreSQL group batch") }
+            }
+            .map_res("Error resolving the group members for a revision update")?;
+            User::try_update_uuid_revisions(&users, conn).await?;
+            let grants: Vec<_> = members.iter().map(|member| Self::new(group.clone(), member.clone())).collect();
+
+            return db_run! { conn:
+                postgresql {
+                    for batch in grants.chunks(500) {
+                        let _: () = diesel::insert_into(groups_users::table)
+                            .values(batch)
+                            .on_conflict((groups_users::users_organizations_uuid, groups_users::groups_uuid))
+                            .do_nothing()
+                            .execute(conn)
+                            .map_res("Error adding user to group")?;
+                    }
+                    Ok(())
+                }
+                mysql, sqlite { let _ = conn; unreachable!("PostgreSQL group batch") }
+            };
+        }
+
+        for member in members {
+            Self::new(group.clone(), member.clone()).save(conn).await?;
+        }
+        Ok(())
     }
 
     pub async fn find_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> Vec<Self> {
@@ -611,6 +697,30 @@ impl GroupUser {
         Self::revise_member(&self.users_organizations_uuid, conn).await
     }
 
+    async fn revise_groups(group_ids: &[GroupId], org: &OrganizationId, conn: &DbConn) -> EmptyResult {
+        if group_ids.is_empty() {
+            return Ok(());
+        }
+        let users = conn
+            .run(|conn| {
+                groups_users::table
+                    .inner_join(groups::table.on(groups::uuid.eq(groups_users::groups_uuid)))
+                    .inner_join(
+                        users_organizations::table.on(users_organizations::uuid
+                            .eq(groups_users::users_organizations_uuid)
+                            .and(users_organizations::org_uuid.eq(groups::organizations_uuid))),
+                    )
+                    .filter(groups_users::groups_uuid.eq_any(group_ids))
+                    .filter(groups::organizations_uuid.eq(org))
+                    .select(users_organizations::user_uuid)
+                    .distinct()
+                    .load::<UserId>(conn)
+            })
+            .await
+            .map_res("Error resolving group members for a revision update")?;
+        User::try_update_uuid_revisions(&users, conn).await
+    }
+
     async fn revise_member(member_uuid: &MembershipId, conn: &DbConn) -> EmptyResult {
         let user = conn
             .run(|conn| {
@@ -630,10 +740,7 @@ impl GroupUser {
 
     pub async fn delete_all_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
         conn.transaction(RevisionScope::organization(org_uuid, &[]), async || {
-            let group_users = Self::find_by_group(group_uuid, org_uuid, conn).await;
-            for group_user in group_users {
-                group_user.update_user_revision(conn).await?;
-            }
+            Self::revise_groups(std::slice::from_ref(group_uuid), org_uuid, conn).await?;
 
             conn.run(move |conn| {
                 diesel::delete(groups_users::table)

@@ -1,0 +1,207 @@
+{
+  "fixture": {
+    "deleted_ciphers": 3,
+    "protected_ciphers": 1
+  },
+  "head_phase": "Before removing redundant parent relocks",
+  "traces": {
+    "base": {
+      "statements": [
+        {
+          "sql": "SELECT \"devices\".\"uuid\", \"devices\".\"created_at\", \"devices\".\"updated_at\", \"devices\".\"user_uuid\", \"devices\".\"name\", \"devices\".\"atype\", \"devices\".\"push_uuid\", \"devices\".\"push_token\", \"devices\".\"refresh_token\", \"devices\".\"twofactor_remember\", \"devices\".\"encrypted_private_key\", \"devices\".\"encrypted_public_key\", \"devices\".\"encrypted_user_key\" FROM \"devices\" WHERE ((\"devices\".\"uuid\" = $1) AND (\"devices\".\"user_uuid\" = $2)) LIMIT $3",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"users\".\"uuid\", \"users\".\"enabled\", \"users\".\"created_at\", \"users\".\"updated_at\", \"users\".\"verified_at\", \"users\".\"last_verifying_at\", \"users\".\"login_verify_count\", \"users\".\"email\", \"users\".\"email_new\", \"users\".\"email_new_token\", \"users\".\"name\", \"users\".\"password_hash\", \"users\".\"salt\", \"users\".\"password_iterations\", \"users\".\"password_hint\", \"users\".\"akey\", \"users\".\"private_key\", \"users\".\"public_key\", \"users\".\"totp_secret\", \"users\".\"totp_recover\", \"users\".\"security_stamp\", \"users\".\"stamp_exception\", \"users\".\"equivalent_domains\", \"users\".\"excluded_globals\", \"users\".\"client_kdf_type\", \"users\".\"client_kdf_iter\", \"users\".\"client_kdf_memory\", \"users\".\"client_kdf_parallelism\", \"users\".\"api_key\", \"users\".\"avatar_color\", \"users\".\"external_id\", \"users\".\"key_id\", \"users\".\"signed_public_key\", \"users\".\"security_state\", \"users\".\"security_version\", \"users\".\"v2_upgrade_token\" FROM \"users\" WHERE (\"users\".\"uuid\" = $1) LIMIT $2",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"users_organizations\".\"uuid\", \"users_organizations\".\"user_uuid\", \"users_organizations\".\"org_uuid\", \"users_organizations\".\"invited_by_email\", \"users_organizations\".\"access_all\", \"users_organizations\".\"akey\", \"users_organizations\".\"status\", \"users_organizations\".\"atype\", \"users_organizations\".\"reset_password_key\", \"users_organizations\".\"external_id\", \"users_organizations\".\"manage_users\", \"users_organizations\".\"manage_groups\", \"users_organizations\".\"manage_policies\", \"users_organizations\".\"create_new_collections\", \"users_organizations\".\"edit_any_collection\", \"users_organizations\".\"delete_any_collection\", \"users_organizations\".\"access_event_logs\", \"users_organizations\".\"access_import_export\", \"users_organizations\".\"access_reports\", \"users_organizations\".\"manage_reset_password\", \"users_organizations\".\"v2_upgrade_token\" FROM \"users_organizations\" WHERE ((\"users_organizations\".\"user_uuid\" = $1) AND (\"users_organizations\".\"org_uuid\" = $2)) LIMIT $3",
+          "count": 2
+        },
+        {
+          "sql": "BEGIN; SET LOCAL lock_timeout = '5s'",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"organizations\".\"uuid\" FROM \"organizations\" WHERE (\"organizations\".\"uuid\" = $1) ORDER BY \"organizations\".\"uuid\" FOR NO KEY UPDATE",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"users_organizations\".\"uuid\" FROM \"users_organizations\" WHERE (\"users_organizations\".\"org_uuid\" = ANY($1)) ORDER BY \"users_organizations\".\"uuid\" FOR NO KEY UPDATE",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"ciphers\".\"uuid\", \"ciphers\".\"created_at\", \"ciphers\".\"updated_at\", \"ciphers\".\"user_uuid\", \"ciphers\".\"organization_uuid\", \"ciphers\".\"key\", \"ciphers\".\"atype\", \"ciphers\".\"name\", \"ciphers\".\"notes\", \"ciphers\".\"fields\", \"ciphers\".\"data\", \"ciphers\".\"password_history\", \"ciphers\".\"deleted_at\", \"ciphers\".\"reprompt\" FROM \"ciphers\" WHERE (\"ciphers\".\"organization_uuid\" = $1)",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"ciphers\".\"uuid\", \"ciphers\".\"created_at\", \"ciphers\".\"updated_at\", \"ciphers\".\"user_uuid\", \"ciphers\".\"organization_uuid\", \"ciphers\".\"key\", \"ciphers\".\"atype\", \"ciphers\".\"name\", \"ciphers\".\"notes\", \"ciphers\".\"fields\", \"ciphers\".\"data\", \"ciphers\".\"password_history\", \"ciphers\".\"deleted_at\", \"ciphers\".\"reprompt\" FROM \"ciphers\" WHERE (\"ciphers\".\"uuid\" = $1) LIMIT $2 FOR UPDATE",
+          "count": 4
+        },
+        {
+          "sql": "SELECT \"ciphers_collections\".\"cipher_uuid\", \"ciphers_collections\".\"collection_uuid\" FROM (\"ciphers_collections\" INNER JOIN \"collections\" ON (\"collections\".\"uuid\" = \"ciphers_collections\".\"collection_uuid\")) WHERE ((\"collections\".\"org_uuid\" = $1) AND (\"collections\".\"default_user_uuid\" IS NOT NULL))",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"collections\".\"default_user_uuid\" FROM (\"ciphers_collections\" INNER JOIN \"collections\" ON (\"collections\".\"uuid\" = \"ciphers_collections\".\"collection_uuid\")) WHERE (\"ciphers_collections\".\"cipher_uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "SELECT DISTINCT \"users_organizations\".\"user_uuid\" FROM ((\"users_organizations\" LEFT OUTER JOIN \"users_collections\" ON (\"users_collections\".\"user_uuid\" = \"users_organizations\".\"user_uuid\")) LEFT OUTER JOIN \"ciphers_collections\" ON ((\"ciphers_collections\".\"collection_uuid\" = \"users_collections\".\"collection_uuid\") AND (\"ciphers_collections\".\"cipher_uuid\" = $1))) WHERE (((\"users_organizations\".\"org_uuid\" = $2) AND (\"users_organizations\".\"status\" = $3)) AND ((\"users_organizations\".\"access_all\" = $4) OR (\"ciphers_collections\".\"cipher_uuid\" = $5)))",
+          "count": 3
+        },
+        {
+          "sql": "SELECT DISTINCT \"users_organizations\".\"user_uuid\" FROM ((((\"users_organizations\" INNER JOIN \"groups_users\" ON (\"groups_users\".\"users_organizations_uuid\" = \"users_organizations\".\"uuid\")) LEFT OUTER JOIN \"collections_groups\" ON (\"collections_groups\".\"groups_uuid\" = \"groups_users\".\"groups_uuid\")) LEFT OUTER JOIN \"groups\" ON ((\"groups\".\"uuid\" = \"groups_users\".\"groups_uuid\") AND (\"groups\".\"organizations_uuid\" = \"users_organizations\".\"org_uuid\"))) LEFT OUTER JOIN \"ciphers_collections\" ON ((\"ciphers_collections\".\"collection_uuid\" = \"collections_groups\".\"collections_uuid\") AND (\"ciphers_collections\".\"cipher_uuid\" = $1))) WHERE (((\"users_organizations\".\"org_uuid\" = $2) AND (\"users_organizations\".\"status\" = $3)) AND ((\"groups\".\"access_all\" = $4) OR (\"ciphers_collections\".\"cipher_uuid\" = $5)))",
+          "count": 3
+        },
+        {
+          "sql": "SELECT \"ciphers\".\"uuid\" FROM \"ciphers\" WHERE (\"ciphers\".\"uuid\" = $1) LIMIT $2 FOR UPDATE",
+          "count": 3
+        },
+        {
+          "sql": "DELETE FROM \"folders_ciphers\" WHERE (\"folders_ciphers\".\"cipher_uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "DELETE FROM \"ciphers_collections\" WHERE (\"ciphers_collections\".\"cipher_uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "SELECT \"attachments\".\"id\", \"attachments\".\"cipher_uuid\", \"attachments\".\"file_name\", \"attachments\".\"file_size\", \"attachments\".\"akey\" FROM \"attachments\" WHERE (\"attachments\".\"cipher_uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "DELETE FROM \"favorites\" WHERE (\"favorites\".\"cipher_uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "DELETE FROM \"archives\" WHERE (\"archives\".\"cipher_uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "DELETE FROM \"ciphers\" WHERE (\"ciphers\".\"uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "DELETE FROM \"ciphers_collections\" WHERE (\"ciphers_collections\".\"collection_uuid\" = ANY(SELECT \"collections\".\"uuid\" FROM \"collections\" WHERE ((\"collections\".\"org_uuid\" = $1) AND (\"collections\".\"default_user_uuid\" IS NULL))))",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"users_organizations\".\"uuid\", \"users_organizations\".\"user_uuid\", \"users_organizations\".\"org_uuid\", \"users_organizations\".\"invited_by_email\", \"users_organizations\".\"access_all\", \"users_organizations\".\"akey\", \"users_organizations\".\"status\", \"users_organizations\".\"atype\", \"users_organizations\".\"reset_password_key\", \"users_organizations\".\"external_id\", \"users_organizations\".\"manage_users\", \"users_organizations\".\"manage_groups\", \"users_organizations\".\"manage_policies\", \"users_organizations\".\"create_new_collections\", \"users_organizations\".\"edit_any_collection\", \"users_organizations\".\"delete_any_collection\", \"users_organizations\".\"access_event_logs\", \"users_organizations\".\"access_import_export\", \"users_organizations\".\"access_reports\", \"users_organizations\".\"manage_reset_password\", \"users_organizations\".\"v2_upgrade_token\" FROM \"users_organizations\" WHERE (\"users_organizations\".\"org_uuid\" = $1)",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"users\".\"uuid\" FROM \"users\" WHERE (\"users\".\"uuid\" = ANY($1)) ORDER BY \"users\".\"uuid\" FOR NO KEY UPDATE",
+          "count": 1
+        },
+        {
+          "sql": "UPDATE \"users\" SET \"updated_at\" = GREATEST(date_trunc('milliseconds', users.updated_at) + INTERVAL '1 millisecond', $1) WHERE (\"users\".\"uuid\" = ANY($2))",
+          "count": 1
+        },
+        {
+          "sql": "COMMIT",
+          "count": 1
+        }
+      ],
+      "count": 48
+    },
+    "head": {
+      "statements": [
+        {
+          "sql": "SELECT \"devices\".\"uuid\", \"devices\".\"created_at\", \"devices\".\"updated_at\", \"devices\".\"user_uuid\", \"devices\".\"name\", \"devices\".\"atype\", \"devices\".\"push_uuid\", \"devices\".\"push_token\", \"devices\".\"refresh_token\", \"devices\".\"twofactor_remember\", \"devices\".\"encrypted_private_key\", \"devices\".\"encrypted_public_key\", \"devices\".\"encrypted_user_key\" FROM \"devices\" WHERE ((\"devices\".\"uuid\" = $1) AND (\"devices\".\"user_uuid\" = $2)) LIMIT $3",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"users\".\"uuid\", \"users\".\"enabled\", \"users\".\"created_at\", \"users\".\"updated_at\", \"users\".\"verified_at\", \"users\".\"last_verifying_at\", \"users\".\"login_verify_count\", \"users\".\"email\", \"users\".\"email_new\", \"users\".\"email_new_token\", \"users\".\"name\", \"users\".\"password_hash\", \"users\".\"salt\", \"users\".\"password_iterations\", \"users\".\"password_hint\", \"users\".\"akey\", \"users\".\"private_key\", \"users\".\"public_key\", \"users\".\"totp_secret\", \"users\".\"totp_recover\", \"users\".\"security_stamp\", \"users\".\"stamp_exception\", \"users\".\"equivalent_domains\", \"users\".\"excluded_globals\", \"users\".\"client_kdf_type\", \"users\".\"client_kdf_iter\", \"users\".\"client_kdf_memory\", \"users\".\"client_kdf_parallelism\", \"users\".\"api_key\", \"users\".\"avatar_color\", \"users\".\"external_id\", \"users\".\"key_id\", \"users\".\"signed_public_key\", \"users\".\"security_state\", \"users\".\"security_version\", \"users\".\"v2_upgrade_token\" FROM \"users\" WHERE (\"users\".\"uuid\" = $1) LIMIT $2",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"users_organizations\".\"uuid\", \"users_organizations\".\"user_uuid\", \"users_organizations\".\"org_uuid\", \"users_organizations\".\"invited_by_email\", \"users_organizations\".\"access_all\", \"users_organizations\".\"akey\", \"users_organizations\".\"status\", \"users_organizations\".\"atype\", \"users_organizations\".\"reset_password_key\", \"users_organizations\".\"external_id\", \"users_organizations\".\"manage_users\", \"users_organizations\".\"manage_groups\", \"users_organizations\".\"manage_policies\", \"users_organizations\".\"create_new_collections\", \"users_organizations\".\"edit_any_collection\", \"users_organizations\".\"delete_any_collection\", \"users_organizations\".\"access_event_logs\", \"users_organizations\".\"access_import_export\", \"users_organizations\".\"access_reports\", \"users_organizations\".\"manage_reset_password\", \"users_organizations\".\"v2_upgrade_token\" FROM \"users_organizations\" WHERE ((\"users_organizations\".\"user_uuid\" = $1) AND (\"users_organizations\".\"org_uuid\" = $2)) LIMIT $3",
+          "count": 2
+        },
+        {
+          "sql": "BEGIN; SET LOCAL lock_timeout = '5s'",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"organizations\".\"uuid\" FROM \"organizations\" WHERE (\"organizations\".\"uuid\" = $1) ORDER BY \"organizations\".\"uuid\" FOR NO KEY UPDATE",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"users_organizations\".\"uuid\" FROM \"users_organizations\" WHERE ((\"users_organizations\".\"org_uuid\" = ANY($1)) AND (\"users_organizations\".\"user_uuid\" = $2)) ORDER BY \"users_organizations\".\"uuid\" FOR NO KEY UPDATE",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"ciphers\".\"uuid\", \"ciphers\".\"created_at\", \"ciphers\".\"updated_at\", \"ciphers\".\"user_uuid\", \"ciphers\".\"organization_uuid\", \"ciphers\".\"key\", \"ciphers\".\"atype\", \"ciphers\".\"name\", \"ciphers\".\"notes\", \"ciphers\".\"fields\", \"ciphers\".\"data\", \"ciphers\".\"password_history\", \"ciphers\".\"deleted_at\", \"ciphers\".\"reprompt\" FROM \"ciphers\" WHERE (\"ciphers\".\"organization_uuid\" = $1) ORDER BY \"ciphers\".\"uuid\" FOR UPDATE",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"ciphers_collections\".\"cipher_uuid\", \"ciphers_collections\".\"collection_uuid\" FROM (\"ciphers_collections\" INNER JOIN \"collections\" ON (\"collections\".\"uuid\" = \"ciphers_collections\".\"collection_uuid\")) WHERE ((\"collections\".\"org_uuid\" = $1) AND (\"collections\".\"default_user_uuid\" IS NOT NULL))",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"collections\".\"default_user_uuid\" FROM (\"ciphers_collections\" INNER JOIN \"collections\" ON (\"collections\".\"uuid\" = \"ciphers_collections\".\"collection_uuid\")) WHERE (\"ciphers_collections\".\"cipher_uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "SELECT DISTINCT \"users_organizations\".\"user_uuid\" FROM ((\"users_organizations\" LEFT OUTER JOIN \"users_collections\" ON (\"users_collections\".\"user_uuid\" = \"users_organizations\".\"user_uuid\")) LEFT OUTER JOIN \"ciphers_collections\" ON ((\"ciphers_collections\".\"collection_uuid\" = \"users_collections\".\"collection_uuid\") AND (\"ciphers_collections\".\"cipher_uuid\" = $1))) WHERE (((\"users_organizations\".\"org_uuid\" = $2) AND (\"users_organizations\".\"status\" = $3)) AND ((\"users_organizations\".\"access_all\" = $4) OR (\"ciphers_collections\".\"cipher_uuid\" = $5)))",
+          "count": 3
+        },
+        {
+          "sql": "SELECT DISTINCT \"users_organizations\".\"user_uuid\" FROM ((((\"users_organizations\" INNER JOIN \"groups_users\" ON (\"groups_users\".\"users_organizations_uuid\" = \"users_organizations\".\"uuid\")) LEFT OUTER JOIN \"collections_groups\" ON (\"collections_groups\".\"groups_uuid\" = \"groups_users\".\"groups_uuid\")) LEFT OUTER JOIN \"groups\" ON ((\"groups\".\"uuid\" = \"groups_users\".\"groups_uuid\") AND (\"groups\".\"organizations_uuid\" = \"users_organizations\".\"org_uuid\"))) LEFT OUTER JOIN \"ciphers_collections\" ON ((\"ciphers_collections\".\"collection_uuid\" = \"collections_groups\".\"collections_uuid\") AND (\"ciphers_collections\".\"cipher_uuid\" = $1))) WHERE (((\"users_organizations\".\"org_uuid\" = $2) AND (\"users_organizations\".\"status\" = $3)) AND ((\"groups\".\"access_all\" = $4) OR (\"ciphers_collections\".\"cipher_uuid\" = $5)))",
+          "count": 3
+        },
+        {
+          "sql": "SELECT \"ciphers\".\"uuid\" FROM \"ciphers\" WHERE (\"ciphers\".\"uuid\" = $1) LIMIT $2 FOR UPDATE",
+          "count": 3
+        },
+        {
+          "sql": "DELETE FROM \"folders_ciphers\" WHERE (\"folders_ciphers\".\"cipher_uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "DELETE FROM \"ciphers_collections\" WHERE (\"ciphers_collections\".\"cipher_uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "SELECT \"attachments\".\"id\", \"attachments\".\"cipher_uuid\", \"attachments\".\"file_name\", \"attachments\".\"file_size\", \"attachments\".\"akey\" FROM \"attachments\" WHERE (\"attachments\".\"cipher_uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "DELETE FROM \"favorites\" WHERE (\"favorites\".\"cipher_uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "DELETE FROM \"archives\" WHERE (\"archives\".\"cipher_uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "DELETE FROM \"ciphers\" WHERE (\"ciphers\".\"uuid\" = $1)",
+          "count": 3
+        },
+        {
+          "sql": "DELETE FROM \"ciphers_collections\" WHERE ((\"ciphers_collections\".\"collection_uuid\" = ANY(SELECT \"collections\".\"uuid\" FROM \"collections\" WHERE ((\"collections\".\"org_uuid\" = $1) AND (\"collections\".\"default_user_uuid\" IS NULL)))) AND (\"ciphers_collections\".\"cipher_uuid\" = ANY($2)))",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"users_organizations\".\"uuid\", \"users_organizations\".\"user_uuid\", \"users_organizations\".\"org_uuid\", \"users_organizations\".\"invited_by_email\", \"users_organizations\".\"access_all\", \"users_organizations\".\"akey\", \"users_organizations\".\"status\", \"users_organizations\".\"atype\", \"users_organizations\".\"reset_password_key\", \"users_organizations\".\"external_id\", \"users_organizations\".\"manage_users\", \"users_organizations\".\"manage_groups\", \"users_organizations\".\"manage_policies\", \"users_organizations\".\"create_new_collections\", \"users_organizations\".\"edit_any_collection\", \"users_organizations\".\"delete_any_collection\", \"users_organizations\".\"access_event_logs\", \"users_organizations\".\"access_import_export\", \"users_organizations\".\"access_reports\", \"users_organizations\".\"manage_reset_password\", \"users_organizations\".\"v2_upgrade_token\" FROM \"users_organizations\" WHERE (\"users_organizations\".\"org_uuid\" = $1)",
+          "count": 1
+        },
+        {
+          "sql": "SELECT \"users\".\"uuid\" FROM \"users\" WHERE (\"users\".\"uuid\" = ANY($1)) ORDER BY \"users\".\"uuid\" FOR NO KEY UPDATE",
+          "count": 1
+        },
+        {
+          "sql": "UPDATE \"users\" SET \"updated_at\" = GREATEST(date_trunc('milliseconds', users.updated_at) + INTERVAL '1 millisecond', $1) WHERE (\"users\".\"uuid\" = ANY($2))",
+          "count": 1
+        },
+        {
+          "sql": "COMMIT",
+          "count": 1
+        }
+      ],
+      "count": 44
+    }
+  }
+}

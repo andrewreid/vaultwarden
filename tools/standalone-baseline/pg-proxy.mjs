@@ -45,7 +45,7 @@ const message = (type, body) => {
 const FAILING_QUERY = message("Q", "DO $$ BEGIN RAISE EXCEPTION 'interrupted by the test' USING ERRCODE = '55P03'; END $$\0");
 
 // Calls `handle(type, bytes)` for each whole message of a stream, all but the first messages of a client have this form
-function messageReader(handle) {
+export function messageReader(handle) {
     let pending = Buffer.alloc(0);
     return (data) => {
         pending = Buffer.concat([pending, data]);

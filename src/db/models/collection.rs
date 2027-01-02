@@ -251,6 +251,23 @@ impl Collection {
         .await
     }
 
+    #[cfg(postgresql)]
+    pub(crate) async fn update_metadata(&self, conn: &DbConn) -> EmptyResult {
+        self.update_users_revision(conn).await?;
+        let updated: usize = conn
+            .run(|conn| {
+                diesel::update(collections::table.find(&self.uuid))
+                    .set((collections::name.eq(&self.name), collections::external_id.eq(&self.external_id)))
+                    .execute(conn)
+            })
+            .await
+            .map_res("Error saving collection")?;
+        if updated == 0 {
+            err!("Collection not found")
+        }
+        Ok(())
+    }
+
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
         conn.transaction(
             RevisionScope::Collection(self.uuid.clone(), self.default_user_uuid.as_slice().to_vec()),
@@ -1026,10 +1043,10 @@ impl CollectionUser {
         manage: bool,
         conn: &DbConn,
     ) -> EmptyResult {
-        conn.transaction(RevisionScope::user(user_uuid), async || {
+        conn.transaction(RevisionScope::CollectionGrant(collection_uuid.clone(), user_uuid.clone()), async || {
             // A new direct grant can replace group-derived write access with read-only access.
             // There is no grant row to lock yet. Lock this user's membership, which cipher
-            // authorization holds in SHARE mode; unrelated members remain independent.
+            // authorization holds through commit; unrelated members remain independent.
             db_run! { conn:
                 postgresql {
                     let org = collections::table.find(collection_uuid).select(collections::org_uuid);
@@ -1074,11 +1091,66 @@ impl CollectionUser {
         .await
     }
 
+    /// The caller holds the organization gate and the membership fences for these grants on PostgreSQL.
+    pub(crate) async fn save_under_grant_fence(grants: Vec<Self>, conn: &DbConn) -> EmptyResult {
+        #[cfg(postgresql)]
+        if crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Postgresql) {
+            use diesel::upsert::excluded;
+
+            assert!(conn.in_transaction());
+            let mut seen = HashSet::new();
+            let mut grants: Vec<_> = grants
+                .into_iter()
+                .rev()
+                .filter(|grant| seen.insert((grant.user_uuid.clone(), grant.collection_uuid.clone())))
+                .collect();
+            // Successive upserts used the last value for a repeated key; PostgreSQL requires unique keys per batch.
+            grants.reverse();
+            let users: Vec<_> = grants.iter().map(|grant| grant.user_uuid.clone()).collect();
+            User::try_update_uuid_revisions(&users, conn).await?;
+
+            return db_run! { conn:
+                postgresql {
+                    for batch in grants.chunks(500) {
+                        let _: () = diesel::insert_into(users_collections::table)
+                            .values(batch)
+                            .on_conflict((users_collections::user_uuid, users_collections::collection_uuid))
+                            .do_update()
+                            .set((
+                                users_collections::read_only.eq(excluded(users_collections::read_only)),
+                                users_collections::hide_passwords.eq(excluded(users_collections::hide_passwords)),
+                                users_collections::manage.eq(excluded(users_collections::manage)),
+                            ))
+                            .execute(conn)
+                            .map_res("Error adding user to collection")?;
+                    }
+                    Ok(())
+                }
+                mysql, sqlite { let _ = conn; unreachable!("PostgreSQL grant batch") }
+            };
+        }
+
+        for grant in grants {
+            Self::save(
+                &grant.user_uuid,
+                &grant.collection_uuid,
+                grant.read_only,
+                grant.hide_passwords,
+                grant.manage,
+                conn,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
-            #[cfg(postgresql)]
-            let grant = &self;
-            db_run! { conn:
+        conn.transaction(
+            RevisionScope::CollectionGrant(self.collection_uuid.clone(), self.user_uuid.clone()),
+            async || {
+                #[cfg(postgresql)]
+                let grant = &self;
+                db_run! { conn:
                 postgresql {
                     let org = collections::table.find(&grant.collection_uuid).select(collections::org_uuid);
                     users_organizations::table.filter(users_organizations::user_uuid.eq(&grant.user_uuid))
@@ -1088,19 +1160,20 @@ impl CollectionUser {
                 mysql, sqlite { let _ = conn; QueryResult::Ok(()) }
             }
             .map_res("Error fencing collection grant deletion")?;
-            User::try_update_uuid_revision(&self.user_uuid, conn).await?;
+                User::try_update_uuid_revision(&self.user_uuid, conn).await?;
 
-            conn.run(move |conn| {
-                diesel::delete(
-                    users_collections::table
-                        .filter(users_collections::user_uuid.eq(&self.user_uuid))
-                        .filter(users_collections::collection_uuid.eq(&self.collection_uuid)),
-                )
-                .execute(conn)
-                .map_res("Error removing user from collection")
-            })
-            .await
-        })
+                conn.run(move |conn| {
+                    diesel::delete(
+                        users_collections::table
+                            .filter(users_collections::user_uuid.eq(&self.user_uuid))
+                            .filter(users_collections::collection_uuid.eq(&self.collection_uuid)),
+                    )
+                    .execute(conn)
+                    .map_res("Error removing user from collection")
+                })
+                .await
+            },
+        )
         .await
     }
 
@@ -1436,9 +1509,13 @@ impl CollectionCipher {
         }
     }
 
-    pub async fn delete_all_shared_by_organization(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
+    pub async fn delete_shared_by_organization(
+        org_uuid: &OrganizationId,
+        snapshot: Option<&[CipherId]>,
+        conn: &DbConn,
+    ) -> EmptyResult {
         conn.run(move |conn| {
-            diesel::delete(
+            let shared_links = || {
                 ciphers_collections::table.filter(
                     ciphers_collections::collection_uuid.eq_any(
                         collections::table
@@ -1446,12 +1523,20 @@ impl CollectionCipher {
                             .filter(collections::default_user_uuid.is_null())
                             .select(collections::uuid),
                     ),
-                ),
-            )
-            .execute(conn)
-            .map_res("Error removing ciphers from the shared collections")
+                )
+            };
+            if let Some(snapshot) = snapshot {
+                for batch in snapshot.chunks(500) {
+                    diesel::delete(shared_links().filter(ciphers_collections::cipher_uuid.eq_any(batch)))
+                        .execute(conn)?;
+                }
+            } else {
+                diesel::delete(shared_links()).execute(conn)?;
+            }
+            Ok::<_, DieselError>(())
         })
         .await
+        .map_res("Error removing ciphers from the shared collections")
     }
 }
 

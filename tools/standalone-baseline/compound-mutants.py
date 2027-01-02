@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Apply one DB-06 mutant, build it, run the killing test and restore exact source bytes.
+"""Apply one compound-mutation mutant, build it, run the killing test and restore exact source bytes.
 
 Run only in an idle checkout. The PostgreSQL mutant uses the isolated baseline database.
 No forge or extra worktree is used.
 The final build is restored to production source even when a mutant fails to compile.
 """
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -13,11 +14,17 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-FEATURES = "sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode"
+FEATURES = os.environ.get("VW_COMPOUND_MUTANT_FEATURES", "sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode")
 CIPHERS = "src/api/core/ciphers.rs"
 SEND = "src/db/models/send.rs"
 MODEL = "src/db/models/cipher.rs"
 COLLECTION = "src/db/models/collection.rs"
+GROUP = "src/db/models/group.rs"
+DB = "src/db/mod.rs"
+ORG = "src/api/core/organizations.rs"
+GRANT_RACE = "DB-08 grant replacement fences"
+PURGE_RACE = "DB-08 purge keeps post-selection"
+MYSQL_EDIT = "DB-08 InnoDB disjoint member edits"
 UNIT_SEND = "stale_send_models_cannot_lose_counts_or_consume_invalid_sends"
 UNIT_CIPHER = "cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew"
 
@@ -50,9 +57,9 @@ MUTANTS = [
      "cipher.set_favorite(data.favorite.and(Some(false)), &headers.user.uuid, conn).await?;", "api", "compound create and edit"),
     ("skip-attachment-metadata", CIPHERS,
      "saved_att.save(conn).await?;", "drop(saved_att);", "api", "compound create and edit"),
-    ("absent-direct-grant-unfenced", COLLECTION,
-     ".select(users_organizations::uuid).for_no_key_update().load::<MembershipId>(conn)",
-     ".select(users_organizations::uuid).for_key_share().load::<MembershipId>(conn)",
+    ("absent-direct-grant-unfenced", DB,
+     'ORDER BY "users_organizations"."uuid" FOR NO KEY UPDATE',
+     'ORDER BY "users_organizations"."uuid" FOR KEY SHARE',
      "postgres-api", "DB-06 an absent direct grant"),
     ("purge-stale-personal-owner", CIPHERS,
      "&& cipher.is_owned_by_user(&user.uuid)", "&& true",
@@ -67,7 +74,7 @@ MUTANTS = [
 
     ("editor-membership-fence", MODEL, "ORDER BY uuid FOR NO KEY UPDATE)", "ORDER BY uuid FOR KEY SHARE)",
      "postgres-api", "DB-06 held writes fence"),
-    ("admin-membership-fence", "src/db/mod.rs", ".for_no_key_update().load::<MembershipId>(connection)?;", ".for_key_share().load::<MembershipId>(connection)?;",
+    ("admin-membership-fence", DB, "memberships.for_no_key_update().load::<MembershipId>(connection)?;", "memberships.for_key_share().load::<MembershipId>(connection)?;",
      "postgres-api", "DB-06 held writes fence"),
     ("membership-insertion-parent-gate", "src/db/mod.rs", ".for_no_key_update().load::<OrganizationId>(connection)?", ".for_key_share().load::<OrganizationId>(connection)?",
      "postgres-api", "DB-06 a new administrative membership waits"),
@@ -110,10 +117,46 @@ MUTANTS = [
 
 
     ("bulk-access-intermediate-commit", "src/api/core/organizations.rs",
-     "changed.push(col_id.clone());",
-     "conn.run(|c| diesel::connection::SimpleConnection::batch_execute(c, \"COMMIT; BEGIN\")).await.map_err(Error::from)?; changed.push(col_id.clone());",
+     "changed.push(collection.uuid);",
+     "conn.run(|c| diesel::connection::SimpleConnection::batch_execute(c, \"COMMIT; BEGIN\")).await.map_err(Error::from)?; changed.push(collection.uuid);",
      "api", "DB-06 bulk collection access updates"),
 
+    ("db08-bulk-writes-collection", ORG, "collection.update_users_revision(&conn).await?;",
+     "collection.save(&conn).await?;", "postgres-api", "DB-08 bulk access leaves collection keys untouched"),
+    ("db08-collection-key-upsert", ORG, "collection.update_metadata(&conn).await?;",
+     "if true { collection.save(&conn).await?; } else { collection.update_metadata(&conn).await?; }", "postgres-api", GRANT_RACE),
+    ("db08-widen-grants", DB, "user_uuid = $2 OR uuid = ANY($3)",
+     "user_uuid = $2 OR uuid = ANY($3) OR org_uuid = $1", "postgres-api", GRANT_RACE),
+    ("db08-miss-old-group", DB, "gu.groups_uuid = $4 OR gu.groups_uuid = ANY($5)",
+     "gu.groups_uuid = ANY($5)", "postgres-api", "DB-08 group replacement plans"),
+    ("db08-miss-old-direct", DB, "WHERE uc.collection_uuid IN (SELECT id FROM touched)",
+     "WHERE false AND uc.collection_uuid IN (SELECT id FROM touched)", "postgres-api", "DB-06 held writes fence"),
+    ("db08-miss-wide-writer", DB, "access_all OR atype = ANY($9)",
+     "atype = ANY($9)", "postgres-api", "DB-08 bulk access waits for a grantless"),
+    ("db08-purge-lock-all", MODEL, "RevisionScope::OrganizationPurge(org_uuid.clone(), actor.clone())",
+     "if true { RevisionScope::organization(org_uuid, std::slice::from_ref(actor)) } else { RevisionScope::OrganizationPurge(org_uuid.clone(), actor.clone()) }", "postgres-api", PURGE_RACE),
+    ("db08-purge-relock-parents", MODEL, "cipher.delete_locked_rows(conn).await?",
+     "cipher.delete_rows(conn).await?.1", "postgres-api", PURGE_RACE),
+    ("db08-purge-global-revision", MODEL,
+     "snapshot.map_or(!my_items.is_empty(), |ids: &[CipherId]| !ids.is_empty())",
+     "!my_items.is_empty()", "postgres-api", "DB-08 purge does not revise"),
+    ("db08-purge-global-cleanup", MODEL, "delete_shared_by_organization(org_uuid, snapshot, conn)",
+     "delete_shared_by_organization(org_uuid, None, conn)", "postgres-api", PURGE_RACE),
+    ("db08-purge-no-cipher-fence", MODEL, ".order(ciphers::uuid).for_update().load::<Self>(conn)",
+     ".order(ciphers::uuid).load::<Self>(conn)", "postgres-api", PURGE_RACE),
+    ("db08-drop-direct-revision", COLLECTION, "User::try_update_uuid_revisions(&users, conn).await?;",
+     "drop(users);", "postgres-api", "DB-08 bulk access waits for a grantless"),
+    ("db08-first-direct-wins", COLLECTION, "                .rev()\n                .filter(|grant|",
+     "                .filter(|grant|", "postgres-api", GRANT_RACE),
+    ("db08-first-group-grant-wins", GROUP, "                .rev()\n                .filter(|grant|",
+     "                .filter(|grant|", "postgres-api", GRANT_RACE),
+    ("db08-skip-access-all-fallback", DB,
+     "OR $7 OR EXISTS (SELECT 1 FROM groups WHERE uuid = $4 AND organizations_uuid = $1 AND access_all)",
+     "OR ($7 AND false)", "postgres-api", "DB-08 access-all group changes"),
+    ("db08-widen-mysql-member-edit", DB, "RevisionScope::MemberEdit(_, users) => return Ok(users.to_vec()),",
+     "RevisionScope::MemberEdit(org, users) => (Some(org.clone()), users.to_vec()),", "mysql-api", MYSQL_EDIT),
+    ("db08-mysql-index-scan", DB, "if member_edit {",
+     "if member_edit && users.len() == 1 {", "mysql-api", MYSQL_EDIT),
 ]
 
 
@@ -123,7 +166,7 @@ def main():
     env["VW_BASELINE_BIN"] = str(target / "debug/vaultwarden")
     originals = {name: (ROOT / name).read_text() for name in {m[1] for m in MUTANTS}}
     chosen = set(sys.argv[1:])
-    report = ROOT / "tools/standalone-baseline/compound-mutants.results.json"
+    report = Path(env.get("VW_COMPOUND_MUTANT_REPORT", ROOT / "tools/standalone-baseline/compound-mutants.results.json"))
     results = [r for r in json.loads(report.read_text()) if r["mutant"] not in chosen] if chosen and report.exists() else []
     with tempfile.TemporaryDirectory(prefix="db06-mutants-") as scratch:
         def run(command, log):
@@ -146,9 +189,10 @@ def main():
                     "send-cleanup-emits-delete": "async fn delete_send(",
                     "bulk-access-intermediate-commit": "async fn post_bulk_access_collections(",
                     "bulk-collection-permission": "async fn post_bulk_collections(",
-                    "admin-membership-fence": "                } else {\n                    users_organizations::table.filter",
-                    "org-purge-authority-fence": "                } else {\n                    users_organizations::table.filter",
+                    "org-purge-authority-fence": "                    RevisionScope::OrganizationPurge(_, actor) => {",
                     "destination-authority-fence": "async fn share_cipher_by_uuid(",
+                    "db08-bulk-writes-collection": "async fn post_bulk_access_collections(",
+                    "db08-drop-direct-revision": "async fn save_under_grant_fence(",
                 }.get(name)
                 if segment:
                     start = source.index(segment)
@@ -160,6 +204,7 @@ def main():
                 (ROOT / file).write_text(source)
                 build = run(["cargo", "test" if kind == "unit" else "build", "--features", FEATURES,
                              *(["--bin", "vaultwarden", test] if kind == "unit" else [])], f"{name}.log")
+                binary_sha256 = None
                 code = build
                 status = "killed" if kind == "unit" and code else "survived"
                 if kind in {"api", "postgres-api", "mysql-api", "s3-api"}:
@@ -169,6 +214,7 @@ def main():
                         binary = Path(scratch) / f"vaultwarden-{name}"
                         shutil.copy2(target / "debug/vaultwarden", binary)
                         binary.chmod(0o555)
+                        binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
                         env["VW_BASELINE_BIN"] = str(binary)
                         env.pop("VW_BASELINE_FILE_STORAGE", None)
                         if kind == "s3-api":
@@ -183,14 +229,15 @@ def main():
                         status = "build-failed"
                 (ROOT / file).write_text(originals[file])
                 redundant = {
-                    "absent-direct-grant-unfenced": "The bulk-access API now holds the outer organization membership fence; weakening its nested target fence is redundant on this route.",
                     "save-confirmed-membership": "Current API paths also require confirmed status in can_edit_any_collection, has_custom_permission, write accessibility, or the enclosing collection-bearing coordinator under the same membership fence.",
                 }.get(name) if status == "survived" else None
                 log = Path(scratch) / (f"{name}-test.log" if kind != "unit" and not build else f"{name}.log")
                 failure = log.read_text()[-3500:] if status == "killed" else ""
                 results.append({"mutant": name, "result": status, "test": test,
+                                **({"binary_sha256": binary_sha256} if binary_sha256 else {}),
                                 **({"failure": failure} if failure else {}),
                                 **({"assessment": redundant} if redundant else {})})
+                report.write_text(json.dumps(results, indent=2) + "\n")
                 print(f"{name}: {status} ({test})", flush=True)
                 if status == "survived":
                     print(log.read_text()[-1200:], flush=True)
@@ -201,7 +248,7 @@ def main():
                 (ROOT / file).write_text(content)
             if run(["cargo", "build", "--features", FEATURES], "restored-build.log"):
                 raise RuntimeError("restored production build failed")
-            (ROOT / "tools/standalone-baseline/compound-mutants.results.json").write_text(json.dumps(results, indent=2) + "\n")
+            report.write_text(json.dumps(results, indent=2) + "\n")
     return int(any(r["result"] != "killed" and not r.get("assessment") for r in results))
 
 

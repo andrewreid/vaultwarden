@@ -815,6 +815,13 @@ impl Cipher {
             sqlite { let _ = conn; QueryResult::Ok(()) }
         }
         .map_res("Error locking cipher for deletion")?;
+        let attachments = self.delete_locked_rows(conn).await?;
+        Ok((users, attachments))
+    }
+
+    /// The parent is already locked and its recipient revisions have been queued by the caller.
+    async fn delete_locked_rows(&self, conn: &DbConn) -> Result<Vec<Attachment>, Error> {
+        assert!(conn.in_transaction());
         FolderCipher::delete_all_by_cipher(&self.uuid, conn).await?;
         CollectionCipher::delete_all_by_cipher(&self.uuid, conn).await?;
         let attachments =
@@ -832,7 +839,7 @@ impl Cipher {
                     .map_res("Error deleting cipher")
             })
             .await?;
-        Ok((users, attachments))
+        Ok(attachments)
     }
 
     pub async fn delete_all_by_organization(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
@@ -851,35 +858,39 @@ impl Cipher {
         actor: &UserId,
         conn: &DbConn,
     ) -> Result<Vec<Attachment>, Error> {
+        #[cfg(postgresql)]
+        let postgres = crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Postgresql);
+        #[cfg(not(postgresql))]
+        let postgres = false;
         let attachments = conn
-            .transaction(RevisionScope::organization(org_uuid, std::slice::from_ref(actor)), async || {
+            .transaction(RevisionScope::OrganizationPurge(org_uuid.clone(), actor.clone()), async || {
                 if !Membership::lock_by_user_and_org(actor, org_uuid, conn).await?.is_some_and(|member| {
                     member.status == MembershipStatus::Confirmed as i32 && member.atype == super::MembershipType::Owner
                 }) {
                     err!("You don't have permission to purge the organization vault")
                 }
-                let mut selected = Self::find_by_org(org_uuid, conn).await;
-                selected.sort_by(|a, b| a.uuid.as_ref().cmp(b.uuid.as_ref()));
-                let mut ciphers = Vec::with_capacity(selected.len());
-                for selected in selected {
-                    if let Some(cipher) = Self::lock(&selected.uuid, actor, conn).await?
-                        && cipher.organization_uuid.as_ref() == Some(org_uuid)
-                    {
-                        ciphers.push(cipher);
-                    }
-                }
+                let ciphers = Self::lock_purge_snapshot(org_uuid, actor, conn).await?;
                 // Read My Items assignments only after item locks protect their collection changes.
                 let my_items = CollectionCipher::find_my_items_by_org(org_uuid, conn).await;
                 let mut attachments = Vec::new();
+                let mut protected = Vec::new();
                 for cipher in ciphers {
-                    if !my_items.contains_key(&cipher.uuid) {
-                        let (_, files) = cipher.delete_rows(conn).await?;
+                    if my_items.contains_key(&cipher.uuid) {
+                        protected.push(cipher.uuid);
+                    } else {
+                        let files = if postgres {
+                            cipher.revise_users(conn).await?;
+                            cipher.delete_locked_rows(conn).await?
+                        } else {
+                            cipher.delete_rows(conn).await?.1
+                        };
                         attachments.extend(files);
                     }
                 }
 
-                if !my_items.is_empty() {
-                    CollectionCipher::delete_all_shared_by_organization(org_uuid, conn).await?;
+                let snapshot = postgres.then_some(protected.as_slice());
+                if snapshot.map_or(!my_items.is_empty(), |ids: &[CipherId]| !ids.is_empty()) {
+                    CollectionCipher::delete_shared_by_organization(org_uuid, snapshot, conn).await?;
                     let members = Membership::find_by_org(org_uuid, conn).await;
                     let users: Vec<_> = members.into_iter().map(|m| m.user_uuid).collect();
                     User::try_update_uuid_revisions(&users, conn).await?;
@@ -888,6 +899,32 @@ impl Cipher {
             })
             .await?;
         Ok(attachments)
+    }
+
+    async fn lock_purge_snapshot(org_uuid: &OrganizationId, actor: &UserId, conn: &DbConn) -> Result<Vec<Self>, Error> {
+        #[cfg(postgresql)]
+        if crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Postgresql) {
+            return db_run! { conn:
+                postgresql {
+                    ciphers::table.filter(ciphers::organization_uuid.eq(org_uuid))
+                        .order(ciphers::uuid).for_update().load::<Self>(conn)
+                }
+                mysql, sqlite { let _ = conn; unreachable!("PostgreSQL purge snapshot") }
+            }
+            .map_res("Error locking organization ciphers for purge");
+        }
+
+        let mut selected = Self::find_by_org(org_uuid, conn).await;
+        selected.sort_by(|a, b| a.uuid.as_ref().cmp(b.uuid.as_ref()));
+        let mut ciphers = Vec::with_capacity(selected.len());
+        for selected in selected {
+            if let Some(cipher) = Self::lock(&selected.uuid, actor, conn).await?
+                && cipher.organization_uuid.as_ref() == Some(org_uuid)
+            {
+                ciphers.push(cipher);
+            }
+        }
+        Ok(ciphers)
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {

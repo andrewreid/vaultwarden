@@ -1,0 +1,944 @@
+[
+  {
+    "time": "2027-01-02T18:49:30.268919+00:00",
+    "phase": "window-start",
+    "load_average": [
+      1.06884765625,
+      1.32421875,
+      1.6201171875
+    ],
+    "active_processes": [
+      {
+        "pid": 25631,
+        "parent": 1,
+        "cpu": 13.7,
+        "command": "caveman-proxy"
+      },
+      {
+        "pid": 72089,
+        "parent": 90228,
+        "cpu": 4.2,
+        "command": "codex"
+      },
+      {
+        "pid": 882,
+        "parent": 713,
+        "cpu": 2.6,
+        "command": "Bitwarden Helper"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:49:30.298384+00:00",
+    "phase": "24-1-base-start",
+    "load_average": [
+      1.06884765625,
+      1.32421875,
+      1.6201171875
+    ],
+    "active_processes": [
+      {
+        "pid": 25631,
+        "parent": 1,
+        "cpu": 13.7,
+        "command": "caveman-proxy"
+      },
+      {
+        "pid": 72089,
+        "parent": 90228,
+        "cpu": 4.2,
+        "command": "codex"
+      },
+      {
+        "pid": 882,
+        "parent": 713,
+        "cpu": 2.6,
+        "command": "Bitwarden Helper"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:49:50.307068+00:00",
+    "phase": "during",
+    "load_average": [
+      1.50830078125,
+      1.41357421875,
+      1.6455078125
+    ],
+    "active_processes": [
+      {
+        "pid": 66524,
+        "parent": 66523,
+        "cpu": 18.0,
+        "command": "vaultwarden-base-matched"
+      },
+      {
+        "pid": 66469,
+        "parent": 1,
+        "cpu": 13.9,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 66523,
+        "parent": 66520,
+        "cpu": 7.5,
+        "command": "node"
+      },
+      {
+        "pid": 90228,
+        "parent": 90200,
+        "cpu": 3.4,
+        "command": "T3 Code (Beta)"
+      },
+      {
+        "pid": 66468,
+        "parent": 1,
+        "cpu": 3.0,
+        "command": "container-runtime-linux"
+      },
+      {
+        "pid": 725,
+        "parent": 1,
+        "cpu": 2.6,
+        "command": "iTerm2"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:50:10.366856+00:00",
+    "phase": "during",
+    "load_average": [
+      1.30712890625,
+      1.36962890625,
+      1.6240234375
+    ],
+    "active_processes": [
+      {
+        "pid": 66469,
+        "parent": 1,
+        "cpu": 16.9,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 66699,
+        "parent": 66523,
+        "cpu": 14.3,
+        "command": "vaultwarden-base-matched"
+      },
+      {
+        "pid": 66523,
+        "parent": 66520,
+        "cpu": 7.8,
+        "command": "node"
+      },
+      {
+        "pid": 66468,
+        "parent": 1,
+        "cpu": 3.4,
+        "command": "container-runtime-linux"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:50:30.427978+00:00",
+    "phase": "during",
+    "load_average": [
+      1.58740234375,
+      1.42626953125,
+      1.6376953125
+    ],
+    "active_processes": [
+      {
+        "pid": 66469,
+        "parent": 1,
+        "cpu": 17.3,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 66699,
+        "parent": 66523,
+        "cpu": 10.9,
+        "command": "vaultwarden-base-matched"
+      },
+      {
+        "pid": 66523,
+        "parent": 66520,
+        "cpu": 7.8,
+        "command": "node"
+      },
+      {
+        "pid": 66468,
+        "parent": 1,
+        "cpu": 3.4,
+        "command": "container-runtime-linux"
+      },
+      {
+        "pid": 4982,
+        "parent": 1,
+        "cpu": 2.2,
+        "command": "logioptionsplus_agent"
+      },
+      {
+        "pid": 402,
+        "parent": 1,
+        "cpu": 2.1,
+        "command": "launchservicesd"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:50:50.492836+00:00",
+    "phase": "during",
+    "load_average": [
+      1.560546875,
+      1.43017578125,
+      1.6337890625
+    ],
+    "active_processes": [
+      {
+        "pid": 66469,
+        "parent": 1,
+        "cpu": 36.8,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 66523,
+        "parent": 66520,
+        "cpu": 9.3,
+        "command": "node"
+      },
+      {
+        "pid": 66699,
+        "parent": 66523,
+        "cpu": 7.0,
+        "command": "vaultwarden-base-matched"
+      },
+      {
+        "pid": 90234,
+        "parent": 90200,
+        "cpu": 2.9,
+        "command": "T3 Code (Beta) Helper (Renderer)"
+      },
+      {
+        "pid": 66468,
+        "parent": 1,
+        "cpu": 2.7,
+        "command": "container-runtime-linux"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:51:10.542808+00:00",
+    "phase": "during",
+    "load_average": [
+      1.68994140625,
+      1.46630859375,
+      1.6416015625
+    ],
+    "active_processes": [
+      {
+        "pid": 66469,
+        "parent": 1,
+        "cpu": 66.3,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 66699,
+        "parent": 66523,
+        "cpu": 37.8,
+        "command": "vaultwarden-base-matched"
+      },
+      {
+        "pid": 66523,
+        "parent": 66520,
+        "cpu": 9.5,
+        "command": "node"
+      },
+      {
+        "pid": 66468,
+        "parent": 1,
+        "cpu": 6.9,
+        "command": "container-runtime-linux"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:51:30.596068+00:00",
+    "phase": "during",
+    "load_average": [
+      1.646484375,
+      1.46826171875,
+      1.6376953125
+    ],
+    "active_processes": [
+      {
+        "pid": 66469,
+        "parent": 1,
+        "cpu": 66.8,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 66699,
+        "parent": 66523,
+        "cpu": 37.4,
+        "command": "vaultwarden-base-matched"
+      },
+      {
+        "pid": 66523,
+        "parent": 66520,
+        "cpu": 9.9,
+        "command": "node"
+      },
+      {
+        "pid": 66468,
+        "parent": 1,
+        "cpu": 6.9,
+        "command": "container-runtime-linux"
+      },
+      {
+        "pid": 725,
+        "parent": 1,
+        "cpu": 3.0,
+        "command": "iTerm2"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:51:42.255836+00:00",
+    "phase": "24-1-base-end",
+    "load_average": [
+      1.7001953125,
+      1.4853515625,
+      1.6416015625
+    ],
+    "active_processes": [
+      {
+        "pid": 5072,
+        "parent": 1,
+        "cpu": 10.4,
+        "command": "InternetSharing"
+      },
+      {
+        "pid": 67111,
+        "parent": 1,
+        "cpu": 9.5,
+        "command": "pfd"
+      },
+      {
+        "pid": 370,
+        "parent": 1,
+        "cpu": 8.4,
+        "command": "configd"
+      },
+      {
+        "pid": 497,
+        "parent": 1,
+        "cpu": 6.8,
+        "command": "airportd"
+      },
+      {
+        "pid": 510,
+        "parent": 1,
+        "cpu": 2.2,
+        "command": "mDNSResponder"
+      },
+      {
+        "pid": 509,
+        "parent": 1,
+        "cpu": 2.1,
+        "command": "authd"
+      },
+      {
+        "pid": 572,
+        "parent": 1,
+        "cpu": 2.0,
+        "command": "CloudflareWARP"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:51:42.299254+00:00",
+    "phase": "24-1-head-start",
+    "load_average": [
+      1.7001953125,
+      1.4853515625,
+      1.6416015625
+    ],
+    "active_processes": [
+      {
+        "pid": 497,
+        "parent": 1,
+        "cpu": 20.7,
+        "command": "airportd"
+      },
+      {
+        "pid": 370,
+        "parent": 1,
+        "cpu": 10.3,
+        "command": "configd"
+      },
+      {
+        "pid": 572,
+        "parent": 1,
+        "cpu": 10.1,
+        "command": "CloudflareWARP"
+      },
+      {
+        "pid": 67111,
+        "parent": 1,
+        "cpu": 9.5,
+        "command": "pfd"
+      },
+      {
+        "pid": 510,
+        "parent": 1,
+        "cpu": 7.8,
+        "command": "mDNSResponder"
+      },
+      {
+        "pid": 5039,
+        "parent": 1,
+        "cpu": 6.6,
+        "command": "container-apiserver"
+      },
+      {
+        "pid": 5072,
+        "parent": 1,
+        "cpu": 6.4,
+        "command": "InternetSharing"
+      },
+      {
+        "pid": 950,
+        "parent": 1,
+        "cpu": 4.3,
+        "command": "remotepairingd"
+      },
+      {
+        "pid": 674,
+        "parent": 1,
+        "cpu": 4.0,
+        "command": "UserEventAgent"
+      },
+      {
+        "pid": 14278,
+        "parent": 1,
+        "cpu": 2.9,
+        "command": "CoreDeviceService"
+      },
+      {
+        "pid": 434,
+        "parent": 1,
+        "cpu": 2.4,
+        "command": "loginwindow"
+      },
+      {
+        "pid": 1,
+        "parent": 0,
+        "cpu": 2.2,
+        "command": "launchd"
+      },
+      {
+        "pid": 404,
+        "parent": 1,
+        "cpu": 2.1,
+        "command": "usbmuxd"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:51:50.643667+00:00",
+    "phase": "during",
+    "load_average": [
+      1.51220703125,
+      1.4521484375,
+      1.6279296875
+    ],
+    "active_processes": [
+      {
+        "pid": 67140,
+        "parent": 1,
+        "cpu": 79.5,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 67166,
+        "parent": 67165,
+        "cpu": 29.1,
+        "command": "vaultwarden-head"
+      },
+      {
+        "pid": 67165,
+        "parent": 67162,
+        "cpu": 14.6,
+        "command": "node"
+      },
+      {
+        "pid": 67139,
+        "parent": 1,
+        "cpu": 4.4,
+        "command": "container-runtime-linux"
+      },
+      {
+        "pid": 642,
+        "parent": 1,
+        "cpu": 2.3,
+        "command": "AppleCentauriAlpha"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:52:10.698928+00:00",
+    "phase": "during",
+    "load_average": [
+      1.67919921875,
+      1.48779296875,
+      1.6357421875
+    ],
+    "active_processes": [
+      {
+        "pid": 67140,
+        "parent": 1,
+        "cpu": 95.1,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 67213,
+        "parent": 67165,
+        "cpu": 23.7,
+        "command": "vaultwarden-head"
+      },
+      {
+        "pid": 67165,
+        "parent": 67162,
+        "cpu": 9.7,
+        "command": "node"
+      },
+      {
+        "pid": 67139,
+        "parent": 1,
+        "cpu": 3.5,
+        "command": "container-runtime-linux"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:52:30.735440+00:00",
+    "phase": "during",
+    "load_average": [
+      1.86669921875,
+      1.537109375,
+      1.6494140625
+    ],
+    "active_processes": [
+      {
+        "pid": 67140,
+        "parent": 1,
+        "cpu": 81.6,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 67213,
+        "parent": 67165,
+        "cpu": 27.4,
+        "command": "vaultwarden-head"
+      },
+      {
+        "pid": 67165,
+        "parent": 67162,
+        "cpu": 7.5,
+        "command": "node"
+      },
+      {
+        "pid": 67139,
+        "parent": 1,
+        "cpu": 4.5,
+        "command": "container-runtime-linux"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:52:50.778017+00:00",
+    "phase": "during",
+    "load_average": [
+      1.61962890625,
+      1.50146484375,
+      1.6337890625
+    ],
+    "active_processes": [
+      {
+        "pid": 67140,
+        "parent": 1,
+        "cpu": 82.5,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 67213,
+        "parent": 67165,
+        "cpu": 26.0,
+        "command": "vaultwarden-head"
+      },
+      {
+        "pid": 67165,
+        "parent": 67162,
+        "cpu": 7.2,
+        "command": "node"
+      },
+      {
+        "pid": 67139,
+        "parent": 1,
+        "cpu": 4.2,
+        "command": "container-runtime-linux"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:53:02.781376+00:00",
+    "phase": "24-1-head-end",
+    "load_average": [
+      1.52392578125,
+      1.484375,
+      1.6259765625
+    ],
+    "active_processes": [
+      {
+        "pid": 5072,
+        "parent": 1,
+        "cpu": 10.9,
+        "command": "InternetSharing"
+      },
+      {
+        "pid": 67535,
+        "parent": 1,
+        "cpu": 9.6,
+        "command": "pfd"
+      },
+      {
+        "pid": 497,
+        "parent": 1,
+        "cpu": 8.3,
+        "command": "airportd"
+      },
+      {
+        "pid": 370,
+        "parent": 1,
+        "cpu": 7.7,
+        "command": "configd"
+      },
+      {
+        "pid": 572,
+        "parent": 1,
+        "cpu": 4.5,
+        "command": "CloudflareWARP"
+      },
+      {
+        "pid": 725,
+        "parent": 1,
+        "cpu": 3.9,
+        "command": "iTerm2"
+      },
+      {
+        "pid": 509,
+        "parent": 1,
+        "cpu": 2.2,
+        "command": "authd"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:53:02.824633+00:00",
+    "phase": "24-2-base-start",
+    "load_average": [
+      1.52392578125,
+      1.484375,
+      1.6259765625
+    ],
+    "active_processes": [
+      {
+        "pid": 67535,
+        "parent": 1,
+        "cpu": 9.6,
+        "command": "pfd"
+      },
+      {
+        "pid": 370,
+        "parent": 1,
+        "cpu": 9.3,
+        "command": "configd"
+      },
+      {
+        "pid": 497,
+        "parent": 1,
+        "cpu": 8.7,
+        "command": "airportd"
+      },
+      {
+        "pid": 572,
+        "parent": 1,
+        "cpu": 8.5,
+        "command": "CloudflareWARP"
+      },
+      {
+        "pid": 5072,
+        "parent": 1,
+        "cpu": 6.8,
+        "command": "InternetSharing"
+      },
+      {
+        "pid": 5039,
+        "parent": 1,
+        "cpu": 6.1,
+        "command": "container-apiserver"
+      },
+      {
+        "pid": 510,
+        "parent": 1,
+        "cpu": 5.4,
+        "command": "mDNSResponder"
+      },
+      {
+        "pid": 674,
+        "parent": 1,
+        "cpu": 4.0,
+        "command": "UserEventAgent"
+      },
+      {
+        "pid": 434,
+        "parent": 1,
+        "cpu": 2.7,
+        "command": "loginwindow"
+      },
+      {
+        "pid": 725,
+        "parent": 1,
+        "cpu": 2.2,
+        "command": "iTerm2"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:53:10.819314+00:00",
+    "phase": "during",
+    "load_average": [
+      1.52294921875,
+      1.484375,
+      1.6240234375
+    ],
+    "active_processes": [
+      {
+        "pid": 67563,
+        "parent": 1,
+        "cpu": 15.9,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 67594,
+        "parent": 67593,
+        "cpu": 10.7,
+        "command": "vaultwarden-base-matched"
+      },
+      {
+        "pid": 67593,
+        "parent": 67590,
+        "cpu": 8.8,
+        "command": "node"
+      },
+      {
+        "pid": 67562,
+        "parent": 1,
+        "cpu": 3.4,
+        "command": "container-runtime-linux"
+      },
+      {
+        "pid": 14278,
+        "parent": 1,
+        "cpu": 2.5,
+        "command": "CoreDeviceService"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:53:30.876481+00:00",
+    "phase": "during",
+    "load_average": [
+      1.58837890625,
+      1.5009765625,
+      1.6259765625
+    ],
+    "active_processes": [
+      {
+        "pid": 67563,
+        "parent": 1,
+        "cpu": 21.1,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 67680,
+        "parent": 67593,
+        "cpu": 13.1,
+        "command": "vaultwarden-base-matched"
+      },
+      {
+        "pid": 67593,
+        "parent": 67590,
+        "cpu": 12.1,
+        "command": "node"
+      },
+      {
+        "pid": 67714,
+        "parent": 1,
+        "cpu": 6.0,
+        "command": "mdworker_shared"
+      },
+      {
+        "pid": 67562,
+        "parent": 1,
+        "cpu": 3.3,
+        "command": "container-runtime-linux"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:53:50.935529+00:00",
+    "phase": "during",
+    "load_average": [
+      1.65869140625,
+      1.52978515625,
+      1.6337890625
+    ],
+    "active_processes": [
+      {
+        "pid": 50009,
+        "parent": 1,
+        "cpu": 119.2,
+        "command": "mediaanalysisd"
+      },
+      {
+        "pid": 67563,
+        "parent": 1,
+        "cpu": 13.9,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 67680,
+        "parent": 67593,
+        "cpu": 11.6,
+        "command": "vaultwarden-base-matched"
+      },
+      {
+        "pid": 67593,
+        "parent": 67590,
+        "cpu": 6.4,
+        "command": "node"
+      },
+      {
+        "pid": 67562,
+        "parent": 1,
+        "cpu": 2.4,
+        "command": "container-runtime-linux"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:54:11.000218+00:00",
+    "phase": "during",
+    "load_average": [
+      1.85302734375,
+      1.57666015625,
+      1.6474609375
+    ],
+    "active_processes": [
+      {
+        "pid": 67563,
+        "parent": 1,
+        "cpu": 15.2,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 50009,
+        "parent": 1,
+        "cpu": 12.1,
+        "command": "mediaanalysisd"
+      },
+      {
+        "pid": 67680,
+        "parent": 67593,
+        "cpu": 11.7,
+        "command": "vaultwarden-base-matched"
+      },
+      {
+        "pid": 67593,
+        "parent": 67590,
+        "cpu": 8.2,
+        "command": "node"
+      },
+      {
+        "pid": 90234,
+        "parent": 90200,
+        "cpu": 6.7,
+        "command": "T3 Code (Beta) Helper (Renderer)"
+      },
+      {
+        "pid": 90228,
+        "parent": 90200,
+        "cpu": 5.8,
+        "command": "T3 Code (Beta)"
+      },
+      {
+        "pid": 67562,
+        "parent": 1,
+        "cpu": 3.4,
+        "command": "container-runtime-linux"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:54:31.047176+00:00",
+    "phase": "during",
+    "load_average": [
+      1.77587890625,
+      1.572265625,
+      1.6435546875
+    ],
+    "active_processes": [
+      {
+        "pid": 50009,
+        "parent": 1,
+        "cpu": 104.1,
+        "command": "mediaanalysisd"
+      },
+      {
+        "pid": 67563,
+        "parent": 1,
+        "cpu": 61.4,
+        "command": "com.apple.Virtualization.VirtualMachine"
+      },
+      {
+        "pid": 67680,
+        "parent": 67593,
+        "cpu": 40.2,
+        "command": "vaultwarden-base-matched"
+      },
+      {
+        "pid": 67593,
+        "parent": 67590,
+        "cpu": 9.3,
+        "command": "node"
+      },
+      {
+        "pid": 67562,
+        "parent": 1,
+        "cpu": 6.6,
+        "command": "container-runtime-linux"
+      }
+    ]
+  },
+  {
+    "time": "2027-01-02T18:56:25.073098+00:00",
+    "phase": "window-stopped-early",
+    "load_average": [
+      1.23779296875,
+      1.4765625,
+      1.5986328125
+    ]
+  }
+]
