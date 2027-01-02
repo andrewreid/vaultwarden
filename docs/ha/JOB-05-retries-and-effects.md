@@ -35,7 +35,7 @@ No SMTP or object-store call takes place inside a write transaction. The databas
 
 A poisoned occurrence can hold its job for roughly 48 minutes across three capped attempts and polls. A daily reminder can miss its window after exhausting its attempts. A daily purge can wait for its next tick following exhaustion, including after storage recovers. Three interrupted attempts during rolling restart can also exhaust a run. JOB-06 owns those timing and cutover decisions and must qualify the operational recovery procedure. Handler SQL keeps JOB-04's lease-based fencing and idle transaction timeout. It can wait on a row lock until the attempt cap. Event cleanup commits bounded batches to avoid rolling back the entire scan. These jobs still use process time for subject eligibility. NET-03 owns clock qualification. FIL owns repair of files orphaned before this migration or by API deletions. Terminal run history retention remains outside this package.
 
-## Test plan
+## Tests
 
 | Test | What it proves |
 |---|---|
@@ -44,10 +44,25 @@ A poisoned occurrence can hold its job for roughly 48 minutes across three cappe
 | `job05_renewal_has_an_attempt_deadline` | Renewal cannot hold a stuck attempt indefinitely. |
 | `job05_upgrade_supersedes_older_open_scans` | An opt-in migration retires the older scans and preserves independent partitions and jobs. |
 | `job-04.test.mjs` | Stale generations cannot write, and refused SQL effects surface as errors. |
-| `job-05.test.mjs` | Kill after SMTP acceptance but before receipt for incomplete-2FA and timeout-grantor mail. Hold the SMTP acknowledgement and check the cap across occurrences. Exercise the timeout prelude, malformed recovery isolation, a grantor notice after grantee removal, and event cleanup across several commits. |
+| `job-05.test.mjs` | Kill after SMTP acceptance but before receipt for incomplete-2FA and timeout-grantor mail. Pause and resume a stale sender around takeover. Check the cross-occurrence cap after ambiguous and rejected submissions. Exercise timeout and reminder overlap, malformed recovery isolation, grantor notice after grantee removal, eligibility rechecks, both sides of an ambiguous file cleanup commit, and event cleanup across three commits. |
 
 ## Standalone compatibility
 
 | Backend | Difference |
 |---|---|
-| SQLite, MySQL/MariaDB, PostgreSQL | None intended. Shared scheduling, result propagation and effect ordering apply only to leased jobs. |
+| SQLite, MySQL/MariaDB, PostgreSQL | No observable differences expected. Shared scheduling, result propagation and effect ordering apply only to leased jobs. |
+
+## Local evidence
+
+| Check | Result |
+|---|---|
+| `cargo test --locked --features sqlite,postgresql --bin vaultwarden jobs::` | 35 unit tests passed. |
+| PostgreSQL contracts in the JOB-03, JOB-04 and JOB-05 fault scenarios | 7 claim tests, 20 lease tests and 4 retry tests passed. |
+| `node --test --test-concurrency=1` on the JOB-03 and JOB-04 lab suites | Both passed with PostgreSQL 18.7 in Apple container. JOB-04 includes the transfer to a new writer. |
+| `node --test tools/fault-environment/job-05.test.mjs` | 11 subtests and their enclosing test passed. Both crash cases produced one duplicate submission after SMTP accepted the first. The restored cipher and extended Send survived the recheck. The cut before COMMIT preserved attachment rows. The cut after COMMIT preserved the cleanup intent, and takeover removed the file. |
+| Single-feature builds with `RUSTFLAGS=-Dwarnings` | `sqlite`, `mysql` and `postgresql` passed. |
+| `cargo clippy --locked --workspace --all-targets --all-features` | Passed with warnings denied. The host has stable Rust, so `RUSTC_BOOTSTRAP=vaultwarden` enabled this crate's existing nightly-only `unstable` feature for this command. |
+| `cargo fmt --all -- --check` | Passed. |
+| Fourth-takeover mutant | The same instrumented build passed with the switch off. With the switch on, `job05_retry_limit_and_backoff` failed because recovery issued generation four instead of ending the run. One killed, zero survivors. |
+
+CI owns the full feature and standalone database matrices. The JOB-03 optional pre-upgrade standalone binary comparison was not run locally.

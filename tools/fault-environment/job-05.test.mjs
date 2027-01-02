@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -45,11 +45,21 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
     await lab.start();
     const sql = (statement) => lab.db.sql(statement);
     const flag = (replica, job) => join(controls, `${replica}-${job}`);
-    const start = (replica, job, mode = "") => writeFileSync(flag(replica, job), mode);
+    const start = (replica, job, mode = "") => {
+        const target = flag(replica, job);
+        writeFileSync(target + ".new", mode);
+        renameSync(target + ".new", target);
+    };
     const stop = (replica, job) => rmSync(flag(replica, job), { force: true });
     const row = (job) => sql(`SELECT generation || ':' || COALESCE(outcome, CASE WHEN retry_at IS NULL
         THEN 'running' ELSE 'retry' END) FROM job_runs WHERE job = '${job}'`);
-    const wait = (job, outcome) => until(`${job} reaches ${outcome}`, async () => (await row(job)) === outcome, 15_000);
+    const wait = async (job, outcome) => {
+        try {
+            await until(`${job} reaches ${outcome}`, async () => (await row(job)) === outcome, 15_000);
+        } catch (cause) {
+            throw new Error(`${job} did not reach ${outcome}, last state was "${await row(job)}"`, { cause });
+        }
+    };
     const due = (...jobs) => sql("INSERT INTO job_schedule_cursors VALUES " +
         jobs.map((job) => `('${job}', '2026-06-15 09:59:59+00')`).join(", "));
     const seedLogin = (who, device) => sql(`INSERT INTO twofactor_incomplete
@@ -74,7 +84,10 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
     await t.test("retry, coalescing, attempt deadline and upgrade contracts", async () => {
         const { stdout } = await promisify(execFile)(bin, ["--ignored", "jobs::postgresql::tests::job05::job05_"], {
             timeout: 30_000,
-            env: { ...process.env, VW_JOB03_TEST_DATABASE_URL: lab.db.url("job05-contract") },
+            env: {
+                ...process.env, DATA_FOLDER: scratch, ENV_FILE: "/dev/null",
+                DATABASE_URL: lab.db.url("job05-contract"), VW_JOB03_TEST_DATABASE_URL: lab.db.url("job05-contract"),
+            },
         });
         assert.match(stdout, /4 passed; 0 failed/);
     });
@@ -292,8 +305,9 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
             assert.equal(await sql("SELECT count(*) FROM job_pending_effects"), mode === "cut" ? "0" : "1");
             assert.ok(existsSync(file));
             await sql("UPDATE job_runs SET retry_at = clock_timestamp()");
-            start("B", trashJob, "once");
+            start("B", trashJob);
             await wait(trashJob, "2:completed");
+            stop("B", trashJob);
             assert.equal(await sql("SELECT count(*) FROM job_pending_effects"), "0");
             assert.equal(existsSync(file), false);
         }

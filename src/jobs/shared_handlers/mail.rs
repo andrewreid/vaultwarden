@@ -300,10 +300,10 @@ pub(super) async fn reminders(conn: &DbConn) -> EmptyResult {
     if !CONFIG.emergency_access_allowed() {
         return Ok(());
     }
-    let mut result = if !CONFIG.emergency_request_timeout_schedule().is_empty() {
-        approve_due(conn).await?
-    } else {
+    let mut result = if CONFIG.emergency_request_timeout_schedule().is_empty() {
         Ok(())
+    } else {
+        approve_due(conn).await?
     };
     for recovery in initiated(conn).await? {
         result = result.and(remind(&recovery, conn).await);

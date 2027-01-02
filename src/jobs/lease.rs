@@ -25,7 +25,7 @@ pub(super) struct LeaseTimes {
     pub(super) stop: Duration,
 }
 
-pub(super) const MAX_ATTEMPT: Duration = Duration::from_secs(15 * 60);
+pub(super) const MAX_ATTEMPT: Duration = Duration::from_mins(15);
 
 /// J0 of docs/ha/FND-02-service-objectives.md
 pub(super) const TIMES: LeaseTimes = LeaseTimes {
@@ -70,7 +70,7 @@ impl Lease {
             owner,
             generation: claim.generation,
             times,
-            stop_at: requested + MAX_ATTEMPT - times.length.saturating_sub(times.stop),
+            stop_at: requested + MAX_ATTEMPT.saturating_sub(times.length.saturating_sub(times.stop)),
             state: Mutex::new(State {
                 renewed: Some(requested),
                 reported: false,

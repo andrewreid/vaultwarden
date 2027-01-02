@@ -241,7 +241,7 @@ fn successful_renewals_do_not_extend_the_attempt_deadline() {
         assert!(lease.renew(at, at));
     }
     let stop_at = requested + Duration::from_secs(890);
-    assert!(lease.renewed_by(stop_at - Duration::from_millis(1)).is_some());
+    assert!(lease.renewed_by(stop_at.checked_sub(Duration::from_millis(1)).unwrap()).is_some());
     assert!(lease.renewed_by(stop_at).is_none());
     assert!(!lease.renew(stop_at, stop_at));
 }

@@ -62,7 +62,7 @@ pub(super) async fn run(job: Job, pool: DbPool) -> EmptyResult {
 }
 
 async fn clean_events(conn: &DbConn) -> EmptyResult {
-    const BATCH: i64 = 1_000;
+    const BATCH: u16 = 1_000;
     let Some(days) = CONFIG.events_days_retain().filter(|days| *days != 0) else {
         return Ok(());
     };
@@ -76,14 +76,14 @@ async fn clean_events(conn: &DbConn) -> EmptyResult {
                      DELETE FROM event USING due WHERE event.uuid = due.uuid",
                     )
                     .bind::<diesel::sql_types::Timestamp, _>(cutoff)
-                    .bind::<diesel::sql_types::BigInt, _>(BATCH)
+                    .bind::<diesel::sql_types::BigInt, _>(i64::from(BATCH))
                     .execute(conn)
                 })
                 .await
                 .map_err(Error::from)
             })
             .await?;
-        if deleted < BATCH as usize {
+        if deleted < usize::from(BATCH) {
             return Ok(());
         }
     }

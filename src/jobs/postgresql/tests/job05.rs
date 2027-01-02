@@ -146,8 +146,8 @@ fn lab_replica() {
                 for (job, scheduler) in &mut jobs {
                     let control = controls.join(format!("{name}-{}", job.key()));
                     if let Ok(mode) = std::fs::read_to_string(&control) {
-                        if mode == "once" {
-                            std::fs::remove_file(control).unwrap();
+                        if mode == "once" && std::fs::remove_file(control).is_err() {
+                            continue;
                         }
                         drop(scheduler.tick());
                     }

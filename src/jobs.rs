@@ -442,14 +442,13 @@ async fn execute<F>(
         warn!("Scheduled job {job:?} has lost its claim, so its outcome is not recorded");
         return;
     }
-    let recorded = match result {
-        Ok(Ok(())) => store.complete(claim).await,
-        Ok(Err(_)) | Err(_) => {
-            if lease.is_some() {
-                warn!("Scheduled job {job:?} of {} failed at generation {}", claim.run.occurrence, claim.generation);
-            }
-            store.fail(claim).await
+    let recorded = if matches!(result, Ok(Ok(()))) {
+        store.complete(claim).await
+    } else {
+        if lease.is_some() {
+            warn!("Scheduled job {job:?} of {} failed at generation {}", claim.run.occurrence, claim.generation);
         }
+        store.fail(claim).await
     };
     if let Err(error) = recorded {
         warn!("Could not record the outcome of scheduled job {job:?}: {error:?}");
