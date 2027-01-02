@@ -72,7 +72,7 @@ impl TwoFactorDuoContext {
 
     pub async fn purge_expired_duo_contexts(conn: &DbConn) {
         for context in Self::find_expired(conn).await {
-            context.delete(conn).await.ok();
+            conn.leased(async || context.delete(conn).await).await.ok();
         }
     }
 }

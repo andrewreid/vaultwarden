@@ -1,12 +1,20 @@
 //! The scheduled jobs: when they run, and the store that says which process gets to run them.
 //! See docs/ha/JOB-02-job-store.md.
 
-use std::{future::ready, panic::AssertUnwindSafe, thread, time::Duration};
+use std::{
+    future::ready,
+    panic::AssertUnwindSafe,
+    thread,
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use job_scheduler_ng::Schedule;
-use tokio::{runtime::Runtime, task::JoinHandle};
+use tokio::{
+    runtime::Runtime,
+    task::{JoinHandle, JoinSet},
+};
 
 use crate::{
     CONFIG, api,
@@ -18,18 +26,36 @@ use crate::{
     provider::Capability,
 };
 
+#[cfg(not(postgresql))]
+use crate::db::DbConnInner;
+
 #[cfg(test)]
 mod tests;
+
+#[cfg_attr(not(postgresql), allow(dead_code, reason = "only the PostgreSQL store has leases"))]
+mod lease;
 
 #[cfg(postgresql)]
 #[allow(dead_code, reason = "pending provider integration")]
 mod postgresql;
 
+pub(crate) use lease::Lease;
 #[cfg(postgresql)]
 pub(crate) use postgresql::PostgresJobStore;
 #[cfg(postgresql)]
 #[allow(unused_imports, reason = "pending provider integration")]
 pub(crate) use postgresql::migrate as migrate_postgresql_jobs;
+#[cfg(postgresql)]
+pub(crate) use postgresql::{hold, let_go};
+
+/// No other store has leases.
+#[cfg(not(postgresql))]
+pub(crate) fn hold(_conn: &mut DbConnInner, _lease: &Lease) -> diesel::QueryResult<bool> {
+    Ok(false)
+}
+
+#[cfg(not(postgresql))]
+pub(crate) fn let_go(_conn: &mut DbConnInner, _lease: &Lease) {}
 
 /// Starts the scheduler, unless `JOB_POLL_INTERVAL_MS` is 0. Takes a `DbPool`, or what a test passes for one to see
 /// whether it is kept.
@@ -52,7 +78,10 @@ fn schedule_with_store<P: Into<DbPool> + Clone + Send + 'static, S: JobStore>(
         || CONFIG.job_poll_interval_ms(),
         || {
             let store = store(&pool);
-            let handler = move |job: Job| job.run(pool.clone().into());
+            let handler = move |job: Job, lease| {
+                let pool: DbPool = pool.clone().into();
+                job.run(pool.with_lease(lease))
+            };
             Scheduler::new(SystemClock, store, Job::scheduled(), handler)
         },
     );
@@ -204,8 +233,12 @@ pub(crate) struct Claim {
 #[allow(dead_code, reason = "pending provider integration")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum JobStoreError {
-    /// The store didn't do what was asked for, such as when it can't be reached.
+    /// The store didn't do what was asked for, as it can't be reached or is busy. It can work later.
     Unavailable,
+    /// The store didn't do what was asked for, and it isn't an outage. Somebody has to look at it.
+    Failed,
+    /// The same, as the database role lacks a privilege. Somebody has to grant it.
+    NotPermitted,
     /// The claim has expired, was taken over, or has ended. Its holder has to stop.
     Stale,
     /// The store may or may not have done what was asked for, such as when the connection is lost during a commit.
@@ -217,7 +250,6 @@ pub(crate) enum JobStoreError {
 /// A shared store may evaluate due times atomically with claiming them. Only `Fenced` additionally
 /// promises expiring claims and takeover. See docs/ha/JOB-02-job-store.md and JOB-03-persisted-runs.md.
 pub(crate) trait JobStore: Clone + Send + Sync + 'static {
-    #[allow(dead_code, reason = "pending provider integration")]
     fn capabilities(&self) -> &'static [Capability];
 
     /// The local scheduler reads its clock once per job. A shared store can instead evaluate the
@@ -240,8 +272,13 @@ pub(crate) trait JobStore: Clone + Send + Sync + 'static {
     /// Asks for a run that is due. Only a claim allows it to start. With `None` it isn't for this process.
     fn claim(&self, run: Run) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send;
 
+    /// What the handler of this claim works under, or `None` if claims don't expire. `requested` is a time before the
+    /// claim was asked for. A store that returns one is asked to renew it for as long as the handler runs.
+    fn lease(&self, _claim: &Claim, _requested: Instant) -> Option<Lease> {
+        None
+    }
+
     /// Extends a claim that hasn't ended. If this fails, it still lasts until the time that it had, except for `Stale`.
-    #[allow(dead_code, reason = "pending provider integration")]
     fn renew(&self, claim: &Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send;
 
     /// Ends the claim of a run that did its work
@@ -251,8 +288,7 @@ pub(crate) trait JobStore: Clone + Send + Sync + 'static {
     fn fail(&self, claim: Claim) -> impl Future<Output = Result<(), JobStoreError>> + Send;
 
     /// Claims a run of this job that the store wants to be done again, or returns `None`. One at a time, as a claim that
-    /// expires starts to do so right away.
-    #[allow(dead_code, reason = "pending provider integration")]
+    /// expires starts to do so right away. Only asked of a store that is `Fenced`.
     fn recover(&self, job: Job) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send;
 }
 
@@ -320,7 +356,7 @@ impl<C, S, H, F> Scheduler<C, S, H>
 where
     C: Clock,
     S: JobStore,
-    H: Fn(Job) -> F + Clone + Send + 'static,
+    H: Fn(Job, Option<Lease>) -> F + Clone + Send + 'static,
     F: Future<Output = EmptyResult> + Send + 'static,
 {
     fn new(clock: C, store: S, jobs: Vec<(Job, Schedule)>, handler: H) -> Self {
@@ -341,10 +377,16 @@ where
     }
 
     /// Starts a run of each job that is due, and waits for none of them. Each handle returns once its run has ended and
-    /// the store knows.
+    /// the store knows. With a store that is `Fenced` this includes a run that another process didn't end.
     fn tick(&mut self) -> Vec<JoinHandle<()>> {
         let mut started = Vec::new();
+        let recovers = self.store.capabilities().contains(&Capability::Fenced);
         for scheduled in &mut self.jobs {
+            if recovers {
+                let (store, job) = (self.store.clone(), scheduled.job);
+                let claim = async move { store.recover(job).await };
+                started.push(tokio::spawn(execute(self.store.clone(), job, claim, self.handler.clone())));
+            }
             if let Some(claim) = self.store.poll(scheduled, || self.clock.now()) {
                 started.push(tokio::spawn(execute(self.store.clone(), scheduled.job, claim, self.handler.clone())));
             }
@@ -353,15 +395,17 @@ where
     }
 }
 
-/// Claims a run, and ends the claim however the handler ends. Without a claim the handler isn't even called.
+/// Claims a run, and ends the claim however the handler ends. Without a claim the handler isn't even called. A handler
+/// that loses its lease isn't stopped, but told so. Its claim is left to whoever has it then.
 async fn execute<F>(
     store: impl JobStore,
     job: Job,
     claim: impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send,
-    handler: impl FnOnce(Job) -> F + Send,
+    handler: impl FnOnce(Job, Option<Lease>) -> F + Send,
 ) where
     F: Future<Output = EmptyResult> + Send,
 {
+    let requested = Instant::now();
     let claim = match claim.await {
         Ok(Some(claim)) => claim,
         Ok(None) => return,
@@ -370,8 +414,29 @@ async fn execute<F>(
             return;
         }
     };
+    let lease = store.lease(&claim, requested);
+    let mut renewals = JoinSet::new();
+    if let Some(lease) = &lease {
+        // The process may have been suspended since it asked
+        if !lease.is_active() {
+            lease.lose("the claim arrived too late");
+            return;
+        }
+        let renewed = Claim {
+            run: claim.run.clone(),
+            generation: claim.generation,
+        };
+        renewals.spawn(lease::keep(store.clone(), renewed, lease.clone()));
+    }
     // The panic hook has logged a panic by the time that it is caught
-    let result = AssertUnwindSafe(async { handler(job).await }).catch_unwind().await;
+    let handler_lease = lease.clone();
+    let result = AssertUnwindSafe(async { handler(job, handler_lease).await }).catch_unwind().await;
+    // No renewal is under way any more when the claim ends, which it would take for a lost one
+    renewals.shutdown().await;
+    if lease.is_some_and(|lease| !lease.is_active()) {
+        warn!("Scheduled job {job:?} has lost its claim, so its outcome is not recorded");
+        return;
+    }
     let recorded = match result {
         Ok(Ok(())) => store.complete(claim).await,
         Ok(Err(_)) | Err(_) => store.fail(claim).await,
@@ -388,7 +453,7 @@ fn start<C, S, H, F>(
 ) where
     C: Clock,
     S: JobStore,
-    H: Fn(Job) -> F + Clone + Send + 'static,
+    H: Fn(Job, Option<Lease>) -> F + Clone + Send + 'static,
     F: Future<Output = EmptyResult> + Send + 'static,
 {
     if poll_interval_ms() == 0 {

@@ -28,6 +28,9 @@ See [JOB-02](JOB-02-job-store.md), [DB-03](DB-03-serialized-migrations.md) and
   checks that a claim is current, and recovery returns no work at this stage. The store declares
   `Durable`, `Shared` and `Conditional`. `Fenced` requires the lease and write checks in JOB-04.
 
+[JOB-04](JOB-04-leases.md) has since added expiry, renewal, takeover and `Fenced`. This document describes the store
+before it.
+
 ## Timing and failures
 
 Replica wall-clock skew contributes zero to occurrence selection. With a reachable writer and an eligible
@@ -85,6 +88,7 @@ and requires all coordinated workers to be stopped first.
   look current, so future recovery can repeat it. A current claim alone does not fence handler writes.
   The migration helper currently handles exactly one version using a single constant and an
   empty-record check. It must become a list when a second migration is added.
+  All of this is done in [JOB-04](JOB-04-leases.md).
 - **JOB-05** owns retry, retention, same-job overlap across occurrences and coordination between
   emergency timeout and reminder handlers. Finished runs and failed runs remain recorded. There
   is no pruning policy in this package. At one run per minute, each job adds 525,600 rows per year

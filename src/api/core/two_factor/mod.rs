@@ -325,6 +325,9 @@ pub async fn send_incomplete_2fa_notifications(pool: DbPool) {
             "User {} did not complete a 2FA login within the configured time limit. IP: {}",
             user.email, login.ip_address
         );
+        if !conn.may_continue().await {
+            return;
+        }
         match mail::send_incomplete_2fa_login(
             &user.email,
             &login.ip_address,
@@ -335,7 +338,7 @@ pub async fn send_incomplete_2fa_notifications(pool: DbPool) {
         .await
         {
             Ok(()) => {
-                if let Err(e) = login.delete(&conn).await {
+                if let Err(e) = conn.leased(async || login.delete(&conn).await).await {
                     error!("Error deleting incomplete 2FA record: {e:#?}");
                 }
             }

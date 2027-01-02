@@ -35,6 +35,7 @@ use crate::{
         models::{Cipher, CipherId, CollectionId, MembershipId, OrganizationId, User, UserId},
     },
     error::{Error, MapResult},
+    jobs::{self, Lease},
 };
 
 // These changes are based on Rocket 0.5-rc wrapper of Diesel: https://github.com/SergioBenitez/Rocket/blob/v0.5-rc/contrib/sync_db_pools
@@ -157,6 +158,8 @@ pub struct DbConn {
     permit: Option<OwnedSemaphorePermit>,
     transaction_open: AtomicBool,
     revision_transaction: std::sync::Mutex<Option<RevisionTransaction>>,
+    /// That of the scheduled job which has this connection. Each transaction then checks it first.
+    lease: Option<Lease>,
     #[cfg(mysql)]
     mysql: Option<MysqlTransactionMode>,
 }
@@ -211,6 +214,8 @@ impl RevisionScope {
         }
     }
 }
+
+const LEASE_LOST: &str = "The scheduled job has lost its claim";
 
 #[cfg(mysql)]
 const REVISION_SCOPE_CHANGED: &str = "The users affected by this change were not all locked. Please retry the request.";
@@ -290,6 +295,8 @@ pub struct DbPool {
     // This is an 'Option' so that we can drop the pool in a 'spawn_blocking'.
     pool: Option<Pool<DbConnManager>>,
     semaphore: Arc<Semaphore>,
+    /// Passed on to each connection
+    lease: Option<Lease>,
     #[cfg(mysql)]
     mysql: Option<MysqlTransactionMode>,
 }
@@ -299,6 +306,7 @@ impl Drop for DbConn {
         let conn = Arc::clone(&self.conn);
         let permit = self.permit.take();
         let transaction_open = self.transaction_open.load(Ordering::Acquire);
+        let lease = self.lease.take();
 
         // Since connection can't be on the stack in an async fn during an
         // await, we have to spawn a new blocking-safe thread...
@@ -312,6 +320,9 @@ impl Drop for DbConn {
                     if let Err(error) = conn.batch_execute("ROLLBACK") {
                         error!("Failed to roll back a cancelled database transaction: {error}");
                     }
+                }
+                if let Some(lease) = lease {
+                    jobs::let_go(&mut conn, &lease);
                 }
                 drop(conn);
             }
@@ -345,10 +356,13 @@ impl DbPool {
             .connection_timeout(Duration::from_secs(2))
             .build(DbConnManager::new(url))
             .unwrap_or_else(|_| panic!("could not open the fault fixture pool"));
+        // As `open` does. The errors of the driver are told apart by it.
+        ACTIVE_DB_TYPE.set(DbConnType::Postgresql).ok();
         Self {
             deployment: false,
             pool: Some(pool),
             semaphore: Arc::new(Semaphore::new(1)),
+            lease: None,
             #[cfg(mysql)]
             mysql: None,
         }
@@ -480,7 +494,15 @@ impl DbPool {
             mysql,
             pool: Some(pool),
             semaphore: Arc::new(Semaphore::new(max_conns as usize)),
+            lease: None,
         })
+    }
+
+    /// The same pool for the handler of a scheduled job, which may only write while it has this lease. A server whose
+    /// job store has no leases gives none, and then nothing changes.
+    pub(crate) fn with_lease(mut self, lease: Option<Lease>) -> Self {
+        self.lease = lease;
+        self
     }
 
     // Get a connection from the pool
@@ -506,6 +528,7 @@ impl DbPool {
             permit: Some(permit),
             transaction_open: AtomicBool::new(false),
             revision_transaction: std::sync::Mutex::default(),
+            lease: self.lease.clone(),
             #[cfg(mysql)]
             mysql: self.mysql,
         })
@@ -753,7 +776,9 @@ impl DbConn {
         let result = async {
             let value = result?;
             User::write_revisions(revisions, self).await?;
-            after_revisions(value).await
+            let value = after_revisions(value).await?;
+            self.require_active_lease()?;
+            Ok(value)
         }
         .await;
         if result.is_ok() {
@@ -779,7 +804,51 @@ impl DbConn {
         }
     }
 
+    /// Runs a single write of a scheduled job, in a transaction that checks its lease. Without one it only runs the write.
+    /// Several writes that belong together take `transaction` instead, which checks it as well.
+    pub(crate) async fn leased<F, Fut, T>(&self, write: F) -> Result<T, Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        if self.lease.is_none() {
+            return write().await;
+        }
+        self.transaction(RevisionScope::Users(Vec::new()), write).await
+    }
+
+    /// Whether a scheduled job may go on to do something that no transaction can take back, such as to send a mail. Asks
+    /// the database, unless the job has no lease. The answer can be outdated by the time that it is used.
+    ///
+    /// A job that isn't told so has to stop, and gives up its lease: then its run isn't completed, but done again.
+    pub(crate) async fn may_continue(&self) -> bool {
+        let is_held = self.leased(async || Ok(())).await.is_ok();
+        if !is_held && let Some(lease) = &self.lease {
+            lease.lose("the claim can't be checked");
+        }
+        is_held
+    }
+
+    fn require_active_lease(&self) -> Result<(), Error> {
+        match &self.lease {
+            Some(lease) if !lease.is_active() => Err(Error::new_msg(LEASE_LOST)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Locks the claim of the scheduled job until the transaction ends, so that no other process can take it over before.
+    async fn hold_lease(&self, lease: &Lease) -> Result<(), Error> {
+        let held =
+            self.run(|conn| jobs::hold(conn, lease)).await.map_res("Error checking the claim of a scheduled job")?;
+        if held {
+            return Ok(());
+        }
+        lease.lose("a write was rejected, as the claim has expired or was taken over");
+        Err(Error::new_msg(LEASE_LOST))
+    }
+
     async fn begin_transaction(&self) -> Result<(), Error> {
+        self.require_active_lease()?;
         if self.deployment {
             self.run(writer::verify).await.map_err(|_| writer::unavailable())?;
         }
@@ -795,6 +864,9 @@ impl DbConn {
         .map_res("Error starting database transaction")?;
         self.transaction_open.store(true, Ordering::Release);
         self.revision_transaction().get_or_insert_default();
+        if let Some(lease) = &self.lease {
+            self.hold_lease(lease).await?;
+        }
         Ok(())
     }
 
@@ -1398,6 +1470,7 @@ pub mod test_db {
                 permit: None,
                 transaction_open: AtomicBool::new(false),
                 revision_transaction: std::sync::Mutex::default(),
+                lease: None,
                 #[cfg(mysql)]
                 mysql: None,
             }

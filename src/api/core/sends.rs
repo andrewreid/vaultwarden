@@ -68,13 +68,22 @@ pub async fn purge_sends(pool: DbPool) {
         // Like upstream's `DeleteSendsJob`, the deletions are logged, as done by the server
         let cutoff = Utc::now().naive_utc();
         for listed in Send::find_by_past_deletion_date(&conn).await {
+            if !conn.may_continue().await {
+                return;
+            }
             match listed.delete_if_due(cutoff, &conn).await {
                 Ok(Some(send)) => {
                     if let Err(error) = send.delete_file().await {
                         warn!("Scheduled Send byte cleanup failed: {error}");
                     }
                     let event_type = send_event_type(&send, EventType::SendDeletedText, EventType::SendDeletedFile);
-                    log_send_event(event_type, &send, DeviceType::Server as i32, None, &conn).await;
+                    let log = async || {
+                        log_send_event(event_type, &send, DeviceType::Server as i32, None, &conn).await;
+                        Ok(())
+                    };
+                    if let Err(e) = conn.leased(log).await {
+                        error!("Error logging the deletion of a send: {e}");
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => warn!("Scheduled Send deletion failed: {error}"),

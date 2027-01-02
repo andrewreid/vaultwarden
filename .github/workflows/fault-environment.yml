@@ -109,7 +109,8 @@ jobs:
           test -x "${test_bin}"
           echo "VW_BASELINE_TEST_BIN=${test_bin}" >> "$GITHUB_ENV"
           VW_BASELINE_TEST_BIN="${test_bin}" node --test --test-concurrency=1 \
-            tools/fault-environment/bus-03.test.mjs tools/fault-environment/job-03.test.mjs
+            tools/fault-environment/bus-03.test.mjs tools/fault-environment/job-03.test.mjs \
+            tools/fault-environment/job-04.test.mjs
 
       - name: Committed events across replicas
         if: ${{ !cancelled() && env.VW_BASELINE_TEST_BIN != '' }}
