@@ -206,22 +206,22 @@ impl Writer {
         let url = if let Some((address, options)) = url.split_once('?') {
             let options = options
                 .split('&')
-                .map(|option| {
+                .filter_map(|option| {
                     use std::borrow::Cow;
                     if option == "sslmode=verify-full" {
-                        Cow::Borrowed("sslmode=require")
-                    } else if let Some((name, value)) = option.split_once('=') {
-                        // libpq's spelling is admitted by CFG-05; tokio-postgres names the same setting retries.
-                        if url::form_urlencoded::parse(format!("{name}=x").as_bytes())
+                        Some(Cow::Borrowed("sslmode=require"))
+                    } else if let Some((_, value)) = option.split_once('=') {
+                        // libpq calls it count; tokio-postgres calls it retries. Zero means the OS default in libpq.
+                        if let Some((_, count)) = url::form_urlencoded::parse(option.as_bytes())
                             .next()
-                            .is_some_and(|(name, _)| name == "keepalives_count")
+                            .filter(|(name, _)| name == "keepalives_count")
                         {
-                            Cow::Owned(format!("keepalives_retries={value}"))
+                            (count.parse::<u32>() != Ok(0)).then(|| Cow::Owned(format!("keepalives_retries={value}")))
                         } else {
-                            Cow::Borrowed(option)
+                            Some(Cow::Borrowed(option))
                         }
                     } else {
-                        Cow::Borrowed(option)
+                        Some(Cow::Borrowed(option))
                     }
                 })
                 .collect::<Vec<_>>()

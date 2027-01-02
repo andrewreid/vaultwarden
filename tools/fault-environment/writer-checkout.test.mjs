@@ -31,7 +31,11 @@ function driver(url, standalone = false, size = 2) {
     const done = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
     return { pid: child.pid, rows, send: (line) => child.stdin.write(`${line}\n`),
         next: (predicate, ms = 7000) => until("checkout driver event", () => rows.find(predicate), ms),
-        async close() { child.stdin.end("quit\n"); const code = await done; assert.equal(code, 0); } };
+        async close() {
+            child.stdin.end("quit\n");
+            const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+            try { assert.equal(await done, 0); } finally { clearTimeout(timer); }
+        } };
 }
 
 async function fixture(t, pair = false) {
@@ -113,8 +117,6 @@ test("DB-07 Linux silent peer releases the full pool", { skip: process.platform 
     // Fence/stop and promotion cannot deliver FIN/RST across the dropped tuples. New tuples use the promoted writer.
     for (let i = 0; i < 10; i++) d.send(`get silent${i}`);
     for (let i = 0; i < 10; i++) await d.next((x) => x.id === `silent${i}`);
-    const lostQuery = await d.next((x) => x.event === "query-lost");
-    assert.ok(lostQuery.ms < 12000);
     let first;
     for (let i = 0; i < 15; i++) {
         d.send(`hold recovered${i}`);
@@ -125,8 +127,11 @@ test("DB-07 Linux silent peer releases the full pool", { skip: process.platform 
     for (let i = 0; i < 9; i++) {
         d.send(`hold full${i}`); assert.equal((await d.next((x) => x.id === `full${i}`)).status, 200);
     }
+    const fullCapacityMs = performance.now() - start;
+    const lostQuery = await d.next((x) => x.event === "query-lost");
+    assert.ok(lostQuery.ms < 12000);
     d.send("state"); assert.equal((await d.next((x) => x.event === "state")).permits, 0);
-    lab.event("silent-peer-recovered", { firstSuccessMs: first, fullPool: 10, inFlightLostMs: lostQuery.ms, tcpUserTimeoutMs: 5000, noReset: true });
+    lab.event("silent-peer-recovered", { firstSuccessMs: first, fullCapacityMs, fullPool: 10, inFlightLostMs: lostQuery.ms, tcpUserTimeoutMs: 5000, noReset: true });
 });
 
 test("DB-07 idle cap retires deployment only, including a 20-second regression", { timeout: 115000 }, async (t) => {

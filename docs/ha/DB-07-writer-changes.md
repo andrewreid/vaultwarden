@@ -1,7 +1,8 @@
 # DB-07 · Writer changes through the deployment pool
 
-This package changes only `Database::Deployment`. CFG-05 PR 4 still owns managed startup and selection. The ordinary
-PostgreSQL, SQLite and MySQL/MariaDB startup paths do not select any of this behavior.
+This package adds managed PostgreSQL migration admission and `Database::Deployment` pool failure behavior.
+CFG-05 PR 4 still owns managed startup and selection. Ordinary PostgreSQL, SQLite and MySQL/MariaDB retain their SQL
+and pool settings; the explicit listener parameter compatibility extension is documented below.
 
 **Deployment precondition: infrastructure fences the previous writer, including existing sessions, before promoting
 another writer. For a TCP-terminating proxy that acknowledges packets while its backend is gone, the proxy must also terminate the old application sessions within the failover budget.** The single application endpoint must route new sessions exclusively to the elected writer. A role
@@ -49,7 +50,8 @@ session-mode endpoint is required; transaction-mode pooling is not qualified.
   `{"error":"temporarily_unavailable"}`. The application does not reconnect and replay the closure or COMMIT.
 
 The small additive changes in `src/db/mod.rs` keep this state on the pool and its issued handles. No protected file,
-dependency, migration, provider selector, handler, worker or production startup caller changes.
+dependency, migration, provider selector, API handler, job worker or production startup caller changes. The notification
+URL adapter translates the one newly admitted parameter at its existing boundary.
 
 ## Exact safety windows
 
@@ -115,11 +117,31 @@ recovery, not proxy backend health: an ACKing proxy must enforce the session-ter
 
 Admission now accepts and range-validates `keepalives_count` (0 through signed 32-bit maximum, as libpq accepts), and
 preserves explicit values; `keepalives_retries` remains refused at this interface. The existing PostgreSQL notification
-listener maps the count to tokio-postgres' `keepalives_retries`, including percent-encoded parameter names. Other
+listener maps the count to tokio-postgres' `keepalives_retries`, including percent-encoded parameter names.
+For zero it retains the listener's OS default, matching [libpq semantics](https://www.postgresql.org/docs/18/libpq-connect.html#LIBPQ-KEEPALIVES-COUNT); setting `TCP_KEEPCNT=0` directly is rejected by Linux. Other
 parameters are preserved. Defaults added only by `for_libpq` are not present in the original URL seen by this listener.
 **BUS-05 must supply equivalent bounded silent-peer detection/session termination for its long-lived listener**:
 otherwise an acknowledged-but-dead stream can delay reconnect and notification hints indefinitely relative to failover
 targets. This package does not qualify that independent listener's recovery.
+
+For local Linux execution, `writer-silent-linux.py` supplies a consolidated fixture inside one owned Apple container
+with `CAP_NET_ADMIN`, 4 CPUs and 6 GiB RAM. The initial 3 GiB compile thrashed while compiling Diesel;
+the build was restarted with the larger permitted RAM limit, without swap or extra capabilities. Build the actual PostgreSQL test executable inside that guest; a native
+macOS executable cannot test Linux socket options. The fixture uses two real postmasters, synchronous replication,
+a virtual endpoint, the same production `writer_checkout_driver`, ten original sockets, an in-flight query, fencing
+and promotion. It repeats three positive cases, then a negative control with explicit `tcp_user_timeout=0` and
+`keepalives=0`, observing continued 503s and stranded capacity beyond the proposed 60-second restore target.
+It performs no application mutation. Its raw pool outcomes, UTC/monotonic windows and executable digest are retained.
+It requires PostgreSQL 18 binaries on PATH, Python 3, `iproute2`, `iptables`, a `postgres` OS user and root in its own
+network namespace; it never changes the host's packet filters or any other container.
+
+```sh
+# Inside the resource-bounded Linux guest with the dependencies above:
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=4
+cargo test --locked --features postgresql --no-run --message-format=json > /tmp/db07-build.json
+test_bin="$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="vaultwarden" and .profile.test) | .executable' /tmp/db07-build.json)"
+python3 tools/fault-environment/writer-silent-linux.py "$test_bin" /tmp/db07-silent-results.json
+```
 
 FND-02 remains PROPOSED: it allocates two seconds to acquisition and five seconds to a reply. The current pool allows
 up to five seconds **per `get`**. An authentication guard and handler each acquiring a connection can spend approximately

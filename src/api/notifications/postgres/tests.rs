@@ -320,3 +320,13 @@ fn admitted_keepalive_count_reaches_listener() {
         assert_eq!(writer.config.get_keepalives_retries(), Some(7));
     }
 }
+
+#[test]
+fn zero_keepalive_count_retains_the_listener_os_default() {
+    for value in ["0", "%30", "000"] {
+        let writer =
+            Writer::new(&format!("postgresql://user:marker@127.0.0.1/vault?sslmode=disable&keepalives_count={value}"))
+                .unwrap();
+        assert_eq!(writer.config.get_keepalives_retries(), None);
+    }
+}
