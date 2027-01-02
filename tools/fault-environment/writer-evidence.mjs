@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 
 const [input, output] = process.argv.slice(2).map((path) => resolve(path));
+const recheck = process.argv[4] === "--recheck";
 assert.ok(input && output, "supply an evidence directory and an output directory");
 const root = resolve(import.meta.dirname, "../..");
 const scenarios = ["planned", "forced-demotion", "crash", "unfenced-split-brain"];
@@ -61,13 +62,14 @@ for (const directory of readdirSync(input, { withFileTypes: true }).filter((entr
             "old-standby-refused", "api-restore-window", "fencing-precondition-violated", "returning-stale-writer-accepted"].includes(event)) });
 }
 for (const scenario of scenarios) {
-    assert.deepEqual(results.filter((result) => result.scenario === scenario).map(({ repetition }) => repetition).sort(), [1, 2, 3, 4, 5],
-        `${scenario}: require five complete, unique repetitions`);
+    assert.deepEqual(results.filter((result) => result.scenario === scenario).map(({ repetition }) => repetition).sort(), recheck ? [1] : [1, 2, 3, 4, 5],
+        `${scenario}: require complete, unique repetitions for this evidence scope`);
 }
 mkdirSync(output, { recursive: true });
 writeFileSync(join(output, "raw-ledgers-and-timelines.json.gz"), gzipSync(JSON.stringify(raw)));
 writeFileSync(join(output, "results.json"), JSON.stringify({
     targetStatus: "FND-02 PROPOSED; diagnostic workload, no HA release claim",
+    evidenceScope: recheck ? "affected-drill recheck after pool-only retirement change; one repetition per fault" : "five repetitions per fault",
     harnessRevision: execFileSync("git", ["log", "-1", "--format=%H", "--", ...files], { cwd: root, encoding: "utf8" }).trim(),
     sourceSha256: Object.fromEntries(files.map((file) => [file, createHash("sha256").update(readFileSync(join(root, file))).digest("hex")])),
     results: results.sort((a, b) => a.repetition - b.repetition || scenarios.indexOf(a.scenario) - scenarios.indexOf(b.scenario)),

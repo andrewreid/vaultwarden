@@ -268,7 +268,7 @@ impl CustomizeConnection<DbConnInner, diesel::r2d2::Error> for PoolConnOptions {
         // First, as the statements of the options aren't meant for the database of another deployment
         bootstrap::verify_deployment(conn, deployment_id).map_err(|e| pool_error(&e))?;
         self.options.on_acquire(conn).map_err(|_| pool_error(&"DATABASE_CONN_INIT failed"))?;
-        writer::initialize(conn).map_err(|_| pool_error(&"the database writer is unavailable"))
+        writer::verify(conn).map_err(|_| pool_error(&"the database writer is unavailable"))
     }
 }
 
@@ -412,10 +412,16 @@ impl DbPool {
         let deployment = deployment_id.is_some();
         let conn_type = manager.conn_type()?;
         let max_conns = CONFIG.database_max_conns();
-        let pool = Pool::builder()
+        let builder = Pool::builder()
             .max_size(max_conns)
             .min_idle(Some(CONFIG.database_min_conns()))
-            .idle_timeout(Some(Duration::from_secs(u64::from(CONFIG.database_idle_timeout()))))
+            .idle_timeout(Some(Duration::from_secs(u64::from(CONFIG.database_idle_timeout()))));
+        let builder = if deployment {
+            builder.max_lifetime(Some(writer::POOL_AGE))
+        } else {
+            builder
+        };
+        let pool = builder
             .connection_timeout(Duration::from_secs(u64::from(CONFIG.database_timeout())))
             .connection_customizer(Box::new(PoolConnOptions {
                 deployment_id,

@@ -3,7 +3,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use diesel::{QueryResult, connection::SimpleConnection};
+use diesel::QueryResult;
 use tokio::time::{Instant, timeout_at};
 
 use super::{DbConn, DbConnInner, DbPool};
@@ -12,14 +12,9 @@ use crate::{CONFIG, error::Error};
 /// Leave room within FND-02's proposed ten-second withdrawal target. One deadline covers both queues and validation.
 const ACQUIRE_LIMIT: Duration = Duration::from_secs(5);
 
-/// PostgreSQL retires unused sessions itself, including ones already checked out but idle. This is not a fence on an
-/// active session. Failover management must terminate/fence old sessions before promoting another writer.
-const SESSION_LIMITS: &str = "SET idle_session_timeout = '5s'; SET idle_in_transaction_session_timeout = '5s'";
-
-pub(super) fn initialize(conn: &mut DbConnInner) -> QueryResult<()> {
-    conn.batch_execute(SESSION_LIMITS)?;
-    verify(conn)
-}
+/// r2d2 retires expired connections only while they are idle in the pool. Its fixed 30-second reaper gives a maximum
+/// idle retirement interval of 35 seconds. In-use handles survive long external steps; failover must fence them.
+pub(super) const POOL_AGE: Duration = Duration::from_secs(5);
 
 /// A ping proves neither writer role nor authorization freshness. Check both physical recovery and this session's
 /// current/default read-only state. Nothing authoritative is read until this succeeds at checkout.

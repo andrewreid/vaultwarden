@@ -19,7 +19,7 @@ process.env.VW_BASELINE_BIN = wrapper;
 process.once("exit", () => rmSync(scratch, { recursive: true, force: true }));
 const { WriterPair } = await import("./writer-pair.mjs");
 const { Lab } = await import("./lab.mjs");
-const { Recorder, encrypted, signUp, until } = await import("../standalone-baseline/lib.mjs");
+const { CLIENT_VERSION, Recorder, encrypted, signUp, until } = await import("../standalone-baseline/lib.mjs");
 const { expectUnavailable } = await import("../standalone-baseline/iam04-client.mjs");
 const literal = (text) => `'${text.replaceAll("'", "''")}'`;
 const reached = (fault) => Promise.race([fault.held, delay(3_000).then(() => { throw new Error("fault boundary was not reached"); })]);
@@ -62,6 +62,7 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
             await lab.start();
             lab.event("db07-scope", { scenario, repetition, targets: "FND-02 PROPOSED: withdraw 10s, API restore 60s, SQL RPO 0",
                 clock: "one host monotonic performance.now; UTC wall clock; cross-host offset not qualified",
+                retirement: "pool max_lifetime 5s; r2d2 reaper 30s; idle retirement <=35s; held handles are not reaped",
                 workload: "diagnostic two-replica workload, not FND-02 steady load",
                 build: process.env.VW_DB07_BUILD ?? process.env.GITHUB_SHA ?? "unrecorded" });
 
@@ -110,8 +111,8 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
             assert.match(idlePids, /^\d+(,\d+)*$/);
             const idleStart = performance.now();
             await until("all original idle sessions retired", async () => await pair.sql(5432,
-                `SELECT count(*) FROM pg_stat_activity WHERE pid IN (${idlePids})`) === "0", 7_000);
-            lab.event("idle-sessions-retired", { durationMs: performance.now() - idleStart, limitMs: 5_000, schedulingAllowanceMs: 2_000 });
+                `SELECT count(*) FROM pg_stat_activity WHERE pid IN (${idlePids})`) === "0", 37_000);
+            lab.event("idle-sessions-retired", { durationMs: performance.now() - idleStart, limitMs: 35_000, schedulingAllowanceMs: 2_000 });
             assert.equal((await sync("A")).status, 200);
             assert.equal((await sync("B")).status, 200);
 
@@ -120,7 +121,11 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
             let heldRead;
             if (scenario === "forced-demotion") {
                 heldRead = lab.proxies.A.interrupt("hold", /FROM\s+\(*"ciphers"/);
-                activeRead = sync("A");
+                // A longer-lived diagnostic client lets the held handle cross a complete reaper interval.
+                activeRead = fetch(`${lab.server("A").url}/api/sync`, {
+                    headers: { Authorization: `Bearer ${editor.token}`, "Device-Type": "9", "Bitwarden-Client-Version": CLIENT_VERSION },
+                    signal: AbortSignal.timeout(45_000),
+                }).then(async (response) => ({ status: response.status, body: await response.json() }));
                 await reached(heldRead); // The handler already owns its DbConn; this is beyond checkout validation.
             }
             const readOnlyAt = performance.now();
@@ -128,6 +133,7 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
             await pair.sql(5432, "SELECT pg_reload_conf()");
             try {
                 if (activeRead) {
+                    await delay(35_000); // Cross the pool age plus a complete reaper interval without returning the handle.
                     heldRead.release();
                     assert.equal((await activeRead).status, 200, "read-only does not fence a read already past checkout");
                     lab.proxies.A.clear();

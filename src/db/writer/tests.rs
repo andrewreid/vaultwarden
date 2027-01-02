@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(postgresql)]
+use diesel::connection::SimpleConnection;
 
 #[test]
 fn deployment_checkout_has_a_five_second_ceiling() {
@@ -11,19 +13,25 @@ fn deployment_checkout_has_a_five_second_ceiling() {
 #[ignore = "needs VW_DB07_DATABASE_URL, run by the writer-change lab"]
 fn writer_session_contract() {
     use super::super::{DbConnType, RevisionScope, bootstrap};
-    use diesel::{RunQueryDsl, dsl::sql, sql_types::Text};
+    use diesel::{RunQueryDsl, dsl::sql, r2d2::CustomizeConnection, sql_types::Text};
     let url = std::env::var("VW_DB07_DATABASE_URL").unwrap();
     let mut conn = bootstrap::connect(&DbConnType::Postgresql, &url).unwrap();
-    initialize(&mut conn).unwrap();
+    verify(&mut conn).unwrap();
     for setting in ["idle_session_timeout", "idle_in_transaction_session_timeout"] {
         assert_eq!(
             sql::<Text>(&format!("SELECT current_setting('{setting}')")).get_result::<String>(&mut conn).unwrap(),
-            "5s"
+            "0"
         );
     }
     conn.batch_execute("SET default_transaction_read_only = on").unwrap();
     assert!(verify(&mut conn).is_err());
-    assert!(initialize(&mut conn).is_err());
+    let options = crate::db::PoolConnOptions {
+        deployment_id: Some("db07-lab".to_owned()),
+        options: crate::db::DbConnOptions {
+            init_stmts: String::new(),
+        },
+    };
+    assert!(options.on_acquire(&mut conn).is_err(), "new sessions are checked after initialization");
     conn.batch_execute("BEGIN READ WRITE").unwrap();
     assert!(verify(&mut conn).is_err(), "default read-only remains a refusal even inside a read/write transaction");
     conn.batch_execute("ROLLBACK").unwrap();
@@ -62,10 +70,17 @@ fn writer_session_contract() {
         conn.run(|conn| conn.batch_execute("SET default_transaction_read_only = off")).await.unwrap();
         drop(conn);
 
-        // A checked-out but idle handle is also ended by PostgreSQL, without any pool checkout.
+        // Age retirement belongs to the pool. Healthy guards can remain idle during external work and CPU pauses.
         let idle = pool.get().await.unwrap();
         tokio::time::sleep(Duration::from_secs(6)).await;
-        assert!(idle.run(verify).await.is_err(), "idle checked-out session was retired");
+        idle.run(verify).await.unwrap();
+        idle.transaction(RevisionScope::Users(vec![]), async || {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        println!("DB07 held-handle healthy_idle_6s=ok transaction_idle_6s=ok");
         drop(idle);
         assert!(pool.get().await.is_ok(), "pool recovers without restarting");
 

@@ -26,9 +26,9 @@ const mutants = [
     ["default-read-only-ignored", 1, "AND pg_catalog.current_setting('default_transaction_read_only') = 'off'", "AND true"],
     ["any-role-accepted", 1, "if writer {", "if writer || !writer {"],
     ["writer-refused", 1, "if writer {", "if !writer {"],
-    ["new-session-role-unchecked", 1, "    verify(conn)\n}", "    Ok(())\n}"],
-    ["idle-session-unlimited", 1, "idle_session_timeout = '5s'", "idle_session_timeout = '0'"],
-    ["idle-transaction-unlimited", 1, "idle_in_transaction_session_timeout = '5s'", "idle_in_transaction_session_timeout = '0'"],
+    ["new-session-role-unchecked", 0, "        writer::verify(conn).map_err(|_| pool_error(&\"the database writer is unavailable\"))\n", "        Ok(())\n"],
+    ["pool-max-age-extended", 0, "max_lifetime(Some(writer::POOL_AGE))", "max_lifetime(Some(writer::POOL_AGE + Duration::from_secs(3600)))", "lab"],
+    ["transaction-body-error-is-400", 0, "result.map_err(Error::auth_storage)", "result", "lab"],
     ["transaction-preflight-removed", 0, "self.run(writer::verify).await.map_err(|_| writer::unavailable())?;", "// preflight removed"],
     ["handle-loses-deployment", 1, "deployment: true,", "deployment: false,"],
     ["outage-is-500", 1, ".with_code(503)", ".with_code(500)"],
@@ -58,7 +58,7 @@ try {
     await lab.start();
     await unit(); // A failing baseline is not a mutant kill.
     for (const [name, index, before, after, kind] of mutants.filter(([name]) =>
-        !process.env.VW_DB07_MUTANT_FILTER || name === process.env.VW_DB07_MUTANT_FILTER)) {
+        !process.env.VW_DB07_MUTANT_FILTER || process.env.VW_DB07_MUTANT_FILTER.split(",").includes(name))) {
         restore();
         const file = files[index];
         const source = originals.get(file);
@@ -71,7 +71,7 @@ try {
             try {
                 if (kind === "lab") {
                     await exec(process.execPath, ["--test", "--test-name-pattern=DB-07 planned", "tools/fault-environment/writer-changes.test.mjs"],
-                        { cwd: root, env: { ...env, VW_DB07_REPETITIONS: "1" }, timeout: 110_000, maxBuffer: 4_000_000 });
+                        { cwd: root, env: { ...env, VW_DB07_REPETITIONS: "1" }, timeout: 180_000, maxBuffer: 4_000_000 });
                 } else await unit();
                 status = "survived";
             } catch (error) {
