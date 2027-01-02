@@ -343,14 +343,49 @@ allowlist now retains subscription loss/restoration and comparison-unavailable d
 
 Local final controls: **5/5 passed, zero timeouts, five hinted, zero neither**, with convergence from 2193.0 to 2540.8 ms. All five observed three complete broker publications while A remained unsubscribed. The deterministic regression passed once; five earlier CommandComplete-barrier controls also passed before the final ReadyForQuery tightening. Proxy tests passed 3/3, syntax and fmt passed. Logs, per-repetition frames/stages and original CI evidence are recorded in [the correction manifest](evidence/BUS-05/ci-reset/validation.json). Local application
 processes run natively; only their database is configured for two CPUs, so these are **not** a hard two-CPU qualification.
-The corrected forty-reset qualification on Actions is **pending**. The existing workflow has one reset-count variable;
-other repeated scenarios stay at five. `taskset` restricts Node and its application children to two available CPUs;
-the existing database harness separately limits PostgreSQL to two CPUs. Per-repetition CPU availability is recorded.
-The result will be recorded on the PR after that run; no forty-pass claim is made here.
+The corrected forty-reset qualification **passed 40/40** on `b6bee4d1` in
+[Actions job 165165096275](https://github.com/andrewreid/vaultwarden/actions/runs/53332153964/job/165165096275),
+with Node/application children pinned to two CPUs and the covered-or-hinted assertion enabled for every repetition.
+The existing database harness separately limits PostgreSQL to two CPUs. The workflow reset count is now five again;
+other repeated scenarios remain at five. The console proof is retained in [the CI evidence](evidence/BUS-05/ci-cost/validation.json).
 
 No production Rust changes accompany this correction. The two review notes above clarify the short adjacent-tick
 burst after a slow comparison and the reduced dispatch rate during read timeouts. Mutant-hook placement, the six
 additional surviving mutation ideas and folder-date clock skew remain follow-up work.
+
+## CI fleet latency guard and evidence retention
+
+The same `b6bee4d1` job passed the 1,500-socket fleet case but failed the 5,000-socket reference-lab maximum-latency
+assertion. **Its actual before/during maxima and p99 values are unavailable.** The assertion printed only `actual: false`;
+the numeric event was written only to the runner's timeline. The job reached its 45-minute limit before uploading
+`fault-evidence`; the artifact API lists only `writer-evidence`, and downloading `fault-evidence` finds no match.
+The full console contains no max/p99 metrics. Thus the only established latency fact is a maximum of at least
+1,500 ms; neither a 1.6-second isolated sample nor several-second CPU starvation can be confirmed or ruled out.
+This is an unresolved evidence gap, not a finding that the failure was harmless runner noise. The next CI numeric
+summary must be considered before merging. Two Linux DROP repetitions completed in the console before cancellation;
+the full five-repetition proof did not complete in that job.
+
+| Cohort and environment | Hard ordinary-request latency gate | Recorded evidence |
+|---|---|---|
+| 1,500 sockets, CI or local | Maximum <1,500 ms | Overall and before/during maximum, p99, request counts and HTTP statuses |
+| 5,000 sockets, local quiet reference lab | Maximum <1,500 ms | Same |
+| 5,000 sockets, `CI=true` | p99 <5,000 ms in each nonempty before/during phase | Same; the maximum is reported without a single-sample gate |
+
+The five-second CI guard detects sustained ordinary-request stalls with generous headroom over the quiet-host
+reference. Isolated tail samples remain visible even when they do not fail that percentile gate. The existing
+15-second individual HTTP deadline still fails hung requests. All correctness assertions remain at both sizes:
+zero 503s, every ordinary request 200, at least twenty overlapping requests, no rejected client refresh, exact hint
+count, retrieval of fixed R, bounded convergence, no repeated recovery hint and reconciled ledgers. The latency guard
+runs after those checks, so a performance failure cannot skip them. The 1,500-client 60-second N2 gate remains;
+5,000-client N2 remains an explicitly unqualified P0 load-test hand-off.
+
+The safe numeric outside-workload event is now written to stdout as well as the artifact **before assertions**,
+including phase maxima/p99, statuses, hints and rejected-refresh count. Five regression resets save approximately ten
+minutes versus the forty-run qualification. The job timeout is now sixty minutes, allowing roughly twenty-five minutes
+of margin over the prior duration after removing those extra resets; this is an estimate, not a timing guarantee.
+The final evidence-upload step uses `always()` so failures/cancellation do not suppress it when the runner can still
+execute cleanup steps. A hard runner termination can still prevent upload; the numeric console summary survives that
+case. Only the pure latency-policy test was run locally for this correction; no cost measurement, database or build was run.
 
 ## Hand-offs
 

@@ -29,7 +29,7 @@ jobs:
   fault-environment:
     name: Two-replica PostgreSQL fault scenarios
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_BUILD_JOBS: "4"
@@ -53,6 +53,7 @@ jobs:
         run: |
           shellcheck tools/fault-environment/run.sh tools/fault-environment/real-store.sh
           node --test tools/fault-environment/ledger.test.mjs tools/fault-environment/worker-ledger.test.mjs tools/fault-environment/qualify-object-store.test.mjs tools/standalone-baseline/checks/hub.test.mjs tools/standalone-baseline/pg-proxy.test.mjs tools/standalone-baseline/bus-recovery-hints.test.mjs
+          node --test --test-name-pattern='outside workload latency guard' tools/fault-environment/bus-05-cost.test.mjs
 
       - name: Build PostgreSQL and S3 binary
         id: build
@@ -119,8 +120,8 @@ jobs:
 
       - name: Subscription gaps and revision reconciliation
         env:
-          # Forty reset repetitions qualify this head; the follow-up package will lower this again.
-          VW_BUS05_RESET_REPETITIONS: "40"
+          # The 40-reset qualification passed on b6bee4d1; keep five regression repetitions.
+          VW_BUS05_RESET_REPETITIONS: "5"
         if: ${{ !cancelled() && env.VW_BASELINE_TEST_BIN != '' }}
         run: |
           reset_cpus="$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')"
@@ -140,7 +141,7 @@ jobs:
               python3 /source/tools/fault-environment/bus-05-silent-linux.py "$VW_TEST_BIN" /evidence/bus05-silent.json'
 
       - name: Upload fault evidence
-        if: ${{ !cancelled() }}
+        if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fault-evidence

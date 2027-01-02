@@ -34,10 +34,14 @@
   },
   "qualification": {
     "ciResetRepetitions": 40,
-    "state": "pending",
+    "state": "passed",
     "nodeApplicationCpuAffinity": 2,
     "postgresqlCpuLimit": 2,
-    "nativeControlsHardCpuQuota": false
+    "nativeControlsHardCpuQuota": false,
+    "url": "https://github.com/andrewreid/vaultwarden/actions/runs/53332153964/job/165165096275",
+    "passed": 40,
+    "failed": 0,
+    "evidence": "../ci-cost/job-excerpt.log"
   },
   "productionRustChanged": false,
   "checks": [
