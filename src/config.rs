@@ -8,6 +8,7 @@ use std::{
 use job_scheduler_ng::Schedule;
 use reqwest::Url;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
+use serde_json::json;
 
 use crate::{
     error::Error,
@@ -54,6 +55,7 @@ pub static CONFIG: LazyLock<Config> = LazyLock::new(|| {
 
 pub struct Config {
     manager: ConfigManager<SelectedConfigStore>,
+    managed_revision: Option<&'static str>,
     templates: Handlebars<'static>,
     rocket_shutdown_handle: Mutex<Option<rocket::Shutdown>>,
 }
@@ -118,6 +120,15 @@ fn load_dotenv() {
 }
 
 macro_rules! make_config {
+    ( @managed_support Secret, $value:expr, $ty:ident, $none_action:ident ) => {
+        make_config! { @support Password, $value, $ty, $none_action }
+    };
+    ( @managed_support DerivedSensitive, $value:expr, $ty:ident, $none_action:ident ) => {
+        make_config! { @support PrivacyMask, $value, $ty, $none_action }
+    };
+    ( @managed_support Public, $value:expr, $ty:ident, $none_action:ident ) => {
+        make_config! { @support Plain, $value, $ty, $none_action }
+    };
     ( @support PrivacyMask, $value:expr, String, $none_action:ident ) => {
         privacy_mask(make_config! { @support Plain, $value, String, $none_action })
     };
@@ -528,14 +539,17 @@ macro_rules! make_config {
 
                 let active = self.manager.active();
                 let cfg = &active.config;
-
-                serde_json::Value::Object({
-                    let mut json = serde_json::Map::new();
-                    $($(
-                        json.insert(String::from(stringify!($name)), make_config! { @support $display, cfg.$name, $ty, $none_action });
-                    )+)+
-                    json
-                })
+                let managed = self.managed_revision().is_some();
+                let mut json = serde_json::Map::new();
+                $($(
+                    let value = if managed {
+                        make_config! { @managed_support $sensitivity, cfg.$name, $ty, $none_action }
+                    } else {
+                        make_config! { @support $display, cfg.$name, $ty, $none_action }
+                    };
+                    json.insert(String::from(stringify!($name)), value);
+                )+)+
+                serde_json::Value::Object(json)
             }
 
             pub fn get_overrides(&self) -> Vec<&'static str> {
@@ -1625,6 +1639,42 @@ pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
 ];
 
 impl Config {
+    pub(crate) fn managed_revision(&self) -> Option<&'static str> {
+        self.managed_revision
+    }
+
+    pub(crate) fn managed_edit_refusal(&self) -> Option<Error> {
+        let revision = self.managed_revision()?;
+        Some(Error::new_msg(format!(
+            "Configuration is managed by release {revision}. Deploy a new release to change it."
+        )))
+    }
+
+    pub(crate) fn ha_diagnostics(&self) -> Option<serde_json::Value> {
+        let selection = crate::provider::selection();
+        let independent = selection.independent.as_ref()?;
+        let intended_revision = independent.policy_revision.as_ref()?.as_str();
+        let applied_revision = self.managed_revision()?;
+        let report = crate::provider::report()?;
+        // Startup records a report only after activating the release whose bytes matched the pin.
+        Some(json!({
+            "mode": selection.config_mode.name(),
+            "profile": selection.profile.name(),
+            "deployment_id": independent.deployment_id,
+            "site_id": independent.site_id,
+            "intended_revision": intended_revision,
+            "applied_revision": applied_revision,
+            "policy_fingerprint": report.policy_fingerprint,
+            "local_settings": report.local_settings,
+            "providers": {
+                "config": selection.config.name(),
+                "bus": selection.bus.name(),
+                "jobs": selection.jobs.name(),
+                "availability": selection.availability.name(),
+            },
+        }))
+    }
+
     pub async fn load() -> Result<Self, Error> {
         // Loading from env and file
         let env = ConfigBuilder::from_env();
@@ -1643,11 +1693,19 @@ impl Config {
         Ok(Self {
             templates: load_templates(&manager.active().config.templates_folder),
             manager,
+            managed_revision: selection
+                .independent
+                .as_ref()
+                .and_then(|i| i.policy_revision.as_ref())
+                .map(crate::provider::Revision::as_str),
             rocket_shutdown_handle: Mutex::new(None),
         })
     }
 
     pub async fn update_config(&self, other: ConfigBuilder, ignore_non_editable: bool) -> Result<(), Error> {
+        if let Some(refusal) = self.managed_edit_refusal() {
+            return Err(refusal);
+        }
         // TODO: Remove values that are defaults
         let mut builder = other;
 
@@ -1723,6 +1781,9 @@ impl Config {
     }
 
     pub async fn delete_user_config(&self) -> Result<(), Error> {
+        if let Some(refusal) = self.managed_edit_refusal() {
+            return Err(refusal);
+        }
         // Invalidate CSS Cache because several config items might have impact on the rendered CSS
         self.manager.reset(crate::api::invalidate_css_cache).await
     }

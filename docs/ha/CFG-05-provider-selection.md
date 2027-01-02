@@ -8,7 +8,8 @@ CFG-05 selects providers before reading policy and defines admission for immutab
 |---|---|
 | 1 Selection model, 2 Release assembly, 3 Database admission helpers | Merged |
 | 4 Managed startup | Built, see [Managed startup](#11-managed-startup-pr-4). `VW_HA_CONFIG_MODE=managed` starts on PostgreSQL. |
-| 5 Admin in managed mode, 6 Bus activation | Open |
+| 5 Admin in managed mode | Built. The settings panel is read-only and save and reset return HTTP 409. |
+| 6 Bus activation | Open |
 
 ## Decisions
 
@@ -122,7 +123,7 @@ Steps 2–6 run inside the `CONFIG` initialiser thread.
 | No new connection or statement on any backend | `tools/standalone-baseline/run.sh sqlite\|mariadb\|mysql\|postgresql`, with `expected/bootstrap.*.json` unchanged |
 | No new file | The `server` fixture checks the entries in `DATA_FOLDER` after start and stop, allowing SQLite to retain or retire its WAL sidecars |
 | No new task | The unit test compares `selection()` to the default constant. New tasks run only in independent bootstrap or the PostgreSQL bus arm. |
-| No response difference | FND-03 expectations and a golden of the standalone `/admin/diagnostics` key set and settings HTML captured before admin integration. |
+| No response difference | FND-03 expectations and committed goldens for the standalone `/admin/diagnostics` key set and HTML digests, captured before the PR 5 follow-up. |
 | No new log line | `server*.stdout` goldens |
 | Panic on `ENV_FILE` plus `ENV_FILE_FILE` unchanged | Existing `conflict_on_the_dotenv_file_still_panics` (this is why D13) |
 
@@ -527,7 +528,10 @@ A standalone server behaves as before, with the same output, files, statements a
 - **The check for a dotenv error understands the mode as the selection does**: both decode, trim and compare it with the same code. A mode that the selection takes for `standalone` shows the line as before this package. Any other content hides it, also where the selection will refuse it, such as `Managed`, an empty file or one with a byte-order mark. Such a server never starts, and may have been meant as a managed one. If the file can't be read there is no mode to go by, and the line is shown.
 - **A setting can't come from a pipe.** The nine inputs of the selection, `CONFIG_FILE` and `ENV_FILE` can have a `_FILE` that is one. They are read once, with two exceptions. If the mode comes from a regular file, the check for a dotenv error reads it, and then the selection does again. And the message about a configured dotenv file that doesn't exist reads `ENV_FILE` again, as it did before this package. Each Site, Replica or Bootstrap setting is read again, so a managed server refuses it.
 - Each replica runs the local jobs, as standalone servers on one database do. Nothing selects the store of JOB-03 yet.
-- `/admin` still shows the form, and a save fails with the error of the store. PR 5 replaces both.
+- The diagnostics revisions are local to the process. Startup serves only after the loaded release matches the pin that this process received. OBS-02 and AVL-04 own the comparison against fleet intent and re-entry verification.
+- A custom `admin/settings.hbs` written for the standalone editor can fail to render in managed mode. The managed layout supplies release metadata only, and a template that requires editor data returns a template error.
+- The managed settings panel omits the SMTP test button. The authenticated SMTP test route remains available.
+- Treat revision pins as sensitive deployment metadata. The pin is the SHA-256 digest of the secret-bearing release bytes described in [decision D5](#decisions). A predictable secret may lose confidentiality if the rest of the release is known. Restrict access to the pin in the environment, startup logs and authenticated admin diagnostics.
 - The paths below `/dev/null` are only known to be absent on a Unix.
 
 ### Evidence
