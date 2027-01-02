@@ -177,6 +177,27 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
             });
     }
 
+    function unavailable(answer) {
+        assert.equal(answer.status, 503);
+        assert.deepEqual(answer.body, { error: "temporarily_unavailable" });
+        assert.equal(answer.headers["retry-after"], "5");
+        assert.match(answer.headers["cache-control"], /no-store/);
+        assert.equal(answer.outcome, "ambiguous-no-response");
+    }
+    const revision = () => lab.db.sql(`SELECT updated_at FROM users WHERE email = ${sqlLiteral(editor.account.email)}`);
+    async function rolledBack(markers, before) {
+        for (const marker of markers) assert.equal(await lab.db.sql(
+            `SELECT count(*) FROM ciphers WHERE name = ${sqlLiteral(encrypted(marker))}`), "0");
+        assert.equal(await revision(), before, "the aborted mutation did not advance the revision");
+        await until("replica sessions leave no transaction or lock behind", async () => await lab.db.sql(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name IN ('vw-A','vw-B') AND xact_start IS NOT NULL") === "0");
+        lab.event("rollback-observed", { rowsAbsent: true, revisionUnchanged: true, transactionsRemaining: 0 });
+    }
+    async function retryCipher(ledger, replica, marker, favorite = false) {
+        expectStatus(await writeCipher(ledger, replica, { marker, favorite }), 200, "same request after recovery");
+        assert.equal(await lab.db.sql(`SELECT count(*) FROM ciphers WHERE name = ${sqlLiteral(encrypted(marker))}`), "1");
+    }
+
     // A separate session that blocks writes to a table until release() ends it. `ended` is true if the session was cut off.
     async function lockTable(table) {
         const ended = lab.db.sql(`BEGIN; LOCK TABLE ${table} IN SHARE MODE; SELECT pg_sleep(40); COMMIT;`,
@@ -438,8 +459,10 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
     // at the points where another drill makes this fail.
     async function restartWithBlockedWrites(ledger, reached = () => {}) {
         for (const replica of ["A", "B"]) expectStatus(await writeCipher(ledger, replica), 200, "before database restart");
+        const before = await revision();
+        const markers = [randomUUID(), randomUUID()];
         const blocker = await lockTable("ciphers");
-        const pending = ["A", "B"].map((replica) => writeCipher(ledger, replica));
+        const pending = ["A", "B"].map((replica, index) => writeCipher(ledger, replica, { marker: markers[index] }));
         try {
             let blocked;
             await until("both replica writes wait for the table lock", async () => {
@@ -458,7 +481,7 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
             await lab.db.backendsExited(blocked.map(([, pid]) => Number(pid)));
             const interrupted = await Promise.all(pending);
             // A read deadline would leave the reply unknown. Both replicas must have answered with an error.
-            for (const answer of interrupted) assert.equal(answer.outcome, "rejected");
+            for (const answer of interrupted) unavailable(answer);
             await lab.db.releaseBackend();
             await lab.db.stop();
             assert.equal(await blocker.ended, true, "the lock holder lost its connection");
@@ -478,8 +501,10 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
                 lab.event("pool-recovered", { replica, statuses, msSinceProbeStart: Math.round(performance.now() - start),
                     interruptedStatus: interrupted[index].status, interruptedOutcome: interrupted[index].outcome });
             }));
-            for (const replica of ["A", "B"]) expectStatus(await writeCipher(ledger, replica), 200, "after database restart");
-            await record("postgres-restart", ledger, [acknowledged, acknowledged, absent, absent, acknowledged, acknowledged]);
+            await rolledBack(markers, before);
+            for (const [index, replica] of ["A", "B"].entries()) await retryCipher(ledger, replica, markers[index]);
+            await record("postgres-restart", ledger, [acknowledged, acknowledged,
+                "ambiguous-superseded", "ambiguous-superseded", acknowledged, acknowledged]);
         } finally {
             // Whatever failed, the later drills need a running PostgreSQL and a free table.
             await lab.db.recover();
@@ -506,21 +531,23 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
     await drill("a write interrupted after its cipher insert rolls back its data and revision", async () => {
         const ledger = lab.ledger("refused-before-commit");
         // Favoriting writes a child row after inserting the cipher, inside the same transaction.
-        const before = (await sync("B")).profile.revisionDate;
+        const before = await revision();
+        const marker = randomUUID();
         const blocker = await lockTable("favorites");
-        const pending = writeCipher(ledger, "A", { favorite: true, expectedRejection: true });
+        const pending = writeCipher(ledger, "A", { marker, favorite: true });
         try {
             await until("A waits for the favorite write after its insert", async () => await lab.db.sql(
                 "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'vw-A' AND wait_event_type = 'Lock'") === "1");
             assert.equal(await lab.db.sql(`SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
                 WHERE application_name = 'vw-A' AND wait_event_type = 'Lock'`), "1");
-            assert.equal((await pending).outcome, "rejected");
+            unavailable(await pending);
         } finally {
             await blocker.release();
             await Promise.allSettled([pending]);
         }
-        assert.equal((await sync("B")).profile.revisionDate, before);
-        await record("refused-before-commit", ledger, [absent]);
+        await rolledBack([marker], before);
+        await retryCipher(ledger, "A", marker, true);
+        await record("refused-before-commit", ledger, ["ambiguous-superseded", acknowledged]);
     });
 
     await drill("mail rejection, push failure and a file write fault leave distinguishable effects", async () => {
@@ -669,13 +696,16 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
         const severed = Number(await lab.db.terminateSessions());
         assert.ok(severed >= 2);
         await lab.db.readOnly(true);
+        const before = await revision();
+        const marker = randomUUID();
         try {
             await sync("B");
-            const answer = await writeCipher(ledger, "A");
-            assert.equal(answer.outcome, "rejected", "fresh database sessions inherit the read-only setting");
+            const answer = await writeCipher(ledger, "A", { marker });
+            unavailable(answer);
         } finally {
             await lab.db.readOnly(false);
         }
+        await rolledBack([marker], before);
         await lab.replicaFault("A", "pause");
         try {
             await assert.rejects(() => lab.call("A", "GET", "/api/config", { signal: AbortSignal.timeout(600) }),
@@ -685,9 +715,9 @@ test("two-replica fault environment", { timeout: 420_000 }, async (t) => {
             await lab.replicaFault("A", "resume");
         }
         await sync("A");
-        expectStatus(await writeCipher(ledger, "A"), 200, "write after reset of read-only mode");
+        await retryCipher(ledger, "A", marker);
         lab.event("primitives-observed", { severed, dbPaused: true, replicaPaused: true, readOnlyRejected: true });
-        await record("read-only", ledger, [absent, acknowledged]);
+        await record("read-only", ledger, ["ambiguous-superseded", acknowledged]);
     });
 
     await drill("both processes schedule jobs, and admin config applies immediately only on A", async () => {

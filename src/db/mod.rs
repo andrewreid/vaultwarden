@@ -516,6 +516,34 @@ fn transaction_error(error: Error) -> Error {
     }
 }
 
+#[cfg(test)]
+mod transaction_error_tests {
+    use super::*;
+    use diesel::result::{DatabaseErrorKind as Kind, Error as DbError};
+    #[test]
+    fn transaction_mapping_preserves_rejections_and_only_promotes_transient_storage_errors() {
+        for (message, code) in [("stale revision", 400), ("validation failed", 400), ("permission denied", 403)] {
+            let error = Error::new_msg(message).with_code(code);
+            let body = error.to_string();
+            let mapped = transaction_error(error);
+            assert_eq!(mapped.get_code(), code);
+            assert_eq!(mapped.to_string(), body);
+        }
+        for kind in [Kind::UniqueViolation, Kind::ForeignKeyViolation, Kind::NotNullViolation, Kind::CheckViolation] {
+            let error =
+                Error::from(DbError::DatabaseError(kind, Box::new("already exists or invalid data".to_owned())));
+            let body = error.to_string();
+            let mapped = transaction_error(error);
+            assert_eq!(mapped.get_code(), 400);
+            assert_eq!(mapped.to_string(), body);
+        }
+        for kind in [Kind::ClosedConnection, Kind::SerializationFailure, Kind::ReadOnlyTransaction] {
+            let error = Error::from(DbError::DatabaseError(kind, Box::new("temporary fault".to_owned())));
+            assert_eq!(transaction_error(error).get_code(), 503);
+        }
+    }
+}
+
 impl DbConn {
     /// Run asynchronous model calls on this request's pooled connection in one transaction.
     /// Send external notifications only after this returns successfully.

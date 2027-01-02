@@ -280,3 +280,74 @@ owns durable incomplete upload/delete recovery. DB-07 owns failover, authority a
 statement-based InnoDB isolation, revision clock-skew and membership-prelock performance limits remain as documented
 there; this package does not change transaction isolation or binary logging configuration. These tests establish
 standalone SQL behavior and the specified two-replica scenarios, not a failover or multisite release gate.
+
+## General fault-suite follow-up
+
+The first PR run exposed a validation omission: local testing ran the new compound scenario but did not run the
+existing general and shared-storage fault suites against the final binary. The general failures were not missing
+HTTP responses. The ledger intentionally classifies every complete 502/503/504 response as `ambiguous-no-response`;
+that policy remains unchanged. Captured server logs showed no panic, and response records contained HTTP 503.
+
+A local comparison used `origin/main` at `11988fa6` and PR head `8e6a5629`, with identical original general-scenario
+assertions and additional response capture in the disposable comparison source. PostgreSQL restart and read-only
+writes returned HTTP 400 with the standard error envelope and message `Error saving cipher` on main. Terminating
+the session after the cipher insert returned HTTP 400 with message `Error adding favorite`. These replies had
+`Cache-Control: no-cache, no-store, max-age=0` and no Retry-After. The head returned HTTP 503 with exactly
+`{"error":"temporarily_unavailable"}`, `Retry-After: 5` and the same no-store cache header in all three scenarios.
+This response change applies to standalone deployments and every `DbConn::transaction` / `transaction_with_revision`
+caller, including DB-04's converted paths, not only the new DB-06 coordinators.
+
+The updated scenarios assert the entire 503 shape while retaining the ledger's ambiguity classification. After
+recovery they independently query PostgreSQL to prove the attempted rows absent, the user revision unchanged and
+no replica transaction left open. They then retry the same payload, require one stored row, and reconcile the
+successful retry. The original ambiguous attempts become `ambiguous-superseded` in the final ledger; absence before
+retry is separately recorded as `rollback-observed`. Nothing treats a 503 as permission to replay without that
+state check.
+
+The transaction mapper reuses IAM-04's existing classifier. Newly promoted cases at these boundaries are Diesel
+`ClosedConnection`, `SerializationFailure`, `ReadOnlyTransaction` (including PostgreSQL 25006),
+`BrokenTransactionManager`, `RollbackErrorOnCommit`, and pool/checkout failures. Unknown database errors with
+SQLSTATE classes 08, 40, 53, 57 or 58, or states 55P03, 70100, HYT00 or HYT01, are temporary. PostgreSQL
+`UnableToSendCommand` is temporary only without SQLSTATE and with the recognized libpq disconnected-message form.
+MySQL generic/no-state errors require the established disconnect, lock, shutdown or read-only diagnostic prefixes;
+On non-MySQL backends, unknown errors without SQLSTATE retain the conservative temporary classification. Other typed/validation errors
+keep their original status. A new mapper test covers stale/validation/permission statuses and unchanged bodies,
+unique/foreign-key/not-null/check violations remaining 400, and the transient kinds becoming 503.
+
+Two shared-storage expectations encoded hazards this package removes. During a paused Send object deletion, main
+still exposed the row; DB-06 returns 404 because SQL withdrawal has committed, while an already issued object URL
+can still read bytes until cleanup finishes. In the deleted-reservation race, main could reload an earlier attachment
+snapshot and recreate its metadata during upload size correction; DB-06 rejects that waiting upload with HTTP 400,
+keeps the row absent and writes no new bytes. The v2 route already required an existing reservation before DB-06:
+an upload arriving after deletion was refused. Only the intervening deletion race changes. Ordinary reserve/upload,
+size correction, and retry with a still-existing reservation remain covered; a deleted reservation requires a new
+reservation and ID. This does not remove a supported flow for uploading without a reservation.
+
+Follow-up local checks used the same production binary (the only Rust addition is a mapper test):
+
+| CI fault-job command | Result |
+|---|---|
+| `run.sh scenarios`, local and loopback S3 | Each: 12 passed, one Linux trust-dependent push case skipped; zero failures. |
+| `node --test tools/fault-environment/iam04.test.mjs` | 2 passed. |
+| `run.sh shared-storage`, local / loopback S3 | 19 passed, 6 skips / 21 passed, 4 skips; zero failures. Skips require S3 or a real external store. |
+| `run.sh auth-state` | 10 passed. |
+| `run.sh compound` | 1 passed. |
+| `node --test tools/fault-environment/interrupt.test.mjs` | 1 passed; startup interruption cleans its database project. |
+| `node --test tools/fault-environment/bus-03.test.mjs` | 11 passed using the matching compiled test executable. |
+| Ledger and object-store qualification runner tests | 15 passed. |
+| `cargo test --features sqlite,mysql,postgresql,s3 transaction_mapping_preserves` | New mapper test passed. |
+
+`run.sh` in this table is `tools/fault-environment/run.sh`; `VW_BASELINE_BIN`, Apple runtime and an isolated evidence
+directory were supplied to every suite. The Linux push trust case remains a CI check, not a locally established result.
+
+The final fault evidence contains six `rollback-observed` records (three scenarios in each storage mode), each
+proving absent attempted rows, unchanged revision and zero open replica transactions before retry. A scan of all
+59 retained fault-suite server logs found no panic. The first follow-up full PostgreSQL baseline attempt had 259
+passes, 28 skips and one timeout in the existing `a run doesn't wait for the one before it` scheduler/mail test
+(294 seconds total). That exact fixture passed unchanged on an isolated rerun. No scheduler expectation or timeout
+was changed.
+The subsequent complete PostgreSQL run passed: 260 passed, 28 platform/feature skips, zero failures in 347 seconds,
+including the unchanged scheduler fixture. The DB-06 focused suites also passed again on SQLite, MySQL and MariaDB
+(seven portable cases on each; five PostgreSQL-only cases skipped). Formatting, shellcheck, targeted typos and
+all-target clippy with the full CI feature set passed. No production logic or scheduler deadline changed in this
+follow-up. The pushed-head Linux/full-matrix checks remain the final CI gate.
