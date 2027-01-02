@@ -654,3 +654,40 @@ The last immutable binary then passed `tools/standalone-baseline/run.sh <backend
 These final-source selections include all 12 portable cases, all 22 PostgreSQL DB-06 fixtures and the PostgreSQL
 round-trip snapshots. They follow the folder-lock reordering; the earlier full baseline and fault counts are not
 claimed as full reruns after that last move-only change.
+
+### Main harness reliability merge follow-up
+
+Merged main `48cc9e84` with merge commit `c6144af6`, bringing JOB-03 and the standalone harness reliability changes
+into this branch. There were **zero conflicts and zero hand-merged regions**. Git automatically combined
+`.github/workflows/fault-environment.yml` and `src/db/mod.rs`. Main's standalone workflow deadlines,
+`lib.mjs` server-start/port ownership checks, `mail.mjs` predicate-based hold and the fixture-scoped hold in
+`jobs.test.mjs` were retained unchanged; the workflow, library and mail helper are byte-identical to that main.
+No DB-06 production source changed in this step, and no test was removed, weakened or moved to an opt-in lane.
+
+Requested merge checks used immutable regular three-backend binaries and matching Rust test executables:
+
+| Check | Result |
+|---|---|
+| `cargo test --locked --features sqlite,mysql,postgresql` | 285 unit and 41 integration tests passed; 27 opt-in unit tests ignored. |
+| `node --test tools/standalone-baseline/checks/*.test.mjs` | 19 passed, including the new server-port checks. |
+| DB-06 focused SQLite | 35 runner passes, 23 backend/feature skips, zero failures; 15.8 s. |
+| DB-06 focused PostgreSQL | 69 passes, one feature skip, zero failures; 82.7 s. |
+| Full SQLite with `VW_BASELINE_BUS_SLOW=1 VW_NET01_SLOW=1 VW_BASELINE_DEADLINE_SECONDS=1080` | 129 passed, 52 backend/feature skips, zero failures; **348.9 s**. |
+
+Focused commands are `tools/standalone-baseline/run.sh <backend> --test-name-pattern=DB-06`.
+The full SQLite leg uses **32.3%** of 1080 seconds, leaving **731.1 seconds** of headroom on this local run.
+The preceding pushed-head CI attempt reached its old 480-second deadline without a test assertion failure; that
+censored result cannot establish a completed CI duration. The local result is not a guarantee for a slower runner.
+
+All 12 portable DB-06 cases together consumed **14.1 seconds (4.0%)** of this full leg. Its three largest fixtures were
+existing slow socket checks: BUS-01 ping/close **45.8 s**, NET-01 silent anonymous close **45.4 s**, and BUS-02 write
+deadline **30.9 s** (122.1 s combined). Other larger fixtures included mail retry (13.0 s), emergency-access deadlines
+(12.0 s) and OIDC dependency failures (10.5 s). The earlier local DB-06 full SQLite run took 350.7 s; this merge run
+is similar. There is no matched pre-package timing here that supports attributing a doubled SQLite leg to DB-06.
+These totals also do not isolate the cost of changed transaction behavior inside older fixtures.
+
+The portable atomicity, interruption, access/deletion, conflict and Send-count cases are required correctness coverage
+and should remain mandatory. The PostgreSQL-only 1,000/5,000-member timing dimensions could be separated into a
+performance lane while retaining a smaller mandatory authority/insertion-fence race; they are already skipped on
+SQLite and moving them would not help this leg. No such rearrangement was made. Existing slow fixtures remain
+explicitly enabled in this full run, preserving CI coverage.
