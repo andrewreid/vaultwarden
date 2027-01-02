@@ -177,7 +177,9 @@ fn lab_change_recovery_through_model() {
     rocket::execute(async {
         crate::crypto::install_rustls_crypto_provider();
         crate::check_data_folder().await;
-        let pool = crate::create_db_pool().await;
+        // The replica already migrated this database. A short-lived model action
+        // must not replenish idle connections on unjoined r2d2 workers at exit.
+        let pool = DbPool::job_fault_fixture(&crate::CONFIG.database_url());
         let conn = pool.get().await.unwrap();
         let id = std::env::var("VW_JOB05_RECOVERY").unwrap();
         let mut recovery = conn

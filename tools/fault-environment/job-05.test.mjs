@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { connect } from "node:net";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -173,6 +174,7 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
 
     await t.test("a paused generation before submission cannot send after takeover", async () => {
         await reset();
+        let logOffset;
         await seedLogin(grantor, "12111111-1111-4111-8111-111111111111");
         await due(loginJob);
         const gate = join(controls, "vw-A-hold-before-mail");
@@ -187,11 +189,12 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
             await wait(loginJob, "2:completed");
             stop("B", loginJob);
         } finally {
+            logOffset = lab.server("A").log.length;
             rmSync(gate, { force: true });
             await lab.replicaFault("A", "resume");
         }
         await until("old holder stops after its rejected refund", () =>
-            lab.server("A").log.includes("its outcome is not recorded"), 5_000);
+            lab.server("A").log.slice(logOffset).includes("its outcome is not recorded"), 5_000);
         assert.equal(mails(grantor).length, 1);
     });
 
@@ -256,6 +259,72 @@ test("JOB-05 retries and effects on two PostgreSQL workers", { timeout: 180_000 
         assert.equal(mails(grantor).filter((message) => message.mode === "ok").length, 1);
         assert.equal(await sql("SELECT count(*) FROM twofactor_incomplete"), "0");
     });
+
+    for (const fault of ["DNS failure", "connect timeout"]) {
+        await t.test(`an incomplete-login alert survives three ${fault}s`, async () => {
+            await reset();
+            let listener;
+            const sockets = [];
+            let host = "invalid..";
+            let port = lab.smtp.port;
+            try {
+                if (fault === "connect timeout") {
+                    // Freeze a listener and fill its tiny accept queue. Further TCP connects
+                    // time out before SMTP; a server that merely withholds its greeting
+                    // would instead exercise an ambiguous, already-established session.
+                    listener = spawn(process.execPath, ["--input-type=module", "-e",
+                        "import net from 'node:net'; const s = net.createServer(); " +
+                        "s.listen({host:'127.0.0.1',port:0,backlog:1},()=>console.log(s.address().port));"],
+                    { stdio: ["ignore", "pipe", "inherit"] });
+                    port = Number(await new Promise((done, failed) => {
+                        listener.once("error", failed);
+                        listener.stdout.once("data", (data) => done(data.toString().trim()));
+                        listener.once("exit", (code) => failed(new Error(`listener exited ${code}`)));
+                    }));
+                    listener.kill("SIGSTOP");
+                    await until("SMTP listener is stopped", async () => {
+                        const { stdout } = await promisify(execFile)("ps", ["-o", "state=", "-p", String(listener.pid)]);
+                        return stdout.includes("T");
+                    }, 5_000);
+                    for (let index = 0; index < 32; index++) {
+                        sockets.push(connect(port, "127.0.0.1").on("error", () => {}));
+                    }
+                    await until("TCP accept queue is occupied", () => sockets.some((socket) => !socket.connecting), 5_000);
+                    host = "127.0.0.1";
+                }
+                await lab.replicaFault("A", "restart", { SMTP_HOST: host, SMTP_PORT: String(port) });
+                await seedLogin(grantor, "12345678-2222-4222-8222-222222222222");
+                await due(loginJob);
+                const firstAttempt = performance.now();
+                start("A", loginJob);
+                for (const generation of [1, 2, 3]) {
+                    await wait(loginJob, generation === 3 ? "3:failed" : `${generation}:retry`);
+                    if (fault === "connect timeout" && generation === 1) {
+                        assert.ok(performance.now() - firstAttempt >= 750, "TCP establishment waited for its timeout");
+                    }
+                    if (generation !== 3) await sql("UPDATE job_runs SET retry_at = clock_timestamp()");
+                }
+                stop("A", loginJob);
+                assert.equal(await sql("SELECT attempts FROM job_pending_effects"), "0");
+                assert.equal(await sql("SELECT count(*) FROM twofactor_incomplete"), "1");
+                assert.equal(mails(grantor).length, 0);
+                await lab.replicaFault("A", "restart", { SMTP_HOST: "127.0.0.1", SMTP_PORT: String(lab.smtp.port) });
+                await newOccurrence(loginJob);
+                start("A", loginJob);
+                await wait(loginJob, "1:completed");
+                stop("A", loginJob);
+                assert.equal(mails(grantor).length, 1);
+                assert.equal(await sql("SELECT count(*) FROM twofactor_incomplete"), "0");
+            } finally {
+                sockets.forEach((socket) => socket.destroy());
+                if (listener?.pid && listener.exitCode === null && listener.signalCode === null) {
+                    const exited = new Promise((done) => listener.once("exit", done));
+                    listener.kill("SIGKILL");
+                    await exited;
+                }
+            }
+        });
+    }
 
     await t.test("explicit SMTP rejection refunds attempts and preserves delivery after recovery", async () => {
         await reset();

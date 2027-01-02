@@ -209,8 +209,8 @@ even if a later answer says otherwise.
   steps could leave a file whose row is already gone, which no later run would find.
 - It can't store anything any more: `DbConn` refuses each new transaction without asking, and doesn't commit one that is
   open. This holds while the database is unreachable too.
-- It doesn't start another mail or file deletion. One that it is already in ends normally. A mail is limited by
-  `SMTP_TIMEOUT`.
+- It doesn't start another mail or file deletion. One that it is already in ends normally. A coordinated mail has a
+  fixed 40-second overall budget, including sendmail, independent of `SMTP_TIMEOUT`.
 - After the rows of a cipher or Send are committed as deleted, its files are still removed. Nobody else would.
 - When it returns, neither `completed` nor `failed` is recorded.
 

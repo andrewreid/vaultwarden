@@ -780,8 +780,6 @@ async fn send_with_selected_transport(email: Message) -> EmptyResult {
 /// an SMTP connection was never established. Other errors can follow acceptance.
 #[cfg(postgresql)]
 pub(crate) async fn submit_job_mail(email: Message) -> Result<(), (Error, bool)> {
-    use std::error::Error as _;
-
     if CONFIG.use_sendmail() {
         return sendmail_transport()
             .send(email)
@@ -789,13 +787,21 @@ pub(crate) async fn submit_job_mail(email: Message) -> Result<(), (Error, bool)>
             .map_err(|_| (Error::new_msg("Scheduled sendmail failed"), false));
     }
     smtp_transport().send(email).await.map(|_| ()).map_err(|error| {
-        let refused_connection = error
-            .source()
-            .and_then(|source| source.downcast_ref::<std::io::Error>())
-            .is_some_and(|source| source.kind() == std::io::ErrorKind::ConnectionRefused);
-        let rejected = error.is_transient() || error.is_permanent() || refused_connection;
+        let rejected = job_mail_rejected(&error);
         (Error::new_msg("Scheduled SMTP submission failed"), rejected)
     })
+}
+
+#[cfg(postgresql)]
+fn job_mail_rejected(error: &lettre::transport::smtp::Error) -> bool {
+    // Lettre 0.11.26 keeps Connection private and exposes no predicate for it. Its
+    // source can be the same I/O error as an ambiguous failure after submission.
+    // Pin the display discriminator in a transport test. Connection covers DNS,
+    // TCP establishment and TLS handshakes, all before offering the message.
+    error.is_transient()
+        || error.is_permanent()
+        || error.is_tls()
+        || error.to_string().starts_with("Connection error: ")
 }
 
 async fn send_email(address: &str, subject: &str, body_html: String, body_text: String) -> EmptyResult {
@@ -837,4 +843,62 @@ fn build_email(address: &str, subject: &str, body_html: String, body_text: Strin
         .multipart(body)?;
 
     Ok(email)
+}
+
+#[cfg(all(test, postgresql))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    fn message() -> Message {
+        Message::builder()
+            .from("from@example.com".parse().unwrap())
+            .to("to@example.com".parse().unwrap())
+            .body(String::from("fixture"))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn job_mail_refunds_connection_failures() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        for (host, port) in [("127.0.0.1", port), ("invalid..", 25)] {
+            let error = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
+                .port(port)
+                .timeout(Some(Duration::from_secs(1)))
+                .build()
+                .send(message())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().starts_with("Connection error: "), "{error:?}");
+            assert!(job_mail_rejected(&error), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn job_mail_distinguishes_handshake_and_uncertain_session_failures() {
+        crate::crypto::install_rustls_crypto_provider();
+        for (tls, refunded) in
+            [(Tls::None, false), (Tls::Wrapper(TlsParameters::new("localhost".to_owned()).unwrap()), true)]
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                drop(socket);
+            });
+            let error = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
+                .port(port)
+                .tls(tls)
+                .timeout(Some(Duration::from_secs(1)))
+                .build()
+                .send(message())
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            assert_eq!(job_mail_rejected(&error), refunded, "{error:?}");
+        }
+    }
 }
