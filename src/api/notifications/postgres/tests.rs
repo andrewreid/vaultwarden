@@ -84,6 +84,29 @@ async fn postgres_bus_overflow_coalesces_without_waiting_for_capacity() {
 }
 
 #[test]
+fn postgres_bus_counts_hints_after_it_stopped() {
+    let (sender, mut incoming) = publisher();
+    let user_id = UserId::from(Uuid::new_v4().to_string());
+    let request_id = AuthRequestId::from(Uuid::new_v4().to_string());
+    let (tx, socket) = mpsc::channel(4);
+    sender.anonymous.map.insert(request_id.to_string(), vec![(Uuid::new_v4(), tx)]);
+    let publish = || {
+        sender.publish(NotificationEnvelope::new(NotificationEvent::AnonymousApproval {
+            user_id: &user_id,
+            request_id: &request_id,
+        }));
+    };
+    publish();
+    assert_eq!(sender.lost.load(Ordering::Relaxed), 0);
+    incoming.close();
+    publish();
+    publish();
+    assert_eq!(sender.lost.load(Ordering::Relaxed), 2, "every hint after the publisher stopped is counted");
+    assert_eq!(incoming.len(), 1, "what was queued before can still be drained");
+    assert_eq!(socket.len(), 3, "the clients of the origin still get every hint");
+}
+
+#[test]
 fn postgres_bus_suppresses_own_listener_echo() {
     let (sender, mut incoming) = publisher();
     let user_id = UserId::from(Uuid::new_v4().to_string());

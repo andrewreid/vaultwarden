@@ -10,10 +10,10 @@ const other = { A: "B", B: "A" };
 
 test("BUS-04 committed events reach the clients of both replicas", { timeout: 240_000 }, async (t) => {
     // Without mail, an invited account has accepted right away, as the standalone fixtures expect
-    const { lab, client, pushEnabled, pid, withStalledNotify } = await startBusLab(t, "BUS-04", { _ENABLE_SMTP: "false", ORG_EVENTS_ENABLED: "true" });
+    const { lab, client, pushEnabled, pid, withStalledNotify } = await startBusLab(t, "BUS-04", { _ENABLE_SMTP: "false", ORG_EVENTS_ENABLED: "true", ORG_GROUPS_ENABLED: "true" });
     const { Hub, PASSWORD_HASH, Recorder, encrypted, signUp, until } = client;
     const { exercise } = await import("../standalone-baseline/bus-01-scenario.mjs");
-    const { exerciseCommitOrder, refusal } = await import("../standalone-baseline/bus-04-scenario.mjs");
+    const { exerciseCommitOrder, exerciseOverlappingGrants, refusal } = await import("../standalone-baseline/bus-04-scenario.mjs");
 
     const hub = (replica, device, t) => Hub.connect(t, `${lab.server(replica).url}/notifications/hub?access_token=${device.token}`);
     const note = (marker) => ({ type: 2, name: encrypted(marker), secureNote: { type: 0 } });
@@ -26,6 +26,11 @@ test("BUS-04 committed events reach the clients of both replicas", { timeout: 24
     for (const origin of ["A", "B"]) {
         await t.test(`writes on ${origin} give both replicas the frames of a single node`, (t) =>
             exercise(t, lab.server(origin), undefined, { listeners: [lab.server(origin), lab.server(other[origin])] }));
+    }
+
+    for (const origin of ["A", "B"]) {
+        await t.test(`writes on ${origin} reach a member with overlapping grants once per connection`, (t) =>
+            exerciseOverlappingGrants(t, { origin: lab.server(origin), listeners: [lab.server(origin), lab.server(other[origin])] }));
     }
 
     await t.test("a refused write is announced on neither replica", (t) => exerciseCommitOrder(t, {

@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 
 import { encrypted, Hub, PASSWORD_HASH, Recorder, signUp, until } from "./lib.mjs";
+import { collectionsOf, createOrganization, join } from "./through-proxy.mjs";
 
 const ORG_KEYS = 6;
 const LOG_OUT = 11;
@@ -185,4 +186,61 @@ export async function exerciseCommitOrder(t, { origin, listeners, refuse }) {
         assert.equal((await sockets.next()).Type, ORG_KEYS);
         await sockets.quiet();
     });
+}
+
+// A member can have access to an item directly, through a group and through both. Each connection gets one frame per
+// change all the same, and the revision of every one of them advances. The server has to have groups enabled.
+export async function exerciseOverlappingGrants(t, { origin, listeners }) {
+    const recorder = new Recorder(origin);
+    const owner = await signUp(recorder, "grants-owner");
+    const names = ["direct and group", "group", "direct", "no access"];
+    const members = [];
+    for (const name of names) members.push(await signUp(recorder, `grants-${name.replaceAll(" ", "-")}`));
+    const { id: org } = await createOrganization(owner);
+    const [collection] = await collectionsOf(owner, org);
+    const [both, grouped, direct, none] = members;
+    const [bothId] = await join(owner, org, [collection], [both, direct]);
+    const [groupedId] = await join(owner, org, [], [grouped, none]);
+    const { data } = await owner.ok("GET", `/api/organizations/${org}/users`);
+    const ownerId = data.find(({ email }) => email === owner.account.email).id;
+    // The owner has access to everything without it
+    await owner.ok("POST", `/api/organizations/${org}/groups`, {
+        name: "Synthetic group", externalId: null, users: [ownerId, bothId, groupedId],
+        collections: [{ id: collection, readOnly: false, hidePasswords: false, manage: false }],
+    });
+
+    // The changes are made on another device of the owner than the one that listens
+    const phone = recorder.device(owner.account, "android");
+    assert.equal((await phone.login(PASSWORD_HASH, "0")).status, 200);
+    const observers = await Promise.all([["organization-wide and group", phone], ...names.map((name, i) => [name, members[i]])]
+        .map(async ([name, device]) => ({
+            name, device, told: device !== none,
+            hubs: await Promise.all(listeners.map(({ url }) =>
+                Hub.connect(t, `${url}/notifications/hub?access_token=${device.token}`))),
+        })));
+    const revisions = () => Promise.all(observers.map(({ device }) => device.ok("GET", "/api/accounts/revision-date")));
+
+    const content = (name) => ({ type: 2, organizationId: org, name: encrypted(name), secureNote: { type: 0 } });
+    let id;
+    for (const [change, type, run] of [
+        ["create", 1, async () => ({ id } = await owner.ok("POST", "/api/ciphers/create",
+            { cipher: content("shared"), collectionIds: [collection] }))],
+        ["edit", 0, () => owner.ok("PUT", `/api/ciphers/${id}`, content("edited"))],
+        ["delete", 2, () => owner.ok("DELETE", `/api/ciphers/${id}`)],
+    ]) {
+        const before = await revisions();
+        await run();
+        for (const { name, hubs, told } of observers) {
+            for (const hub of told ? hubs : []) {
+                const update = event(await hub.next());
+                assert.deepEqual([update.Type, update.Payload.Id, update.ContextId], [type, id, owner.id], `${change}: ${name}`);
+            }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        for (const { name, hubs } of observers) {
+            assert.ok(!hubs.some((hub) => hub.hasPendingFrame), `${change}: an extra notification for the member with access: ${name}`);
+        }
+        const after = await revisions();
+        assert.deepEqual(after.map((revision, i) => revision > before[i]), observers.map(({ told }) => told), `${change}: the revisions`);
+    }
 }

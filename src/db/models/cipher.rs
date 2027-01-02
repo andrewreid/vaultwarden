@@ -551,6 +551,8 @@ impl Cipher {
         let mut users = Membership::revision_users_by_cipher_and_org(&self.uuid, org_uuid, conn).await?;
         if CONFIG.org_groups_enabled() {
             users.extend(Membership::revision_users_by_cipher_and_org_with_group(&self.uuid, org_uuid, conn).await?);
+            // Members with both kinds of access are told once
+            User::sort_revision_users(&mut users);
         }
         Ok(users)
     }

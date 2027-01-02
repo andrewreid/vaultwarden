@@ -1,6 +1,6 @@
 import { test } from "node:test";
 
-import { exerciseCommitOrder, refusal } from "./bus-04-scenario.mjs";
+import { exerciseCommitOrder, exerciseOverlappingGrants, refusal } from "./bus-04-scenario.mjs";
 import { admin, sql } from "./database.mjs";
 import { EXTERNAL_URL, Server } from "./lib.mjs";
 
@@ -22,4 +22,12 @@ test("BUS-04 announces only what was committed", {
             return () => run(drop);
         },
     });
+});
+
+test("BUS-04 tells a member with overlapping grants once", {
+    skip: EXTERNAL_URL && "needs a server with groups enabled", timeout: 60_000,
+}, async (t) => {
+    const origin = await Server.start({ ORG_GROUPS_ENABLED: "true" });
+    t.after(() => origin.stop());
+    await exerciseOverlappingGrants(t, { origin, listeners: [origin] });
 });
