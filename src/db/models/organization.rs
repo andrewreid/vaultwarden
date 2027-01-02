@@ -13,7 +13,7 @@ use crate::{
     CONFIG,
     api::{ApiResult, EmptyResult},
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         schema::{
             ciphers_collections, collections, collections_groups, groups, groups_users, org_policies,
             organization_api_key, organizations, users, users_collections, users_organizations,
@@ -742,34 +742,37 @@ impl OrganizationApiKey {
 /// Database methods
 impl Organization {
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        if !crate::util::is_valid_email(&self.billing_email) {
-            err!(format!("BillingEmail {} is not a valid email address", self.billing_email.escape_debug()))
-        }
-
-        for member in &Membership::find_by_org(&self.uuid, conn).await {
-            User::update_uuid_revision(&member.user_uuid, conn).await;
-        }
-
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(organizations::table)
-                    .values(self)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(self)
-                    .execute(conn)
-                    .map_res("Error saving organization")
+        conn.transaction(RevisionScope::organization(&self.uuid, &[]), async || {
+            if !crate::util::is_valid_email(&self.billing_email) {
+                err!(format!("BillingEmail {} is not a valid email address", self.billing_email.escape_debug()))
             }
-            postgresql, sqlite {
-                diesel::insert_into(organizations::table)
-                    .values(self)
-                    .on_conflict(organizations::uuid)
-                    .do_update()
-                    .set(self)
-                    .execute(conn)
-                    .map_res("Error saving organization")
+
+            let users: Vec<_> =
+                Membership::find_by_org(&self.uuid, conn).await.into_iter().map(|member| member.user_uuid).collect();
+            User::try_update_uuid_revisions(&users, conn).await?;
+
+            db_run! { conn:
+                mysql {
+                    diesel::insert_into(organizations::table)
+                        .values(self)
+                        .on_conflict(diesel::dsl::DuplicatedKeys)
+                        .do_update()
+                        .set(self)
+                        .execute(conn)
+                        .map_res("Error saving organization")
+                }
+                postgresql, sqlite {
+                    diesel::insert_into(organizations::table)
+                        .values(self)
+                        .on_conflict(organizations::uuid)
+                        .do_update()
+                        .set(self)
+                        .execute(conn)
+                        .map_res("Error saving organization")
+                }
             }
-        }
+        })
+        .await
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
@@ -1075,47 +1078,51 @@ impl Membership {
     }
 
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        // The legacy `access_all` flag reaches every collection, which a Custom role may only do through its
-        // permissions, so it must never be stored on one. `set_type` takes care of this.
-        if self.has_type(MembershipType::Custom) && self.access_all {
-            err!("A Custom role membership can't have access to all collections")
-        }
-
-        User::update_uuid_revision(&self.user_uuid, conn).await;
-
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(users_organizations::table)
-                    .values(self)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(self)
-                    .execute(conn)
-                    .map_res("Error adding user to organization")
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+            // The legacy `access_all` flag reaches every collection, which a Custom role may only do through its
+            // permissions, so it must never be stored on one. `set_type` takes care of this.
+            if self.has_type(MembershipType::Custom) && self.access_all {
+                err!("A Custom role membership can't have access to all collections")
             }
-            postgresql, sqlite {
-                diesel::insert_into(users_organizations::table)
-                    .values(self)
-                    .on_conflict(users_organizations::uuid)
-                    .do_update()
-                    .set(self)
-                    .execute(conn)
-                    .map_res("Error adding user to organization")
+
+            User::try_update_uuid_revision(&self.user_uuid, conn).await?;
+
+            db_run! { conn:
+                mysql {
+                    diesel::insert_into(users_organizations::table)
+                        .values(self)
+                        .on_conflict(diesel::dsl::DuplicatedKeys)
+                        .do_update()
+                        .set(self)
+                        .execute(conn)
+                        .map_res("Error adding user to organization")
+                }
+                postgresql, sqlite {
+                    diesel::insert_into(users_organizations::table)
+                        .values(self)
+                        .on_conflict(users_organizations::uuid)
+                        .do_update()
+                        .set(self)
+                        .execute(conn)
+                        .map_res("Error adding user to organization")
+                }
             }
-        }
+        })
+        .await
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        User::update_uuid_revision(&self.user_uuid, conn).await;
+        let scope = RevisionScope::organization(&self.org_uuid, std::slice::from_ref(&self.user_uuid));
+        conn.transaction(scope, async || {
+            User::try_update_uuid_revision(&self.user_uuid, conn).await?;
 
-        // Offboarding, like upstream's `OrganizationUser_DeleteById`: the member's My Items collection and its items
-        // stay in the organization as a shared collection, named by the former member's email address. Converted in
-        // the same transaction as the removal, so a failure can't convert it while the member stays, and by the
-        // member rather than by a collection looked up beforehand.
-        let (member_uuid, user_uuid, org_uuid) = (self.uuid, self.user_uuid, self.org_uuid);
-        let converted = conn
-            .run(move |conn| {
-                conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            // Offboarding, like upstream's `OrganizationUser_DeleteById`: the member's My Items collection and its items
+            // stay in the organization as a shared collection, named by the former member's email address. Converted in
+            // the same transaction as the removal, so a failure can't convert it while the member stays, and by the
+            // member rather than by a collection looked up beforehand.
+            let (member_uuid, user_uuid, org_uuid) = (self.uuid, self.user_uuid, self.org_uuid);
+            let converted = conn
+                .run(move |conn| {
                     // Writes first: SQLite can't turn a transaction that started with a read into a writing one
                     // once another connection wrote meanwhile, and fails without waiting ("database is locked").
                     diesel::delete(groups_users::table.filter(groups_users::users_organizations_uuid.eq(&member_uuid)))
@@ -1151,17 +1158,18 @@ impl Membership {
                         ),
                     )
                     .execute(conn)?;
-                    Ok(converted)
+                    Ok::<_, diesel::result::Error>(converted)
                 })
-                .map_res("Error removing user from organization")
-            })
-            .await?;
+                .await
+                .map_res("Error removing user from organization")?;
 
-        // The members that now reach the former My Items collection sync it
-        for collection_uuid in &converted {
-            CollectionCipher::update_users_revision(collection_uuid, conn).await;
-        }
-        Ok(())
+            // The members that now reach the former My Items collection sync it
+            for collection_uuid in &converted {
+                CollectionCipher::update_users_revision(collection_uuid, conn).await?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub async fn delete_all_by_organization(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
@@ -1591,7 +1599,11 @@ impl Membership {
         .await
     }
 
-    pub async fn find_by_cipher_and_org(cipher_uuid: &CipherId, org_uuid: &OrganizationId, conn: &DbConn) -> Vec<Self> {
+    pub async fn revision_users_by_cipher_and_org(
+        cipher_uuid: &CipherId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> QueryResult<Vec<UserId>> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::org_uuid.eq(org_uuid))
@@ -1606,19 +1618,18 @@ impl Membership {
                     // AccessAll..
                     ciphers_collections::cipher_uuid.eq(&cipher_uuid), // ..or access to collection with cipher
                 ))
-                .select(users_organizations::all_columns)
+                .select(users_organizations::user_uuid)
                 .distinct()
-                .load::<Self>(conn)
-                .expect("Error loading user organizations")
+                .load::<UserId>(conn)
         })
         .await
     }
 
-    pub async fn find_by_cipher_and_org_with_group(
+    pub async fn revision_users_by_cipher_and_org_with_group(
         cipher_uuid: &CipherId,
         org_uuid: &OrganizationId,
         conn: &DbConn,
-    ) -> Vec<Self> {
+    ) -> QueryResult<Vec<UserId>> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::org_uuid.eq(org_uuid))
@@ -1641,31 +1652,63 @@ impl Membership {
                     // AccessAll via groups
                     ciphers_collections::cipher_uuid.eq(&cipher_uuid), // ..or access to collection via group
                 ))
-                .select(users_organizations::all_columns)
+                .select(users_organizations::user_uuid)
                 .distinct()
-                .load::<Self>(conn)
-                .expect("Error loading user organizations with groups")
+                .load::<UserId>(conn)
         })
         .await
     }
 
-    pub async fn find_by_collection_and_org(
+    pub async fn revision_users_by_collection(
         collection_uuid: &CollectionId,
         org_uuid: &OrganizationId,
         conn: &DbConn,
-    ) -> Vec<Self> {
+    ) -> QueryResult<Vec<UserId>> {
+        use diesel::dsl::exists;
+        let groups_enabled = CONFIG.org_groups_enabled();
+        conn.run(move |conn| {
+            let direct = exists(
+                users_collections::table.filter(
+                    users_collections::user_uuid
+                        .eq(users_organizations::user_uuid)
+                        .and(users_collections::collection_uuid.eq(collection_uuid)),
+                ),
+            );
+            let via_group = exists(
+                groups_users::table
+                    .inner_join(groups::table.on(groups::uuid.eq(groups_users::groups_uuid)))
+                    .left_join(collections_groups::table.on(collections_groups::groups_uuid.eq(groups::uuid)))
+                    .filter(groups_users::users_organizations_uuid.eq(users_organizations::uuid))
+                    .filter(groups::organizations_uuid.eq(org_uuid))
+                    .filter(groups::access_all.eq(true).or(collections_groups::collections_uuid.eq(collection_uuid))),
+            );
+            users_organizations::table
+                .filter(users_organizations::org_uuid.eq(org_uuid))
+                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                .filter(
+                    users_organizations::access_all
+                        .eq(true)
+                        .or(direct)
+                        .or(groups_enabled.into_sql::<diesel::sql_types::Bool>().and(via_group)),
+                )
+                .select(users_organizations::user_uuid)
+                .load::<UserId>(conn)
+        })
+        .await
+    }
+
+    pub async fn confirmed_revision_users(
+        users: Vec<UserId>,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> QueryResult<Vec<UserId>> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::org_uuid.eq(org_uuid))
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                .left_join(users_collections::table.on(users_collections::user_uuid.eq(users_organizations::user_uuid)))
-                .filter(users_organizations::access_all.eq(true).or(
-                    // AccessAll..
-                    users_collections::collection_uuid.eq(&collection_uuid), // ..or access to collection with cipher
-                ))
-                .select(users_organizations::all_columns)
-                .load::<Self>(conn)
-                .expect("Error loading user organizations")
+                .filter(users_organizations::user_uuid.eq_any(users))
+                .select(users_organizations::user_uuid)
+                .load::<UserId>(conn)
         })
         .await
     }

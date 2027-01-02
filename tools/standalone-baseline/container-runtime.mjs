@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { writeFileSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { connect, createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { appleService, fixtureEnv, manifest, override, playwright } from "./database-service.mjs";
@@ -108,7 +111,9 @@ async function poll(description, check, timeout, signal) {
 export function appleCreateArgs(project, service, hostPort, env = process.env) {
     return ["--name", project, "--cpus", env.VW_CONTAINER_CPUS ?? "2", "--memory", env.VW_CONTAINER_MEMORY ?? "2G",
         "--publish", `${loopback}:${hostPort}:${service.port}`,
-        ...service.environment.flatMap(([key, value]) => ["--env", `${key}=${value}`]), service.image];
+        ...service.environment.flatMap(([key, value]) => ["--env", `${key}=${value}`]), service.image,
+        ...(env.VW_BASELINE_INNODB_STATEMENT === "1" && service.port === 3306
+            ? ["--log-bin", "--binlog-format=STATEMENT"] : [])];
 }
 
 export function createDatabase(runtime, project, database, { fault = false, diagnostic = () => {} } = {}) {
@@ -162,8 +167,14 @@ export function createDatabase(runtime, project, database, { fault = false, diag
             // The baseline fixtures invoke their own Docker SQL clients.
             if (!fault) process.env.DOCKER_CONTEXT = env.DOCKER_CONTEXT;
         }
+        const statementFile = env.VW_BASELINE_INNODB_STATEMENT === "1" && database.port === 3306
+            ? join(tmpdir(), `${project}-statement.yml`) : undefined;
+        if (statementFile) writeFileSync(statementFile, `services:
+  ${service}:
+    command: ["--log-bin", "--binlog-format=STATEMENT"]
+`);
         const compose = (args, options) => command(["compose", "--project-name", project, "--project-directory", playwright,
-            "--file", manifest, "--file", override, "--env-file", fixtureEnv, "--profile", "playwright", ...args], options);
+            "--file", manifest, "--file", override, ...(statementFile ? ["--file", statementFile] : []), "--env-file", fixtureEnv, "--profile", "playwright", ...args], options);
         const resources = () => Promise.all([["ps", "-aq"], ["network", "ls", "-q"], ["volume", "ls", "-q"]].map((args) =>
             command([...args, "--filter", `label=com.docker.compose.project=${project}`], { timeout: 5_000 })));
         const logs = () => compose(["logs", "--no-color", "--tail", "100", service], { timeout: 5_000 });
@@ -193,6 +204,7 @@ export function createDatabase(runtime, project, database, { fault = false, diag
                 if (!fault) {
                     try {
                         await compose(["down", "--volumes"], { timeout: 30_000, stderr: true, stdout: true });
+                        if (statementFile) unlinkSync(statementFile);
                         return;
                     } catch (error) {
                         console.error(`${error.message}; retrying project cleanup`);
@@ -206,6 +218,7 @@ export function createDatabase(runtime, project, database, { fault = false, diag
                     }
                     return (await resources()).every((result) => result === "");
                 });
+                if (statementFile) unlinkSync(statementFile);
             },
             resources,
         };

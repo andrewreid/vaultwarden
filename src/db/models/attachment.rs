@@ -11,14 +11,16 @@ use crate::{
     auth::{encode_jwt, generate_file_download_claims},
     config::PathType,
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         schema::{attachments, ciphers},
     },
     error::MapResult,
 };
 use macros::IdFromParam;
 
-use super::{CipherId, OrganizationId, UserId};
+#[cfg(postgresql)]
+use super::User;
+use super::{Cipher, CipherId, OrganizationId, UserId};
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = attachments)]
@@ -97,6 +99,41 @@ impl Attachment {
 
 /// Database methods
 impl Attachment {
+    pub async fn save_with_revision(&self, cipher: &Cipher, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
+        #[cfg(postgresql)]
+        if let Some(owner) = &cipher.user_uuid
+            && conn.is_postgresql().await
+        {
+            let () = db_run! { conn:
+                postgresql {
+                    Self::require_saved(User::write_with_revision(self.postgresql_write(), owner, conn))
+                }
+                mysql, sqlite { let _ = conn; unreachable!() }
+            }
+            .map_res("Error saving attachment")?;
+            return Ok(vec![owner.clone()]);
+        }
+
+        conn.transaction(RevisionScope::for_cipher(cipher, None), async || {
+            let users = cipher.revise_users(conn).await?;
+            self.save(conn).await?;
+            Ok(users)
+        })
+        .await
+    }
+
+    pub async fn delete_with_revision(&self, cipher: &Cipher, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
+        let users = conn
+            .transaction(RevisionScope::for_cipher(cipher, None), async || {
+                let users = cipher.revise_users(conn).await?;
+                self.delete_row(conn).await?;
+                Ok(users)
+            })
+            .await?;
+        self.delete_file().await?;
+        Ok(users)
+    }
+
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
         db_run! { conn:
             mysql {
@@ -108,7 +145,10 @@ impl Attachment {
                     .execute(conn)
                     .map_res("Error saving attachment")
             }
-            postgresql, sqlite {
+            postgresql {
+                Self::require_saved(self.postgresql_write().execute(conn)).map_res("Error saving attachment")
+            }
+            sqlite {
                 diesel::insert_into(attachments::table)
                     .values(self)
                     .on_conflict(attachments::id)
@@ -120,7 +160,42 @@ impl Attachment {
         }
     }
 
-    pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+    #[cfg(postgresql)]
+    fn postgresql_write(
+        &self,
+    ) -> impl diesel::query_builder::QueryFragment<diesel::pg::Pg>
+    + diesel::query_builder::QueryId
+    + RunQueryDsl<PgConnection>
+    + '_ {
+        use diesel::sql_types::{BigInt, Nullable, Text, Untyped};
+
+        // Take the cipher lock before the attachment upsert. Hard deletion takes the same parent lock
+        // before deleting attachments, so it cannot hold the parent while this write holds a child.
+        diesel::dsl::sql::<Untyped>("INSERT INTO \"attachments\" (id, cipher_uuid, file_name, file_size, akey) SELECT ")
+            .bind::<Text, _>(&self.id)
+            .sql(", ciphers.uuid, ")
+            .bind::<Text, _>(&self.file_name)
+            .sql(", ")
+            .bind::<BigInt, _>(self.file_size)
+            .sql(", ")
+            .bind::<Nullable<Text>, _>(&self.akey)
+            .sql(" FROM ciphers WHERE ciphers.uuid = ")
+            .bind::<Text, _>(&self.cipher_uuid)
+            .sql(
+                " FOR KEY SHARE ON CONFLICT (id) DO UPDATE SET cipher_uuid = EXCLUDED.cipher_uuid, \
+                  file_name = EXCLUDED.file_name, file_size = EXCLUDED.file_size, akey = EXCLUDED.akey",
+            )
+    }
+
+    #[cfg(postgresql)]
+    fn require_saved(rows: QueryResult<usize>) -> QueryResult<()> {
+        match rows? {
+            0 => Err(diesel::result::Error::NotFound),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) async fn delete_row(&self, conn: &DbConn) -> EmptyResult {
         let tries = conn.max_tries(10);
         conn.run(move |conn| {
             crate::util::retry(
@@ -130,8 +205,10 @@ impl Attachment {
             .map(|_| ())
             .map_res("Error deleting attachment")
         })
-        .await?;
+        .await
+    }
 
+    pub(super) async fn delete_file(&self) -> EmptyResult {
         let operator = CONFIG.opendal_operator_for_path_type(&PathType::Attachments)?;
         let file_path = self.get_file_path();
 
@@ -143,13 +220,6 @@ impl Attachment {
             }
         }
 
-        Ok(())
-    }
-
-    pub async fn delete_all_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) -> EmptyResult {
-        for attachment in Self::find_by_cipher(cipher_uuid, conn).await {
-            attachment.delete(conn).await?;
-        }
         Ok(())
     }
 

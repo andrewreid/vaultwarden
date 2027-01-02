@@ -18,7 +18,7 @@ use crate::{
     },
     crypto::{rsa_private_key, rsa_spki_der},
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         models::{
             Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId,
             CollectionUser, CustomPermission, Device, EventType, FillAssistPolicyData, Group, GroupId, GroupUser,
@@ -753,7 +753,7 @@ async fn put_organization_collection_update(
 
     // In one transaction, since the access is removed and added again row by row: a failure must not leave it half
     // replaced. Like upstream, the update is only logged once it is stored.
-    conn.transaction(async || {
+    conn.transaction(RevisionScope::Collection(col_id.clone(), vec![headers.user.uuid.clone()]), async || {
         collection.save(&conn).await?;
 
         CollectionGroup::delete_all_by_collection(&col_id, &org_id, &conn).await?;
@@ -1407,19 +1407,22 @@ async fn send_invite(
         new_member.status = member_status;
         // The membership and the access it was invited with are saved together, before the invitation mail, like
         // upstream: a failure must not leave the member with part of their collections and groups
-        conn.transaction(async || {
-            new_member.save(&conn).await?;
-            if !access_all {
-                for col in &posted_collections {
-                    CollectionUser::save(&user.uuid, &col.id, col.read_only, col.hide_passwords, col.manage, &conn)
-                        .await?;
+        conn.transaction(
+            RevisionScope::organization(&org_id, &[headers.user.uuid.clone(), user.uuid.clone()]),
+            async || {
+                new_member.save(&conn).await?;
+                if !access_all {
+                    for col in &posted_collections {
+                        CollectionUser::save(&user.uuid, &col.id, col.read_only, col.hide_passwords, col.manage, &conn)
+                            .await?;
+                    }
                 }
-            }
-            for group_id in &data.groups {
-                GroupUser::new(group_id.clone(), new_member.uuid.clone()).save(&conn).await?;
-            }
-            Ok(())
-        })
+                for group_id in &data.groups {
+                    GroupUser::new(group_id.clone(), new_member.uuid.clone()).save(&conn).await?;
+                }
+                Ok(())
+            },
+        )
         .await?;
 
         if CONFIG.mail_enabled() {
@@ -1898,34 +1901,37 @@ async fn edit_member(
 
     // In one transaction, since the access is removed and added again row by row: a failure must not leave the member
     // half updated. Like upstream, the update is only logged once it is stored.
-    conn.transaction(async || {
-        // Delete all the odd collections, but keep the member's My Items
-        CollectionUser::delete_all_but_my_items_by_user_and_org(&member_to_edit.user_uuid, &org_id, &conn).await?;
+    conn.transaction(
+        RevisionScope::Users(vec![headers.user.uuid.clone(), member_to_edit.user_uuid.clone()]),
+        async || {
+            // Delete all the odd collections, but keep the member's My Items
+            CollectionUser::delete_all_but_my_items_by_user_and_org(&member_to_edit.user_uuid, &org_id, &conn).await?;
 
-        // If no accessAll, add the collections received
-        if !member_to_edit.access_all {
-            for col in posted_collections {
-                CollectionUser::save(
-                    &member_to_edit.user_uuid,
-                    &col.id,
-                    col.read_only,
-                    col.hide_passwords,
-                    col.manage,
-                    &conn,
-                )
-                .await?;
+            // If no accessAll, add the collections received
+            if !member_to_edit.access_all {
+                for col in posted_collections {
+                    CollectionUser::save(
+                        &member_to_edit.user_uuid,
+                        &col.id,
+                        col.read_only,
+                        col.hide_passwords,
+                        col.manage,
+                        &conn,
+                    )
+                    .await?;
+                }
             }
-        }
 
-        GroupUser::delete_all_by_member(&member_to_edit.uuid, &conn).await?;
+            GroupUser::delete_all_by_member(&member_to_edit.uuid, &conn).await?;
 
-        for group_id in data.groups {
-            let group_entry = GroupUser::new(group_id, member_to_edit.uuid.clone());
-            group_entry.save(&conn).await?;
-        }
+            for group_id in data.groups {
+                let group_entry = GroupUser::new(group_id, member_to_edit.uuid.clone());
+                group_entry.save(&conn).await?;
+            }
 
-        member_to_edit.save(&conn).await
-    })
+            member_to_edit.save(&conn).await
+        },
+    )
     .await?;
 
     // Only once the demotion is stored, like upstream, see `confirm_invite_impl()`
@@ -2256,7 +2262,7 @@ async fn post_org_import(
 
     // Keep authorization and every write on the same connection. A failure at any later cipher or
     // relationship must also roll back newly created collections and their Manage assignments.
-    conn.transaction(async || {
+    conn.transaction(RevisionScope::organization(&org_id, std::slice::from_ref(&headers.user.uuid)), async || {
         let existing =
             validate_org_import_collections(&imported_collections, &org_id, &membership, import_export, &conn).await?;
         let mut collections: Vec<CollectionId> = Vec::with_capacity(imported_collections.len());
@@ -2300,13 +2306,15 @@ async fn post_org_import(
                 import_export,
             )
             .await?;
+            if collection_ids.is_empty() {
+                cipher.revise_users(&conn).await?;
+            }
             for collection_id in collection_ids {
                 CollectionCipher::save(&cipher.uuid, &collection_id, &conn).await?;
             }
         }
 
-        let mut user = headers.user;
-        user.update_revision(&conn).await
+        User::try_update_uuid_revision(&headers.user.uuid, &conn).await
     })
     .await
 }
@@ -2498,7 +2506,8 @@ async fn post_bulk_collections(data: Json<BulkCollectionsData>, headers: Headers
 
     // Like upstream changes them for all the ciphers together, in one transaction: a failure must not leave them
     // half changed
-    conn.transaction(async || {
+    let revision_scope = RevisionScope::organization(&data.organization_id, std::slice::from_ref(&headers.user.uuid));
+    conn.transaction(revision_scope, async || {
         for cipher in &ciphers {
             // When selecting a specific collection from the left filter list, and use the bulk option, you can remove an item from that collection
             // In these cases the client will call this endpoint twice, once for adding the new collections and a second for deleting.
@@ -2510,7 +2519,7 @@ async fn post_bulk_collections(data: Json<BulkCollectionsData>, headers: Headers
                 // Moved into My Items, an unassigned cipher is taken away from the members with organization-wide access,
                 // so they sync as well
                 if my_items.is_some() {
-                    cipher.update_users_revision(&conn).await;
+                    cipher.revise_users(&conn).await?;
                 }
                 for collection in &data.collection_ids {
                     CollectionCipher::save(&cipher.uuid, collection, &conn).await?;
@@ -3478,7 +3487,7 @@ async fn add_update_group(
 ) -> JsonResult {
     // In one transaction, since the access is removed and added again row by row: a failure must not leave the group
     // half replaced. Like upstream, the changes are only logged once they are stored.
-    conn.transaction(async || {
+    conn.transaction(RevisionScope::organization(&org_id, std::slice::from_ref(&headers.user.uuid)), async || {
         group.save(conn).await?;
 
         CollectionGroup::delete_all_by_group(&group.uuid, &org_id, conn).await?;
@@ -3969,20 +3978,23 @@ async fn post_v2_upgrades(
 
     // Every write in one transaction, as upstream's single statement, so a failure leaves the whole batch pending
     let applied = conn
-        .transaction(async || {
-            let mut applied = Vec::with_capacity(members.len());
-            for (member, upgrade) in members.iter().zip(&upgrades) {
-                let key = upgrade.account_recovery_key.as_deref();
-                if member.apply_v2_upgrade(include_owners, &upgrade.user_key_id, key, &conn).await? {
-                    applied.push((member, upgrade));
+        .transaction(
+            RevisionScope::Users(members.iter().map(|member| member.user_uuid.clone()).collect()),
+            async || {
+                let mut applied = Vec::with_capacity(members.len());
+                for (member, upgrade) in members.iter().zip(&upgrades) {
+                    let key = upgrade.account_recovery_key.as_deref();
+                    if member.apply_v2_upgrade(include_owners, &upgrade.user_key_id, key, &conn).await? {
+                        User::try_update_uuid_revision(&member.user_uuid, &conn).await?;
+                        applied.push(upgrade);
+                    }
                 }
-            }
-            Ok(applied)
-        })
+                Ok(applied)
+            },
+        )
         .await?;
 
-    for (member, upgrade) in applied {
-        User::update_uuid_revision(&member.user_uuid, &conn).await;
+    for upgrade in applied {
         // A re-wrapped key isn't logged: the member stays enrolled
         if upgrade.account_recovery_key.is_none() {
             log_event(

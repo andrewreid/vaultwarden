@@ -13,7 +13,7 @@ use crate::{
     CONFIG,
     api::EmptyResult,
     db::{
-        DbConn,
+        DbConn, RevisionScope,
         schema::{
             ciphers_collections, collections, collections_groups, groups, groups_users, users_collections,
             users_organizations,
@@ -210,55 +210,64 @@ impl Collection {
 /// Database methods
 impl Collection {
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        self.update_users_revision(conn).await;
+        conn.transaction(RevisionScope::organization(&self.org_uuid, self.default_user_uuid.as_slice()), async || {
+            self.update_users_revision(conn).await?;
 
-        if self.is_default_user_collection() {
-            // Only ever updated here. They are created by `create_default_user_collections()`: on MySQL, the upsert
-            // below also fires on the unique `(org_uuid, default_user_uuid)` index and would overwrite the member's
-            // existing My Items collection.
-            return conn
-                .run(move |conn| {
-                    diesel::update(collections::table.filter(collections::uuid.eq(&self.uuid)))
+            if self.is_default_user_collection() {
+                // Only ever updated here. They are created by `create_default_user_collections()`: on MySQL, the upsert
+                // below also fires on the unique `(org_uuid, default_user_uuid)` index and would overwrite the member's
+                // existing My Items collection.
+                return conn
+                    .run(move |conn| {
+                        diesel::update(collections::table.filter(collections::uuid.eq(&self.uuid)))
+                            .set(self)
+                            .execute(conn)
+                            .map_res("Error saving collection")
+                    })
+                    .await;
+            }
+
+            db_run! { conn:
+                mysql {
+                    diesel::insert_into(collections::table)
+                        .values(self)
+                        .on_conflict(diesel::dsl::DuplicatedKeys)
+                        .do_update()
                         .set(self)
                         .execute(conn)
                         .map_res("Error saving collection")
-                })
-                .await;
-        }
-
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(collections::table)
-                    .values(self)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(self)
-                    .execute(conn)
-                    .map_res("Error saving collection")
+                }
+                postgresql, sqlite {
+                    diesel::insert_into(collections::table)
+                        .values(self)
+                        .on_conflict(collections::uuid)
+                        .do_update()
+                        .set(self)
+                        .execute(conn)
+                        .map_res("Error saving collection")
+                }
             }
-            postgresql, sqlite {
-                diesel::insert_into(collections::table)
-                    .values(self)
-                    .on_conflict(collections::uuid)
-                    .do_update()
-                    .set(self)
-                    .execute(conn)
-                    .map_res("Error saving collection")
-            }
-        }
+        })
+        .await
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        self.update_users_revision(conn).await;
-        CollectionCipher::delete_all_by_collection(&self.uuid, conn).await?;
-        CollectionUser::delete_all_by_collection(&self.uuid, conn).await?;
-        CollectionGroup::delete_all_by_collection(&self.uuid, &self.org_uuid, conn).await?;
+        conn.transaction(
+            RevisionScope::Collection(self.uuid.clone(), self.default_user_uuid.as_slice().to_vec()),
+            async || {
+                self.update_users_revision(conn).await?;
+                CollectionCipher::delete_all_by_collection(&self.uuid, conn).await?;
+                CollectionUser::delete_all_by_collection(&self.uuid, conn).await?;
+                CollectionGroup::delete_all_by_collection(&self.uuid, &self.org_uuid, conn).await?;
 
-        conn.run(move |conn| {
-            diesel::delete(collections::table.filter(collections::uuid.eq(self.uuid)))
-                .execute(conn)
-                .map_res("Error deleting collection")
-        })
+                conn.run(move |conn| {
+                    diesel::delete(collections::table.filter(collections::uuid.eq(self.uuid)))
+                        .execute(conn)
+                        .map_res("Error deleting collection")
+                })
+                .await
+            },
+        )
         .await
     }
 
@@ -269,16 +278,14 @@ impl Collection {
         Ok(())
     }
 
-    pub async fn update_users_revision(&self, conn: &DbConn) {
-        if let Some(owner) = &self.default_user_uuid {
-            if Membership::find_confirmed_by_user_and_org(owner, &self.org_uuid, conn).await.is_some() {
-                User::update_uuid_revision(owner, conn).await;
-            }
-            return;
+    pub async fn update_users_revision(&self, conn: &DbConn) -> EmptyResult {
+        let users = if let Some(owner) = &self.default_user_uuid {
+            Membership::confirmed_revision_users(vec![owner.clone()], &self.org_uuid, conn).await
+        } else {
+            Membership::revision_users_by_collection(&self.uuid, &self.org_uuid, conn).await
         }
-        for member in &Membership::find_by_collection_and_org(&self.uuid, &self.org_uuid, conn).await {
-            User::update_uuid_revision(&member.user_uuid, conn).await;
-        }
+        .map_res("Error resolving collection revision recipients")?;
+        User::try_update_uuid_revisions(&users, conn).await
     }
 
     pub async fn find_by_uuid(uuid: &CollectionId, conn: &DbConn) -> Option<Self> {
@@ -555,34 +562,39 @@ impl Collection {
                     MembershipType::Manager as i32,
                 ]))
                 .select(users_organizations::user_uuid);
-            let result = db_run! { conn:
-                mysql, postgresql {
-                    // Locking the memberships makes a concurrent removal wait until the collections are created, so
-                    // it converts them, or makes this wait until the removal is done, so it doesn't find the member.
-                    conn.transaction(|conn| {
-                        let members = eligible.for_update().load::<UserId>(conn)?;
-                        provision!(conn, org_uuid, members, name)
-                    })
-                }
-                sqlite {
-                    // No row locks: taking the database write lock before reading serializes this with the removal.
-                    conn.immediate_transaction(|conn| {
-                        let members = eligible.load::<UserId>(conn)?;
-                        provision!(conn, org_uuid, members, name)
-                    })
-                }
-            };
+            let result = conn
+                .transaction(RevisionScope::Users(user_uuids.clone()), async || {
+                    let changed = db_run! { conn:
+                        mysql, postgresql {
+                            // A concurrent removal locks the same membership before converting its collection.
+                            let members = eligible.for_update().load::<UserId>(conn)?;
+                            provision!(conn, org_uuid, members, name)
+                        }
+                        sqlite {
+                            let members = eligible.load::<UserId>(conn)?;
+                            provision!(conn, org_uuid, members, name)
+                        }
+                    }
+                    .map_res("Error creating My Items collections")?;
+                    User::try_update_uuid_revisions(&changed, conn).await
+                })
+                .await;
 
             match result {
-                Ok(changed) => {
-                    User::try_update_uuid_revisions(changed, conn).await?;
-                    return Ok(());
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    use std::error::Error as _;
+                    let retryable = matches!(
+                        error.source().and_then(|source| source.downcast_ref::<DieselError>()),
+                        Some(DieselError::DatabaseError(
+                            DatabaseErrorKind::UniqueViolation | DatabaseErrorKind::SerializationFailure,
+                            _,
+                        )),
+                    );
+                    if !retryable {
+                        return Err(error);
+                    }
                 }
-                Err(DieselError::DatabaseError(
-                    DatabaseErrorKind::UniqueViolation | DatabaseErrorKind::SerializationFailure,
-                    _,
-                )) => {}
-                Err(e) => return Err::<(), _>(e).map_res("Error creating My Items collections"),
             }
         }
 
@@ -992,49 +1004,55 @@ impl CollectionUser {
         manage: bool,
         conn: &DbConn,
     ) -> EmptyResult {
-        User::update_uuid_revision(user_uuid, conn).await;
+        conn.transaction(RevisionScope::user(user_uuid), async || {
+            User::try_update_uuid_revision(user_uuid, conn).await?;
 
-        let values = (
-            users_collections::user_uuid.eq(user_uuid),
-            users_collections::collection_uuid.eq(collection_uuid),
-            users_collections::read_only.eq(read_only),
-            users_collections::hide_passwords.eq(hide_passwords),
-            users_collections::manage.eq(manage),
-        );
+            let values = (
+                users_collections::user_uuid.eq(user_uuid),
+                users_collections::collection_uuid.eq(collection_uuid),
+                users_collections::read_only.eq(read_only),
+                users_collections::hide_passwords.eq(hide_passwords),
+                users_collections::manage.eq(manage),
+            );
 
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(users_collections::table)
-                    .values(values)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(values)
-                    .execute(conn)
-                    .map_res("Error adding user to collection")
+            db_run! { conn:
+                mysql {
+                    diesel::insert_into(users_collections::table)
+                        .values(values)
+                        .on_conflict(diesel::dsl::DuplicatedKeys)
+                        .do_update()
+                        .set(values)
+                        .execute(conn)
+                        .map_res("Error adding user to collection")
+                }
+                postgresql, sqlite {
+                    diesel::insert_into(users_collections::table)
+                        .values(values)
+                        .on_conflict((users_collections::user_uuid, users_collections::collection_uuid))
+                        .do_update()
+                        .set(values)
+                        .execute(conn)
+                        .map_res("Error adding user to collection")
+                }
             }
-            postgresql, sqlite {
-                diesel::insert_into(users_collections::table)
-                    .values(values)
-                    .on_conflict((users_collections::user_uuid, users_collections::collection_uuid))
-                    .do_update()
-                    .set(values)
-                    .execute(conn)
-                    .map_res("Error adding user to collection")
-            }
-        }
+        })
+        .await
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        User::update_uuid_revision(&self.user_uuid, conn).await;
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+            User::try_update_uuid_revision(&self.user_uuid, conn).await?;
 
-        conn.run(move |conn| {
-            diesel::delete(
-                users_collections::table
-                    .filter(users_collections::user_uuid.eq(&self.user_uuid))
-                    .filter(users_collections::collection_uuid.eq(&self.collection_uuid)),
-            )
-            .execute(conn)
-            .map_res("Error removing user from collection")
+            conn.run(move |conn| {
+                diesel::delete(
+                    users_collections::table
+                        .filter(users_collections::user_uuid.eq(&self.user_uuid))
+                        .filter(users_collections::collection_uuid.eq(&self.collection_uuid)),
+                )
+                .execute(conn)
+                .map_res("Error removing user from collection")
+            })
+            .await
         })
         .await
     }
@@ -1116,14 +1134,20 @@ impl CollectionUser {
     }
 
     pub async fn delete_all_by_collection(collection_uuid: &CollectionId, conn: &DbConn) -> EmptyResult {
-        for collection in &Self::find_by_collection(collection_uuid, conn).await {
-            User::update_uuid_revision(&collection.user_uuid, conn).await;
-        }
+        conn.transaction(RevisionScope::Collection(collection_uuid.clone(), Vec::new()), async || {
+            let users: Vec<_> = Self::find_by_collection(collection_uuid, conn)
+                .await
+                .into_iter()
+                .map(|grant| grant.user_uuid)
+                .collect();
+            User::try_update_uuid_revisions(&users, conn).await?;
 
-        conn.run(move |conn| {
-            diesel::delete(users_collections::table.filter(users_collections::collection_uuid.eq(collection_uuid)))
-                .execute(conn)
-                .map_res("Error deleting users from collection")
+            conn.run(move |conn| {
+                diesel::delete(users_collections::table.filter(users_collections::collection_uuid.eq(collection_uuid)))
+                    .execute(conn)
+                    .map_res("Error deleting users from collection")
+            })
+            .await
         })
         .await
     }
@@ -1160,26 +1184,29 @@ impl CollectionUser {
         org_uuid: &OrganizationId,
         conn: &DbConn,
     ) -> EmptyResult {
-        User::update_uuid_revision(user_uuid, conn).await;
+        conn.transaction(RevisionScope::user(user_uuid), async || {
+            User::try_update_uuid_revision(user_uuid, conn).await?;
 
-        conn.run(move |conn| {
-            diesel::delete(
-                users_collections::table.filter(users_collections::user_uuid.eq(user_uuid)).filter(
-                    users_collections::collection_uuid.eq_any(
-                        collections::table
-                            .filter(collections::org_uuid.eq(org_uuid))
-                            .filter(
-                                collections::default_user_uuid
-                                    .is_null()
-                                    .or(collections::default_user_uuid.ne(user_uuid)),
-                            )
-                            .select(collections::uuid),
+            conn.run(move |conn| {
+                diesel::delete(
+                    users_collections::table.filter(users_collections::user_uuid.eq(user_uuid)).filter(
+                        users_collections::collection_uuid.eq_any(
+                            collections::table
+                                .filter(collections::org_uuid.eq(org_uuid))
+                                .filter(
+                                    collections::default_user_uuid
+                                        .is_null()
+                                        .or(collections::default_user_uuid.ne(user_uuid)),
+                                )
+                                .select(collections::uuid),
+                        ),
                     ),
-                ),
-            )
-            .execute(conn)
-            .map(|_| ())
-            .map_res("Error removing user from collections")
+                )
+                .execute(conn)
+                .map(|_| ())
+                .map_res("Error removing user from collections")
+            })
+            .await
         })
         .await
     }
@@ -1192,45 +1219,51 @@ impl CollectionUser {
 /// Database methods
 impl CollectionCipher {
     pub async fn save(cipher_uuid: &CipherId, collection_uuid: &CollectionId, conn: &DbConn) -> EmptyResult {
-        Self::update_users_revision(collection_uuid, conn).await;
+        conn.transaction(RevisionScope::Collection(collection_uuid.clone(), Vec::new()), async || {
+            Self::update_users_revision(collection_uuid, conn).await?;
 
-        db_run! { conn:
-            mysql {
-                diesel::insert_into(ciphers_collections::table)
-                    .values((
-                        ciphers_collections::cipher_uuid.eq(cipher_uuid),
-                        ciphers_collections::collection_uuid.eq(collection_uuid),
-                    ))
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_nothing()
-                    .execute(conn)
-                    .map_res("Error adding cipher to collection")
+            db_run! { conn:
+                mysql {
+                    diesel::insert_into(ciphers_collections::table)
+                        .values((
+                            ciphers_collections::cipher_uuid.eq(cipher_uuid),
+                            ciphers_collections::collection_uuid.eq(collection_uuid),
+                        ))
+                        .on_conflict(diesel::dsl::DuplicatedKeys)
+                        .do_nothing()
+                        .execute(conn)
+                        .map_res("Error adding cipher to collection")
+                }
+                postgresql, sqlite {
+                    diesel::insert_into(ciphers_collections::table)
+                        .values((
+                            ciphers_collections::cipher_uuid.eq(cipher_uuid),
+                            ciphers_collections::collection_uuid.eq(collection_uuid),
+                        ))
+                        .on_conflict((ciphers_collections::cipher_uuid, ciphers_collections::collection_uuid))
+                        .do_nothing()
+                        .execute(conn)
+                        .map_res("Error adding cipher to collection")
+                }
             }
-            postgresql, sqlite {
-                diesel::insert_into(ciphers_collections::table)
-                    .values((
-                        ciphers_collections::cipher_uuid.eq(cipher_uuid),
-                        ciphers_collections::collection_uuid.eq(collection_uuid),
-                    ))
-                    .on_conflict((ciphers_collections::cipher_uuid, ciphers_collections::collection_uuid))
-                    .do_nothing()
-                    .execute(conn)
-                    .map_res("Error adding cipher to collection")
-            }
-        }
+        })
+        .await
     }
 
     pub async fn delete(cipher_uuid: &CipherId, collection_uuid: &CollectionId, conn: &DbConn) -> EmptyResult {
-        Self::update_users_revision(collection_uuid, conn).await;
+        conn.transaction(RevisionScope::Collection(collection_uuid.clone(), Vec::new()), async || {
+            Self::update_users_revision(collection_uuid, conn).await?;
 
-        conn.run(move |conn| {
-            diesel::delete(
-                ciphers_collections::table
-                    .filter(ciphers_collections::cipher_uuid.eq(cipher_uuid))
-                    .filter(ciphers_collections::collection_uuid.eq(collection_uuid)),
-            )
-            .execute(conn)
-            .map_res("Error deleting cipher from collection")
+            conn.run(move |conn| {
+                diesel::delete(
+                    ciphers_collections::table
+                        .filter(ciphers_collections::cipher_uuid.eq(cipher_uuid))
+                        .filter(ciphers_collections::collection_uuid.eq(collection_uuid)),
+                )
+                .execute(conn)
+                .map_res("Error deleting cipher from collection")
+            })
+            .await
         })
         .await
     }
@@ -1253,10 +1286,15 @@ impl CollectionCipher {
         .await
     }
 
-    pub async fn update_users_revision(collection_uuid: &CollectionId, conn: &DbConn) {
-        if let Some(collection) = Collection::find_by_uuid(collection_uuid, conn).await {
-            collection.update_users_revision(conn).await;
+    pub async fn update_users_revision(collection_uuid: &CollectionId, conn: &DbConn) -> EmptyResult {
+        let collection = conn
+            .run(|conn| collections::table.find(collection_uuid).first::<Collection>(conn).optional())
+            .await
+            .map_res("Error resolving the collection for a revision update")?;
+        if let Some(collection) = collection {
+            collection.update_users_revision(conn).await?;
         }
+        Ok(())
     }
 
     /// The organizations' ciphers that are in My Items collections only.
@@ -1327,6 +1365,13 @@ impl CollectionCipher {
     /// Returns the owners when the cipher is assigned exclusively to My Items collections. `None` means that the
     /// cipher is unassigned or has at least one shared collection assignment.
     pub async fn find_my_items_owners_if_only(cipher_uuid: &CipherId, conn: &DbConn) -> Option<HashSet<UserId>> {
+        Self::try_find_my_items_owners_if_only(cipher_uuid, conn).await.expect("Error loading My Items owners")
+    }
+
+    pub async fn try_find_my_items_owners_if_only(
+        cipher_uuid: &CipherId,
+        conn: &DbConn,
+    ) -> QueryResult<Option<HashSet<UserId>>> {
         let owners = conn
             .run(move |conn| {
                 ciphers_collections::table
@@ -1334,14 +1379,13 @@ impl CollectionCipher {
                     .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
                     .select(collections::default_user_uuid)
                     .load::<Option<UserId>>(conn)
-                    .expect("Error loading My Items owners")
             })
-            .await;
+            .await?;
 
         if owners.is_empty() || owners.iter().any(Option::is_none) {
-            None
+            Ok(None)
         } else {
-            Some(owners.into_iter().flatten().collect())
+            Ok(Some(owners.into_iter().flatten().collect()))
         }
     }
 
