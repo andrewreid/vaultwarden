@@ -87,6 +87,26 @@ pub(crate) struct ManagedJsonRelease {
     expected: ExpectedRelease,
 }
 
+/// Reads a file of a managed server. Unlike the Fs operator this doesn't create its folder.
+pub(super) async fn read_file(path: &str) -> Result<Vec<u8>, ReleaseError> {
+    if path.starts_with("s3://") {
+        let parent = storage::parent(path).ok_or(ReleaseError::Unavailable)?;
+        let filename = storage::file_name(path).ok_or(ReleaseError::Unavailable)?;
+        let operator = storage::operator_for_path(&parent).map_err(|_| ReleaseError::Unavailable)?;
+        match operator.read(&filename).await {
+            Ok(bytes) => Ok(bytes.to_vec()),
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => Err(ReleaseError::NotFound),
+            Err(_) => Err(ReleaseError::Unavailable),
+        }
+    } else {
+        match tokio::fs::read(path).await {
+            Ok(bytes) => Ok(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(ReleaseError::NotFound),
+            Err(_) => Err(ReleaseError::Unavailable),
+        }
+    }
+}
+
 impl ManagedJsonRelease {
     pub(crate) const CAPABILITIES: &'static [Capability] = &[Capability::Managed];
 
@@ -99,23 +119,7 @@ impl ManagedJsonRelease {
 
     pub(super) async fn load_release(&self) -> Result<Release, ReleaseError> {
         check_s3_path("CONFIG_FILE", &self.path)?;
-        let bytes = if self.path.starts_with("s3://") {
-            let parent = storage::parent(&self.path).ok_or(ReleaseError::Unavailable)?;
-            let filename = storage::file_name(&self.path).ok_or(ReleaseError::Unavailable)?;
-            let operator = storage::operator_for_path(&parent).map_err(|_| ReleaseError::Unavailable)?;
-            match operator.read(&filename).await {
-                Ok(bytes) => bytes.to_vec(),
-                Err(error) if error.kind() == opendal::ErrorKind::NotFound => return Err(ReleaseError::NotFound),
-                Err(_) => return Err(ReleaseError::Unavailable),
-            }
-        } else {
-            match tokio::fs::read(&self.path).await {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(ReleaseError::NotFound),
-                Err(_) => return Err(ReleaseError::Unavailable),
-            }
-        };
-        Release::from_bytes(&bytes, &self.expected)
+        Release::from_bytes(&read_file(&self.path).await?, &self.expected)
     }
 
     fn mutation_refusal() -> Error {

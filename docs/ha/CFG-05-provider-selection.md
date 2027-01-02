@@ -105,14 +105,14 @@ Steps 2–6 run inside the `CONFIG` initialiser thread.
 2. `ConfigBuilder::from_env` checks encoding, loads dotenv and calls `provider::resolve()`. Selection errors go to stderr and exit 12.
 3. Legacy bootstrap continues through its existing config load.
 4. In managed mode, read the release, check its digest and `$release` metadata, validate keys, merge local overrides, build the configuration and run `validate_config`. Independent bootstrap with standalone config mode is refused. No selection gets that far before PR 6, which adds the legacy load and its refusal of saved JSON containing Bootstrap keys.
-5. Activate the snapshot. All checks of a release come before this. None of them needs the database, so a server with a wrong release never connects to it.
+5. Activate the snapshot. All checks of a release come before this. None of them needs the database, so a server with a wrong release never connects to it. Then read the key at `rsa_key_filename`, which has to be the one that the release names. `initialize_keys` in step 7 uses these bytes and doesn't read the file again.
 6. Call `db::bootstrap::admit(&independent)` (section 3). It connects with a bounded attempt, verifies the deployment, takes the DB-03 lock, verifies again, migrates and converts, then closes the connection. Then record `provider::Report`.
-7. `main` activates logging and runs the data folder, key, web vault and temporary directory checks. The key has to be the one that the release names.
+7. `main` activates logging and runs the data folder, key, web vault and temporary directory checks.
 8. `DbPool::open_deployment(url, id)` opens the pool with `db_attempts`. Migrations have already completed.
 9. If the PostgreSQL bus is selected, call `api::start_bus(...)` and wait for the subscription.
 10. Log `Managed release … active`, then `schedule_jobs`, then `launch_rocket`.
 
-`parse_args` sets `provider::OFFLINE_COMMAND` for `--version` and `backup`. Step 6 is then skipped, so those commands never connect or migrate. Both still need the pinned release, as `--version` prints that of the web vault in the configured folder. `--version` skips the validation of the settings, as it does for a standalone server.
+`parse_args` sets `provider::OFFLINE_COMMAND` for `--version` and `backup`. The key and step 6 are then skipped, so those commands never connect or migrate. Both still need the pinned release, as `--version` prints that of the web vault in the configured folder. `--version` skips the validation of the settings, as it does for a standalone server.
 
 ### Standalone evidence
 
@@ -275,14 +275,14 @@ Refusals before logger activation use the provider guard's stderr format, `Error
 | policy | A `validate_config` error, or an invalid `log_level` | 12 | `policy: invalid effective configuration: <setting>` |
 | key | No file at `rsa_key_filename` | 12 | `signing key: no file at rsa_key_filename, and a managed server doesn't create one` |
 | key | Digest ≠ `$release.signing_key` | 12 | `signing key: the file at rsa_key_filename isn't the one that the release names` |
-| key | Storage error, or a file that isn't a key | 1 | `Error creating/reading private key 'rsa_key_filename'` |
+| key | Storage error | 1 | `signing key: the file at rsa_key_filename can't be read` |
+| key | The named file isn't a key | 1 | `signing key: the file at rsa_key_filename isn't an RSA key` |
+| inputs | `_FILE` of a Site, Replica or Bootstrap setting isn't a regular file | 12 | `DATABASE_MAX_CONNS_FILE must name a regular file, as it is read more than once` |
 | bus | Identity mismatch at start | 12 | `error!`, then exit |
 | bus | No subscription within the BUS-03 deadline | 1 | `Bus postgresql unavailable` |
 | pool | Open fails after `db_attempts` | 1 | Existing `Error creating database pool` |
 
 **The DB-03 switch.** Managed admission refuses unknown newer migrations. The legacy path warns and continues. The same goes for a database without advisory locks. CFG-05 takes no dependency on the transaction-pooler redesign.
-
-The two rows about the key are logged, and not written to stderr, as the logger is active by then.
 
 **Release `$release` object** (`#[serde(deny_unknown_fields)]`, all fields required):
 
@@ -355,7 +355,8 @@ pub(super) fn assemble(release: Release, env: ConfigBuilder, boot: &Independent)
 | CFG-07 | `Revision` becomes the store's revision and replaces the byte digest for distributed mode. |
 | JOB-03/04 | Add `PostgresJobStore::CAPABILITIES` and match on `selection().jobs` in `schedule_jobs`. Apply the job-store extension migrations after core migrations as described in [JOB-03](JOB-03-persisted-runs.md). |
 | AVL-03 | Enable `availability`, build `Availability` from `selection().availability` and read `provider::report()` for readiness. |
-| DB-07 | Its evidence lets `DbConnType::Postgresql` declare D S W in all builds. The writer check may require `target_session_attrs=read-write`. DB-07 adds the writer check in PR #46. Its retryable result, `bootstrap::MigrationError::NotWriter`, maps to waiting unready, which whichever of #45 and #46 merges second wires. The step is an arm for `NotWriter` where `src/db/bootstrap.rs` turns a `MigrationError` into a `Setback`: the server waits and connects again at a limited rate, as it does for `Held`, and never ends. That `match` has no wildcard, so without the arm it doesn't compile. |
+| DB-07 | Its evidence lets `DbConnType::Postgresql` declare D S W in all builds. The writer check may require `target_session_attrs=read-write`. DB-07 adds the writer check in PR #46. Its retryable result, `bootstrap::MigrationError::NotWriter`, maps to waiting unready, which whichever of #45 and #46 merges second wires. The step is an arm for `NotWriter` where `src/db/bootstrap.rs` turns a `MigrationError` into a `Setback`: the server waits and connects again at a limited rate, as it does for `Held`, and never ends. Such a round doesn't count as one of `DB_CONNECTION_RETRIES`. That `match` has no wildcard, so without the arm it doesn't compile. |
+| #45 and #46, the second to merge | Keep both checks for the writer in `in_turn`, before the lock is asked for and with it. Keep what `for_libpq` adds so that nothing comes from the home directory (`passfile`, `sslcrl`, `sslcert`) next to the TCP defaults of #46, also if the URL has a `connect_timeout` of its own. |
 | PR 5 or 6 | Declare the `Writer` capability of the database in `src/provider.rs`. CFG-05 owns this declaration, and DB-07 the evidence for it. |
 | No package yet | `DATABASE_CONN_INIT` on a managed server. The admission would need the statements of the prepared release, and run them on its own connections before it verifies the deployment, and so before it takes the lock of DB-03. Both have to hold for what the statements leave behind, such as another `search_path`. |
 | IAM-05 | The auth-state store declares D S C |
@@ -482,13 +483,13 @@ Once it is admitted it logs this, before it schedules a job or opens its port:
 | The branch for an independent bootstrap, and the checks of its environment | `Config::load` and `ConfigBuilder::from_env`, `src/config/release.rs` `start` and `check_environment` |
 | Admission to the database | `src/db/bootstrap.rs` `admit`. `Turns::of_deployment` has the identity that each turn checks. |
 | `Report`, `OFFLINE_COMMAND` and the log line | `src/provider.rs` |
-| The signing key | `src/auth.rs` `initialize_keys` |
+| The signing key | `take_signing_key` in `src/config/release.rs`, `accept_signing_key` and `initialize_keys` in `src/auth.rs` |
 | The pool | `src/main.rs` `create_db_pool`, `DbPool::open_deployment` |
 
 ### Decisions
 
 - **The signing key is pinned by the release.** FND-05 asks for its exact identity against a trusted input, and the release is the only one that all replicas share. The design left this to NET-02, which now inherits it. Without it a missing key could be refused, but not another one. The format stays 1, as no start ever accepted a release without the field.
-- **The release comes before the database.** The first design admitted the server first, so one with a wrong pin migrated the database and only then refused to start. Everything about a release is now checked before the server connects: the pin, the metadata, the contracts and the settings. The key is checked after the admission, as its file is read where a standalone server reads it.
+- **The release and the key come before the database.** The first design admitted the server first, so one with a wrong pin migrated the database and only then refused to start. Everything about a release is now checked before the server connects: the pin, the metadata, the contracts and the settings. So is the signing key, as a server without it can never serve. The server keeps the bytes that it verified and signs with them, so a file that changes in between makes no difference.
 - **`DATABASE_CONN_INIT` is refused.** Only the pool would run these statements. With `SET search_path = tenant` the admission migrated one schema, and the server then looked for its tables in the other. The hand-off is in section 7.
 - **The environment is read strictly.** A standalone server ignores a variable that isn't valid Unicode, panics on `KEY` next to `KEY_FILE`, and lets dotenv replace the first. A managed one refuses each of these, for every setting, `CONFIG_FILE` and `ENV_FILE`. It looks for values that aren't Unicode before dotenv, and reports them after, as PR 1 does for the nine inputs.
 - **Nothing comes from the home directory.** libpq gets `passfile`, `sslcrl` and, unless the URL has a client certificate, `sslcert`, each with a path below `/dev/null`. Nothing can be there on a Unix, and libpq takes that for a file that is missing. This works with every version, where `sslcertmode=disable` needs libpq 16 and an older one refuses it. The listener doesn't read the home directory. Neither driver checks a revocation list.
@@ -504,11 +505,12 @@ A standalone server behaves as before, with the same output, files, statements a
 ### Limits
 
 - **No `DATABASE_CONN_INIT`.** A release that sets it is refused, because the admission doesn't run it, see the decisions.
-- **A replica with a wrong key migrates first.** The key is only checked after the admission. It doesn't serve then, and what it migrated is what its release expects.
+- **The folders are only checked after the admission.** A replica without its data folder, web vault or temporary folder migrates the database and then ends, as `main` checks these where it does so for a standalone server.
 - There is no limit on a statement once the server is connected, other than those that DB-03 sets for each step.
 - A standby, or a database that is read-only, gives `migration: failed`, also if nothing is left to migrate. This is temporary. FND-05 has such a server wait. DB-07 adds the writer check in PR #46. Its retryable result, `bootstrap::MigrationError::NotWriter`, maps to waiting unready, which whichever of #45 and #46 merges second wires.
 - **A wrong password looks like a database that can't be reached**: `database: unavailable` with exit code 1, after all attempts. FND-05 has only transient failures tried again, and a permanent one end the start at once. libpq reports both as text without an SQLSTATE, in the language of the server, and Diesel passes on nothing else. The attempts are limited by `DB_CONNECTION_RETRIES`, and the server isn't admitted meanwhile. The same goes for a database or a role that doesn't exist.
-- **The dotenv file can still be shown in one case.** dotenv reports a line that it can't parse with its text, and a value with a NUL byte ends in a panic that has it. A standalone server shows both, as before. A managed one only names the last line of the entry, if it knows by then that it is managed: from the environment of the process, or for a line that can't be parsed also from a line above it. If `VW_HA_CONFIG_MODE` is only in the file, and at or below the line that can't be parsed or anywhere in a file with a NUL byte, nothing has said so, as dotenv stops there. So set it in the environment of the process. A NUL byte in a file that can only be read once, such as a pipe, is shown too.
+- **The dotenv file can still be shown in one case.** dotenv reports a line that it can't parse with its text, and a value with a NUL byte ends in a panic that has it. A standalone server shows both, as before. A managed one only names the last line of the entry, if it knows by then that it is managed: from the environment of the process, or for a line that can't be parsed also from a line above it. If `VW_HA_CONFIG_MODE` is only in the file, and at or below the line that can't be parsed or anywhere in a file with a NUL byte, nothing has said so, as dotenv stops there. So set it in the environment of the process. A NUL byte in a file that can only be read once, such as a pipe, is shown too. The same goes for every error if the mode itself comes from a pipe by `VW_HA_CONFIG_MODE_FILE`, as only the selection may read that, which comes after dotenv.
+- **A setting can't come from a pipe.** The nine inputs of the selection, `CONFIG_FILE` and `ENV_FILE` can have a `_FILE` that is one, as they are read once. Each Site, Replica or Bootstrap setting is read again, so a managed server refuses it.
 - Each replica runs the local jobs, as standalone servers on one database do. Nothing selects the store of JOB-03 yet.
 - `/admin` still shows the form, and a save fails with the error of the store. PR 5 replaces both.
 - The paths below `/dev/null` are only known to be absent on a Unix.
@@ -526,11 +528,13 @@ Integration tests in `tests/managed_startup.rs` (M), unit tests (U), tests with 
 | The deployment changes while the server waits for the lock | D `the_deployment_is_checked_with_the_lock` |
 | Newer schema, no advisory locks, failed migration | D `a_managed_server_refuses_a_schema_that_it_cannot_serve`, F `a schema that this version can't serve` |
 | A failed conversion, which panics in a standalone server | F the same |
-| Missing and different signing key, and a pin that differs in one digit. None is created, and the pool isn't opened. | F `a signing key that is missing…`, U `a_managed_server_needs_the_signing_key_of_its_release` |
+| Missing and different signing key, and a pin that differs in one digit. No connection, nothing in an empty database, and no key is created. | F `a signing key that is missing…`, M `a_signing_key_that_the_release_does_not_name`, U `a_managed_server_needs_the_signing_key_of_its_release` |
 | Shared setting and `PG*` variable in the environment | M `an_environment_that_is_not_for_a_managed_server`, F `an environment that isn't for this deployment` |
 | Values that aren't Unicode, with and without dotenv | M the same, and `dotenv_does_not_replace_what_is_not_unicode` |
 | A wrong pin, contract or setting: no connection, and nothing in an empty database | F `a server with the wrong release…`, M `a_release_that_is_not_the_pinned_one` |
 | `DATABASE_CONN_INIT` with another `search_path`, on two servers at once: no connection, nothing in either schema | F `two servers refuse statements for each connection`, U `statements_for_each_connection_are_refused` |
+| The key that was checked is the one that signs, and its file is read once | F `a signing key that is missing…` |
+| The mode from stdin or a FIFO, for a standalone server as before this package | `the_mode_can_come_from_a_pipe` in `tests/provider_startup.rs` |
 | A dotenv file with an error | M `a_malformed_dotenv_file_is_not_shown` |
 | Each refusal about the release | M `a_release_that_is_not_the_pinned_one`, U in `src/config/tests/release.rs` |
 | The setting is named for each check of `validate_config`, without its value | U `a_refused_configuration_names_the_setting`, M `a_release_whose_settings_are_not_valid` |
@@ -545,14 +549,18 @@ The last row covers what these tests do: each refusal, the start, the pool as it
 
 ### Mutants
 
-40 faults, each built and run alone with the code as it is here. None survived. The branch was then rebased on JOB-03 (#44), and the 12 faults about the order of the start, the deployment, the pool, the jobs and both digests were built and run again. The letter says where a test is, as above. Most faults fail other tests too.
+44 faults, each built and run alone. None survived. The 14 about the order of the start, the signing key, both digests and inputs from a pipe ran with the code as it is here. The others ran before the key was checked ahead of the admission. The letter says where a test is, as above. Most faults fail other tests too.
 
 | Mutant | Killed by |
 |---|---|
 | The migrations run before the deployment is verified | D `a_managed_server_is_only_admitted_to_its_deployment`, D `the_deployment_is_checked_with_the_lock`, F `two servers start at once…`, F `a server that isn't for this database…` |
 | The deployment is verified outside the lock only | D `the_deployment_is_checked_with_the_lock`, F `two servers start at once…` |
 | The pool is opened for another deployment | D `each_new_connection_is_checked`, which was there before |
-| The jobs and the pool start before the key is refused | F `a signing key that is missing…` |
+| The server is admitted before the key is checked | F `a signing key that is missing…`, M `a_signing_key_that_the_release_does_not_name` |
+| The key is read again to sign with it | F `a signing key that is missing…` |
+| The check for a dotenv error reads the mode from a pipe | `the_mode_can_come_from_a_pipe` in `tests/provider_startup.rs` |
+| A setting from a pipe is accepted | M `an_environment_that_is_not_for_a_managed_server` |
+| A file that isn't a key is accepted | M `a_signing_key_that_the_release_does_not_name`, U `a_managed_server_needs_the_signing_key_of_its_release` |
 | The release is read after the admission | M `a_release_that_is_not_the_pinned_one`, M `a_release_whose_settings_are_not_valid`, F `a server with the wrong release…` |
 | `DATABASE_CONN_INIT` is accepted | U `statements_for_each_connection_are_refused`, M `a_release_whose_settings_are_not_valid`, F `two servers refuse statements for each connection` |
 | The refusal shows `DATABASE_CONN_INIT` | U `statements_for_each_connection_are_refused`, M `a_release_whose_settings_are_not_valid` |

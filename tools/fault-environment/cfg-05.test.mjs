@@ -4,8 +4,10 @@
 // Every server gets to its database through a proxy of its own, which records what the server asks there.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -249,11 +251,11 @@ describe("CFG-05 managed startup", { timeout: 300_000 }, () => {
     });
 
     // Starts a server that has to exit with `code` and `reason`, and returns what it asked its database.
-    async function refused(t, database, env, code, reason, output = `Error loading config:\n  ${reason}\n\n`) {
+    async function refused(t, database, env, code, reason) {
         const own = await replica(t, database, "site-b", env);
         const trips = await own.proxy.record(() => assert.rejects(own.start(), /The server exited/), { connections: true });
         const { log, exitCode } = own.server;
-        assert.ok(log.includes(output), `${reason}: ${log}`);
+        assert.ok(log.includes(`Error loading config:\n  ${reason}\n\n`), `${reason}: ${log}`);
         assert.equal(exitCode, code, reason);
         for (const text of [LAUNCHED, "Managed release", "Job scheduler"]) assert.ok(!log.includes(text), text);
         return trips;
@@ -338,18 +340,26 @@ describe("CFG-05 managed startup", { timeout: 300_000 }, () => {
         const own = join(root, "own");
         mkdirSync(own);
         const release = deploy({ rsa_key_filename: join(own, "key") });
-        const missing = "signing key: no file at rsa_key_filename, and a managed server doesn't create one\n";
-        await refused(t, database, release, 12, "missing key", missing);
+        const untouched = async (...args) => {
+            assert.equal((await refused(t, database, ...args)).length, 0, "it didn't connect");
+            assert.ok(await isEmpty(database));
+        };
+        await untouched(release, 12, "signing key: no file at rsa_key_filename, and a managed server doesn't create one");
         assert.ok(!existsSync(join(own, "key.pem")), "no key was created");
         writeFileSync(join(own, "key.pem"), pem(), { mode: 0o600 });
-        const different = "signing key: the file at rsa_key_filename isn't the one that the release names\n";
-        const trips = await refused(t, database, release, 12, "different key", different);
-        assert.equal(trips.filter(({ kind }) => kind === "connect").length, 1, "the pool wasn't opened");
+        const different = "signing key: the file at rsa_key_filename isn't the one that the release names";
+        await untouched(release, 12, different);
         writeFileSync(join(own, "key.pem"), key);
         const almost = deploy({ rsa_key_filename: join(own, "key") }, { signing_key: otherEnd(sha256(key)) });
-        await refused(t, database, almost, 12, "a key that only almost matches", different);
-        const { start } = await replica(t, database, "site-b", release);
-        await start();
+        await untouched(almost, 12, different);
+        // What was checked is what the server signs with. It reads the file once, as a pipe shows.
+        rmSync(join(own, "key.pem"));
+        execFileSync("mkfifo", [join(own, "key.pem")]);
+        const given = writeFile(join(own, "key.pem"), key);
+        const a = await replica(t, database, "site-a", deploy());
+        const b = await replica(t, database, "site-b", release);
+        await Promise.all([a.start(), b.start(), given]);
+        await assertSameService(a.server, b.server);
     });
 
     // `after` looks at what these wrote

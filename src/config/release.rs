@@ -15,9 +15,10 @@ use super::{
     ConfigBuilder, ConfigItems, FIELD_METADATA,
     manager::ConfigManager,
     schema::{self, Scope},
-    store::{ConfigFileStatus, ManagedJsonRelease, SelectedConfigStore},
+    store::{ConfigFileStatus, ManagedJsonRelease, SelectedConfigStore, read_file},
 };
 use crate::{
+    auth::accept_signing_key,
     crypto::sha256_hex,
     db::bootstrap::admit,
     error::Error,
@@ -86,6 +87,11 @@ pub(super) fn check_environment(garbled: Option<String>) -> Result<(), Refusal> 
     for field in FIELD_METADATA {
         let name = field.name.to_ascii_uppercase();
         if field.scope != Scope::Shared {
+            // `ConfigBuilder::from_env` reads the file again, and a pipe would then be empty or never answer
+            let file = format!("{name}_FILE");
+            if env::var_os(&file).is_some_and(|path| fs::metadata(path).is_ok_and(|file| !file.is_file())) {
+                return Err(Refusal::config(format!("{file} must name a regular file, as it is read more than once")));
+            }
             provider::read_source(&name)?;
         } else if let Some(name) = [format!("{name}_FILE"), name].iter().find(|name| env::var_os(name).is_some()) {
             return Err(shared_in_environment(name).into());
@@ -98,8 +104,8 @@ fn shared_in_environment(name: &str) -> ReleaseError {
     ReleaseError::policy(format!("{name} is shared policy and can't be set in the environment"))
 }
 
-/// Activates the release that the bootstrap inputs pin, and then admits the server to its database. Nothing about a release
-/// needs the database, so a server with a wrong one never connects.
+/// Activates the release that the bootstrap inputs pin, takes the signing key that it names, and then admits the server to
+/// its database. Neither needs the database, so a server with a wrong one never connects.
 pub(super) async fn start(
     env: &ConfigBuilder,
     selection: &Selection,
@@ -150,14 +156,24 @@ pub(super) async fn start(
     let manager = ConfigManager::activate(builder, SelectedConfigStore::Managed(store), ConfigFileStatus::Loaded)?;
 
     if !provider::OFFLINE_COMMAND.load(Ordering::Relaxed) {
+        take_signing_key(&manager.active().config.rsa_key_filename, &signing_key).await?;
         admit(independent)?;
     }
     provider::record(provider::Report {
         policy_fingerprint: effective_policy_fingerprint(&manager.active().config),
-        signing_key,
         local_settings: local_settings(env),
     });
     Ok(manager)
+}
+
+/// `CONFIG` isn't there yet, so this has the name of the file from `Config::private_rsa_key`.
+async fn take_signing_key(rsa_key_filename: &str, pinned: &str) -> Result<(), Refusal> {
+    let pem = match read_file(&storage::with_extension(rsa_key_filename, "pem")).await {
+        Ok(pem) => Some(pem),
+        Err(ReleaseError::NotFound) => None,
+        Err(_) => return Err(Refusal::unavailable("signing key: the file at rsa_key_filename can't be read")),
+    };
+    accept_signing_key(pem, pinned)
 }
 
 fn local_settings(env: &ConfigBuilder) -> Vec<&'static str> {

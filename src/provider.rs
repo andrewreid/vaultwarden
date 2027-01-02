@@ -210,8 +210,6 @@ pub(crate) fn selection() -> &'static Selection {
 pub(crate) struct Report {
     /// Identifies the effective shared policy, without its secrets. See docs/ha/CFG-05-provider-selection.md.
     pub policy_fingerprint: String,
-    /// The SHA-256 of the file with the key that all replicas sign with, as the release names it
-    pub signing_key: String,
     /// The names of the settings that this process takes from its environment
     pub local_settings: Vec<&'static str>,
 }
@@ -530,9 +528,16 @@ fn read_positive(
 }
 
 /// Whether the environment asks for a server that isn't standalone. While dotenv fails, that is what the process got and what
-/// the file has before the error.
+/// the file has before the error. `resolve` reads the same input later, so this leaves alone what can only be read once.
 pub(crate) fn asks_for_managed() -> bool {
-    read_input(ConfigMode::KEY).map_or(true, |mode| mode.is_some_and(|mode| mode != DEFAULT.config_mode.name()))
+    let standalone = DEFAULT.config_mode.name();
+    if let Some(mode) = env::var_os(ConfigMode::KEY) {
+        return mode != standalone;
+    }
+    env::var_os(format!("{}_FILE", ConfigMode::KEY)).is_some_and(|path| {
+        fs::metadata(&path).is_ok_and(|file| file.is_file())
+            && fs::read(path).is_ok_and(|mode| mode.trim_ascii() != standalone.as_bytes())
+    })
 }
 
 /// Reads an input from the variable `key` or from the file that `{key}_FILE` names.

@@ -13,17 +13,36 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicU32, Ordering},
     },
     thread,
 };
 
-use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::{
+    digest::{SHA256, digest},
+    encoding::{AsDer, Pkcs8V1Der},
+    rsa::{KeyPair, KeySize},
+};
 use serde_json::{Value, json};
 
 /// It is part of the database URL, and of each other value that must not be shown.
 const SECRET: &str = "fixture-secret";
+
+/// The signing key of each fixture.
+static KEY: LazyLock<String> = LazyLock::new(|| {
+    let key: Pkcs8V1Der<'_> = KeyPair::generate(KeySize::Rsa2048).unwrap().as_der().unwrap();
+    let mut pem = "-----BEGIN PRIVATE KEY-----\n".to_owned();
+    for line in key.as_ref().chunks(48) {
+        pem += &data_encoding::BASE64.encode(line);
+        pem += "\n";
+    }
+    pem + "-----END PRIVATE KEY-----\n"
+});
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("sha256:{}", data_encoding::HEXLOWER.encode(digest(&SHA256, bytes).as_ref()))
+}
 
 fn release() -> Value {
     json!({
@@ -33,7 +52,7 @@ fn release() -> Value {
             "profile": "standalone",
             "providers": {"config": "json", "bus": "local", "jobs": "local", "availability": "standalone"},
             "contracts": {"config": 1, "database": 1, "bus": 1, "jobs": 1, "auth_state": 1, "availability": 1},
-            "signing_key": format!("sha256:{}", "0".repeat(64)),
+            "signing_key": sha256(KEY.as_bytes()),
         },
         "domain": "https://vault.example",
         "admin_token": "$argon2id$v=19$m=19456,t=2,p=1$Zml4dHVyZS1zYWx0$Zml4dHVyZS1oYXNoLWZpeHR1cmUtaGFzaC0xMjM0NTY",
@@ -82,6 +101,7 @@ impl Fixture {
             command,
             connections,
         };
+        fixture.write("data/rsa_key.pem", KEY.as_bytes());
         fixture.deploy(&release());
         fixture
     }
@@ -93,9 +113,8 @@ impl Fixture {
     /// Stores a release and pins it.
     fn deploy(&mut self, release: &Value) {
         let bytes = serde_json::to_vec(release).unwrap();
-        let digest = data_encoding::HEXLOWER.encode(digest(&SHA256, &bytes).as_ref());
+        self.command.env("VW_HA_POLICY_REVISION", sha256(&bytes));
         self.write("data/config.json", bytes);
-        self.command.env("VW_HA_POLICY_REVISION", format!("sha256:{digest}"));
     }
 
     /// Returns the exit code, and what was written to stdout and stderr. None of it has a secret.
@@ -249,6 +268,46 @@ fn refuses_releases_other_than_the_pinned_one(args: &[&str]) {
     }
 }
 
+/// A server that can't sign as its peers do finds that before it connects, as it would migrate the database next.
+#[test]
+fn a_signing_key_that_the_release_does_not_name() {
+    let key = |fixture: &Fixture| fixture.root.join("data/rsa_key.pem");
+    let missing = "signing key: no file at rsa_key_filename, and a managed server doesn't create one";
+    assert_refused(&[], 12, missing, |fixture| fs::remove_file(key(fixture)).unwrap());
+    assert_refused(&[], 12, missing, |fixture| {
+        let mut release = release();
+        release["rsa_key_filename"] = json!("data/fixture-secret/rsa_key");
+        fixture.deploy(&release);
+    });
+    assert_refused(
+        &[],
+        12,
+        "signing key: the file at rsa_key_filename isn't the one that the release names",
+        |fixture| {
+            fixture.write("data/rsa_key.pem", format!("{}\n", *KEY));
+        },
+    );
+    assert_refused(&[], 1, "signing key: the file at rsa_key_filename can't be read", |fixture| {
+        fs::remove_file(key(fixture)).unwrap();
+        fs::create_dir(key(fixture)).unwrap();
+    });
+    assert_refused(&[], 1, "signing key: the file at rsa_key_filename isn't an RSA key", |fixture| {
+        let mut release = release();
+        release["$release"]["signing_key"] = json!(sha256(b"fixture-secret"));
+        fixture.deploy(&release);
+        fixture.write("data/rsa_key.pem", "fixture-secret");
+    });
+    // These don't sign anything
+    for (args, code) in [("--version", 0), ("backup", 1)] {
+        let mut fixture = Fixture::new(&[args]);
+        fs::remove_file(key(&fixture)).unwrap();
+        let (found, stdout, stderr) = fixture.run();
+        assert_eq!((found, stderr.as_str()), (Some(code), ""), "{stdout}");
+        assert!(!key(&fixture).exists());
+        assert_eq!(fixture.connections(), 0);
+    }
+}
+
 /// All of these are before the server connects.
 #[test]
 fn an_environment_that_is_not_for_a_managed_server() {
@@ -268,6 +327,10 @@ fn an_environment_that_is_not_for_a_managed_server() {
         (
             "DATABASE_MAX_CONNS_FILE can't be read: entity not found",
             vec![("DATABASE_MAX_CONNS_FILE", OsStr::new("fixture-secret"))],
+        ),
+        (
+            "DATABASE_MAX_CONNS_FILE must name a regular file, as it is read more than once",
+            vec![("DATABASE_MAX_CONNS_FILE", OsStr::new("/dev/stdin"))],
         ),
         ("CONFIG_FILE is empty", vec![("CONFIG_FILE", OsStr::new(""))]),
         ("DATA_FOLDER is empty", vec![("DATA_FOLDER", OsStr::new(""))]),
@@ -337,6 +400,10 @@ fn a_malformed_dotenv_file_is_not_shown() {
         let mut fixture = Fixture::new(&[]);
         if !from_process {
             fixture.command.env_remove("VW_HA_CONFIG_MODE");
+        } else if line == 1 {
+            // The other form of the same input
+            fixture.write("mode", "managed\n");
+            fixture.command.env_remove("VW_HA_CONFIG_MODE").env("VW_HA_CONFIG_MODE_FILE", "mode");
         }
         fixture.write(".env", content);
         let (code, stdout, stderr) = fixture.run();
@@ -350,9 +417,16 @@ fn a_malformed_dotenv_file_is_not_shown() {
     }
 
     // Nothing says that these servers are managed, or only what follows the error does
-    for (mode, content) in [(None, format!("marker\n{mode}\n")), (Some("standalone"), "marker\n".to_owned())] {
+    let (key, file) = (("VW_HA_CONFIG_MODE", "standalone"), ("VW_HA_CONFIG_MODE_FILE", "mode"));
+    for (inputs, content) in [
+        (&[][..], format!("marker\n{mode}\n")),
+        (&[key], "marker\n".to_owned()),
+        (&[file], "marker\n".to_owned()),
+        (&[key, file], "marker\n".to_owned()),
+    ] {
         let mut fixture = Fixture::new(&[]);
-        fixture.command.env_remove("VW_HA_CONFIG_MODE").envs(mode.map(|mode| ("VW_HA_CONFIG_MODE", mode)));
+        fixture.command.env_remove("VW_HA_CONFIG_MODE").envs(inputs.iter().copied());
+        fixture.write("mode", " standalone\n");
         fixture.write(".env", content);
         let (code, stdout, _) = fixture.run();
         assert_eq!(code, Some(255));

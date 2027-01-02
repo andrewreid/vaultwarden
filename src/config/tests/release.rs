@@ -115,15 +115,17 @@ fn revision_is_verified_before_parsing() {
 fn revision_requires_all_lowercase_hex_digits_to_match() {
     let bytes = fixture_bytes();
     let mut pin = expectations(&bytes);
-    let last = pin.revision.pop().unwrap();
-    pin.revision.push(if last == '0' {
-        '1'
-    } else {
-        '0'
-    });
-    assert_refusal(Release::from_bytes(&bytes, &pin), 12, &format!("the release is not revision {}", pin.revision));
+    let valid = pin.revision.clone();
+    for i in "sha256:".len()..valid.len() {
+        let digit = if valid.as_bytes()[i] == b'0' {
+            "1"
+        } else {
+            "0"
+        };
+        pin.revision = [&valid[..i], digit, &valid[i + 1..]].concat();
+        assert_refusal(Release::from_bytes(&bytes, &pin), 12, &format!("the release is not revision {}", pin.revision));
+    }
 
-    let valid = expectations(&bytes).revision;
     let uppercase = format!("sha256:{}", valid["sha256:".len()..].to_ascii_uppercase());
     assert_ne!(uppercase, valid);
     for invalid in [uppercase, "sha256:fixture-secret".to_owned()] {

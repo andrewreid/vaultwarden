@@ -8,7 +8,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    thread::sleep,
+    thread::{self, sleep},
     time::{Duration, Instant},
 };
 
@@ -613,6 +613,65 @@ fn version_without_inputs() {
     assert_eq!(fixture.stream("stdout"), format!("Vaultwarden {version}\nWeb-Vault Version file missing\n"));
     assert_eq!(fixture.stream("stderr"), "");
     assert_eq!(fixture.files(), files);
+}
+
+/// A pipe gives its content once. Only the selection may take it, whatever looks at the mode before.
+#[cfg(unix)]
+#[test]
+fn the_mode_can_come_from_a_pipe() {
+    use std::io::Write;
+
+    fn start(mode: &str, is_fifo: bool, configure: impl FnOnce(&mut Fixture)) -> Fixture {
+        let mut fixture = Fixture::new(&["--version"]);
+        configure(&mut fixture);
+        if is_fifo {
+            let path = fixture.root.join("fifo");
+            assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+            fixture.command.env("VW_HA_CONFIG_MODE_FILE", &path);
+            fixture.spawn();
+            // Waits until the process opens it, and ends with this thread or with the test
+            let mode = mode.to_owned();
+            thread::spawn(move || fs::write(path, mode));
+        } else {
+            fixture.command.env("VW_HA_CONFIG_MODE_FILE", "/dev/stdin").stdin(Stdio::piped());
+            fixture.spawn();
+            let mut stdin = fixture.child.as_mut().unwrap().stdin.take().unwrap();
+            // It may have exited without reading this
+            let _written = stdin.write_all(mode.as_bytes());
+        }
+        fixture
+    }
+
+    let mut plain = Fixture::new(&["--version"]);
+    assert_eq!(plain.exit_code(), Some(0));
+    for is_fifo in [false, true] {
+        for dotenv in [None, Some("ICON_CACHE_TTL=1\n")] {
+            let mut fixture = start("standalone\n", is_fifo, |fixture| {
+                if let Some(dotenv) = dotenv {
+                    fixture.write(".env", dotenv);
+                }
+            });
+            assert_eq!(fixture.wait().code(), Some(0), "{}", fixture.stream("stderr"));
+            assert_eq!(fixture.stream("stderr"), "");
+            let stdout = fixture.stream("stdout");
+            assert!(stdout.ends_with(&plain.stream("stdout")), "{stdout}");
+        }
+
+        let mut fixture = start("managed\n", is_fifo, |fixture| {
+            fixture.command.envs(IDENTITIES).env("VW_HA_POLICY_REVISION", REVISION);
+            fixture.command.env("DATABASE_URL", DATABASE_URL).env("PGSERVICE", "marker");
+        });
+        assert_eq!(fixture.wait().code(), Some(12));
+        assert_eq!(fixture.stream("stderr"), format!("Error loading config:\n  {MANAGED_REFUSAL}\n\n"));
+
+        // dotenv fails before the selection reads anything
+        let mut fixture = start("standalone\n", is_fifo, |fixture| fixture.write(".env", "marker\n"));
+        assert_eq!(fixture.wait().code(), Some(255));
+        assert_eq!(
+            fixture.stream("stdout"),
+            "[ERROR] Failed parsing environment file: `.env`\nNear \"marker\" on position 6\nPlease fix and restart!\n\n"
+        );
+    }
 }
 
 #[cfg(sqlite)]
