@@ -19,10 +19,10 @@ const { PostgresProxy } = await import("../standalone-baseline/pg-proxy.mjs");
 const { until } = await import("../standalone-baseline/lib.mjs");
 const exec = promisify(execFile);
 
-function driver(url, standalone = false, size = 2) {
+function driver(url, standalone = false, size = 2, minimum = size) {
     const child = spawn(bin, ["--exact", "db::writer::tests::writer_checkout_driver", "--ignored", "--nocapture"], {
-        env: { ...process.env, VW_DB07_DATABASE_URL: url, ENV_FILE: "/dev/null", DATABASE_TIMEOUT: "30",
-            DATABASE_MIN_CONNS: String(size), DATABASE_MAX_CONNS: String(size), ...(standalone && { VW_DB07_LAB_STANDALONE: "1" }) },
+        env: { ...process.env, VW_DB07_DATABASE_URL: url, DATABASE_URL: url, ENV_FILE: "/dev/null", DATABASE_TIMEOUT: "30",
+            DATABASE_MIN_CONNS: String(minimum), DATABASE_MAX_CONNS: String(size), ...(standalone && { VW_DB07_LAB_STANDALONE: "1" }) },
         stdio: ["pipe", "pipe", "pipe"],
     });
     const rows = [];
@@ -163,7 +163,7 @@ test("DB-07 idle cap retires deployment only, including a 20-second regression",
 test("DB-07 COMMIT result itself is an outage", { timeout: 20000 }, async (t) => {
     const { lab, url } = await fixture(t);
     const { stdout } = await exec(bin, ["--exact", "db::writer::tests::writer_commit_result", "--ignored", "--nocapture"],
-        { timeout: 12000, env: { ...process.env, VW_DB07_DATABASE_URL: url.href, ENV_FILE: "/dev/null", DATABASE_MIN_CONNS: "1", DATABASE_MAX_CONNS: "2" } });
+        { timeout: 12000, env: { ...process.env, VW_DB07_DATABASE_URL: url.href, DATABASE_URL: url.href, ENV_FILE: "/dev/null", DATABASE_MIN_CONNS: "1", DATABASE_MAX_CONNS: "2" } });
     assert.match(stdout, /1 passed; 0 failed/);
     lab.event("commit-result-contract", { outcome: "503", laterRead: false });
 });
@@ -189,4 +189,17 @@ test("DB-07 migration rechecks writer after acquiring lock", { timeout: 20000 },
         await attempt.catch(() => {});
         await proxy.stop();
     }
+});
+
+
+test("DB-07 standalone PostgreSQL preserves legacy builder settings", { timeout: 20000 }, async (t) => {
+    const { lab, url } = await fixture(t);
+    const d = driver(url.href, true, 10, 2);
+    try {
+        await d.next((x) => x.event === "ready");
+        d.send("settings");
+        assert.deepEqual(await d.next((x) => x.event === "settings"),
+            { event: "settings", max: 10, min: 2, idle: 600, lifetime: 1800, timeout: 30 });
+        lab.event("standalone-builder", { max: 10, min: 2, idle: 600, lifetime: 1800, timeout: 30 });
+    } finally { await d.close(); }
 });

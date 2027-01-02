@@ -313,6 +313,17 @@ fn writer_checkout_driver() {
                     raw.clear();
                     println!("DB07 {{\"event\":\"rawreleased\"}}");
                 }
+                "settings" => {
+                    let inner = pool.pool.as_ref().unwrap();
+                    println!(
+                        "DB07 {{\"event\":\"settings\",\"max\":{},\"min\":{},\"idle\":{},\"lifetime\":{},\"timeout\":{}}}",
+                        inner.max_size(),
+                        inner.min_idle().unwrap(),
+                        inner.idle_timeout().unwrap().as_secs(),
+                        inner.max_lifetime().unwrap().as_secs(),
+                        inner.connection_timeout().as_secs()
+                    );
+                }
                 "state" => println!("DB07 {{\"event\":\"state\",\"permits\":{}}}", pool.semaphore.available_permits()),
                 "quit" => break,
                 _ => panic!("unknown checkout command"),

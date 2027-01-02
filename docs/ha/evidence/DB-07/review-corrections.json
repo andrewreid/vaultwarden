@@ -1,0 +1,247 @@
+{
+  "scope": "DB-07 review correction round; main merged through48cc9e84, final tests after all source corrections",
+  "sourceSha256": {
+    "src/db/mod.rs": "44527b5f7663f3a021e5a6b242b04058fefe1eb5ec6264eee564dc28bc3edf00",
+    "src/db/bootstrap.rs": "b364453bdd44f2be63c02cd69d28ff1cbbfaa0a641efef03f84a54a4fc5c3f4f",
+    "src/db/writer.rs": "a486932fcf8e87b6250b30257fe84df715e77909e9582c662f88b822f2db71c1",
+    "src/db/writer/tests.rs": "d5905656b7143907bfd08dc987b7da597c952e54f20de19f4c03b2f287aeb095",
+    "src/api/notifications/postgres.rs": "ccef8ef7800a0a5fcb89ae14ab70e5cb5b7b73951e5754aa3a299e2655e83b13",
+    "src/api/notifications/postgres/tests.rs": "0d4630e42a77545ab5b8b54022482562e1949c3a76db6e777d63011ab7d119ab",
+    "tools/fault-environment/writer-checkout.test.mjs": "5dab2fc665a587efcafb433a122d4e8e29490bbc580398a96258bf825442bc7f",
+    "tools/fault-environment/writer-mutants.mjs": "93e4163332d59f678d3dfc8e761554cf6f1acc79b5b3156c25fa57ff4a12bf8e",
+    "tools/fault-environment/writer-silent-linux.py": "3241c4972f07570f6c1d6b2b9d7bfb09a35bd9afd0fb81eb102efc16f8ca7987",
+    "tools/standalone-baseline/consistency.test.mjs": "2e4c581a2d3d735d73e67d3b46dcaaff3a25c46942196356c5e962b953bf66e0"
+  },
+  "features": [
+    {
+      "features": "sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode",
+      "results": [
+        {
+          "passed": 292,
+          "failed": 0,
+          "ignored": 33
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 13,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 27,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "logSha256": "6cf6b888051b16a85b713bff4cf655ef4dd6027ca889f1eca83410e4b4e0e19e"
+    },
+    {
+      "features": "sqlite,mysql,postgresql",
+      "results": [
+        {
+          "passed": 284,
+          "failed": 0,
+          "ignored": 33
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 13,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 27,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "logSha256": "6e319de41eb0b4d2189c5e3a9d1bdb75a83cc0d4242f1a7ee5f373154ce288c3"
+    },
+    {
+      "features": "sqlite",
+      "results": [
+        {
+          "passed": 255,
+          "failed": 0,
+          "ignored": 3
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 11,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 26,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "logSha256": "fe78bb1ef202687af1f63086d6778651e418328dfa8a2071d21bdfa0c1d2cc07"
+    },
+    {
+      "features": "mysql",
+      "results": [
+        {
+          "passed": 206,
+          "failed": 0,
+          "ignored": 3
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 19,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "logSha256": "54aea48b371851c0de9e63a87638bf1a2ace0734aff8fe7d1f9abae41e17f60b"
+    },
+    {
+      "features": "postgresql",
+      "results": [
+        {
+          "passed": 231,
+          "failed": 0,
+          "ignored": 32
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 20,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "logSha256": "709e4b8411d0c91bb6f7468a7cfefc10a55e5d487bbecd4419cb5a2dc70816b0"
+    }
+  ],
+  "clippy": {
+    "status": "passed",
+    "features": "sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode",
+    "scope": "workspace all targets; -D warnings",
+    "logSha256": "f2d0ea231fbcba8d172769836bf69d65ccf21051c64d2193e965f884dee5bb65"
+  },
+  "standaloneBaselines": [
+    {
+      "database": "sqlite",
+      "tests": 146,
+      "pass": 114,
+      "fail": 0,
+      "skipped": 32,
+      "logSha256": "53fcb1159693c9e2e774143ed99fdc813d03c91d78441efa49c258d7f4c9ecde"
+    },
+    {
+      "database": "mariadb",
+      "tests": 146,
+      "pass": 115,
+      "fail": 0,
+      "skipped": 31,
+      "logSha256": "31f723900ae187362da6f5885c08e9c1ab02505cbabeac3ba08c3ceeecda276e"
+    },
+    {
+      "database": "mysql",
+      "tests": 146,
+      "pass": 115,
+      "fail": 0,
+      "skipped": 31,
+      "logSha256": "c1d3a9fffbd25907eeb1090b15d18d158a0155a36b38142c63167b51894bcc67"
+    },
+    {
+      "database": "postgresql",
+      "tests": 322,
+      "pass": 291,
+      "fail": 0,
+      "skipped": 31,
+      "logSha256": "770b6aa19d6fa00ef49f552ddffb5671431e67a6ea6852bc39ec639eb16d9b47"
+    }
+  ],
+  "directContracts": [
+    {
+      "event": "commit-result-contract",
+      "utc": "2027-01-02T06:40:20.932Z",
+      "elapsedMs": 120559,
+      "outcome": "503",
+      "laterRead": false
+    },
+    {
+      "event": "checkout-contract",
+      "utc": "2027-01-02T06:38:44.661Z",
+      "elapsedMs": 24289,
+      "ceilingMs": 5000,
+      "sharedQueueMs": 5002,
+      "abandonedPermits": 0,
+      "innerWaitBounded": true
+    },
+    {
+      "event": "migration-post-lock-role-change",
+      "utc": "2027-01-02T07:44:41.030Z",
+      "elapsedMs": 3176,
+      "outcome": "NotWriter",
+      "stepRan": false
+    },
+    {
+      "event": "standalone-builder",
+      "utc": "2027-01-02T07:47:29.411Z",
+      "elapsedMs": 5490,
+      "max": 10,
+      "min": 2,
+      "idle": 600,
+      "lifetime": 1800,
+      "timeout": 30
+    }
+  ],
+  "mutants": {
+    "current": 23,
+    "killed": 22,
+    "survived": 1,
+    "invalidCurrentDefinitions": 0,
+    "initialInvalidAttemptCorrected": 1
+  },
+  "evidence": [
+    "linux-silent-peer.json",
+    "standalone-comparison.json",
+    "standalone-comparison-raw.json.gz",
+    "quiet-postgresql-raw.json.gz"
+  ],
+  "knownValidationHistory": {
+    "initialPostgresBaseline": "288 passed,31 skipped,5 reported failures;15s SQL-client watchdog and two concurrent-init replay failures",
+    "focusedFailedParents": "87 passed,0failed",
+    "settingsFixture": "First all-backend driver launch inherited a default SQLite configuration URL and exited12 because data directory did not exist. Test-only driver now explicitly uses the same PostgreSQL URL for configuration and pool. Corrected live getter test passed.",
+    "linuxBuild": "3GiB attempt thrashed; stopped-image compiled cache invalid; clean build completed in4minutes with permitted4CPU/6GiB, CAP_NET_ADMIN only, no swap. Owned container/cache removed."
+  },
+  "remainingQualification": [
+    "FND02 PROPOSED targets and per-request gap require owner reconciliation; no full FND02/P1 release claim.",
+    "LocalLinux transport test has no application mutation; native API fault drills and historicalCI20 are distinct scopes.",
+    "No combinedTLS failover, independent database hosts, real clients, every revocation kind, MSRV or Linux-hosted full feature matrix locally.",
+    "ACKing proxy termination/fencing and synchronous-copy admission remain deployment preconditions."
+  ]
+}

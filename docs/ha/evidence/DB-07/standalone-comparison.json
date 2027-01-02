@@ -1,0 +1,83 @@
+{
+  "mainCommit": "48cc9e84",
+  "headBuildCommit": "ddaa8f91696d274224f5ff62da6a8d3105ee8f59",
+  "binarySha256": {
+    "main": "ac4076d4b17ce2975b79ab641865beb620a4e915bd73b402e3d1faa958018e74",
+    "head": "58110168bfb822dfa0cc872b9c9717dcc52caf457f4050c05c58c3de712209a8"
+  },
+  "scope": "Whole consistency.test.mjs suite, concurrency=4; 20 alternating paired repetitions each; capture precedes the harness correction. No own builds or other database matrices running.",
+  "resources": {
+    "databaseCpus": 2,
+    "databaseMemoryMiB": 1536
+  },
+  "results": {
+    "main": {
+      "runs": 20,
+      "runsWithInitSql": 6,
+      "initSqlCount": 12,
+      "capturedConnectEvents": 6,
+      "failedRuns": [
+        1,
+        2,
+        4,
+        10,
+        11,
+        20
+      ],
+      "maxRecordedCpuUtilization": 0.30557178366068916,
+      "maxRecordedMemoryBytes": 224296960
+    },
+    "head": {
+      "runs": 20,
+      "runsWithInitSql": 2,
+      "initSqlCount": 4,
+      "capturedConnectEvents": 2,
+      "failedRuns": [
+        9,
+        18
+      ],
+      "maxRecordedCpuUtilization": 0.3566131200260918,
+      "maxRecordedMemoryBytes": 222605312
+    }
+  },
+  "settingsTests": {
+    "main": [
+      "defaults_of_the_pool passed",
+      "configured_pool passed",
+      "the_pool_connects_with_the_url_for_libpq passed"
+    ],
+    "head": [
+      "defaults_of_the_pool passed",
+      "configured_pool passed",
+      "the_pool_connects_with_the_url_for_libpq passed"
+    ]
+  },
+  "defaultSettings": {
+    "max": 10,
+    "min": 2,
+    "idleSeconds": 600,
+    "maxLifetimeSeconds": 1800,
+    "connectionTimeoutSeconds": 30
+  },
+  "configuredSettings": {
+    "max": 7,
+    "min": 3,
+    "idleSeconds": 11,
+    "connectionTimeoutSeconds": 13
+  },
+  "urlProof": "Both executables asserted standalone receives its configured URL byte-for-byte, with no libpq transport/admission additions.",
+  "preliminaryFocusedBoundaryRuns": {
+    "main": {
+      "runs": 20,
+      "initSqlCount": 0,
+      "failedRuns": 0
+    },
+    "head": {
+      "runs": 20,
+      "initSqlCount": 0,
+      "failedRuns": 0
+    }
+  },
+  "historicalWatchdog": "Initial psql command was killed by the 15000ms execFile watchdog in database.mjs (SIGTERM/code143). No historical database utilization/activity samples were retained, so starvation cannot be established. Focused failed-parent rerun passed87. No psql watchdog failure occurred in40 full-file comparison runs.",
+  "interpretation": "No statistical equivalence or population frequency claim. Occurrence on both binaries shows golden traces can include concurrent connection initialization. Independent builder/URL tests plus source inspection establish preserved standalone settings. The correction excludes only the two initialization statements from mutation fault targets and retains their diagnostic capture."
+}

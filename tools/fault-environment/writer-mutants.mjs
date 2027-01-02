@@ -42,7 +42,7 @@ const mutants = [
     ["separate-queue-deadlines", 1, "timeout_at(deadline, task)", "tokio::time::timeout(duration, task)", "checkout"],
     ["permit-released-early", 1, beforeTask, "        let semaphore = Arc::clone(&self.semaphore);\n        drop(permit);\n" + beforeTask.replace("(conn, permit)", "(conn, semaphore.try_acquire_owned().unwrap())"), "checkout"],
     ["inner-r2d2-unbounded", 1, "pool.get_timeout(remaining)", "pool.get()", "checkout"],
-    ["commit-error-swallowed", 0, "committed.map_err(Error::auth_storage)?;", "let _ = committed;", "commit"],
+    ["commit-error-swallowed", 0, "committed.map_err(Error::auth_storage)?;", "drop(committed);", "commit"],
     ["idle-cap-on-standalone", 0, "        } else {\n            idle\n", "        } else {\n            idle.min(writer::POOL_IDLE)\n", "idle"],
     ["idle-limit-twenty-seconds", 1, "POOL_IDLE: Duration = Duration::from_secs(5)", "POOL_IDLE: Duration = Duration::from_secs(20)", "idle"],
     // Expected equivalent on stock PostgreSQL: recovery also forces transaction_read_only. Report survival honestly.

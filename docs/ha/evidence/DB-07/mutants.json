@@ -1,5 +1,5 @@
 {
-  "scope": "13 unchanged definitions retain pre-retirement-correction evidence; two role/body definitions retain pool-only lifetime rechecks; final idle-timeout definition rerun after the idle-only correction",
+  "scope": "Current23 definitions use preserved prior role/retirement evidence and seven targeted review-gap definitions; historical invalid and superseded runs remain separate.",
   "currentDefinitions": [
     {
       "name": "checkout-ping-only",
@@ -80,13 +80,49 @@
       "name": "pool-idle-limit-extended",
       "status": "killed",
       "killingTest": "DB-07 planned"
+    },
+    {
+      "name": "ceiling-removed",
+      "status": "killed",
+      "killingTest": "writer-checkout / checkout"
+    },
+    {
+      "name": "separate-queue-deadlines",
+      "status": "killed",
+      "killingTest": "writer-checkout / checkout"
+    },
+    {
+      "name": "permit-released-early",
+      "status": "killed",
+      "killingTest": "writer-checkout / checkout"
+    },
+    {
+      "name": "inner-r2d2-unbounded",
+      "status": "killed",
+      "killingTest": "writer-checkout / checkout"
+    },
+    {
+      "name": "commit-error-swallowed",
+      "status": "killed",
+      "killingTest": "writer-checkout / commit"
+    },
+    {
+      "name": "idle-cap-on-standalone",
+      "status": "killed",
+      "killingTest": "writer-checkout / idle"
+    },
+    {
+      "name": "idle-limit-twenty-seconds",
+      "status": "killed",
+      "killingTest": "writer-checkout / idle"
     }
   ],
   "counts": {
-    "written": 16,
-    "killed": 15,
+    "written": 23,
+    "killed": 22,
     "survived": 1,
-    "invalidBuilds": 0
+    "invalidBuilds": 0,
+    "invalidBuildAttempts": 1
   },
   "initialRun": {
     "finished": true,
@@ -211,6 +247,74 @@
         "status": "killed",
         "killingTest": "DB-07 planned"
       }
+    ]
+  },
+  "reviewFirstRun": {
+    "finished": true,
+    "report": [
+      {
+        "name": "ceiling-removed",
+        "status": "killed",
+        "killingTest": "writer-checkout / checkout"
+      },
+      {
+        "name": "separate-queue-deadlines",
+        "status": "killed",
+        "killingTest": "writer-checkout / checkout"
+      },
+      {
+        "name": "permit-released-early",
+        "status": "killed",
+        "killingTest": "writer-checkout / checkout"
+      },
+      {
+        "name": "inner-r2d2-unbounded",
+        "status": "killed",
+        "killingTest": "writer-checkout / checkout"
+      },
+      {
+        "name": "commit-error-swallowed",
+        "status": "invalid-build",
+        "killingTest": "writer-checkout / commit"
+      },
+      {
+        "name": "idle-cap-on-standalone",
+        "status": "killed",
+        "killingTest": "writer-checkout / idle"
+      },
+      {
+        "name": "idle-limit-twenty-seconds",
+        "status": "killed",
+        "killingTest": "writer-checkout / idle"
+      }
+    ]
+  },
+  "reviewCorrectedCommitRun": {
+    "finished": true,
+    "report": [
+      {
+        "name": "commit-error-swallowed",
+        "status": "killed",
+        "killingTest": "writer-checkout / commit"
+      }
+    ]
+  },
+  "invalidAttemptReason": "The initial COMMIT-swallowing definition used let _ = committed; rejected by let_underscore_drop. Replaced by drop(committed), compiled and killed by the direct COMMIT-result test. The invalid attempt is not a kill.",
+  "reviewWitnesses": {
+    "ceiling-removed": [
+      "Error: Timed out waiting until checkout driver event"
+    ],
+    "commit-error-swallowed": [],
+    "inner-r2d2-unbounded": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+      "0 !== 1"
+    ],
+    "separate-queue-deadlines": [
+      "AssertionError [ERR_ASSERTION]: {\"event\":\"get\",\"id\":\"shared\",\"status\":503,\"ms\":8003}"
+    ],
+    "permit-released-early": [
+      "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+      "2 !== 0"
     ]
   }
 }
