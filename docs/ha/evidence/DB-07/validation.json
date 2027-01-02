@@ -1,0 +1,217 @@
+{
+  "testedSourceCommit": "36dc4b00e30f77497515af7f7804ead1037ef322",
+  "platform": "macOS 27.3 arm64",
+  "rust": "1.100.1",
+  "node": "24.15.0",
+  "postgresql": "18.7",
+  "libpq": "19.0",
+  "nativeContainerResources": {
+    "cpus": 2,
+    "memoryMiB": 1536
+  },
+  "features": [
+    {
+      "features": "sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode",
+      "profile": "test; CARGO_PROFILE_DEV_DEBUG=0",
+      "results": [
+        {
+          "passed": 283,
+          "failed": 0,
+          "ignored": 20
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 13,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 27,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "logSha256": "c29b2bdf3a88c38210b0c5c05fd5969d7f3cf177369fe6fe3b7f459b28d8fa6f"
+    },
+    {
+      "features": "sqlite,mysql,postgresql",
+      "profile": "test; CARGO_PROFILE_DEV_DEBUG=0",
+      "results": [
+        {
+          "passed": 275,
+          "failed": 0,
+          "ignored": 20
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 13,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 27,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "logSha256": "a24144f7747d6ffeb5739dc89345b229fe8282543f91bc55a740c593d805e4bb"
+    },
+    {
+      "features": "sqlite",
+      "profile": "test; CARGO_PROFILE_DEV_DEBUG=0",
+      "results": [
+        {
+          "passed": 254,
+          "failed": 0,
+          "ignored": 3
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 11,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 26,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "logSha256": "9c0ab3497897062cdabdbb74d27326f194103adf21c93becb7d9b4b3a1699ffc"
+    },
+    {
+      "features": "mysql",
+      "profile": "test; CARGO_PROFILE_DEV_DEBUG=0",
+      "results": [
+        {
+          "passed": 205,
+          "failed": 0,
+          "ignored": 3
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 19,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "logSha256": "64d9d480fb9b9cd55d06d352ec720e902b0131b45b787b02d260fe7ad6cc0573"
+    },
+    {
+      "features": "postgresql",
+      "profile": "test; CARGO_PROFILE_DEV_DEBUG=0",
+      "results": [
+        {
+          "passed": 222,
+          "failed": 0,
+          "ignored": 19
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 20,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "logSha256": "10809bf233693ff4824833a0959d1f7d2895a088b3a7d10cfc4bfc6d3e29ddc5"
+    }
+  ],
+  "clippy": {
+    "status": "passed",
+    "scope": "workspace all-targets; sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode; -D warnings",
+    "profile": "dev; CARGO_PROFILE_DEV_DEBUG=0",
+    "logSha256": "7ff564d169463dbfeb68942f71d32e35695291b701777f6c3d272d78c83c1b80"
+  },
+  "standaloneBaselines": [
+    {
+      "database": "sqlite",
+      "tests": 134,
+      "pass": 104,
+      "fail": 0,
+      "skipped": 30,
+      "logSha256": "652b894fa6e61785545be7c86f19702c91491ec39251426c41066733fd4598f3"
+    },
+    {
+      "database": "mariadb",
+      "tests": 134,
+      "pass": 105,
+      "fail": 0,
+      "skipped": 29,
+      "logSha256": "3ce615b03a09eaf506e6bef3adc6e2642621542c82f84e526acafb1bcd0052d2"
+    },
+    {
+      "database": "mysql",
+      "tests": 134,
+      "pass": 105,
+      "fail": 0,
+      "skipped": 29,
+      "logSha256": "5aa9c5d2aef944d22a93ea2b4b000fe0060dee65117c054d9705c39f9965750a"
+    },
+    {
+      "database": "postgresql",
+      "tests": 310,
+      "pass": 280,
+      "fail": 0,
+      "skipped": 30,
+      "logSha256": "0bdfe24583c5b33d1f35e4e9cef4ee1effb280604373ae3843fd7a6b630c94f3"
+    }
+  ],
+  "standaloneBaselineScope": "All four database suites; standard all-backend executable from the intermediate pool-only version. Final edit changes only the deployment idle branch; standalone branch is unchanged. Optional slow/WebSocket/oversize and Linux-only/optional-entrypoint/backend-inapplicable tests skipped; no IAM-06 opt-in.",
+  "binarySha256": {
+    "finalPostgresTest": "38f053f263d1db7aaa9dfeeffb1e28d427b1b6a4b6c943278444ae333df72b96",
+    "standaloneAllBackends": "693be2e5a54cc0a2be6654fdb7cad5821eef0de3829881d377efea084c253c6c"
+  },
+  "liveAdmission": "One selected pool-of-a-deployment scenario passed using all-backend test executable, 13.77s; 22 empty test-file wrappers also reported by Node are not independent scenario coverage.",
+  "nodeUnits": "ledger.test.mjs and pg-proxy.test.mjs: 5 passed, 0 failed",
+  "omissions": [
+    "Final fault matrix is an affected four-drill recheck, not five repetitions; historical twenty-drill evidence preserved separately.",
+    "No MSRV/Linux-native execution, full FND-02 workload, production-scale data, intersite TLS failover, independent database hosts, real clients, or every revocation kind.",
+    "Docker compose pair configuration validated; actual fault drills use Apple container runtime."
+  ],
+  "sourceSha256": {
+    "src/db/mod.rs": "bad509bcb345eb33b036e54eee78b419630e68480d220f8a4a4417b1cb43bf7e",
+    "src/db/writer.rs": "a663ed5967bcc715bb8adcb93a46cdb309be9ada71aa8d1eb4067ef6027dc674",
+    "src/db/writer/tests.rs": "9e6d2fc38d79ffde0b6049e37352293b5af62d180855416b0ee1f83bfd278af7",
+    "tools/fault-environment/writer-pool-cost.mjs": "01208cb6b7d9fd993b8623c1efc65ec9d6f47c4c3eba412612e850d6eb78f356"
+  },
+  "tlsDiagnostic": {
+    "scope": "Same final PostgreSQL test executable, test-only startup selecting standalone or deployment pool; default max=10/min=2 per replica, two replicas; verify-full private test CA through loopback virtual endpoint. Separate 120s runs at 20 sync requests/s; empty vault. Full fault suite does not use TLS.",
+    "status": "both modes passed; 2400 steady requests + 40 post-idle requests each; all 200",
+    "results": [
+      "tls-cost-standalone.json",
+      "tls-cost-deployment.json"
+    ],
+    "raw": "tls-cost-raw-ledgers-and-timelines.json.gz",
+    "reconnectCount": "successful new TLS backend PIDs observed every 5s and at the final steady snapshot; initial cohort excluded, failed attempts not counted"
+  }
+}
