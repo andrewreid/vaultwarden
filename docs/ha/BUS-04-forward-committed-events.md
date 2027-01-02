@@ -192,14 +192,15 @@ DB-06 changes the final state of failed confirmation provisioning as well as its
 
 ### Mutants
 
-Each mutant is the product with one change. All 31 were killed. The unchanged product passed in the same builds.
+Each mutant is the product with one change. All 31 were killed on the original BUS-04 source, and its unchanged
+product passed in the same builds. DB-06 supersedes the partial-confirmation behavior behind number 7, as noted below.
 
 | # | Mutant | Killed by |
 |---|---|---|
 | 1–4 | Password change, security stamp, email change, disabling: announce the failed save, as before | `password change`, `security stamp`, `email change`, `administrative disable` |
 | 5 | Deauthorization announced before its writes | `administrative deauth` |
 | 6 | Confirmation announced although its save failed | `member confirmation` |
-| 7 | Confirmation survives a failed My Items provision, or the rolled-back confirmation is announced | `a refused My Items provisioning rolls confirmation back and announces nothing` (DB-06 now rolls both row changes back) |
+| 7 | Suppress a stored confirmation's hint after provisioning fails (historical BUS-04 behavior, superseded by DB-06) | Replaced by `a refused My Items provisioning rolls confirmation back and announces nothing`: now requires accepted state and no hint. The original mutant result predates DB-06 atomic confirmation. |
 | 8 | Removal announced before the delete | `member removal` |
 | 9 | Removal announced with the revision from before the delete | `member removal` |
 | 10 | Removal logged as an event before the delete | `member removal` |

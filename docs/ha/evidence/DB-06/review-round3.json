@@ -187,5 +187,33 @@
     "bulk-assign-admin-scope": "Replace bulk collection assignment OrganizationActor scope with Organization scope (the pre-fix behavior).",
     "bulk-share-admin-scope": "Replace put_cipher_share_selected OrganizationActor scope with Organization scope.",
     "actor-fence-desc": "Order Membership::fence_all_of_user by descending membership UUID instead of ascending."
+  },
+  "job04_integration": {
+    "source_head": "83b5a89377067e0e88f427e7779343c5f1e7c0e1",
+    "merged_main": "c9611c96d4ff09f99e8257f3cd7c23f8344b2001",
+    "conflicts": [
+      "src/api/core/sends.rs"
+    ],
+    "resolution": "Keep cutoff, locked delete_if_due and row-first SQL deletion with file cleanup outside SQL; add may_continue before each item and conn.leased around the audit event. DbConn::transaction inherits job lease validation after BEGIN and before commit. Correct JOB-04 row-first Send cleanup documentation.",
+    "compile": {
+      "features": "sqlite,mysql,postgresql",
+      "application": "passed",
+      "matching_test_executable": "passed"
+    },
+    "executable_sha256": {
+      "application": "20310520ffaa2e9d4f2851923bac2795b6997e9dbef294708fdf45277f1bab3c",
+      "tests": "f19ca1a54f875dd76392d3f53f610b79ddd32c5584614af638c47eae2e0fe726"
+    },
+    "postgresql": {
+      "command": "tools/standalone-baseline/run.sh postgresql --test-name-pattern=^DB-06",
+      "counts": {
+        "tests": 101,
+        "pass": 100,
+        "fail": 0,
+        "skipped": 1
+      },
+      "duration_ms": 117615.839625
+    },
+    "not_repeated": "MySQL/SQLite subsets, B7 cell and mutants retain pre-JOB-04 attribution; feature matrix and full baselines assigned to CI."
   }
 }

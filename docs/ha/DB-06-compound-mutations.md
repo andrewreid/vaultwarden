@@ -1064,3 +1064,21 @@ variants were killed by intended assertions, rather than setup, compilation or m
 No mutation selector or instrumentation enters production. Other minor/redundant survivors retain their guards;
 this bounded round does not reopen the earlier mutation campaign. Purge narrowing, collection-deletion planning,
 redundant per-grant round trips and MySQL/MariaDB recipient-prelock scope remain documented follow-ups.
+
+
+#### JOB-04 integration before the single push
+
+Current main moved to `c9611c96` (JOB-04); merged as `83b5a893`. Only `src/api/core/sends.rs` conflicted, in the
+scheduled purge loop. The resolution retains DB-06's cutoff and locked `delete_if_due` recheck, row-first deletion
+and post-commit byte cleanup. It adds JOB-04's `may_continue` before each item and `conn.leased` around the deletion
+audit event. The row transaction inherits JOB-04's lease validation after BEGIN and before commit. Committed
+row deletion still proceeds to byte cleanup outside SQL; process death there can leave bytes without a row.
+The two stale JOB-04 statements about file-first Send deletion now describe this row-first outcome. Other overlapping
+files merged automatically; no authority scope or lock-order resolution was needed in `src/db/mod.rs`.
+
+The three-engine application and matching test executable compiled on this merge. The MySQL/SQLite subsets, B7
+reproduction and five narrow mutants above remain attributed to their pre-JOB-04 sources; only the PostgreSQL
+DB-06 subset was repeated after this merge, as requested. Full baselines and feature matrices remain with CI.
+
+The post-JOB-04 PostgreSQL rerun passed **100**, skipped **1** (SQLite/S3 cleanup prerequisite), failed **0**,
+in 117.6 seconds. Application and matching test executable hashes are retained in the round-three evidence.
