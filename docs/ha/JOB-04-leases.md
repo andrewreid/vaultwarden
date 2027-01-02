@@ -130,6 +130,23 @@ lost, it has the store close the database session of each transaction that the h
 
 The settings above are `SET LOCAL`, so they end with the transaction, and no request ever has them.
 
+### With the pool of a deployment
+
+[DB-07](DB-07-writer-changes.md) added checks and limits for the pool that an independent bootstrap opens. Both apply to a job:
+
+- **The writer first, then the claim.** A transaction of a handler looks at its lease, asks whether the server is the writer,
+  begins, and then checks its claim. If the server isn't the writer, nothing is written, and the store reports `Unavailable`.
+- **A connection that was closed isn't handed out again.** The check at the checkout fails on it, and the pool opens another.
+- **Retirement doesn't end a claim.** The pool only retires connections that are idle in it, so never one that a handler
+  has. There is no `idle_in_transaction_session_timeout` in that pool but the one of the jobs, for their transactions.
+- **A session is only closed through the writer.** The connection that does it is checked as those of the pool are. Another
+  server would say that there is nothing to close. It is tried again each second until the writer answers. If the writer was
+  replaced meanwhile, the session is on the old one, which has to be fenced as DB-07 says, and the new one doesn't have its
+  lock.
+- **A renewal waits for a connection for at most 5 s**, and not for `DATABASE_TIMEOUT`, so the second try is in time even if the
+  pool is used up.
+- `migrate` returns `NotWriter` for a server that isn't the writer. That can pass, unlike `Unknown` and `Failed`.
+
 ### When a handler loses its claim
 
 The holder learns it from a renewal or a write that is rejected, or because it couldn't renew in time. This is for good,
@@ -240,7 +257,7 @@ They have the job, its time, the process UUID and the generation, and neither ro
   do is due again at the next occurrence. A lower `lock_timeout` in `DATABASE_CONN_INIT` doesn't apply to these transactions.
 - **A stalled network can hold a thread of the process** in libpq for longer than the lease, as anywhere else in the server.
   The holder still stops, as its limit doesn't depend on the answer. `tcp_user_timeout` and keep-alives in the database URL
-  limit it.
+  limit it, and the pool of a deployment sets both by default.
 - **A suspended host can stop the steady clock.** The process then doesn't know that time has passed. The database does, and
   rejects its writes.
 - **A step of the database clock** makes claims expire early or late. If it goes back, an expired claim that wasn't taken
@@ -262,7 +279,7 @@ a transaction that had an error can't go on.
 - **CFG-05 PR 6**
   - `schedule_postgresql_jobs` is still untested as a production entry point. What JOB-03 asks for still holds.
   - `CAPABILITIES` now includes `Fenced`.
-  - Refuse the start on `MigrationError::Unknown`, which is how an older build is kept away.
+  - Refuse the start on `MigrationError::Unknown`, which is how an older build is kept away. Try again after `NotWriter`.
   - Require at least two connections in the pool, and better more than there are jobs that can run at the same time.
 - **JOB-05**
   - Limit the attempts. `generation` counts them. Runs that failed aren't repeated so far.
@@ -292,11 +309,12 @@ VW_BASELINE_TEST_BIN=/path/to/vaultwarden-test node --test tools/fault-environme
 | A worker is paused past its expiry, its claim is transferred, and it is resumed | `job-04.test.mjs` with two processes, `SIGSTOP` and `SIGCONT`. Renewal, completion, failure, a single write, a transaction and the check before a mail are each rejected. One outcome is stored, under generation 2 |
 | The same inside of a transaction | `job-04.test.mjs`, `job04_a_transaction_of_a_handler_holds_its_claim_until_it_ends`, `job04_a_transaction_that_hangs_loses_its_claim` |
 | A holder that is stuck in a statement doesn't keep its run | `job04_an_active_statement_ends_with_the_lease`, with the real `execute`. A statement waits for the lock of another session, or runs for 30 s, and the pool is used up. The run is taken over within half a second of its expiry, nothing of the handler is stored, and the next ones to use the pool get clean connections. `lab_an_active_statement_ends_with_the_lease_of_production` is the same with 60 s and 50 s. `job04_a_wait_for_a_lock_ends_without_the_worker` is without its help. None of their connections has a limit from the fixture |
+| The same with the pool of a deployment | The first two of these tests run once with each pool. With the times of production, that pool looks for idle connections to retire while the statement runs, and the handler keeps its own until its limit. `job04_a_session_is_only_ended_through_the_writer_of_a_deployment` |
 | The end of a lease hits nothing else | `job04_a_commit_that_is_under_way_is_not_cut_off`, `job04_only_an_open_transaction_is_ended`, `job04_the_limits_end_with_the_transaction` |
 | The writes of the real handlers | `lab_every_handler_writes_only_under_its_claim`. All ten, with a claim that was taken over before, in the first transaction, and during the first mail |
 | A worker that can't reach the database takes no work | `job-04.test.mjs`, with connections that are refused and with ones that stall. It stops before the other process starts, takes nothing while it is cut off, and takes runs again afterwards |
 | Connection loss | `job-04.test.mjs`. Before the write, before the commit and after it, for takeover, renewal and completion. The run is unchanged or changed as a whole, and the next worker gets it |
-| The migration list | `job04_the_second_migration_is_all_or_nothing_and_older_builds_refuse_it`, and the test of JOB-03 for servers that start together |
+| The migration list | `job04_the_second_migration_is_all_or_nothing_and_older_builds_refuse_it`, and the test of JOB-03 for servers that start together. A server that isn't the writer gets `NotWriter` |
 
 The drill with two processes uses a tenth of the times of production, apart from the 10 s for a transaction that hangs.
 
@@ -308,12 +326,15 @@ The drill with two processes uses a tenth of the times of production, apart from
 | `job-03.test.mjs` | 5 | 0 | 0 |
 | `bus-03.test.mjs` | 11 | 0 | 0 |
 | `bus-04.test.mjs` | 19 | 0 | 2, which need Linux |
+| `writer-checkout.test.mjs` of DB-07 | 5 | 0 | 1, which needs Linux |
+| `writer-changes.test.mjs` of DB-07, each fault once | 4 | 0 | 0 |
 | Standalone baseline, SQLite | 114 | 0 | 32 |
 | Standalone baseline, MariaDB | 117 | 0 | 29 |
 | Standalone baseline, MySQL | 117 | 0 | 29 |
 | Standalone baseline, PostgreSQL | 298 | 0 | 24 |
 
-The baselines are those of `main`. The PostgreSQL run includes the schema comparison with the build of `main`, and
+These are for the branch with `main` and DB-07 merged. In the first run of `bus-03.test.mjs` a command of the container runtime
+timed out on a busy machine, and three more complete runs passed. The baselines are those of `main`. The PostgreSQL run includes the schema comparison with the build of `main`, and
 `job-03.test.mjs` starts that build on a database that has both migrations of the jobs.
 
 `cargo test` passed with each of the five feature sets of the CI and `-Dwarnings`, as did `cargo clippy` with all features.
@@ -323,14 +344,14 @@ On Linux arm64, in a container with 3 CPUs, 5 GiB and no added capabilities, nex
 | | Repeated | Failed |
 |---|---:|---:|
 | The nine points of connection loss | 50 times each | 0 |
-| The 14 tests against PostgreSQL | 30 times | 0 |
+| The 15 tests against PostgreSQL | 30 times | 0 |
 | The unit tests of the jobs | 40 times | 0 |
 
 ### Mutants
 
-93 mutants, each one change to the code or the migration, run against the unit tests and the tests against PostgreSQL, and
+95 mutants, each one change to the code or the migration, run against the unit tests and the tests against PostgreSQL, and
 where it concerns them the one of the ten handlers. All are killed in the end. 72 were run before the part that ends open
-transactions was added, and 21 are for that part. Ten survived at first and showed gaps in the tests, which are closed:
+transactions was added, 21 are for that part, and 2 for the pool of a deployment. Ten survived at first and showed gaps in the tests, which are closed:
 
 - the check without the partition, and the weaker lock of renewal and outcome
 - no look at the lease before a transaction, and the start on a claim that is too late
@@ -365,6 +386,8 @@ transactions was added, and 21 are for that part. Ten survived at first and show
 | Nothing ends the transaction of a lost lease, it isn't told of the loss, it waits longer, or it doesn't try again after a failure | `a_lost_lease_ends_what_the_handler_has_open_whatever_the_renewal_does`, `job04_an_active_statement_ends_with_the_lease` |
 | It cancels the statement, closes nothing, or takes its connection from the pool | `job04_an_active_statement_ends_with_the_lease` |
 | It closes a session whatever that does by now, or one that is back in the pool | `job04_only_an_open_transaction_is_ended` |
+| A connection from the pool of a deployment has no lease | `job04_an_active_statement_ends_with_the_lease`, `job04_a_session_is_only_ended_through_the_writer_of_a_deployment` |
+| A server that isn't the writer is asked to close the session | `job04_a_session_is_only_ended_through_the_writer_of_a_deployment` |
 | It cuts off a commit | `job04_a_commit_that_is_under_way_is_not_cut_off` |
 | A transaction isn't known to it, only the first one is, one is that began after the loss, or one is forgotten if the attempt fails | `job04_only_an_open_transaction_is_ended`, `only_a_transaction_that_is_open_is_ended` |
 | No `lock_timeout`, or one of the two limits for the whole session | `job04_a_wait_for_a_lock_ends_without_the_worker`, `job04_the_limits_end_with_the_transaction` |
