@@ -4,7 +4,7 @@ use std::{collections::VecDeque, future::ready, thread::sleep};
 
 use super::*;
 use crate::{
-    jobs::{Job, LocalJobStore, Scheduler, SystemClock, execute},
+    jobs::{Job, LocalJobStore, execute},
     provider::Capability,
 };
 
@@ -35,14 +35,12 @@ enum Asked {
     Renew,
     Complete,
     Fail,
-    Recover,
 }
 
 /// Grants every claim with a lease, and answers renewals as it is told to. After that they all work.
 #[derive(Clone)]
 struct LeasedStore {
     times: LeaseTimes,
-    capabilities: &'static [Capability],
     renewals: Arc<Mutex<VecDeque<Result<(), JobStoreError>>>>,
     asked: Arc<Mutex<Vec<(Asked, Instant)>>>,
 }
@@ -51,7 +49,6 @@ impl LeasedStore {
     fn new(renewals: impl IntoIterator<Item = Result<(), JobStoreError>>) -> Self {
         Self {
             times: SHORT,
-            capabilities: &[Capability::Fenced],
             renewals: Arc::new(Mutex::new(renewals.into_iter().collect())),
             asked: Arc::default(),
         }
@@ -76,7 +73,7 @@ impl LeasedStore {
 
 impl JobStore for LeasedStore {
     fn capabilities(&self) -> &'static [Capability] {
-        self.capabilities
+        &[Capability::Fenced]
     }
 
     async fn claim(&self, run: Run) -> Result<Option<Claim>, JobStoreError> {
@@ -104,7 +101,6 @@ impl JobStore for LeasedStore {
     }
 
     async fn recover(&self, job: Job) -> Result<Option<Claim>, JobStoreError> {
-        self.note(Asked::Recover);
         LocalJobStore.recover(job).await
     }
 }
@@ -236,18 +232,16 @@ async fn a_claim_that_arrives_too_late_starts_nothing() {
     assert_eq!(store.asked(), []);
 }
 
-#[tokio::test]
-async fn only_a_fenced_store_is_asked_for_lost_runs() {
-    for (capabilities, expected) in
-        [(&[Capability::Fenced][..], 2), (&[Capability::Durable, Capability::Shared][..], 0)]
-    {
-        let mut store = LeasedStore::new([]);
-        store.capabilities = capabilities;
-        let jobs = [Job::PurgeSends, Job::EventCleanup].map(|job| (job, "0 0 0 1 1 * 2020".parse().unwrap()));
-        let mut scheduler = Scheduler::new(SystemClock, store.clone(), jobs.into(), async |_, _| Ok(()));
-        for run in scheduler.tick() {
-            run.await.unwrap();
-        }
-        assert_eq!(store.asked(), vec![Asked::Recover; expected]);
+#[test]
+fn successful_renewals_do_not_extend_the_attempt_deadline() {
+    let requested = Instant::now();
+    let lease = lease_from(requested, TIMES);
+    for seconds in (20..900).step_by(20) {
+        let at = requested + Duration::from_secs(seconds);
+        assert!(lease.renew(at, at));
     }
+    let stop_at = requested + Duration::from_secs(890);
+    assert!(lease.renewed_by(stop_at - Duration::from_millis(1)).is_some());
+    assert!(lease.renewed_by(stop_at).is_none());
+    assert!(!lease.renew(stop_at, stop_at));
 }

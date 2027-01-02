@@ -493,6 +493,11 @@ impl DbPool {
         self
     }
 
+    #[cfg(postgresql)]
+    pub(crate) fn has_job_lease(&self) -> bool {
+        self.lease.is_some()
+    }
+
     // Get a connection from the pool
     pub async fn get(&self) -> Result<DbConn, Error> {
         if self.deployment {
@@ -748,6 +753,11 @@ impl DbConn {
             lease.lose("the claim can't be checked");
         }
         is_held
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn job_allows(&self, duration: Duration) -> bool {
+        self.lease.as_ref().is_some_and(|lease| lease.allows(duration))
     }
 
     fn require_active_lease(&self) -> Result<(), Error> {

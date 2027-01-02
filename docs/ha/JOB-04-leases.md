@@ -117,6 +117,8 @@ same poll goes on with the next expired run. That one can be free or have a hold
 **A server that the database refuses** doesn't come that far, such as one whose database now belongs to another deployment. It gets
 no connection, so it ends nothing and takes nothing, and reports `Unavailable`. It has no lock either, so the other servers go on.
 
+[JOB-05](JOB-05-retries-and-effects.md) serializes unpartitioned scheduled runs. With that policy, a stale session that cannot be ended keeps that job from claiming a newer occurrence until the session ends. Independent jobs can continue.
+
 ### The scheduler
 
 A store that declares `Fenced` is asked at each tick for one lost run of each job, next to what is due. The local store

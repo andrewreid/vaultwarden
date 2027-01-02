@@ -334,16 +334,16 @@ impl Send {
             operator.delete_with(&format!("{}/", self.uuid)).recursive(true).await.ok();
         }
 
-        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
-            User::try_update_uuid_revision(&self.user_uuid, conn).await?;
-            SendOTP::delete_all_by_send(&self.uuid, conn).await?;
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || self.delete_rows(conn).await).await
+    }
 
-            conn.run(move |conn| {
-                diesel::delete(sends::table.filter(sends::uuid.eq(&self.uuid)))
-                    .execute(conn)
-                    .map_res("Error deleting send")
-            })
-            .await
+    /// The caller holds the revision transaction and handles any external file.
+    pub(crate) async fn delete_rows(&self, conn: &DbConn) -> EmptyResult {
+        User::try_update_uuid_revision(&self.user_uuid, conn).await?;
+        SendOTP::delete_all_by_send(&self.uuid, conn).await?;
+
+        conn.run(move |conn| {
+            diesel::delete(sends::table.filter(sends::uuid.eq(&self.uuid))).execute(conn).map_res("Error deleting send")
         })
         .await
     }

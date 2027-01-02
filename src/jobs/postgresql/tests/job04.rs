@@ -217,6 +217,11 @@ async fn job04_only_the_latest_generation_can_write() {
     let ended = db.snapshot();
     rejected(&db.store, &third).await;
     let failed = db.store.claim(run(Job::EventCleanup)).await.unwrap().unwrap();
+    db.admin.batch_execute("UPDATE job_runs SET generation = 3 WHERE job = 'event-cleanup'").unwrap();
+    let failed = Claim {
+        generation: 3,
+        ..failed
+    };
     db.store.fail(same(&failed)).await.unwrap();
     rejected(&db.store, &failed).await;
     // Also while the same process has the same generation of another partition
@@ -671,6 +676,7 @@ async fn job04_a_holder_that_cannot_act_loses_its_run_at_once() {
             .store
             .claim(Run {
                 occurrence: at("2026-06-15T09:59:00Z"),
+                partition: Some("healthy".to_owned()),
                 ..run(Job::PurgeSends)
             })
             .await;
@@ -1052,7 +1058,7 @@ async fn job04_a_renewal_and_a_takeover_wait_for_each_other() {
         db.set_clock(EXPIRED);
         let (taker, job) = (peer.clone(), claim.run.job);
         let takeover = tokio::spawn(async move { taker.recover(job).await });
-        db.until_it_waits("SELECT id, occurrence FROM job_runs").await;
+        db.until_it_waits("SELECT id, occurrence, retry_at IS NOT NULL").await;
         renewal.batch_execute("COMMIT").unwrap();
         assert_eq!(takeover.await.unwrap(), Ok(None));
         Ok(())
@@ -1134,7 +1140,7 @@ async fn job04_a_long_handler_keeps_its_claim_and_a_lost_one_records_nothing() {
 #[ignore = "requires a disposable PostgreSQL test database"]
 fn job04_the_second_migration_is_all_or_nothing_and_older_builds_refuse_it() {
     let mut db = Fixture::new();
-    let drop_all = "DROP TABLE job_runs; DROP TABLE job_schedule_cursors; DROP TABLE IF EXISTS job_store_migrations";
+    let drop_all = "DROP TABLE job_pending_effects; DROP TABLE job_runs; DROP TABLE job_schedule_cursors; DROP TABLE IF EXISTS job_store_migrations";
     db.admin.batch_execute(drop_all).unwrap();
     let mut conn = DbConnInner::Postgresql(connection(&db.url));
 
@@ -1170,7 +1176,7 @@ fn job04_the_second_migration_is_all_or_nothing_and_older_builds_refuse_it() {
     assert!(matches!(migrate_to(&mut conn, &with_broken), Err(MigrationError::Failed(_))));
     assert_eq!(db.count("job_store_migrations"), 1);
     assert_eq!(db.count("pg_attribute WHERE attrelid = 'job_runs'::regclass AND attname = 'half'"), 0);
-    migrate(&mut conn).unwrap();
+    migrate_to(&mut conn, &MIGRATIONS[..2]).unwrap();
     assert_eq!(db.count("job_store_migrations"), 2);
     assert_eq!(db.count(
         "job_runs WHERE outcome IS NULL AND lease_expires_at - clock_timestamp() BETWEEN INTERVAL '50 s' AND INTERVAL '60 s'"
@@ -1225,7 +1231,7 @@ const WORK: [Work; 10] = [
         job: Job::PurgeSends, table: "sends", due: "deletion_date < now()", files: Some("sends"), mails: 0, events: 2,
         seed: "INSERT INTO sends (uuid, user_uuid, name, atype, data, akey, access_count, creation_date, revision_date,
             deletion_date, disabled, hide_email) VALUES ('$id', '$user', 'n', 1, '{}', 'k', 0, now(), now(), now() - interval '1 day', false, false);",
-        lost_after_first: Some((1, 1, 0)),
+        lost_after_first: Some((1, 2, 0)),
         lost_in_first_mail: None,
     },
     Work {
@@ -1233,7 +1239,7 @@ const WORK: [Work; 10] = [
         seed: "INSERT INTO ciphers (uuid, user_uuid, atype, name, data, created_at, updated_at, deleted_at)
             VALUES ('$id', '$user', 2, 'n', '{}', now(), now(), now() - interval '9 days');
             INSERT INTO attachments (id, cipher_uuid, file_name, file_size) VALUES ('file-$id', '$id', 'n', 1);",
-        lost_after_first: Some((1, 1, 0)),
+        lost_after_first: Some((1, 2, 0)),
         lost_in_first_mail: None,
     },
     Work {
@@ -1249,26 +1255,26 @@ const WORK: [Work; 10] = [
         seed: "INSERT INTO emergency_access (uuid, grantor_uuid, grantee_uuid, atype, status, wait_time_days,
             recovery_initiated_at, updated_at, created_at) VALUES ('$id', '$user', '$user', 0, 3, 7, now() - interval '8 days', now(), now());",
         lost_after_first: Some((1, 0, 0)),
-        lost_in_first_mail: Some(1),
+        lost_in_first_mail: Some(0),
     },
     Work {
         job: Job::EmergencyNotificationReminder, table: "emergency_access", due: "last_notification_at IS NULL", files: None, mails: 2, events: 0,
         seed: "INSERT INTO emergency_access (uuid, grantor_uuid, grantee_uuid, atype, status, wait_time_days,
             recovery_initiated_at, updated_at, created_at) VALUES ('$id', '$user', '$user', 0, 3, 7, now() - interval '156 hours', now(), now());",
-        lost_after_first: Some((1, 0, 0)),
-        lost_in_first_mail: Some(1),
+        lost_after_first: Some((1, 0, 1)),
+        lost_in_first_mail: Some(2),
     },
     Work {
         job: Job::PurgeAuthRequests, table: "auth_requests", due: "true", files: None, mails: 0, events: 0,
         seed: "INSERT INTO auth_requests (uuid, user_uuid, request_device_identifier, device_type, request_ip, access_code, public_key, creation_date)
             VALUES ('$id', '$user', 'd', 9, '192.0.2.1', 'c', 'k', now() - interval '1 day');",
-        lost_after_first: Some((1, 0, 0)),
+        lost_after_first: None,
         lost_in_first_mail: None,
     },
     Work {
         job: Job::PurgeDuoContexts, table: "twofactor_duo_ctx", due: "true", files: None, mails: 0, events: 0,
         seed: "INSERT INTO twofactor_duo_ctx (state, user_email, nonce, exp) VALUES ('$id', 'e', 'n', 1);",
-        lost_after_first: Some((1, 0, 0)),
+        lost_after_first: None,
         lost_in_first_mail: None,
     },
     Work {
@@ -1331,6 +1337,7 @@ async fn lab_every_handler_writes_only_under_its_claim() {
             "event",
             "sso_auth",
             "sends_otp",
+            "job_pending_effects",
             "users",
         ];
         let all =
@@ -1354,7 +1361,7 @@ async fn lab_every_handler_writes_only_under_its_claim() {
         admin
             .batch_execute(
                 "TRUNCATE sends, ciphers, attachments, twofactor_incomplete, emergency_access, auth_requests,
-                 twofactor_duo_ctx, event, sso_auth, sends_otp, job_runs CASCADE",
+                 twofactor_duo_ctx, event, sso_auth, sends_otp, job_runs, job_pending_effects CASCADE",
             )
             .unwrap();
         fs::remove_dir_all(folder.join("mail")).unwrap();
@@ -1376,19 +1383,18 @@ async fn lab_every_handler_writes_only_under_its_claim() {
         let job = work.job;
         let due = format!("{} WHERE {}", work.table, work.due);
         let run_under = async |store: &PostgresJobStore, claim: &Claim| {
-            // What came of it is up to the handler. Most of them don't tell.
-            drop(job.run(store.pool.clone().with_lease(store.lease(claim, Instant::now()))).await);
+            job.run(store.pool.clone().with_lease(store.lease(claim, Instant::now()))).await
         };
         seed(&mut admin, work);
         let stale = store.claim(run(job)).await.unwrap().unwrap();
         admin.batch_execute("UPDATE job_runs SET lease_expires_at = clock_timestamp()").unwrap();
         let taken = peer.recover(job).await.unwrap().unwrap();
         let before = rows(&mut admin);
-        run_under(&store, &stale).await;
+        assert!(run_under(&store, &stale).await.is_err(), "{job:?} hid a failed lease check");
         assert_eq!(rows(&mut admin), before, "{job:?} wrote without a claim");
         assert_eq!((count(&mut admin, &due), mails(), files(work)), (2, 0, work.files.map_or(0, |_| 2)), "{job:?}");
 
-        run_under(&peer, &taken).await;
+        run_under(&peer, &taken).await.unwrap();
         assert_eq!((count(&mut admin, &due), mails(), files(work)), (0, work.mails, 0), "{job:?}");
         assert_eq!(count(&mut admin, "event"), work.events, "{job:?}");
         peer.complete(taken).await.unwrap();
@@ -1404,10 +1410,10 @@ async fn lab_every_handler_writes_only_under_its_claim() {
                 ))
                 .unwrap();
             let claim = store.claim(run(job)).await.unwrap().unwrap();
-            run_under(&store, &claim).await;
+            assert!(run_under(&store, &claim).await.is_err(), "{job:?} hid a failed lease check");
             admin.batch_execute("DROP FUNCTION lose_claim() CASCADE").unwrap();
             assert_eq!((count(&mut admin, &due), files(work), mails()), lost, "{job:?} went on without its claim");
-            assert_eq!(count(&mut admin, "event"), 0, "{job:?}");
+            assert_eq!(count(&mut admin, "event"), i64::from(job == Job::PurgeSends), "{job:?}");
         }
 
         // The mail program waits for as long as this file exists, and the claim is lost in the meantime
@@ -1416,13 +1422,14 @@ async fn lab_every_handler_writes_only_under_its_claim() {
             let hold = folder.join("hold");
             fs::write(&hold, "").unwrap();
             let claim = store.claim(run(job)).await.unwrap().unwrap();
-            tokio::join!(run_under(&store, &claim), async {
+            let (result, ()) = tokio::join!(run_under(&store, &claim), async {
                 while mails() == 0 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 admin.batch_execute("UPDATE job_runs SET generation = generation + 1").unwrap();
                 fs::remove_file(&hold).unwrap();
             });
+            assert!(result.is_err());
             assert_eq!((count(&mut admin, &due), mails()), (left, 1), "{job:?} went on after its mail");
         }
     }

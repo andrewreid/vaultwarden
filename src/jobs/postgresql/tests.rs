@@ -12,6 +12,7 @@ use super::*;
 use crate::jobs::{Clock, Scheduler, SystemClock, execute, tests::store_lifecycle_contract};
 
 mod job04;
+mod job05;
 
 const DEPLOYMENT_ID: &str = "job04-contract";
 const OCCURRENCE: &str = "2026-06-15T10:00:00Z";
@@ -272,9 +273,9 @@ async fn job03_lifecycle_and_conditional_claims() {
     let mut db = Fixture::new();
     assert_eq!(db.store.capabilities(), PostgresJobStore::CAPABILITIES);
     store_lifecycle_contract(db.store.clone()).await;
-    assert_eq!(db.count("job_runs WHERE outcome = 'completed' AND finished_at IS NOT NULL"), 4);
-    assert_eq!(db.count("job_runs WHERE outcome = 'failed' AND finished_at IS NOT NULL"), 1);
-    assert_eq!(db.count("job_runs WHERE lease_expires_at > claimed_at"), 5);
+    assert_eq!(db.count("job_runs WHERE outcome = 'completed' AND finished_at IS NOT NULL"), 3);
+    assert_eq!(db.count("job_runs WHERE outcome IS NULL AND retry_at IS NOT NULL"), 1);
+    assert_eq!(db.count("job_runs WHERE lease_expires_at > claimed_at"), 4);
     let before = db.snapshot();
     let peer = db.peer();
     for (job, occurrence) in [(Job::PurgeSends, "2026-06-15T10:05:00Z"), (Job::EventCleanup, "2026-06-15T00:10:00Z")] {
@@ -603,7 +604,9 @@ fn job03_lab_replica() {
 #[ignore = "requires a disposable PostgreSQL test database"]
 async fn job03_extension_migration_is_serialized_and_refuses_unknown_versions() {
     let mut db = Fixture::new();
-    db.admin.batch_execute("DROP TABLE job_runs; DROP TABLE job_schedule_cursors").unwrap();
+    db.admin
+        .batch_execute("DROP TABLE job_runs; DROP TABLE job_schedule_cursors; DROP TABLE job_pending_effects")
+        .unwrap();
     let mut tasks = JoinSet::new();
     for _ in 0..4 {
         let url = db.url.clone();
@@ -615,7 +618,7 @@ async fn job03_extension_migration_is_serialized_and_refuses_unknown_versions() 
     while let Some(result) = tasks.join_next().await {
         result.unwrap();
     }
-    assert_eq!(db.count("job_store_migrations"), 2);
+    assert_eq!(db.count("job_store_migrations"), 3);
     let snapshot = db.snapshot();
     let mut conn = DbConnInner::Postgresql(connection(&db.url));
     migrate(&mut conn).unwrap();
@@ -631,7 +634,7 @@ async fn job03_extension_migration_is_serialized_and_refuses_unknown_versions() 
             "unknown migration {unknown} must be identified"
         );
         assert_eq!(db.snapshot(), snapshot);
-        assert_eq!(db.count("job_store_migrations"), 3);
+        assert_eq!(db.count("job_store_migrations"), 4);
         sql_query("DELETE FROM job_store_migrations WHERE version = $1")
             .bind::<Text, _>(unknown)
             .execute(&mut db.admin)
@@ -660,7 +663,7 @@ async fn job03_schema_constraints_and_existing_run_advance() {
     db.seed_cursor(Job::PurgeSends);
     let before = db.cursor(Job::PurgeSends);
     assert_eq!(db.store.claim_due(Job::PurgeSends, &ONCE.parse().unwrap()).await, Ok(None));
-    assert!(db.cursor(Job::PurgeSends) > before, "an existing run still advances its cursor");
+    assert_eq!(db.cursor(Job::PurgeSends), before, "an open scan holds the cursor");
     let after = db.snapshot();
     assert_eq!(db.store.claim_due(Job::PurgeSends, &ONCE.parse().unwrap()).await, Ok(None));
     assert_eq!(db.snapshot(), after);

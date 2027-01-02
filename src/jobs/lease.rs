@@ -25,6 +25,8 @@ pub(super) struct LeaseTimes {
     pub(super) stop: Duration,
 }
 
+pub(super) const MAX_ATTEMPT: Duration = Duration::from_secs(15 * 60);
+
 /// J0 of docs/ha/FND-02-service-objectives.md
 pub(super) const TIMES: LeaseTimes = LeaseTimes {
     length: Duration::from_secs(60),
@@ -41,6 +43,7 @@ struct Inner {
     owner: Uuid,
     generation: i64,
     times: LeaseTimes,
+    stop_at: Instant,
     state: Mutex<State>,
 }
 
@@ -67,6 +70,7 @@ impl Lease {
             owner,
             generation: claim.generation,
             times,
+            stop_at: requested + MAX_ATTEMPT - times.length.saturating_sub(times.stop),
             state: Mutex::new(State {
                 renewed: Some(requested),
                 reported: false,
@@ -91,19 +95,31 @@ impl Lease {
         self.renewed_by(Instant::now()).is_some()
     }
 
+    #[cfg(postgresql)]
+    pub(crate) fn allows(&self, duration: Duration) -> bool {
+        let now = Instant::now();
+        self.renewed_by(now).is_some_and(|renewed| {
+            (renewed + self.0.times.stop).min(self.0.stop_at).saturating_duration_since(now) > duration
+        })
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.state.lock().expect("lease lock poisoned")
     }
 
     /// The last renewal, if the holder can still go on at this time
     fn renewed_by(&self, now: Instant) -> Option<Instant> {
-        self.state().renewed_by(now, &self.0.times)
+        let mut state = self.state();
+        if now >= self.0.stop_at {
+            state.renewed = None;
+        }
+        state.renewed_by(now, &self.0.times)
     }
 
     /// Takes note of a renewal that worked. It doesn't bring back a lease that is lost by `now`.
     fn renew(&self, requested: Instant, now: Instant) -> bool {
         let mut state = self.state();
-        let is_active = state.renewed_by(now, &self.0.times).is_some();
+        let is_active = now < self.0.stop_at && state.renewed_by(now, &self.0.times).is_some();
         if is_active {
             state.renewed = Some(requested);
         }
@@ -131,7 +147,7 @@ pub(super) async fn keep(store: impl JobStore, claim: Claim, lease: Lease) {
     let job = claim.run.job;
     'renewed: while let Some(renewed) = lease.renewed_by(Instant::now()) {
         for after in lease.0.times.renew {
-            sleep_until((renewed + after).into()).await;
+            sleep_until((renewed + after).min(lease.0.stop_at).into()).await;
             let requested = Instant::now();
             if lease.renewed_by(requested).is_none() {
                 break 'renewed;
@@ -143,7 +159,7 @@ pub(super) async fn keep(store: impl JobStore, claim: Claim, lease: Lease) {
                 Err(error) => warn!("Could not renew the claim of scheduled job {job:?}: {error:?}"),
             }
         }
-        sleep_until((renewed + lease.0.times.stop).into()).await;
+        sleep_until((renewed + lease.0.times.stop).min(lease.0.stop_at).into()).await;
     }
     lease.lose("the claim was not renewed in time");
 }

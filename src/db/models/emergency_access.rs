@@ -171,11 +171,25 @@ impl EmergencyAccess {
     }
 
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
+        self.save_inner(conn, false).await
+    }
+
+    pub async fn save_rejection(&mut self, conn: &DbConn) -> EmptyResult {
+        self.save_inner(conn, true).await
+    }
+
+    async fn save_inner(
+        &mut self,
+        conn: &DbConn,
+        #[cfg_attr(not(postgresql), allow(unused_variables))] cancel_timeout: bool,
+    ) -> EmptyResult {
         conn.transaction(RevisionScope::Users(self.lock_users()), async || {
             User::try_update_uuid_revision(&self.grantor_uuid, conn).await?;
             self.updated_at = Utc::now().naive_utc();
+            #[cfg(postgresql)]
+            let cancel = cancel_timeout.then(|| self.uuid.clone());
 
-            db_run! { conn:
+            let () = db_run! { conn:
                 mysql {
                     diesel::insert_into(emergency_access::table)
                         .values(&*self)
@@ -194,7 +208,12 @@ impl EmergencyAccess {
                         .execute(conn)
                         .map_res("Error saving emergency access")
                 }
+            }?;
+            #[cfg(postgresql)]
+            if let Some(id) = cancel {
+                crate::jobs::cancel_timeout_notices(&id, conn).await?;
             }
+            Ok(())
         })
         .await
     }
@@ -270,15 +289,35 @@ impl EmergencyAccess {
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
+        self.delete_inner(conn, false).await
+    }
+
+    pub async fn delete_as_grantor(self, conn: &DbConn) -> EmptyResult {
+        self.delete_inner(conn, true).await
+    }
+
+    async fn delete_inner(
+        self,
+        conn: &DbConn,
+        #[cfg_attr(not(postgresql), allow(unused_variables))] cancel_timeout: bool,
+    ) -> EmptyResult {
         conn.transaction(RevisionScope::Users(self.lock_users()), async || {
             User::try_update_uuid_revision(&self.grantor_uuid, conn).await?;
+            #[cfg(postgresql)]
+            let cancel = cancel_timeout.then(|| self.uuid.clone());
 
-            conn.run(move |conn| {
-                diesel::delete(emergency_access::table.filter(emergency_access::uuid.eq(self.uuid)))
-                    .execute(conn)
-                    .map_res("Error removing user from emergency access")
-            })
-            .await
+            let () = conn
+                .run(move |conn| {
+                    diesel::delete(emergency_access::table.filter(emergency_access::uuid.eq(self.uuid)))
+                        .execute(conn)
+                        .map_res("Error removing user from emergency access")
+                })
+                .await?;
+            #[cfg(postgresql)]
+            if let Some(id) = cancel {
+                crate::jobs::cancel_timeout_notices(&id, conn).await?;
+            }
+            Ok(())
         })
         .await
     }

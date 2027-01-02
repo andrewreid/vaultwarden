@@ -612,7 +612,17 @@ impl Cipher {
         result
     }
 
+    /// The caller holds the revision transaction and handles the returned attachments' files.
     async fn delete_rows(&self, conn: &DbConn) -> Result<(Vec<UserId>, Vec<Attachment>), Error> {
+        self.delete_rows_with(conn, false).await
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) async fn delete_job_rows(&self, conn: &DbConn) -> Result<Vec<Attachment>, Error> {
+        self.delete_rows_with(conn, true).await.map(|(_, attachments)| attachments)
+    }
+
+    async fn delete_rows_with(&self, conn: &DbConn, strict: bool) -> Result<(Vec<UserId>, Vec<Attachment>), Error> {
         let users = self.revise_users(conn).await?;
         db_run! { conn:
             mysql, postgresql {
@@ -624,7 +634,11 @@ impl Cipher {
         .map_res("Error locking cipher for deletion")?;
         FolderCipher::delete_all_by_cipher(&self.uuid, conn).await?;
         CollectionCipher::delete_all_by_cipher(&self.uuid, conn).await?;
-        let attachments = Attachment::find_by_cipher(&self.uuid, conn).await;
+        let attachments = if strict {
+            Attachment::try_find_by_cipher(&self.uuid, conn).await?
+        } else {
+            Attachment::find_by_cipher(&self.uuid, conn).await
+        };
         for attachment in &attachments {
             attachment.delete_row(conn).await?;
         }

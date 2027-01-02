@@ -415,10 +415,40 @@ async fn log_event_impl(
 /// owner is a confirmed member of. `ip` is `None` when no request caused it, like the purge of expired Sends.
 /// Upstream: https://github.com/bitwarden/server/blob/9c109b6b4/src/Core/Dirt/Services/Implementations/EventService.cs#L714
 pub async fn log_send_event(event_type: EventType, send: &Send, device_type: i32, ip: Option<&IpAddr>, conn: &DbConn) {
-    let owner = &send.user_uuid;
     if !CONFIG.org_events_enabled() {
         return;
     }
+    let memberships = Membership::find_confirmed_by_user(&send.user_uuid, conn).await;
+    let events = send_events(event_type, send, device_type, ip, memberships);
+    Event::save_user_event(events, conn).await.unwrap_or(());
+}
+
+/// Writes the audit events in the same transaction as a coordinated Send purge.
+#[cfg(postgresql)]
+pub(crate) async fn record_send_purge(send: &Send, conn: &DbConn) -> EmptyResult {
+    if !CONFIG.org_events_enabled() {
+        return Ok(());
+    }
+    let event_type = if send.atype == crate::db::models::SendType::File as i32 {
+        EventType::SendDeletedFile
+    } else {
+        EventType::SendDeletedText
+    };
+    let memberships = Membership::try_find_confirmed_by_user(&send.user_uuid, conn).await?;
+    for event in send_events(event_type, send, crate::db::models::DeviceType::Server as i32, None, memberships) {
+        event.save(conn).await?;
+    }
+    Ok(())
+}
+
+fn send_events(
+    event_type: EventType,
+    send: &Send,
+    device_type: i32,
+    ip: Option<&IpAddr>,
+    memberships: Vec<Membership>,
+) -> Vec<Event> {
+    let owner = &send.user_uuid;
     // Whoever accesses a Send is not known, so the organizations don't get an acting user for it, unlike for the
     // owner's own changes. Upstream does credit the owner on the event without an organization.
     let org_act_user = match event_type {
@@ -436,14 +466,12 @@ pub async fn log_send_event(event_type: EventType, send: &Send, device_type: i32
         event
     };
 
-    let memberships = Membership::find_confirmed_by_user(owner, conn).await;
-    let mut events: Vec<Event> = Vec::with_capacity(memberships.len() + 1); // An event per org and one without an org
+    let mut events: Vec<Event> = Vec::with_capacity(memberships.len() + 1);
     events.push(new_event(None, Some(owner.clone())));
     for membership in memberships {
         events.push(new_event(Some(membership.org_uuid), org_act_user.clone()));
     }
-
-    Event::save_user_event(events, conn).await.unwrap_or(());
+    events
 }
 
 pub async fn event_cleanup_job(pool: DbPool) {

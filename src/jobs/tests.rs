@@ -479,7 +479,7 @@ pub(super) async fn store_lifecycle_contract<S: JobStore>(store: S) {
     assert_eq!(claim.run, run);
     assert!(claim.generation > 0);
 
-    // Neither another time, job nor partition is held up by it
+    // A shared scan excludes other unpartitioned occurrences of its job.
     let later = run_of(Job::PurgeSends, "2026-06-15T11:05:00Z");
     let other = run_of(Job::PurgeTrashedCiphers, "2026-06-15T10:05:00Z");
     let part = Run {
@@ -487,7 +487,12 @@ pub(super) async fn store_lifecycle_contract<S: JobStore>(store: S) {
         ..run.clone()
     };
     let mut others = Vec::new();
-    for run in [later, other, part] {
+    if store.capabilities().contains(&Capability::Fenced) {
+        assert_eq!(store.claim(later).await, Ok(None));
+    } else {
+        others.push(store.claim(later).await.unwrap().unwrap());
+    }
+    for run in [other, part] {
         let claim = store.claim(run.clone()).await.unwrap().expect("nobody else has it");
         assert_eq!(claim.run, run);
         others.push(claim);
