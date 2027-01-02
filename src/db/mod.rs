@@ -169,6 +169,7 @@ pub(crate) enum RevisionScope {
     Organization(OrganizationId, Vec<UserId>),
     Collection(CollectionId, Vec<UserId>),
     Cipher(CipherId, UserId),
+    Ciphers(Vec<CipherId>, UserId),
     Membership(MembershipId),
     All,
 }
@@ -503,6 +504,18 @@ fn begin_transaction_stmt(conn: &DbConnInner) -> &'static str {
     }
 }
 
+// Use IAM-04's typed outage/lock classification at vault write boundaries too. Preserve
+// existing validation and permanent-error responses; only transient storage failures change.
+fn transaction_error(error: Error) -> Error {
+    let original = error.get_code();
+    let classified = Error::auth_storage(error);
+    if classified.get_code() == Status::ServiceUnavailable.code {
+        classified
+    } else {
+        classified.with_code(original)
+    }
+}
+
 impl DbConn {
     /// Run asynchronous model calls on this request's pooled connection in one transaction.
     /// Send external notifications only after this returns successfully.
@@ -517,7 +530,7 @@ impl DbConn {
         if self.in_transaction() {
             return operation().await;
         }
-        self.transaction_then(scope, operation, async |value| Ok(value)).await
+        self.transaction_then(scope, operation, async |value| Ok(value)).await.map_err(transaction_error)
     }
 
     /// Read the revision written by this transaction while a failure can still roll back its data.
@@ -534,6 +547,7 @@ impl DbConn {
             Ok((value, User::revision_date(user, self).await?))
         })
         .await
+        .map_err(transaction_error)
     }
 
     async fn transaction_then<F, Fut, T, R>(
@@ -706,6 +720,25 @@ impl DbConn {
                             org
                         });
                         (org, extra)
+                    }
+                    RevisionScope::Ciphers(ids, actor) => {
+                        let ownership = ciphers::table
+                            .filter(ciphers::uuid.eq_any(ids))
+                            .select((ciphers::organization_uuid, ciphers::user_uuid))
+                            .load::<(Option<OrganizationId>, Option<UserId>)>(conn)?;
+                        let mut users = vec![actor.clone()];
+                        let mut orgs = Vec::new();
+                        for (org, owner) in ownership {
+                            orgs.extend(org);
+                            users.extend(owner);
+                        }
+                        users.extend(
+                            users_organizations::table
+                                .filter(users_organizations::org_uuid.eq_any(orgs))
+                                .select(users_organizations::user_uuid)
+                                .load::<UserId>(conn)?,
+                        );
+                        return Ok(users);
                     }
                     RevisionScope::Membership(member) => {
                         return users_organizations::table

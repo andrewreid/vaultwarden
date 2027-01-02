@@ -1,0 +1,92 @@
+[
+  {
+    "mutant": "ignore-stale-revision",
+    "result": "killed",
+    "test": "cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew"
+  },
+  {
+    "mutant": "second-resolution-conflicts",
+    "result": "killed",
+    "test": "cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew"
+  },
+  {
+    "mutant": "edit-overwrites-count",
+    "result": "killed",
+    "test": "stale_send_models_cannot_lose_counts_or_consume_invalid_sends"
+  },
+  {
+    "mutant": "disabled-counted",
+    "result": "killed",
+    "test": "stale_send_models_cannot_lose_counts_or_consume_invalid_sends"
+  },
+  {
+    "mutant": "expired-counted",
+    "result": "killed",
+    "test": "stale_send_models_cannot_lose_counts_or_consume_invalid_sends"
+  },
+  {
+    "mutant": "deleted-counted",
+    "result": "killed",
+    "test": "stale_send_models_cannot_lose_counts_or_consume_invalid_sends"
+  },
+  {
+    "mutant": "stale-counter-increment",
+    "result": "killed",
+    "test": "stale_send_models_cannot_lose_counts_or_consume_invalid_sends"
+  },
+  {
+    "mutant": "one-extra-use",
+    "result": "killed",
+    "test": "stale_send_models_cannot_lose_counts_or_consume_invalid_sends"
+  },
+  {
+    "mutant": "ignore-maximum",
+    "result": "killed",
+    "test": "Send use is at most once"
+  },
+  {
+    "mutant": "skip-folder-companion",
+    "result": "killed",
+    "test": "compound create and edit"
+  },
+  {
+    "mutant": "edit-trashed-item",
+    "result": "killed",
+    "test": "revocation and deletion fence later edits"
+  },
+  {
+    "mutant": "bulk-no-transaction",
+    "result": "killed",
+    "test": "bulk deletion restoration"
+  },
+  {
+    "mutant": "skip-favorite-companion",
+    "result": "killed",
+    "test": "compound create and edit"
+  },
+  {
+    "mutant": "skip-attachment-metadata",
+    "result": "killed",
+    "test": "compound create and edit"
+  },
+  {
+    "mutant": "clock-may-regress",
+    "result": "killed",
+    "test": "cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew"
+  },
+  {
+    "mutant": "purge-stale-personal-owner",
+    "result": "killed",
+    "test": "DB-06 waiting purges"
+  },
+  {
+    "mutant": "purge-revoked-owner",
+    "result": "killed",
+    "test": "DB-06 waiting purges"
+  },
+  {
+    "mutant": "absent-direct-grant-unfenced",
+    "result": "killed",
+    "test": "DB-06 an absent direct grant"
+  }
+]

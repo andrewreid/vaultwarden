@@ -1,4 +1,12 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use derive_more::{AsRef, Deref, Display, From};
@@ -64,6 +72,30 @@ pub struct Cipher {
     pub reprompt: Option<i32>,
 }
 
+// OBS-01: payload-free process-local observations. OBS-02 can collect the cumulative
+// counter from the rate-limited warning; restarting the process resets the counter.
+static REVISION_LEAD_TOTAL: AtomicU64 = AtomicU64::new(0);
+static REVISION_LEAD_LAST_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn observe_revision_lead(stored: NaiveDateTime, now: NaiveDateTime) {
+    record_revision_lead(stored.signed_duration_since(now), &REVISION_LEAD_TOTAL, &REVISION_LEAD_LAST_WARNING);
+}
+
+fn record_revision_lead(lead: TimeDelta, observations: &AtomicU64, warning_time: &Mutex<Option<Instant>>) {
+    if lead <= TimeDelta::seconds(1) {
+        return;
+    }
+    let total = observations.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut last = warning_time.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.is_none_or(|previous| previous.elapsed() >= Duration::from_secs(60)) {
+        *last = Some(Instant::now());
+        warn!(
+            "Cipher revision exceeds the local clock by over one second: lead_ms={} revision_lead_total={total}; check clock skew or clock steps",
+            lead.num_milliseconds()
+        );
+    }
+}
+
 /// Whether `data` is a v2 cipher blob, recognized like upstream by a top-level `format_version` key.
 ///
 /// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Core/Vault/Entities/Cipher.cs#L36-L41>
@@ -127,6 +159,62 @@ impl CipherAccessScope {
 
 /// Local methods
 impl Cipher {
+    /// Reload an existing item under its write lock. Call inside the transaction that checks
+    /// access and writes it; an old model must never be upserted after a concurrent deletion.
+    pub(crate) async fn lock(uuid: &CipherId, user: &UserId, conn: &DbConn) -> Result<Option<Self>, Error> {
+        assert!(conn.in_transaction());
+        let cipher = db_run! { conn:
+            mysql, postgresql { ciphers::table.find(uuid).for_update().first::<Self>(conn).optional() }
+            sqlite { ciphers::table.find(uuid).first::<Self>(conn).optional() }
+        }
+        .map_res("Error locking cipher")?;
+        if let Some(cipher) = &cipher {
+            cipher.lock_access(user, conn).await?;
+        }
+        Ok(cipher)
+    }
+
+    /// Hold the rows on which organization access depends until commit. InnoDB already
+    /// serializes the revision scope before any read; SQLite holds its writer lock. PostgreSQL
+    /// uses shared row locks so independent edits do not serialize on a user's entire vault.
+    pub(crate) async fn lock_access(&self, user: &UserId, conn: &DbConn) -> EmptyResult {
+        assert!(conn.in_transaction());
+        #[cfg(postgresql)]
+        if let Some(org) = &self.organization_uuid {
+            db_run! { conn:
+                postgresql {
+                    users_organizations::table.filter(users_organizations::org_uuid.eq(org))
+                        .filter(users_organizations::user_uuid.eq(user))
+                        .select(users_organizations::uuid).for_share().load::<super::MembershipId>(conn)?;
+                    let member_ids = users_organizations::table.filter(users_organizations::org_uuid.eq(org))
+                        .filter(users_organizations::user_uuid.eq(user)).select(users_organizations::uuid);
+                    let group_ids = groups_users::table.filter(groups_users::users_organizations_uuid.eq_any(member_ids))
+                        .select(groups_users::groups_uuid);
+                    groups::table.filter(groups::uuid.eq_any(group_ids)).order(groups::uuid)
+                        .select(groups::uuid).for_share().load::<super::GroupId>(conn)?;
+                    groups_users::table.filter(groups_users::users_organizations_uuid.eq_any(member_ids))
+                        .select((groups_users::groups_uuid, groups_users::users_organizations_uuid))
+                        .for_share().load::<(super::GroupId, super::MembershipId)>(conn)?;
+                    let collection_ids = ciphers_collections::table.filter(ciphers_collections::cipher_uuid.eq(&self.uuid))
+                        .select(ciphers_collections::collection_uuid);
+                    collections::table.filter(collections::uuid.eq_any(collection_ids)).order(collections::uuid)
+                        .select(collections::uuid).for_share().load::<CollectionId>(conn)?;
+                    users_collections::table.filter(users_collections::user_uuid.eq(user))
+                        .filter(users_collections::collection_uuid.eq_any(collection_ids))
+                        .select(users_collections::collection_uuid).for_share().load::<CollectionId>(conn)?;
+                    collections_groups::table.filter(collections_groups::collections_uuid.eq_any(collection_ids))
+                        .select((collections_groups::collections_uuid, collections_groups::groups_uuid))
+                        .for_share().load::<(CollectionId, super::GroupId)>(conn)?;
+                    QueryResult::Ok(())
+                }
+                mysql, sqlite { let _ = conn; Ok(()) }
+            }.map_res("Error locking cipher access")?;
+        }
+        #[cfg(not(postgresql))]
+        let _ = (user, conn);
+        Ok(())
+    }
+
     /// The name is set when the data is saved, since a blob-encrypted cipher has it inside `data`
     pub fn new(atype: i32) -> Self {
         let now = Utc::now().naive_utc();
@@ -571,7 +659,14 @@ impl Cipher {
     }
 
     pub async fn save_row(&mut self, conn: &DbConn) -> EmptyResult {
-        self.updated_at = Utc::now().naive_utc();
+        // The wire revision must change even for two writes in the same millisecond or a slow clock.
+        let now = Utc::now().naive_utc();
+        observe_revision_lead(self.updated_at, now);
+        self.updated_at = now.max(
+            chrono::DateTime::from_timestamp_millis(self.updated_at.and_utc().timestamp_millis() + 1)
+                .expect("cipher revision is in range")
+                .naive_utc(),
+        );
 
         db_run! { conn:
             mysql {
@@ -602,7 +697,7 @@ impl Cipher {
         Ok(users)
     }
 
-    async fn delete_attachment_files(attachments: Vec<Attachment>) -> EmptyResult {
+    pub(crate) async fn delete_attachment_files(attachments: Vec<Attachment>) -> EmptyResult {
         let mut result = Ok(());
         for attachment in attachments {
             result = result.and(attachment.delete_file().await);
@@ -610,7 +705,7 @@ impl Cipher {
         result
     }
 
-    async fn delete_rows(&self, conn: &DbConn) -> Result<(Vec<UserId>, Vec<Attachment>), Error> {
+    pub(crate) async fn delete_rows(&self, conn: &DbConn) -> Result<(Vec<UserId>, Vec<Attachment>), Error> {
         let users = self.revise_users(conn).await?;
         db_run! { conn:
             mysql, postgresql {
@@ -622,7 +717,8 @@ impl Cipher {
         .map_res("Error locking cipher for deletion")?;
         FolderCipher::delete_all_by_cipher(&self.uuid, conn).await?;
         CollectionCipher::delete_all_by_cipher(&self.uuid, conn).await?;
-        let attachments = Attachment::find_by_cipher(&self.uuid, conn).await;
+        let attachments =
+            Attachment::try_find_by_cipher(&self.uuid, conn).await.map_res("Error reading attachments for deletion")?;
         for attachment in &attachments {
             attachment.delete_row(conn).await?;
         }
@@ -650,12 +746,28 @@ impl Cipher {
     /// Purges the organization vault like upstream's `Cipher_DeleteByOrganizationId`: the items stored in a
     /// member's My Items collection are kept, they are only removed from the shared collections. Commit the SQL
     /// changes before deleting attachment files so slow object storage does not hold database locks.
-    pub async fn purge_organization(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
+    pub async fn purge_organization(org_uuid: &OrganizationId, actor: &UserId, conn: &DbConn) -> EmptyResult {
         let attachments = conn
-            .transaction(RevisionScope::organization(org_uuid, &[]), async || {
-                let mut attachments = Vec::new();
+            .transaction(RevisionScope::organization(org_uuid, std::slice::from_ref(actor)), async || {
+                if !Membership::lock_by_user_and_org(actor, org_uuid, conn).await?.is_some_and(|member| {
+                    member.status == MembershipStatus::Confirmed as i32 && member.atype == super::MembershipType::Owner
+                }) {
+                    err!("You don't have permission to purge the organization vault")
+                }
+                let mut selected = Self::find_by_org(org_uuid, conn).await;
+                selected.sort_by(|a, b| a.uuid.as_ref().cmp(b.uuid.as_ref()));
+                let mut ciphers = Vec::with_capacity(selected.len());
+                for selected in selected {
+                    if let Some(cipher) = Self::lock(&selected.uuid, actor, conn).await?
+                        && cipher.organization_uuid.as_ref() == Some(org_uuid)
+                    {
+                        ciphers.push(cipher);
+                    }
+                }
+                // Read My Items assignments only after item locks protect their collection changes.
                 let my_items = CollectionCipher::find_my_items_by_org(org_uuid, conn).await;
-                for cipher in Self::find_by_org(org_uuid, conn).await {
+                let mut attachments = Vec::new();
+                for cipher in ciphers {
                     if !my_items.contains_key(&cipher.uuid) {
                         let (_, files) = cipher.delete_rows(conn).await?;
                         attachments.extend(files);
@@ -1603,6 +1715,21 @@ mod tests {
     use super::*;
     use crate::db::test_db;
     use diesel::connection::SimpleConnection;
+
+    #[test]
+    fn revision_lead_observations_are_counted_and_warnings_are_rate_limited() {
+        // Independent observations keep this proof isolated from concurrent clock-skew model tests.
+        let total = AtomicU64::new(0);
+        let warning_time = Mutex::new(None);
+        record_revision_lead(TimeDelta::seconds(1), &total, &warning_time);
+        assert_eq!(total.load(Ordering::Relaxed), 0);
+        record_revision_lead(TimeDelta::seconds(2), &total, &warning_time);
+        let first = *warning_time.lock().unwrap();
+        assert!(first.is_some());
+        record_revision_lead(TimeDelta::days(1), &total, &warning_time);
+        assert_eq!(total.load(Ordering::Relaxed), 2);
+        assert_eq!(*warning_time.lock().unwrap(), first);
+    }
 
     #[test]
     fn deleting_cipher_removes_archives() {

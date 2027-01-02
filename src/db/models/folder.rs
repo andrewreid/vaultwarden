@@ -134,6 +134,40 @@ impl Folder {
         .await
     }
 
+    pub(crate) async fn lock(uuid: &FolderId, user: &UserId, conn: &DbConn) -> Result<Option<Self>, crate::Error> {
+        assert!(conn.in_transaction());
+        db_run! { conn:
+            postgresql {
+                folders::table.filter(folders::uuid.eq(uuid)).filter(folders::user_uuid.eq(user))
+                    .for_share().first::<Self>(conn).optional()
+            }
+            mysql, sqlite {
+                folders::table.filter(folders::uuid.eq(uuid)).filter(folders::user_uuid.eq(user))
+                    .first::<Self>(conn).optional()
+            }
+        }
+        .map_res("Error locking folder")
+    }
+
+    pub(crate) async fn lock_for_update(
+        uuid: &FolderId,
+        user: &UserId,
+        conn: &DbConn,
+    ) -> Result<Option<Self>, crate::Error> {
+        assert!(conn.in_transaction());
+        db_run! { conn:
+            mysql, postgresql {
+                folders::table.filter(folders::uuid.eq(uuid)).filter(folders::user_uuid.eq(user))
+                    .for_update().first::<Self>(conn).optional()
+            }
+            sqlite {
+                folders::table.filter(folders::uuid.eq(uuid)).filter(folders::user_uuid.eq(user))
+                    .first::<Self>(conn).optional()
+            }
+        }
+        .map_res("Error locking folder")
+    }
+
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
         Self::try_find_by_user(user_uuid, conn).await.expect("Error loading folders")
     }

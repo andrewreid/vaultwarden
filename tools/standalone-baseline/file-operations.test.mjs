@@ -359,7 +359,8 @@ test("FIL-01 file Send reservation, upload, counted grants and validity windows"
 
     const remove = () => owner.call("DELETE", sendPath(send.id));
     const deleted = await observe(owner, hub, () => store ? store.whilePaused("DELETE", key, remove, async () => {
-        assert.equal((await ownerSend()).file.id, file, "Send SQL row remains visible during object deletion");
+        expectStatus(await owner.call("GET", sendPath(send.id)), 404);
+        // SQL withdrawal commits before potentially slow object cleanup.
         assert.equal(await fixture.bytes(key), CONTENT);
         assert.deepEqual(await messages(owner, hub), []);
     }) : remove(), [TYPE.sendDelete]);
@@ -694,8 +695,8 @@ test("FIL-01 storage faults leave reservations or orphaned objects", {
     assert.equal(await bytes(attachmentKey(orgCipher.id, orgFile)), CONTENT, "retry cannot find the orphan");
 
     const failedSendObjectDelete = await observe(owner, hub, () => fault("DELETE", sendKey(send), 403,
-        () => owner.call("DELETE", sendPath(send.id))), [TYPE.sendDelete]);
-    expectStatus(failedSendObjectDelete, 200);
+        () => owner.call("DELETE", sendPath(send.id))), []);
+    expectStatus(failedSendObjectDelete, 400);
     expectStatus(await owner.call("GET", sendPath(send.id)), 404);
     assert.equal(await bytes(sendKey(send)), CONTENT);
     assert.equal(expectStatus(await download(recorder, sendGrant.url), 200), CONTENT);
@@ -744,16 +745,16 @@ test("FIL-01 rollback and SQL failure after byte deletion", sqlite, async (t) =>
 
     db.exec("CREATE TRIGGER fail_send BEFORE DELETE ON sends BEGIN SELECT RAISE(ABORT, 'FIL-01 SQL fault'); END");
     const sendResult = await observe(owner, hub, () => owner.call("DELETE", sendPath(send.id)), []);
-    expectStatus(sendResult, 400);
+    expectStatus(sendResult, 503);
     expectStatus(await owner.call("GET", sendPath(send.id)), 200);
-    assert.equal(await bytes(sendKey(send)), null, "Send bytes went away before its row delete failed");
-    expectStatus(await download(recorder, sendGrant.url), 404);
+    assert.equal(await bytes(sendKey(send)), CONTENT, "Send rollback preserves bytes");
+    expectStatus(await download(recorder, sendGrant.url), 200);
     db.exec("DROP TRIGGER fail_send");
     expectStatus(await observe(owner, hub, () => owner.call("DELETE", sendPath(send.id)), [TYPE.sendDelete]), 200);
 
     db.exec("CREATE TRIGGER fail_cipher BEFORE DELETE ON ciphers BEGIN SELECT RAISE(ABORT, 'FIL-01 SQL fault'); END");
     const orgResult = await observe(owner, hub, purge, []);
-    expectStatus(orgResult, 400);
+    expectStatus(orgResult, 503);
     expectStatus(await getAttachment(owner, cipher.id, attachment), 200);
     assert.equal(await bytes(attachmentKey(cipher.id, attachment)), CONTENT, "purge rollback preserves the bytes");
     expectStatus(await download(recorder, attachmentGrant.url), 200);
@@ -787,15 +788,18 @@ test("FIL-01 scheduled purge of file Sends and trashed attachments", sqlite, asy
     const dueSend = async () => {
         backdate.run(due.id);
         await until("the scheduler deletes the due Send", () => !findSend.get(due.id));
+        await until("the scheduler removes the due Send bytes", async () => (await bytes(sendKey(due))) === null);
     };
     if (store) {
         await store.whilePaused("DELETE", sendKey(due), dueSend, async () => {
-            expectStatus(await owner.call("GET", sendPath(due.id)), 200);
+            expectStatus(await owner.call("GET", sendPath(due.id)), 404);
             assert.equal(await bytes(sendKey(due)), CONTENT);
         });
         await store.fail("DELETE", sendKey(orphanSend), 403, async () => {
             backdate.run(orphanSend.id);
             await until("the scheduler removes the Send despite the object delete failure", () => !findSend.get(orphanSend.id));
+            await until("the scheduler attempts the failing object deletion", () => store.requests.some(({ operation, key, status }) =>
+                operation === "DELETE" && key === sendKey(orphanSend) && status === 403));
         });
         await store.fail("DELETE", attachmentKey(orphanCipher.id, orphanFile), 500, async () => {
             backdateTrash.run(orphanCipher.id);

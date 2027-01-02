@@ -1,16 +1,18 @@
 {
   "sendDelete": {
-    "status": 400,
+    "status": 503,
     "headers": {
       "cache-control": "no-cache, no-store, max-age=0",
-      "content-type": "application/json"
+      "content-type": "application/json",
+      "retry-after": "5"
     }
   },
   "orgPurge": {
-    "status": 400,
+    "status": 503,
     "headers": {
       "cache-control": "no-cache, no-store, max-age=0",
-      "content-type": "application/json"
+      "content-type": "application/json",
+      "retry-after": "5"
     }
   }
 }

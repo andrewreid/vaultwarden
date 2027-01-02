@@ -85,6 +85,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: tools/fault-environment/run.sh auth-state
 
+      - name: Compound vault mutations across replicas
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: tools/fault-environment/run.sh compound
+
       - name: Interrupt Compose startup
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |

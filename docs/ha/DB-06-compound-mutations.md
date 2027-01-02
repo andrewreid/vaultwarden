@@ -1,0 +1,282 @@
+# DB-06 Protect compound vault mutations
+
+DB-06 extends DB-04's `DbConn::transaction` and `RevisionScope`. SQL companions and revisions commit together;
+external events, notifications and object operations follow the outer commit. No schema or dependency changes.
+The key rotation handler is unchanged and remains owned by DB-05.
+
+## Inventory and boundaries
+
+The inventory starts at DB-04 on `origin/main`, before this package.
+
+| Operation | DB-04 boundary | DB-06 boundary and contention checks |
+|---|---|---|
+| Personal cipher create | One transaction for cipher, attachment metadata, folder, favorite, archive and revisions | Retained; folder validation and ownership checks run inside it. A failed companion rolls back the cipher. |
+| Cipher update, including attachment keys/names, folder and favorite | Writes atomic; existence, access and stale-revision checks outside the transaction | Lock and reload the cipher, protect its authorization rows, then validate and write in the same transaction. A missing or trashed cipher is rejected. |
+| Create/share/move to organization | Each item atomic, including its collection links | Existing items are locked and reloaded; destination membership, collection and grant rows are protected through commit. Quota rejection rolls back sharing. |
+| Bulk share | Each individual share committed separately | One outer transaction for the batch; all item locks acquired in UUID order. Per-item events follow the batch commit; one existing general sync hint follows them. |
+| Collection assignment on an existing cipher | One transaction, including revisions | Lock the cipher before its authorization and assignment checks; protect destination collections and grants. |
+| Personal folder/favorite partial update | Writes atomic; checks before the transaction | Locked existence/access and folder checks join the writes. |
+| Bulk folder move | Writes atomic; selection and folder validation outside | Reload and authorize every item and validate the destination inside the transaction. A missing/inaccessible item rolls back the whole request. |
+| Personal import | One transaction for all folders, ciphers, relationships and revisions | Retained. Imported data validation still precedes the transaction; row-dependent checks join it. |
+| Organization import | One transaction; membership taken from an earlier request guard | Reload and hold confirmed membership in the transaction. Lock existing destination collections and grants before recomputing import, Manage and collection-creation authority. |
+| Attachment reservation, correction and direct deletion | Row plus revisions atomic; checks before that boundary | Lock the parent before loading attachment metadata and checking access. A disappeared v2 reservation cannot be reinserted by an upload size correction. Delete rows/revise first; remove bytes after commit. |
+| Single cipher trash/restore/hard delete | Each item and revisions atomic; old model checked before the boundary | Lock/reload, check current deletion or restore authority, change rows and revisions in one transaction. Hard deletion returns byte cleanup work from the transaction. |
+| Bulk trash/restore/hard delete/archive/unarchive | Each item committed separately | Shared SQL coordinator applies all items or none. Locks are sorted/deduplicated. Bytes, events and existing notification types remain after commit. |
+| Personal purge | Cipher and folder deletes committed separately | All cipher, attachment/link, folder and revision changes commit in one transaction; selected items are locked and their current personal ownership rechecked. Attachment bytes are removed afterwards. |
+| Organization purge | Already one SQL transaction, bytes afterwards | Hold and recheck confirmed owner authority in that transaction; lock selected items before reading My Items assignments. Bytes still follow commit. |
+| Folder edit/deletion | Folder, links and revision already atomic; edit loaded an old model | Reload under the folder write lock before renaming or deleting; shared assignment locks prevent using a removed folder. A waiting rename cannot reinsert a deleted folder. |
+| Send create/reservation | Save and owner revision atomic (PostgreSQL CTE or transaction) | Policy and reservation checks join an outer transaction. |
+| Send edit / password removal | Save atomic but old model could overwrite a count or recreate a removed Send | Lock/reload in the write transaction. `access_count` is excluded from update changesets; only the conditional increment changes an existing count. |
+| Counted Send access | Conditional count+revision atomic; earlier validity/content reads outside | Reload under the Send row lock. Recheck current validity and file ID before consumption; the increment also predicates disabled, expiration and deletion state. |
+| Send deletion | Send+OTP rows atomic; file bytes removed before SQL | Commit Send+OTP deletion and owner revision first, then remove bytes. Object failure is returned. |
+| Organization and collection creation | Organization/membership/collection or collection/grants committed separately | One outer transaction for the related rows and revisions. The creation event follows commit. |
+
+## Conflict and authorization contract
+
+For existing cipher edits and shares carrying a parseable `lastKnownRevisionDate`, compare the client and freshly
+loaded server timestamp **at millisecond precision for equality**. The former whole-second tolerance could accept
+both rapid edits. Each successful row save now advances its wire millisecond, even when the process clock is behind
+the stored value. This is a logical counter with a one-millisecond minimum step, not a sleep under database locks.
+There is no finite theoretical bound on its lead: from the last time the clock caught up, the lead is bounded by the
+number of saves to that cipher in milliseconds, less elapsed time, plus writer clock differences. The lead decays
+when writes slow below 1,000 per second; sustained rates above 1,000 saves per second on one cipher are outside the
+supported workload. A clock step backwards can also create a lead until wall time catches up. Writes are not rejected
+or clamped, since either can defeat monotonic conflict detection.
+
+A stored revision more than one second ahead of the local clock increments the process-local
+`revision_lead_total` observation counter. At most once per 60 seconds the warning logs the lead and cumulative count,
+without item IDs, users or payloads. It counts save attempts, including attempts later rolled back, rather than committed writes.
+Restart resets this counter; it is currently available through that warning,
+not a metrics endpoint. OBS-02 owns exporting it, and DB-07/AVL-03 own consuming the skew signal. Unit tests cover the
+threshold and rate limit. Baseline tests cover a rapid burst, clock catch-up after a pause, and continued writes with
+a far-future stored revision.
+
+Collection-bearing cipher hints use the later of wall time and the cipher revision plus one **wire millisecond**.
+Their timestamp must remain strictly newer after JavaScript Date parsing, including when the cipher is ahead of the
+clock. Notification types, recipients, order and post-commit timing are unchanged; no general revision-floor mechanism
+was introduced.
+Two edits from the same revision serialize on the cipher: one commits, the other gets HTTP 400
+with the existing out-of-date/resync message. A client can resync and submit a new edit. No edit is replayed by the
+server. Imports ignore supplied old item revisions because they create new IDs. Omitted or malformed revisions retain
+the legacy unconditional-edit behavior; valid concurrent blind edits serialize with the later writer winning.
+
+A mutation first takes its cipher row lock, then protects the rows its authorization reads. On PostgreSQL these are
+shared row locks on the actor's membership, group memberships and groups, and the item's collections and direct/group
+grants. Destination collections receive the same protection. A missing direct grant needs more than an existing-row lock:
+inserting a direct read-only grant overrides group-derived write access. `CollectionUser::save` takes the target
+user's organization membership in `FOR NO KEY UPDATE` mode on PostgreSQL before insertion. It conflicts with the
+authorization's membership `SHARE` lock even when the direct grant does not exist, leaving unrelated members independent. A two-connection/proxy test pauses the bulk-access request after
+its earlier collection save, holds a group-authorized cipher edit at its write, and observes that the new direct grant
+waits until that edit commits. The next edit is refused. Reads after waiting see current committed rows at READ
+COMMITTED. Revocation that commits first is observed and denied; a mutation that already holds the required grants
+commits before a conflicting revocation can commit. Hard deletion removes the parent before an old edit can reload it.
+Soft deletion leaves a trashed parent and edits refuse it. Restoring is a separate, authorized mutation.
+
+SQLite uses DB-04's `BEGIN IMMEDIATE` writer lock. InnoDB keeps DB-04's ordered user-scope prelock before the first
+mutation read. `RevisionScope::Ciphers` resolves the union of owners, organization members and actor for mixed-item
+batches, preserving the prelock order rather than acquiring scopes item by item. PostgreSQL has no new user-wide
+prelock: the specific item and authorization rows express these invariants. Deadlocks and lock timeouts are possible
+when different operation classes take different row orders; the whole transaction rolls back and returns IAM-04's
+HTTP 503, `Retry-After: 5`, `{"error":"temporarily_unavailable"}`. The shared transaction boundary reuses that typed
+classification, preserving validation and other established permanent-error statuses. There is no automatic retry
+of a mutation or an uncertain commit. DB-04's bounded pre-write scope-growth retry is unchanged.
+
+## Sends and bytes
+
+The Send row lock covers the current content and lifetime checks through counted access. The SQL increment itself
+also checks the maximum and validity, so direct model callers cannot count an old disabled/expired/deleted snapshot.
+The increment uses the stored count, not the in-memory count. The update changeset used by owner edits and account rotation never overwrites
+an existing row's count. DB-05 owns the rotation transaction and its existence fence. One-use text access and file URL grants consume at most one use; a failed URL generation after
+commit can consume it without delivering a usable URL, as before. Token issuance does not consume a use. Existing
+recipient access tokens keep their established lifetime.
+
+Attachment SQL rollback leaves previously stored bytes unchanged. Reservations still precede upload: a crash after
+reservation commit but before storing bytes leaves a detectable reserved row without bytes. A crash after writing
+bytes while another transaction deletes the row can leave orphaned bytes. Hard delete/purge/Send delete first withdraw
+new row-based access, then remove bytes. If SQL rolls back, cleanup never starts; if the process dies after commit,
+or object removal fails, unreferenced bytes can remain. Previously issued download URLs retain their existing expiry.
+Concurrent byte writes to the same reservation are not serialized by the completed metadata transaction.
+No object store, mail, push or notification call is made inside these SQL transaction bodies. Durable byte cleanup,
+reservation completion state and orphan reconciliation remain FIL-03/FIL-04 work; no SQL transaction can roll object
+storage back.
+
+## Compatibility
+
+* Cipher revision checks use exact wire milliseconds, replacing the permissive two-second window. Concurrent clients
+  with stale revisions must resync. Clients that omit a revision retain serialized unconditional edits.
+* Editing a trashed cipher is rejected until it is restored.
+* Bulk operations are all or nothing, including invalid or inaccessible item IDs. The old personal move route could
+  move a subset and then return an error; it now leaves the entire batch unchanged. Duplicate item IDs are applied once. Bulk result ordering follows UUID
+  lock order where the old JSON set already supplied no stable order.
+* SQL outages and transient contention at these shared transaction boundaries return the IAM-04 503 shape instead
+  of a misleading 400. SQLite's unknown storage errors retain IAM-04's conservative temporary classification.
+* File Send cleanup failure is reported after its SQL deletion, rather than ignored. A rollback preserves its bytes.
+* Ordinary success payloads, notification types, Send token lifetimes and database selection are unchanged. No public
+  provider selector, migration, new dependency or protected configuration file was introduced.
+
+No migration is needed. The contention contract requires every active writer to run this package; an older writer
+can still check a stale model before its write and overwrite a newer edit. Rollback restores that earlier behavior.
+An older binary can also replace a future logical cipher date with wall time, causing clients holding the newer date
+to ignore older item hints until full sync. Inspect the skew warning before rollback and account for client resync;
+there is no automatic data repair or timestamp rewrite on upgrade or downgrade.
+
+## Evidence
+
+Tests use synthetic accounts and isolated harness databases. `compound-mutations.test.mjs` runs on SQLite,
+PostgreSQL and MySQL/MariaDB. Row-specific triggers fail a write after earlier companions have been written. The test
+asserts the original cipher, attachment key/name, folder, favorite, revisions and import/collection rows, then removes
+the trigger. Other tests race two client revisions, owner edits against recipient Send increments, one-use requests,
+and deletion against edits. PostgreSQL's `compound-races.test.mjs` deterministically holds an edit before its lock,
+commits deletion or membership/direct/group revocation, and then verifies the waiting edit is rejected.
+The purge probe also holds the row-dependent lock, commits a change of item ownership or owner status, and checks
+that purge uses current authority while preserving the excluded rows.
+
+DB-01's existing PostgreSQL proxy suite cuts each recorded statement, including COMMIT, on own edits, shared edits
+with overlapping grants and deletion. It also cuts compound attachment edits, imports and organization/collection
+creation. File Send interruption now asserts that SQL rollback preserves bytes. Counted-access interruption proves
+that losing a statement before COMMIT rolls back the count, while losing the COMMIT acknowledgement leaves it consumed.
+
+`tools/fault-environment/run.sh compound` starts two replicas against one PostgreSQL database. A trigger pauses a
+compound edit after its cipher/folder writes and inside the favorite statement; the test kills its application process
+and database session, then reconciles the pre-recorded ambiguous operation against the other replica. It restarts the
+process, races two edits across replicas, and races one-use Send access across both replicas.
+
+### Commands and results
+
+Local runs used macOS arm64, Node.js 24.15.0, Rust 1.100.1 (Homebrew), synthetic accounts and Apple `container`
+for one database at a time (2 CPU / 2 GiB per database). Harness images were PostgreSQL 18.7, MySQL 9.7.4 and MariaDB 12.3.3; SQLite used the system-linked backend. Build environment:
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=4
+export PQ_LIB_DIR=/opt/homebrew/opt/libpq/lib
+export MYSQLCLIENT_LIB_DIR=/opt/homebrew/opt/mariadb-connector-c/lib MYSQLCLIENT_VERSION=3.4.8
+```
+
+| Check | Result |
+|---|---|
+| `cargo test --features sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode` | 281 unit tests and 41 integration tests passed; 7 opt-in unit tests ignored. |
+| `cargo test --features sqlite,mysql,postgresql` | 273 unit tests and 41 integration tests passed; 7 opt-in unit tests ignored. |
+| `cargo test --features sqlite` | 253 unit tests and 38 integration tests passed; 2 opt-in unit tests ignored. |
+| `cargo test --features mysql` | 204 unit tests and 22 integration tests passed; 2 opt-in unit tests ignored. |
+| `cargo test --features postgresql` | 220 unit tests and 23 integration tests passed; 6 opt-in unit tests ignored. |
+| `cargo clippy --workspace --all-targets --features sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode` | Passed without warnings. |
+| `cargo fmt --all -- --check`, `shellcheck tools/fault-environment/run.sh`, targeted `typos` | Passed. |
+| Full, before final import lock: `VW_BASELINE_BIN=<built binary> VW_CONTAINER_RUNTIME=apple tools/standalone-baseline/run.sh sqlite` | 111 passed, 33 platform/opt-in skips; zero failures. |
+| Full, before final import lock: `VW_BASELINE_BIN=<built binary> VW_CONTAINER_RUNTIME=apple tools/standalone-baseline/run.sh postgresql` | 260 passed, 27 platform/opt-in skips; zero failures in 243 seconds. Includes every-statement interruptions and committed-reply loss. |
+| Full, before final import lock: `VW_BASELINE_BIN=<built binary> VW_CONTAINER_RUNTIME=apple tools/standalone-baseline/run.sh mysql` | 112 passed, 32 platform/opt-in skips; zero failures. |
+| Full, before final import lock: `VW_BASELINE_BIN=<built binary> VW_CONTAINER_RUNTIME=apple tools/standalone-baseline/run.sh mariadb` | 112 passed, 32 platform/opt-in skips; zero failures. |
+| Final binary: `tools/standalone-baseline/run.sh <backend> --test-name-pattern=DB-06` on each of the four backends | Seven portable DB-06 cases passed on each backend, plus five PostgreSQL-specific cases; zero failures. |
+| Final S3 binary: `VW_BASELINE_FILE_STORAGE=s3 tools/standalone-baseline/run.sh sqlite` | Seven file cases passed; one backend-specific case skipped; zero failures. |
+| Final S3 binary: `VW_BASELINE_FILE_STORAGE=s3 tools/standalone-baseline/run.sh mysql --test-name-pattern="DB-04 organization purge"` | Passed: member login and folder write complete while S3 cleanup is paused (180 ms / 10 ms). This existing probe is MySQL-specific; the PostgreSQL selection skips it. |
+| `tools/fault-environment/run.sh compound` with the final binary and Apple runtime | Passed: killed writer, unchanged rows on B, cross-replica 200/400 edit conflict, 200/404 one-use Send, count 1. |
+
+The feature tests used the development profile with debug information disabled; their feature sets match CI.
+They did not rerun the CI Linux/MSRV toolchain matrix locally. The `iam06` suite was not run.
+
+The full local four-backend results above used the binary before the final organization-import destination lock.
+After that last change, the final binary passed the focused `DB-06` baseline suite on all four backends, including a
+new deterministic import-authority revocation test on PostgreSQL. The final Rust feature matrix, S3 checks and
+compound fault scenario also use the final source. CI's complete four-backend matrix on the pushed head must pass as the
+final complete-matrix evidence; local pre-change results are not claimed as a final-head full run.
+
+### Client revision audit
+
+The audit read Bitwarden clients commit
+[`625c544e50d43e92ac57b0a162b49cd07e67bed5`](https://github.com/bitwarden/clients/commit/625c544e50d43e92ac57b0a162b49cd07e67bed5).
+It did not run a real client. The client [copies the stored cipher revision into its edit request](https://github.com/bitwarden/clients/blob/625c544e50d43e92ac57b0a162b49cd07e67bed5/libs/common/src/vault/models/request/cipher.request.ts#L59),
+so UTC/offset normalization and exact wire-millisecond comparison allow a fresh round trip. A valid revision that
+becomes stale still requires resync. [Cipher hints are ignored when the local revision is greater than or equal to the hint](https://github.com/bitwarden/clients/blob/625c544e50d43e92ac57b0a162b49cd07e67bed5/libs/common/src/platform/sync/core-sync.service.ts#L155).
+The collection-hint test captures the actual websocket frame and compares parsed milliseconds, including a stored
+revision one day ahead. It does not weaken the existing BUS-01 strict-newer assertion.
+
+The client [samples local time at full-sync start and stores that time on completion](https://github.com/bitwarden/clients/blob/625c544e50d43e92ac57b0a162b49cd07e67bed5/libs/common/src/platform/sync/default-sync.service.ts#L144),
+and [compares only the account revision with its last-sync watermark](https://github.com/bitwarden/clients/blob/625c544e50d43e92ac57b0a162b49cd07e67bed5/libs/common/src/platform/sync/default-sync.service.ts#L260).
+A future cipher or hint timestamp alone does not advance that watermark or create a full-sync loop. DB-04's separate
+account-revision clock-skew limit remains. This is a source audit, not client interoperability qualification.
+
+### Query and concurrency observations
+
+The committed round-trip snapshots retain one commit per SQL mutation. Personal create/edit/folder/favorite totals
+remain 16 / 19 / 24 warm round trips. Shared edits cost 38 instead of DB-04's 27, independent of the measured 2 or 11
+recipients: the added queries hold membership, group and collection authority through commit and reread the affected
+audience. This is a PostgreSQL standalone cost of the narrower row-lock design. It avoids a new user-wide prelock but
+is not a remote-latency budget pass. Attachment reservation is 14 instead of 12 round trips; a checked upload is 11
+instead of 8. File Send reservation is 8 instead of 6; a counted grant is 6 instead of 3. BEGIN/COMMIT and the fresh
+locked reads account for those differences. Byte transfer still runs outside the transaction.
+
+DB-04's one-account and concurrent-actor probes passed with zero failures. In the full PostgreSQL run, same-account
+favorite edits achieved 1,030 requests/s and alternating shared/personal edits 743 requests/s; organization creates
+achieved 317 requests/s and mixed organization creates/edits 376 requests/s. These are finite local functional-load
+samples, with other local work in progress, not latency or capacity qualifications.
+
+### Deliberate mutation tests
+
+`python3 tools/standalone-baseline/compound-mutants.py` applies, builds and tests one changed production source at a
+time, restores exact source bytes and rebuilds production afterwards. MySQL/PostgreSQL client library build settings
+above are needed on this machine. Eighteen compiled mutants were written and killed; zero survivors. Initial
+compile-only failures were corrected and rerun and are not counted as kills. The mutant campaign predates only the final import destination lock; its killing tests were rerun positively in
+the final feature and focused suites. Machine-readable results are in
+[`compound-mutants.results.json`](../../tools/standalone-baseline/compound-mutants.results.json).
+
+| Mutant | Killing test |
+|---|---|
+| `ignore-stale-revision` | `cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew` |
+| `second-resolution-conflicts` | `cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew` |
+| `clock-may-regress` | `cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew` |
+| `edit-overwrites-count` | `stale_send_models_cannot_lose_counts_or_consume_invalid_sends` |
+| `disabled-counted` | `stale_send_models_cannot_lose_counts_or_consume_invalid_sends` |
+| `expired-counted` | `stale_send_models_cannot_lose_counts_or_consume_invalid_sends` |
+| `deleted-counted` | `stale_send_models_cannot_lose_counts_or_consume_invalid_sends` |
+| `stale-counter-increment` | `stale_send_models_cannot_lose_counts_or_consume_invalid_sends` |
+| `one-extra-use` | `stale_send_models_cannot_lose_counts_or_consume_invalid_sends` |
+| `ignore-maximum` | `Send use is at most once` |
+| `skip-folder-companion` | `compound create and edit` |
+| `edit-trashed-item` | `revocation and deletion fence later edits` |
+| `bulk-no-transaction` | `bulk deletion restoration` |
+| `skip-favorite-companion` | `compound create and edit` |
+| `skip-attachment-metadata` | `compound create and edit` |
+| `absent-direct-grant-unfenced` | `an absent direct grant cannot revoke a group edit past its authorization` |
+| `purge-stale-personal-owner` | `waiting purges use current ownership and owner authority` |
+| `purge-revoked-owner` | `waiting purges use current ownership and owner authority` |
+
+
+## Known limits and hand-offs
+
+A follow-up to IAM-04 must make **legacy cipher permission reads** uniformly return the storage-outage response.
+The new locking queries return typed errors, but existing wrappers below can still turn a connection cut into a
+panic/HTTP 500 or a permission-style HTTP 400 instead of HTTP 503. DB-06 deliberately leaves that read-helper API
+refactor to that follow-up; it does not claim uniform outage classification for every legacy read.
+
+| Existing authoritative helper | Failure behavior and why it does not supply an access grant |
+|---|---|
+| `Cipher::get_user_collections_access_flags`, `Cipher::get_group_collections_access_flags` | `expect` panics on failed SQL; no permission result is returned. |
+| `Cipher::is_in_full_access_org` → `Membership::find_confirmed_by_user_and_org` | An error becomes `None`, removing this full-access candidate. Later grant reads either prove an independent grant or fail; a lost connection cannot commit a write. |
+| `Cipher::is_in_full_access_group` → `Group::is_in_full_access_group` | An error becomes `false`, removing the group-wide grant. |
+| `Cipher::is_my_items_only` / `Cipher::is_personal_to_another_member` → `CollectionCipher::find_my_items_owners_if_only` | Failed SQL panics; it is never interpreted as "not personal". |
+| `Collection::is_writable_by_user`, `Collection::find_by_uuid_and_org` | Empty/absent results remove the destination collection or its write grant and can yield an invalid-collection/permission refusal. |
+| `Cipher::get_collections`, `Cipher::get_admin_collections`, `Cipher::get_accessible_collections` | Legacy empty fallbacks can hide the failed read; subsequent required SQL or COMMIT on the lost connection fails. |
+| `Attachment::find_by_id`, `Favorite::is_favorite` | A failed read becomes missing/false. An attachment lookup can refuse the operation or be skipped as missing; later SQL/revision flush/COMMIT still fails on the lost connection. |
+| `Folder::find_by_user`, `Cipher::find_owned_by_user`, `Cipher::find_by_org` | Legacy loading helpers panic on failed SQL; they supply import/purge inputs, not grants. |
+
+`compound-races.test.mjs` cuts the connection at the direct/group grant projection, full-access membership, full-access
+group and My Items-owner reads inside a real edit. It requires a failing response, unchanged name and item revision,
+unchanged member revision, and no folder/favorite change. The existing every-statement proxy tests additionally cut
+own/shared edits after writes and require original rows and revisions. Error returns roll back at `transaction_then`;
+a panic or cancelled request drops `DbConn`, whose existing cleanup rolls back the open connection before pool reuse.
+A failed connection cannot execute or acknowledge COMMIT. These are fail-closed/atomicity results, not a claim that
+legacy error statuses meet IAM-04. No new production database-result `expect` or `unwrap` was introduced.
+
+The following missed-hint paths predate DB-06: single folder move, archive/unarchive, and direct attachment
+reservation/deletion call `send_cipher_update` with `collection_uuids = None` and unchanged `cipher.updated_at`.
+The pinned client's `>=` comparison above can ignore these hints; another logged-in device then does not refresh
+that item until its next full sync. This conclusion comes from reading client source, not running a real client.
+BUS-05 or a BUS-01 follow-up owns the correction. BUS-04 owns transport across replicas, not these hint semantics.
+The unchanged pre-commit/account-sync timing gap is documented in [DB-04](DB-04-revisions-with-data.md):
+a sync starting after the assigned revision but before COMMIT may read old data and retain a later local watermark.
+
+DB-05 owns key rotation and its account-version fence; `accounts.rs` is untouched. BUS-04 owns notification transport
+and member-removal notification ordering; the DB-01 member-removal fixture remains at its current behavior here. FIL-03
+owns durable incomplete upload/delete recovery. DB-07 owns failover, authority and connection retirement. DB-04's
+statement-based InnoDB isolation, revision clock-skew and membership-prelock performance limits remain as documented
+there; this package does not change transaction isolation or binary logging configuration. These tests establish
+standalone SQL behavior and the specified two-replica scenarios, not a failover or multisite release gate.

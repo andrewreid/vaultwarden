@@ -23,8 +23,8 @@ use crate::{
         models::{
             Archive, Attachment, AttachmentId, Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher,
             CollectionGroup, CollectionId, CollectionUser, CustomPermission, EventType, Favorite, Folder, FolderCipher,
-            FolderId, Group, KeyId, Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType,
-            Send, User, UserId, access_rank, is_data_blob_encrypted,
+            FolderId, Group, KeyId, Membership, MembershipStatus, OrgPolicy, OrgPolicyType, OrganizationId,
+            RepromptType, Send, User, UserId, access_rank, is_data_blob_encrypted,
         },
     },
     error::{Error, MapResult},
@@ -587,10 +587,10 @@ async fn validate_cipher_update(
     if ut != UpdateType::None
         && let Some(dt) = &data.last_known_revision_date
     {
-        match NaiveDateTime::parse_from_str(dt, "%+") {
+        match chrono::DateTime::parse_from_rfc3339(dt).map(|date| date.naive_utc()) {
             // ISO 8601 format
             Err(err) => warn!("Error parsing LastKnownRevisionDate '{}': {err}", dt.escape_debug()),
-            Ok(dt) if cipher.updated_at.signed_duration_since(dt).num_seconds() > 1 => {
+            Ok(dt) if cipher.updated_at.and_utc().timestamp_millis() != dt.and_utc().timestamp_millis() => {
                 err!("The client copy of this cipher is out of date. Resync the client and try again.")
             }
             Ok(_) => (),
@@ -605,7 +605,12 @@ async fn validate_cipher_update(
     }
 
     if let Some(folder_id) = &data.folder_id
-        && Folder::find_by_uuid_and_user(folder_id, &headers.user.uuid, conn).await.is_none()
+        && (if conn.in_transaction() {
+            Folder::lock(folder_id, &headers.user.uuid, conn).await?
+        } else {
+            Folder::find_by_uuid_and_user(folder_id, &headers.user.uuid, conn).await
+        })
+        .is_none()
     {
         err!("Invalid folder", "Folder does not exist or belongs to another user");
     }
@@ -682,47 +687,54 @@ async fn save_cipher_data(
     data.validate_content(is_blob)?;
     data.validate_type_data(is_blob)?;
     let is_new = cipher.user_uuid.is_none() && cipher.organization_uuid.is_none();
-    validate_cipher_update(cipher, &data, headers, conn, ut).await?;
-
-    if cipher.organization_uuid.is_some() && cipher.organization_uuid != data.organization_id {
-        err!("Organization mismatch. Please resync the client before updating the cipher")
-    }
-
-    // Check if this cipher is being transferred from a personal to an organization vault
     let transfer_cipher = cipher.organization_uuid.is_none() && data.organization_id.is_some();
-
-    if let Some(org_id) = data.organization_id.take() {
-        match Membership::find_confirmed_by_user_and_org(&headers.user.uuid, &org_id, conn).await {
-            None => err!("You don't have permission to add item to organization"),
-            Some(member) => {
-                // A non-empty list of collections implies the caller already validated the user's write
-                // access to them, so we can move the cipher into the organization on that basis.
-                // Write access to the cipher itself only counts when it already belongs to this organization.
-                if shared_to_collections.as_ref().is_some_and(|cols| !cols.is_empty())
-                    || member.can_edit_any_collection()
-                    || (allow_unassigned_org_import
-                        && member.has_custom_permission(CustomPermission::AccessImportExport))
-                    || (!transfer_cipher
-                        && cipher.is_write_accessible_to_user(&headers.user.uuid, CipherAccessScope::User, conn).await)
-                {
-                    cipher.organization_uuid = Some(org_id);
-                    // After some discussion in PR #1329 re-added the user_uuid = None again.
-                    // TODO: Audit/Check the whole save/update cipher chain.
-                    // Upstream uses the user_uuid to allow a cipher added by a user to an org to still allow the user to view/edit the cipher
-                    // even when the user has hide-passwords configured as there policy.
-                    // Removing the line below would fix that, but we have to check which effect this would have on the rest of the code.
-                    cipher.user_uuid = None;
-                } else {
-                    err!("You don't have permission to add cipher directly to organization")
-                }
-            }
-        }
-    } else {
-        cipher.user_uuid = Some(headers.user.uuid.clone());
-    }
-
+    let revision_scope = match &data.organization_id {
+        Some(org) => RevisionScope::organization(org, std::slice::from_ref(&headers.user.uuid)),
+        None => RevisionScope::for_cipher(cipher, Some(&headers.user.uuid)),
+    };
     let affected_users = conn
-        .transaction(RevisionScope::for_cipher(cipher, Some(&headers.user.uuid)), async || {
+        .transaction(revision_scope, async || {
+            validate_cipher_update(cipher, &data, headers, conn, ut).await?;
+
+            if cipher.organization_uuid.is_some() && cipher.organization_uuid != data.organization_id {
+                err!("Organization mismatch. Please resync the client before updating the cipher")
+            }
+
+            if let Some(org_id) = data.organization_id.take() {
+                match Membership::lock_by_user_and_org(&headers.user.uuid, &org_id, conn)
+                    .await?
+                    .filter(|m| m.status == MembershipStatus::Confirmed as i32)
+                {
+                    None => err!("You don't have permission to add item to organization"),
+                    Some(member) => {
+                        // A non-empty list of collections implies the caller already validated the user's write
+                        // access to them, so we can move the cipher into the organization on that basis.
+                        // Write access to the cipher itself only counts when it already belongs to this organization.
+                        if shared_to_collections.as_ref().is_some_and(|cols| !cols.is_empty())
+                            || member.can_edit_any_collection()
+                            || (allow_unassigned_org_import
+                                && member.has_custom_permission(CustomPermission::AccessImportExport))
+                            || (!transfer_cipher
+                                && cipher
+                                    .is_write_accessible_to_user(&headers.user.uuid, CipherAccessScope::User, conn)
+                                    .await)
+                        {
+                            cipher.organization_uuid = Some(org_id);
+                            // After some discussion in PR #1329 re-added the user_uuid = None again.
+                            // TODO: Audit/Check the whole save/update cipher chain.
+                            // Upstream uses the user_uuid to allow a cipher added by a user to an org to still allow the user to view/edit the cipher
+                            // even when the user has hide-passwords configured as there policy.
+                            // Removing the line below would fix that, but we have to check which effect this would have on the rest of the code.
+                            cipher.user_uuid = None;
+                        } else {
+                            err!("You don't have permission to add cipher directly to organization")
+                        }
+                    }
+                }
+            } else {
+                cipher.user_uuid = Some(headers.user.uuid.clone());
+            }
+
             // Sharing and organization import collect the final audience after writing collection links.
             let defer_audience = shared_to_collections.is_some() && !emit_side_effects;
             let mut users = if defer_audience {
@@ -1083,29 +1095,62 @@ async fn put_cipher_impl(
 ) -> JsonResult {
     let data: CipherData = data.into_inner();
 
-    let Some(mut cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
-        err!("Cipher doesn't exist")
-    };
+    let (cipher, users) = conn
+        .transaction(RevisionScope::Cipher(cipher_id.clone(), headers.user.uuid.clone()), async || {
+            let Some(mut cipher) = Cipher::lock(&cipher_id, &headers.user.uuid, &conn).await? else {
+                err!("Cipher doesn't exist")
+            };
 
-    // TODO: Check if only the folder ID or favorite status is being changed.
-    // These are per-user properties that technically aren't part of the
-    // cipher itself, so the user shouldn't need write access to change these.
-    // Interestingly, upstream Bitwarden doesn't properly handle this either.
+            // TODO: Check if only the folder ID or favorite status is being changed.
+            // These are per-user properties that technically aren't part of the
+            // cipher itself, so the user shouldn't need write access to change these.
+            // Interestingly, upstream Bitwarden doesn't properly handle this either.
 
-    if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, &conn).await {
-        err!("Cipher is not write accessible")
-    }
+            if cipher.deleted_at.is_some() {
+                err!("Cipher has been deleted")
+            }
+            if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, &conn).await {
+                err!("Cipher is not write accessible")
+            }
 
-    // Against the cipher we hold rather than the organization the client claims, like upstream
-    validate_encrypted_by_user(&data, &headers.user, cipher.organization_uuid.is_some())?;
+            // Against the cipher we hold rather than the organization the client claims, like upstream
+            validate_encrypted_by_user(&data, &headers.user, cipher.organization_uuid.is_some())?;
 
-    // Moving a cipher into an organization is only possible through the share endpoints
-    if cipher.organization_uuid != data.organization_id {
-        err!("Organization mismatch. Please resync the client before updating the cipher")
-    }
+            // Moving a cipher into an organization is only possible through the share endpoints
+            if cipher.organization_uuid != data.organization_id {
+                err!("Organization mismatch. Please resync the client before updating the cipher")
+            }
 
-    update_cipher_from_data(&mut cipher, data, &headers, None, &conn, &nt, UpdateType::SyncCipherUpdate, true, false)
+            update_cipher_from_data(
+                &mut cipher,
+                data,
+                &headers,
+                None,
+                &conn,
+                &nt,
+                UpdateType::SyncCipherUpdate,
+                false,
+                false,
+            )
+            .await?;
+
+            let users = cipher.revision_users(&conn).await.map_res("Error resolving cipher recipients")?;
+            Ok((cipher, users))
+        })
         .await?;
+    if let Some(org) = &cipher.organization_uuid {
+        log_event(
+            EventType::CipherUpdated,
+            &cipher.uuid,
+            org,
+            &headers.user.uuid,
+            headers.device.atype,
+            &headers.ip.ip,
+            &conn,
+        )
+        .await;
+    }
+    nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &users, &headers.device, None, &conn).await;
 
     Ok(Json(cipher_json_for_scope(&cipher, &headers, scope, &conn).await?))
 }
@@ -1130,25 +1175,30 @@ async fn put_cipher_partial(
 ) -> JsonResult {
     let data: PartialCipherData = data.into_inner();
 
-    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
-        err!("Cipher does not exist")
-    };
+    let cipher = conn
+        .transaction(RevisionScope::Cipher(cipher_id.clone(), headers.user.uuid.clone()), async || {
+            let Some(cipher) = Cipher::lock(&cipher_id, &headers.user.uuid, &conn).await? else {
+                err!("Cipher does not exist")
+            };
 
-    if !cipher.is_accessible_to_user(&headers.user.uuid, CipherAccessScope::User, &conn).await {
-        err!("Cipher does not exist", "Cipher is not accessible for the current user")
-    }
+            if cipher.deleted_at.is_some() {
+                err!("Cipher has been deleted")
+            }
+            if !cipher.is_accessible_to_user(&headers.user.uuid, CipherAccessScope::User, &conn).await {
+                err!("Cipher does not exist", "Cipher is not accessible for the current user")
+            }
 
-    if let Some(ref folder_id) = data.folder_id
-        && Folder::find_by_uuid_and_user(folder_id, &headers.user.uuid, &conn).await.is_none()
-    {
-        err!("Invalid folder", "Folder does not exist or belongs to another user");
-    }
+            if let Some(ref folder_id) = data.folder_id
+                && Folder::lock(folder_id, &headers.user.uuid, &conn).await?.is_none()
+            {
+                err!("Invalid folder", "Folder does not exist or belongs to another user");
+            }
 
-    conn.transaction(RevisionScope::user(&headers.user.uuid), async || {
-        cipher.move_to_folder(data.folder_id, &headers.user.uuid, &conn).await?;
-        cipher.set_favorite(Some(data.favorite), &headers.user.uuid, &conn).await
-    })
-    .await?;
+            cipher.move_to_folder(data.folder_id, &headers.user.uuid, &conn).await?;
+            cipher.set_favorite(Some(data.favorite), &headers.user.uuid, &conn).await?;
+            Ok(cipher)
+        })
+        .await?;
 
     Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
 }
@@ -1314,7 +1364,7 @@ async fn update_collections_by_scope(
 ) -> JsonResult {
     let (cipher, posted_collections, org_uuid, affected_users) = conn
         .transaction(RevisionScope::Cipher(cipher_id.clone(), headers.user.uuid.clone()), async || {
-            let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
+            let Some(cipher) = Cipher::lock(&cipher_id, &headers.user.uuid, &conn).await? else {
                 err!("Cipher doesn't exist")
             };
             if !cipher.is_in_editable_collection_by_user(&headers.user.uuid, scope, &conn).await {
@@ -1342,7 +1392,7 @@ async fn update_collections_by_scope(
                     .await
                     .is_some_and(|member| member.can_edit_any_collection());
             for id in &posted {
-                if Collection::find_by_uuid_and_org(id, &org_uuid, &conn).await.is_none() {
+                if Collection::lock(id, &org_uuid, &headers.user.uuid, &conn).await?.is_none() {
                     err!("Invalid collection ID provided")
                 }
             }
@@ -1355,7 +1405,7 @@ async fn update_collections_by_scope(
             let mut changes = Vec::new();
             let mut adds_my_items = false;
             for id in posted.symmetric_difference(&current) {
-                let Some(collection) = Collection::find_by_uuid_and_org(id, &org_uuid, &conn).await else {
+                let Some(collection) = Collection::lock(id, &org_uuid, &headers.user.uuid, &conn).await? else {
                     err!("Invalid collection ID provided")
                 };
                 // Like upstream, the administrative route never adds to or removes from a My Items collection. The
@@ -1568,45 +1618,73 @@ async fn put_cipher_share_selected(
     for cipher in &data.ciphers {
         validate_encrypted_for_user(cipher, &headers.user.uuid)?;
     }
-    let owned_ciphers = Cipher::find_owned_by_user(&headers.user.uuid, &conn).await;
-    for cipher_data in &data.ciphers {
-        let Some(cipher) = owned_ciphers.iter().find(|c| cipher_data.id.as_ref() == Some(&c.uuid)) else {
-            err!("Trying to share ciphers that you do not own.")
-        };
-        validate_cipher_update(cipher, cipher_data, &headers, &conn, UpdateType::None).await?;
-    }
-
-    let mut responses = Vec::with_capacity(data.ciphers.len());
-    for cipher in data.ciphers {
-        let mut shared_cipher_data = ShareCipherData {
-            cipher,
-            collection_ids: data.collection_ids.clone(),
-        };
-
-        if let Some(id) = shared_cipher_data.cipher.id.take() {
-            let response = share_cipher_by_uuid(
-                &id,
-                None,
-                shared_cipher_data,
-                &headers,
-                CipherAccessScope::User,
-                &conn,
-                &nt,
-                Some(UpdateType::None),
-            )
-            .await?;
-
-            // Like upstream's VisibleToClient, withhold a cipher if sharing it
-            // removed the user's access to it. Only then include its encrypted
-            // mini response; the full single-share response stays internal.
-            if let Some(shared_cipher) = Cipher::find_by_uuid(&id, &conn).await
-                && shared_cipher.is_accessible_to_user(&headers.user.uuid, CipherAccessScope::User, &conn).await
-            {
-                responses.push(cipher_mini_from_json(response.into_inner()));
+    let org_id = data.ciphers[0].organization_id.clone().expect("validated organization");
+    let (responses, ids) = conn
+        .transaction(RevisionScope::organization(&org_id, std::slice::from_ref(&headers.user.uuid)), async || {
+            let mut locked = Vec::new();
+            let mut ids: Vec<_> = data.ciphers.iter().filter_map(|c| c.id.clone()).collect();
+            ids.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
+            ids.dedup();
+            for id in &ids {
+                if let Some(cipher) = Cipher::lock(id, &headers.user.uuid, &conn).await? {
+                    locked.push(cipher);
+                }
             }
-        } else {
-            err!("Request missing ids field")
-        }
+            let owned_ciphers: Vec<_> = locked.into_iter().filter(|c| c.is_owned_by_user(&headers.user.uuid)).collect();
+            for cipher_data in &data.ciphers {
+                let Some(cipher) = owned_ciphers.iter().find(|c| cipher_data.id.as_ref() == Some(&c.uuid)) else {
+                    err!("Trying to share ciphers that you do not own.")
+                };
+                validate_cipher_update(cipher, cipher_data, &headers, &conn, UpdateType::SyncCipherUpdate).await?;
+            }
+
+            let mut responses = Vec::with_capacity(data.ciphers.len());
+            for cipher in data.ciphers {
+                let mut shared_cipher_data = ShareCipherData {
+                    cipher,
+                    collection_ids: data.collection_ids.clone(),
+                };
+
+                if let Some(id) = shared_cipher_data.cipher.id.take() {
+                    let response = share_cipher_by_uuid(
+                        &id,
+                        None,
+                        shared_cipher_data,
+                        &headers,
+                        CipherAccessScope::User,
+                        &conn,
+                        &nt,
+                        Some(UpdateType::None),
+                    )
+                    .await?;
+
+                    // Like upstream's VisibleToClient, withhold a cipher if sharing it
+                    // removed the user's access to it. Only then include its encrypted
+                    // mini response; the full single-share response stays internal.
+                    if let Some(shared_cipher) = Cipher::find_by_uuid(&id, &conn).await
+                        && shared_cipher.is_accessible_to_user(&headers.user.uuid, CipherAccessScope::User, &conn).await
+                    {
+                        responses.push(cipher_mini_from_json(response.into_inner()));
+                    }
+                } else {
+                    err!("Request missing ids field")
+                }
+            }
+
+            Ok((responses, ids))
+        })
+        .await?;
+    for id in ids {
+        log_event(
+            EventType::CipherShared,
+            &id,
+            &org_id,
+            &headers.user.uuid,
+            headers.device.atype,
+            &headers.ip.ip,
+            &conn,
+        )
+        .await;
     }
 
     // Multi share actions do not send out a push for each cipher, we need to send a general sync here
@@ -1651,11 +1729,14 @@ async fn share_cipher_by_uuid(
         .transaction(revision_scope, async || {
             let mut cipher = if let Some(cipher) = new_cipher {
                 cipher
-            } else if let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await {
+            } else if let Some(cipher) = Cipher::lock(cipher_id, &headers.user.uuid, conn).await? {
                 cipher
             } else {
                 err!("Cipher doesn't exist")
             };
+            if cipher.deleted_at.is_some() {
+                err!("Cipher has been deleted")
+            }
             if !cipher.is_write_accessible_to_user(&headers.user.uuid, CipherAccessScope::User, conn).await {
                 err!("Cipher is not write accessible")
             }
@@ -1665,6 +1746,7 @@ async fn share_cipher_by_uuid(
             let transfer_cipher = cipher.organization_uuid.is_none() && data.cipher.organization_id.is_some();
             let mut shared_to_collections = Vec::new();
             if let Some(organization_id) = &data.cipher.organization_id {
+                Membership::lock_by_user_and_org(&headers.user.uuid, organization_id, conn).await?;
                 let admin_edit_any = response_scope == CipherAccessScope::OrganizationAdmin
                     && Membership::find_confirmed_by_user_and_org(&headers.user.uuid, organization_id, conn)
                         .await
@@ -1681,7 +1763,7 @@ async fn share_cipher_by_uuid(
                     (HashSet::new(), HashSet::new())
                 };
                 for col_id in HashSet::<CollectionId>::from_iter(data.collection_ids) {
-                    let Some(collection) = Collection::find_by_uuid_and_org(&col_id, organization_id, conn).await
+                    let Some(collection) = Collection::lock(&col_id, organization_id, &headers.user.uuid, conn).await?
                     else {
                         err!("Invalid collection ID provided")
                     };
@@ -1727,7 +1809,9 @@ async fn share_cipher_by_uuid(
         .await?;
 
     // Bulk sharing skips the push for every single cipher, but like upstream it still logs an event for each of them
-    if let Some(org_id) = &cipher.organization_uuid {
+    if !conn.in_transaction()
+        && let Some(org_id) = &cipher.organization_uuid
+    {
         let event_type = match (&ut, transfer_cipher) {
             (UpdateType::SyncCipherCreate, true) => EventType::CipherCreated,
             (_, true) => EventType::CipherShared,
@@ -1872,30 +1956,38 @@ async fn post_attachment_v2(
 
     let scope = CipherAccessScope::requested(data.admin_request);
 
-    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
-        err!("Cipher doesn't exist")
-    };
+    let (cipher, users, attachment_id) = conn
+        .transaction(RevisionScope::Cipher(cipher_id.clone(), headers.user.uuid.clone()), async || {
+            let Some(cipher) = Cipher::lock(&cipher_id, &headers.user.uuid, &conn).await? else {
+                err!("Cipher doesn't exist")
+            };
 
-    if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, &conn).await {
-        err!("Cipher is not write accessible")
-    }
+            if cipher.deleted_at.is_some() {
+                err!("Cipher has been deleted")
+            }
+            if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, &conn).await {
+                err!("Cipher is not write accessible")
+            }
 
-    let file_size = data.file_size.into_i64()?;
+            let file_size = data.file_size.into_i64()?;
 
-    if file_size < 0 {
-        err!("Attachment size can't be negative")
-    }
-    // Matches the "file" upload limit in main.rs, nothing larger can be uploaded
-    if file_size > SIZE_525_MB {
-        err!("Max file size is 525 MB.")
-    }
+            if file_size < 0 {
+                err!("Attachment size can't be negative")
+            }
+            // Matches the "file" upload limit in main.rs, nothing larger can be uploaded
+            if file_size > SIZE_525_MB {
+                err!("Max file size is 525 MB.")
+            }
 
-    check_attachment_space(&cipher, file_size, 0, &conn).await?;
+            check_attachment_space(&cipher, file_size, 0, &conn).await?;
 
-    let attachment_id = crypto::generate_attachment_id();
-    let attachment =
-        Attachment::new(attachment_id.clone(), cipher.uuid.clone(), data.file_name, file_size, Some(data.key));
-    let users = attachment.save_with_revision(&cipher, &conn).await?;
+            let attachment_id = crypto::generate_attachment_id();
+            let attachment =
+                Attachment::new(attachment_id.clone(), cipher.uuid.clone(), data.file_name, file_size, Some(data.key));
+            let users = attachment.save_with_revision(&cipher, &conn).await?;
+            Ok((cipher, users, attachment_id))
+        })
+        .await?;
     notify_attachment_created(&cipher, &users, &headers, &conn, &nt).await;
 
     let url = format!("/ciphers/{}/attachment/{attachment_id}", cipher.uuid);
@@ -1945,70 +2037,103 @@ async fn save_attachment(
         err!("Attachment size can't be negative")
     }
 
-    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
-        err!("Cipher doesn't exist")
-    };
+    let (cipher, legacy_users, file_id, mismatch) = conn
+        .transaction(RevisionScope::Cipher(cipher_id.clone(), headers.user.uuid.clone()), async || {
+            let Some(cipher) = Cipher::lock(&cipher_id, &headers.user.uuid, &conn).await? else {
+                err!("Cipher doesn't exist")
+            };
 
-    if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, &conn).await {
-        err!("Cipher is not write accessible")
-    }
-
-    // In the v2 API, the attachment record has already been created,
-    // so the size limit needs to be adjusted to account for that.
-    let size_adjust = match &attachment {
-        None => 0,              // Legacy API
-        Some(a) => a.file_size, // v2 API
-    };
-
-    check_attachment_space(&cipher, size, size_adjust, &conn).await?;
-
-    let file_id = match &attachment {
-        Some(attachment) => attachment.id.clone(), // v2 API
-        None => crypto::generate_attachment_id(),  // Legacy API
-    };
-
-    let mut legacy_users = None;
-    if let Some(attachment) = &mut attachment {
-        // v2 API
-
-        // Check the actual size against the size initially provided by
-        // the client. Upstream allows +/- 1 MiB deviation from this
-        // size, but it's not clear when or why this is needed.
-        const LEEWAY: i64 = 1024 * 1024; // 1 MiB
-        let Some(max_size) = attachment.file_size.checked_add(LEEWAY) else {
-            err!("Invalid attachment size max")
-        };
-        let Some(min_size) = attachment.file_size.checked_sub(LEEWAY) else {
-            err!("Invalid attachment size min")
-        };
-
-        if (min_size..=max_size).contains(&size) {
-            if size != attachment.file_size {
-                // Update the attachment with the actual file size.
-                attachment.file_size = size;
-                attachment.save_with_revision(&cipher, &conn).await?;
+            if cipher.deleted_at.is_some() {
+                err!("Cipher has been deleted")
             }
-        } else {
-            attachment.delete_with_revision(&cipher, &conn).await.ok();
-            err!(format!("Attachment size mismatch (expected within [{min_size}, {max_size}], got {size})"));
-        }
-    } else {
-        // Legacy API
+            if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, &conn).await {
+                err!("Cipher is not write accessible")
+            }
 
-        // SAFETY: This value is only stored in the database and is not used to access the file system.
-        // As a result, the conditions specified by Rocket [0] are met and this is safe to use.
-        // [0]: https://docs.rs/rocket/latest/rocket/fs/struct.FileName.html#-danger-
-        let encrypted_filename = data.data.raw_name().map(|s| s.dangerous_unsafe_unsanitized_raw().to_string());
+            if let Some(old) = &attachment {
+                let Some(current) = Attachment::find_by_id(&old.id, &conn).await else {
+                    err!("Attachment doesn't exist")
+                };
+                if current.cipher_uuid != cipher_id {
+                    err!("Attachment from other cipher")
+                }
+                attachment = Some(current);
+            }
 
-        if encrypted_filename.is_none() {
-            err!("No filename provided")
+            // In the v2 API, the attachment record has already been created,
+            // so the size limit needs to be adjusted to account for that.
+            let size_adjust = match &attachment {
+                None => 0,              // Legacy API
+                Some(a) => a.file_size, // v2 API
+            };
+
+            check_attachment_space(&cipher, size, size_adjust, &conn).await?;
+
+            let file_id = match &attachment {
+                Some(attachment) => attachment.id.clone(), // v2 API
+                None => crypto::generate_attachment_id(),  // Legacy API
+            };
+
+            let mut legacy_users = None;
+            if let Some(attachment) = &mut attachment {
+                // v2 API
+
+                // Check the actual size against the size initially provided by
+                // the client. Upstream allows +/- 1 MiB deviation from this
+                // size, but it's not clear when or why this is needed.
+                const LEEWAY: i64 = 1024 * 1024; // 1 MiB
+                let Some(max_size) = attachment.file_size.checked_add(LEEWAY) else {
+                    err!("Invalid attachment size max")
+                };
+                let Some(min_size) = attachment.file_size.checked_sub(LEEWAY) else {
+                    err!("Invalid attachment size min")
+                };
+
+                if (min_size..=max_size).contains(&size) {
+                    if size != attachment.file_size {
+                        // Update the attachment with the actual file size.
+                        attachment.file_size = size;
+                        attachment.save_with_revision(&cipher, &conn).await?;
+                    }
+                } else {
+                    attachment.delete_row(&conn).await?;
+                    cipher.revise_users(&conn).await?;
+                    return Ok((
+                        cipher,
+                        None,
+                        file_id,
+                        Some(format!(
+                            "Attachment size mismatch (expected within [{min_size}, {max_size}], got {size})"
+                        )),
+                    ));
+                }
+            } else {
+                // Legacy API
+
+                // SAFETY: This value is only stored in the database and is not used to access the file system.
+                // As a result, the conditions specified by Rocket [0] are met and this is safe to use.
+                // [0]: https://docs.rs/rocket/latest/rocket/fs/struct.FileName.html#-danger-
+                let encrypted_filename = data.data.raw_name().map(|s| s.dangerous_unsafe_unsanitized_raw().to_string());
+
+                if encrypted_filename.is_none() {
+                    err!("No filename provided")
+                }
+                if data.key.is_none() {
+                    err!("No attachment key provided")
+                }
+                let attachment =
+                    Attachment::new(file_id.clone(), cipher_id.clone(), encrypted_filename.unwrap(), size, data.key);
+                legacy_users = Some(attachment.save_with_revision(&cipher, &conn).await?);
+            }
+
+            Ok((cipher, legacy_users, file_id, None))
+        })
+        .await?;
+    if let Some(message) = mismatch {
+        if let Some(attachment) = attachment {
+            attachment.delete_file().await?;
         }
-        if data.key.is_none() {
-            err!("No attachment key provided")
-        }
-        let attachment =
-            Attachment::new(file_id.clone(), cipher_id.clone(), encrypted_filename.unwrap(), size, data.key);
-        legacy_users = Some(attachment.save_with_revision(&cipher, &conn).await?);
+        err!(message)
     }
 
     save_temp_file(&PathType::Attachments, &format!("{cipher_id}/{file_id}"), data.data, true).await?;
@@ -2408,32 +2533,36 @@ async fn move_cipher_selected(
         }
     }
 
-    if let Some(ref folder_id) = data.folder_id
-        && Folder::find_by_uuid_and_user(folder_id, user_id, &conn).await.is_none()
-    {
-        err!("Invalid folder", "Folder does not exist or belongs to another user");
-    }
-
     let cipher_count = data.ids.len();
-    let mut single_cipher: Option<Cipher> = None;
-
-    // TODO: Convert this to use a single query (or at least less) to update all items
-    // Find all ciphers a user has access to, all others will be ignored
-    let accessible_ciphers = Cipher::find_by_user_and_ciphers(user_id, &data.ids, &conn).await;
-    let accessible_ciphers_count = accessible_ciphers.len();
-    conn.transaction(RevisionScope::user(user_id), async || {
-        if accessible_ciphers_count > 0 {
-            User::try_update_uuid_revision(user_id, &conn).await?;
-        }
-        for cipher in accessible_ciphers {
-            cipher.move_to_folder_without_revision_update(data.folder_id.clone(), user_id, &conn).await?;
-            if cipher_count == 1 {
-                single_cipher = Some(cipher);
+    let single_cipher = conn
+        .transaction(RevisionScope::Ciphers(data.ids.clone(), user_id.clone()), async || {
+            if let Some(folder) = &data.folder_id
+                && Folder::lock(folder, user_id, &conn).await?.is_none()
+            {
+                err!("Invalid folder", "Folder does not exist or belongs to another user")
             }
-        }
-        Ok(())
-    })
-    .await?;
+            let mut ids = data.ids;
+            ids.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
+            ids.dedup();
+            let mut single = None;
+            for id in ids {
+                let Some(cipher) = Cipher::lock(&id, user_id, &conn).await? else {
+                    err!("Cipher doesn't exist")
+                };
+                if cipher.deleted_at.is_some() {
+                    err!("Cipher has been deleted")
+                }
+                if !cipher.is_accessible_to_user(user_id, CipherAccessScope::User, &conn).await {
+                    err!("Cipher is not accessible for the current user")
+                }
+                cipher.move_to_folder(data.folder_id.clone(), user_id, &conn).await?;
+                if cipher_count == 1 {
+                    single = Some(cipher);
+                }
+            }
+            Ok(single)
+        })
+        .await?;
 
     if let Some(cipher) = single_cipher {
         nt.send_cipher_update(
@@ -2448,12 +2577,6 @@ async fn move_cipher_selected(
     } else {
         // Multi move actions do not send out a push for each cipher, we need to send a general sync here
         nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
-    }
-
-    if cipher_count != accessible_ciphers_count {
-        err!(format!(
-            "Not all ciphers are moved! {accessible_ciphers_count} of the selected {cipher_count} were moved."
-        ))
     }
 
     Ok(())
@@ -2496,26 +2619,21 @@ async fn purge_org_vault(
 
     data.validate(&mut user, &conn).await?;
 
-    match Membership::find_confirmed_by_user_and_org(&user.uuid, &organization.org_id, &conn).await {
-        Some(member) if member.atype == MembershipType::Owner => {
-            Cipher::purge_organization(&organization.org_id, &conn).await?;
-            nt.send_user_update(UpdateType::SyncVault, &user, headers.device.push_uuid.as_ref(), &conn).await;
+    Cipher::purge_organization(&organization.org_id, &user.uuid, &conn).await?;
+    nt.send_user_update(UpdateType::SyncVault, &user, headers.device.push_uuid.as_ref(), &conn).await;
 
-            log_event(
-                EventType::OrganizationPurgedVault,
-                &organization.org_id,
-                &organization.org_id,
-                &user.uuid,
-                headers.device.atype,
-                &headers.ip.ip,
-                &conn,
-            )
-            .await;
+    log_event(
+        EventType::OrganizationPurgedVault,
+        &organization.org_id,
+        &organization.org_id,
+        &user.uuid,
+        headers.device.atype,
+        &headers.ip.ip,
+        &conn,
+    )
+    .await;
 
-            Ok(())
-        }
-        _ => err!("You don't have permission to purge the organization vault"),
-    }
+    Ok(())
 }
 
 #[post("/ciphers/purge", data = "<data>")]
@@ -2530,15 +2648,26 @@ async fn purge_personal_vault(
 
     data.validate(&mut user, &conn).await?;
 
-    for cipher in Cipher::find_owned_by_user(&user.uuid, &conn).await {
-        cipher.delete(&conn).await?;
-    }
-
-    for f in Folder::find_by_user(&user.uuid, &conn).await {
-        f.delete(&conn).await?;
-    }
-
-    user.update_revision(&conn).await?;
+    let (attachments, revision) = conn
+        .transaction_with_revision(&user.uuid, async || {
+            let mut attachments = Vec::new();
+            let mut selected = Cipher::find_owned_by_user(&user.uuid, &conn).await;
+            selected.sort_by(|a, b| a.uuid.as_ref().cmp(b.uuid.as_ref()));
+            for selected in selected {
+                if let Some(cipher) = Cipher::lock(&selected.uuid, &user.uuid, &conn).await?
+                    && cipher.is_owned_by_user(&user.uuid)
+                {
+                    let (_, files) = cipher.delete_rows(&conn).await?;
+                    attachments.extend(files);
+                }
+            }
+            Folder::delete_all_by_user(&user.uuid, &conn).await?;
+            User::try_update_uuid_revision(&user.uuid, &conn).await?;
+            Ok(attachments)
+        })
+        .await?;
+    user.updated_at = revision;
+    Cipher::delete_attachment_files(attachments).await?;
     nt.send_user_update(UpdateType::SyncVault, &user, headers.device.push_uuid.as_ref(), &conn).await;
 
     Ok(())
@@ -2582,6 +2711,115 @@ pub enum CipherDeleteOptions {
     HardMulti,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum CipherMutation {
+    Trash,
+    Delete,
+    Restore,
+    Archive,
+    Unarchive,
+}
+
+struct CipherChange {
+    cipher: Cipher,
+    users: Vec<UserId>,
+    attachments: Vec<Attachment>,
+}
+
+/// All SQL in a multi-item request commits together. Sort the item locks so reversed
+/// client lists cannot deadlock each other. InnoDB locks the union of revision users first.
+async fn mutate_ciphers(
+    ids: Vec<CipherId>,
+    action: CipherMutation,
+    single: bool,
+    headers: &Headers,
+    scope: CipherAccessScope,
+    conn: &DbConn,
+) -> ApiResult<Vec<CipherChange>> {
+    let revision_scope = RevisionScope::Ciphers(ids.clone(), headers.user.uuid.clone());
+    conn.transaction(revision_scope, async || {
+        let mut ids = ids;
+        ids.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
+        ids.dedup();
+        let mut changes = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(mut cipher) = Cipher::lock(&id, &headers.user.uuid, conn).await? else {
+                err!("Cipher doesn't exist")
+            };
+            let allowed = if matches!(action, CipherMutation::Archive | CipherMutation::Unarchive) {
+                cipher.is_accessible_to_user(&headers.user.uuid, scope, conn).await
+            } else {
+                cipher.is_deletable_by_user(&headers.user.uuid, scope, conn).await
+            };
+            if !allowed {
+                err!("Cipher can't be changed by user")
+            }
+            let (users, attachments) = match action {
+                CipherMutation::Delete => cipher.delete_rows(conn).await?,
+                CipherMutation::Trash | CipherMutation::Restore => {
+                    cipher.deleted_at = (action == CipherMutation::Trash).then(|| Utc::now().naive_utc());
+                    (cipher.save(conn).await?, Vec::new())
+                }
+                CipherMutation::Archive | CipherMutation::Unarchive => {
+                    if action == CipherMutation::Archive {
+                        cipher.set_archived_at(Utc::now().naive_utc(), &headers.user.uuid, conn).await?;
+                    } else {
+                        cipher.unarchive(&headers.user.uuid, conn).await?;
+                    }
+                    (
+                        if single {
+                            cipher.revise_users(conn).await?
+                        } else {
+                            Vec::new()
+                        },
+                        Vec::new(),
+                    )
+                }
+            };
+            changes.push(CipherChange {
+                cipher,
+                users,
+                attachments,
+            });
+        }
+        Ok(changes)
+    })
+    .await
+}
+
+/// Object storage, events and hints run only after the outermost transaction commits.
+async fn finish_cipher_changes(
+    changes: &mut [CipherChange],
+    action: CipherMutation,
+    headers: &Headers,
+    single: bool,
+    conn: &DbConn,
+    nt: &Notify<'_>,
+) -> EmptyResult {
+    for change in changes {
+        Cipher::delete_attachment_files(std::mem::take(&mut change.attachments)).await?;
+        let cipher = &change.cipher;
+        if single {
+            let ut = if action == CipherMutation::Delete {
+                UpdateType::SyncLoginDelete
+            } else {
+                UpdateType::SyncCipherUpdate
+            };
+            nt.send_cipher_update(ut, cipher, &change.users, &headers.device, None, conn).await;
+        }
+        let event = match action {
+            CipherMutation::Trash => Some(EventType::CipherSoftDeleted),
+            CipherMutation::Delete => Some(EventType::CipherDeleted),
+            CipherMutation::Restore => Some(EventType::CipherRestored),
+            CipherMutation::Archive | CipherMutation::Unarchive => None,
+        };
+        if let (Some(event), Some(org)) = (event, &cipher.organization_uuid) {
+            log_event(event, &cipher.uuid, org, &headers.user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
+        }
+    }
+    Ok(())
+}
+
 async fn delete_cipher_by_uuid(
     cipher_id: &CipherId,
     headers: &Headers,
@@ -2590,69 +2828,27 @@ async fn delete_cipher_by_uuid(
     delete_options: &CipherDeleteOptions,
     nt: &Notify<'_>,
 ) -> EmptyResult {
-    let Some(mut cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
-        err!("Cipher doesn't exist")
-    };
-
-    if !cipher.is_deletable_by_user(&headers.user.uuid, scope, conn).await {
-        err!("Cipher can't be deleted by user")
-    }
-
-    if *delete_options == CipherDeleteOptions::SoftSingle || *delete_options == CipherDeleteOptions::SoftMulti {
-        cipher.deleted_at = Some(Utc::now().naive_utc());
-        let users = cipher.save(conn).await?;
-        if *delete_options == CipherDeleteOptions::SoftSingle {
-            nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &users, &headers.device, None, conn).await;
-        }
-    } else if *delete_options == CipherDeleteOptions::HardSingle {
-        // Before the deletion removes the collections that decide who has to sync: without them, the cipher would
-        // count as unassigned and reach everybody with organization-wide access, also for My Items.
-        let user_ids = cipher.delete(conn).await?;
-        nt.send_cipher_update(UpdateType::SyncLoginDelete, &cipher, &user_ids, &headers.device, None, conn).await;
+    let action = if matches!(delete_options, CipherDeleteOptions::SoftSingle | CipherDeleteOptions::SoftMulti) {
+        CipherMutation::Trash
     } else {
-        cipher.delete(conn).await?;
-    }
-
-    if let Some(org_id) = cipher.organization_uuid {
-        let event_type = if *delete_options == CipherDeleteOptions::SoftSingle
-            || *delete_options == CipherDeleteOptions::SoftMulti
-        {
-            EventType::CipherSoftDeleted
-        } else {
-            EventType::CipherDeleted
-        };
-
-        log_event(event_type, &cipher.uuid, &org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, conn)
-            .await;
-    }
-
-    Ok(())
+        CipherMutation::Delete
+    };
+    let mut changes = mutate_ciphers(vec![cipher_id.clone()], action, true, headers, scope, conn).await?;
+    finish_cipher_changes(
+        &mut changes,
+        action,
+        headers,
+        matches!(delete_options, CipherDeleteOptions::SoftSingle | CipherDeleteOptions::HardSingle),
+        conn,
+        nt,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CipherIdsData {
     ids: HashSet<CipherId>,
-}
-
-/// Like upstream, the administrative routes delete or restore all the ciphers or none
-async fn check_multiple_ciphers(
-    ids: &HashSet<CipherId>,
-    headers: &Headers,
-    scope: CipherAccessScope,
-    conn: &DbConn,
-) -> EmptyResult {
-    if scope == CipherAccessScope::OrganizationAdmin {
-        for id in ids {
-            let Some(cipher) = Cipher::find_by_uuid(id, conn).await else {
-                err!("Cipher doesn't exist")
-            };
-            if !cipher.is_deletable_by_user(&headers.user.uuid, scope, conn).await {
-                err!("Cipher can't be deleted or restored by user")
-            }
-        }
-    }
-    Ok(())
 }
 
 async fn delete_multiple_ciphers(
@@ -2663,18 +2859,15 @@ async fn delete_multiple_ciphers(
     delete_options: CipherDeleteOptions,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    let data = data.into_inner();
-    check_multiple_ciphers(&data.ids, &headers, scope, &conn).await?;
-
-    for cipher_id in data.ids {
-        if let error @ Err(_) = delete_cipher_by_uuid(&cipher_id, &headers, scope, &conn, &delete_options, &nt).await {
-            return error;
-        }
-    }
-
-    // Multi delete actions do not send out a push for each cipher, we need to send a general sync here
+    let action = if delete_options == CipherDeleteOptions::SoftMulti {
+        CipherMutation::Trash
+    } else {
+        CipherMutation::Delete
+    };
+    let mut changes =
+        mutate_ciphers(data.into_inner().ids.into_iter().collect(), action, false, &headers, scope, &conn).await?;
+    finish_cipher_changes(&mut changes, action, &headers, false, &conn, &nt).await?;
     nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
-
     Ok(())
 }
 
@@ -2686,35 +2879,10 @@ async fn restore_cipher_by_uuid(
     conn: &DbConn,
     nt: &Notify<'_>,
 ) -> JsonResult {
-    let Some(mut cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
-        err!("Cipher doesn't exist")
-    };
-
-    if !cipher.is_deletable_by_user(&headers.user.uuid, scope, conn).await {
-        err!("Cipher can't be restored by user")
-    }
-
-    cipher.deleted_at = None;
-    let users = cipher.save(conn).await?;
-
-    if !multi_restore {
-        nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &users, &headers.device, None, conn).await;
-    }
-
-    if let Some(org_id) = &cipher.organization_uuid {
-        log_event(
-            EventType::CipherRestored,
-            &cipher.uuid.clone(),
-            org_id,
-            &headers.user.uuid,
-            headers.device.atype,
-            &headers.ip.ip,
-            conn,
-        )
-        .await;
-    }
-
-    Ok(Json(cipher_json_for_scope(&cipher, headers, scope, conn).await?))
+    let mut changes =
+        mutate_ciphers(vec![cipher_id.clone()], CipherMutation::Restore, true, headers, scope, conn).await?;
+    finish_cipher_changes(&mut changes, CipherMutation::Restore, headers, !multi_restore, conn, nt).await?;
+    Ok(Json(cipher_json_for_scope(&changes[0].cipher, headers, scope, conn).await?))
 }
 
 async fn restore_multiple_ciphers(
@@ -2724,25 +2892,22 @@ async fn restore_multiple_ciphers(
     conn: &DbConn,
     nt: &Notify<'_>,
 ) -> JsonResult {
-    let data = data.into_inner();
-    check_multiple_ciphers(&data.ids, headers, scope, conn).await?;
-
-    let mut ciphers: Vec<Value> = Vec::new();
-    for cipher_id in data.ids {
-        match restore_cipher_by_uuid(&cipher_id, headers, true, scope, conn, nt).await {
-            Ok(json) => ciphers.push(json.into_inner()),
-            err => return err,
-        }
+    let mut changes = mutate_ciphers(
+        data.into_inner().ids.into_iter().collect(),
+        CipherMutation::Restore,
+        false,
+        headers,
+        scope,
+        conn,
+    )
+    .await?;
+    finish_cipher_changes(&mut changes, CipherMutation::Restore, headers, false, conn, nt).await?;
+    let mut ciphers = Vec::with_capacity(changes.len());
+    for change in changes {
+        ciphers.push(cipher_json_for_scope(&change.cipher, headers, scope, conn).await?);
     }
-
-    // Multi move actions do not send out a push for each cipher, we need to send a general sync here
     nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), conn).await;
-
-    Ok(Json(json!({
-      "data": ciphers,
-      "object": "list",
-      "continuationToken": null
-    })))
+    Ok(Json(json!({"data": ciphers, "object": "list", "continuationToken": null})))
 }
 
 async fn delete_cipher_attachment_by_id(
@@ -2753,24 +2918,31 @@ async fn delete_cipher_attachment_by_id(
     conn: &DbConn,
     nt: &Notify<'_>,
 ) -> JsonResult {
-    let Some(attachment) = Attachment::find_by_id(attachment_id, conn).await else {
-        err!("Attachment doesn't exist")
-    };
+    let (cipher, attachment, users) = conn
+        .transaction(RevisionScope::Cipher(cipher_id.clone(), headers.user.uuid.clone()), async || {
+            let Some(cipher) = Cipher::lock(cipher_id, &headers.user.uuid, conn).await? else {
+                err!("Cipher doesn't exist")
+            };
 
-    if &attachment.cipher_uuid != cipher_id {
-        err!("Attachment from other cipher")
-    }
+            let Some(attachment) = Attachment::find_by_id(attachment_id, conn).await else {
+                err!("Attachment doesn't exist")
+            };
 
-    let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
-        err!("Cipher doesn't exist")
-    };
+            if &attachment.cipher_uuid != cipher_id {
+                err!("Attachment from other cipher")
+            }
 
-    if !cipher.is_deletable_by_user(&headers.user.uuid, scope, conn).await {
-        err!("Cipher cannot be deleted by user")
-    }
+            if !cipher.is_deletable_by_user(&headers.user.uuid, scope, conn).await {
+                err!("Cipher cannot be deleted by user")
+            }
 
-    // Delete attachment
-    let users = attachment.delete_with_revision(&cipher, conn).await?;
+            // Delete attachment
+            let users = cipher.revise_users(conn).await?;
+            attachment.delete_row(conn).await?;
+            Ok((cipher, attachment, users))
+        })
+        .await?;
+    attachment.delete_file().await?;
     nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &users, &headers.device, None, conn).await;
 
     if let Some(ref org_id) = cipher.organization_uuid {
@@ -2796,30 +2968,7 @@ async fn archive_cipher(
     conn: &DbConn,
     nt: &Notify<'_>,
 ) -> JsonResult {
-    let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
-        err!("Cipher doesn't exist")
-    };
-
-    if !cipher.is_accessible_to_user(&headers.user.uuid, CipherAccessScope::User, conn).await {
-        err!("Cipher is not accessible for the current user")
-    }
-
-    let users = conn
-        .transaction(RevisionScope::for_cipher(&cipher, Some(&headers.user.uuid)), async || {
-            cipher.set_archived_at(Utc::now().naive_utc(), &headers.user.uuid, conn).await?;
-            if multi_archive {
-                Ok(Vec::new())
-            } else {
-                cipher.revise_users(conn).await
-            }
-        })
-        .await?;
-
-    if !multi_archive {
-        nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &users, &headers.device, None, conn).await;
-    }
-
-    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, conn).await?))
+    change_archive(vec![cipher_id.clone()], headers, !multi_archive, CipherMutation::Archive, conn, nt).await
 }
 
 async fn unarchive_cipher(
@@ -2829,30 +2978,28 @@ async fn unarchive_cipher(
     conn: &DbConn,
     nt: &Notify<'_>,
 ) -> JsonResult {
-    let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
-        err!("Cipher doesn't exist")
-    };
+    change_archive(vec![cipher_id.clone()], headers, !multi_unarchive, CipherMutation::Unarchive, conn, nt).await
+}
 
-    if !cipher.is_accessible_to_user(&headers.user.uuid, CipherAccessScope::User, conn).await {
-        err!("Cipher is not accessible for the current user")
+async fn change_archive(
+    ids: Vec<CipherId>,
+    headers: &Headers,
+    single: bool,
+    action: CipherMutation,
+    conn: &DbConn,
+    nt: &Notify<'_>,
+) -> JsonResult {
+    let mut changes = mutate_ciphers(ids, action, single, headers, CipherAccessScope::User, conn).await?;
+    finish_cipher_changes(&mut changes, action, headers, single, conn, nt).await?;
+    let mut ciphers = Vec::with_capacity(changes.len());
+    for change in changes {
+        ciphers.push(change.cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, conn).await?);
     }
-
-    let users = conn
-        .transaction(RevisionScope::for_cipher(&cipher, Some(&headers.user.uuid)), async || {
-            cipher.unarchive(&headers.user.uuid, conn).await?;
-            if multi_unarchive {
-                Ok(Vec::new())
-            } else {
-                cipher.revise_users(conn).await
-            }
-        })
-        .await?;
-
-    if !multi_unarchive {
-        nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &users, &headers.device, None, conn).await;
+    if single {
+        return Ok(Json(ciphers.pop().expect("single item mutation")));
     }
-
-    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, conn).await?))
+    nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), conn).await;
+    Ok(Json(json!({"data": ciphers, "object": "list", "continuationToken": null})))
 }
 
 async fn archive_multiple_ciphers(
@@ -2861,24 +3008,7 @@ async fn archive_multiple_ciphers(
     conn: &DbConn,
     nt: &Notify<'_>,
 ) -> JsonResult {
-    let data = data.into_inner();
-
-    let mut ciphers: Vec<Value> = Vec::new();
-    for cipher_id in data.ids {
-        match archive_cipher(&cipher_id, headers, true, conn, nt).await {
-            Ok(json) => ciphers.push(json.into_inner()),
-            err => return err,
-        }
-    }
-
-    // Multi archive does not send out a push for each cipher, we need to send a general sync here
-    nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), conn).await;
-
-    Ok(Json(json!({
-      "data": ciphers,
-      "object": "list",
-      "continuationToken": null
-    })))
+    change_archive(data.into_inner().ids.into_iter().collect(), headers, false, CipherMutation::Archive, conn, nt).await
 }
 
 async fn unarchive_multiple_ciphers(
@@ -2887,24 +3017,8 @@ async fn unarchive_multiple_ciphers(
     conn: &DbConn,
     nt: &Notify<'_>,
 ) -> JsonResult {
-    let data = data.into_inner();
-
-    let mut ciphers: Vec<Value> = Vec::new();
-    for cipher_id in data.ids {
-        match unarchive_cipher(&cipher_id, headers, true, conn, nt).await {
-            Ok(json) => ciphers.push(json.into_inner()),
-            err => return err,
-        }
-    }
-
-    // Multi unarchive does not send out a push for each cipher, we need to send a general sync here
-    nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), conn).await;
-
-    Ok(Json(json!({
-      "data": ciphers,
-      "object": "list",
-      "continuationToken": null
-    })))
+    change_archive(data.into_inner().ids.into_iter().collect(), headers, false, CipherMutation::Unarchive, conn, nt)
+        .await
 }
 
 /// This will hold all the necessary data to improve a full sync of all the ciphers
@@ -3071,11 +3185,57 @@ mod custom_role_tests {
     use crate::{
         api::notifications::{WS_USERS, WebSocketUsers},
         auth::ClientIp,
-        db::{models::Device, test_db},
+        db::{
+            models::{Device, MembershipType},
+            test_db,
+        },
     };
     use chrono::Datelike;
     use diesel::connection::SimpleConnection;
     use std::sync::Arc;
+
+    #[test]
+    fn cipher_revision_conflicts_use_the_client_millisecond_and_advance_past_clock_skew() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let mut user = User::new("conflict@example.com", None);
+            user.save(&conn).await.unwrap();
+            let headers = Headers {
+                host: "http://localhost".into(),
+                device: Device::new("conflict".to_owned().into(), user.uuid.clone(), "test".into(), 1),
+                user,
+                ip: ClientIp {
+                    ip: "127.0.0.1".parse().unwrap(),
+                },
+            };
+            let mut cipher = Cipher::new(2);
+            cipher.user_uuid = Some(headers.user.uuid.clone());
+            cipher.updated_at = Utc::now().naive_utc() + chrono::TimeDelta::days(1);
+            let future = cipher.updated_at;
+            cipher.save(&conn).await.unwrap();
+            assert!(cipher.updated_at.and_utc().timestamp_millis() > future.and_utc().timestamp_millis());
+            let before = cipher.updated_at;
+            let mut data: CipherData =
+                serde_json::from_value(json!({"type":2, "name":"cipher", "secureNote":{"type":0},
+                "lastKnownRevisionDate": crate::util::format_date(&before)}))
+                .unwrap();
+            assert!(
+                validate_cipher_update(&cipher, &data, &headers, &conn, UpdateType::SyncCipherUpdate).await.is_ok()
+            );
+            data.last_known_revision_date =
+                Some(before.and_utc().with_timezone(&chrono::FixedOffset::east_opt(3600).unwrap()).to_rfc3339());
+            assert!(
+                validate_cipher_update(&cipher, &data, &headers, &conn, UpdateType::SyncCipherUpdate).await.is_ok()
+            );
+            data.last_known_revision_date =
+                Some(crate::util::format_date(&(before - chrono::TimeDelta::milliseconds(1))));
+            assert!(
+                validate_cipher_update(&cipher, &data, &headers, &conn, UpdateType::SyncCipherUpdate).await.is_err()
+            );
+            cipher.save(&conn).await.unwrap();
+            assert!(cipher.updated_at.and_utc().timestamp_millis() > before.and_utc().timestamp_millis());
+        });
+    }
 
     #[test]
     fn personal_import_is_all_or_nothing() {

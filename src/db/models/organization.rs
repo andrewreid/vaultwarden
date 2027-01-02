@@ -1292,6 +1292,34 @@ impl Membership {
         .await
     }
 
+    pub(crate) async fn lock_by_user_and_org(
+        user: &UserId,
+        org: &OrganizationId,
+        conn: &DbConn,
+    ) -> Result<Option<Self>, Error> {
+        assert!(conn.in_transaction());
+        db_run! { conn:
+            postgresql {
+                let member = users_organizations::table.filter(users_organizations::user_uuid.eq(user))
+                    .filter(users_organizations::org_uuid.eq(org)).for_share().first::<Self>(conn).optional()?;
+                if let Some(member) = &member {
+                    let group_ids = groups_users::table.filter(groups_users::users_organizations_uuid.eq(&member.uuid))
+                        .select(groups_users::groups_uuid);
+                    groups::table.filter(groups::uuid.eq_any(group_ids)).order(groups::uuid)
+                        .select(groups::uuid).for_share().load::<GroupId>(conn)?;
+                    groups_users::table.filter(groups_users::users_organizations_uuid.eq(&member.uuid))
+                        .select(groups_users::groups_uuid).for_share().load::<GroupId>(conn)?;
+                }
+                QueryResult::Ok(member)
+            }
+            mysql, sqlite {
+                users_organizations::table.filter(users_organizations::user_uuid.eq(user))
+                    .filter(users_organizations::org_uuid.eq(org)).first::<Self>(conn).optional()
+            }
+        }
+        .map_res("Error locking organization membership")
+    }
+
     pub async fn find_invited_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
             users_organizations::table

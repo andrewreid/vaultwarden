@@ -233,9 +233,12 @@ async fn create_organization(headers: Headers, data: Json<OrgData>, conn: DbConn
     member.atype = MembershipType::Owner as i32;
     member.status = MembershipStatus::Confirmed as i32;
 
-    org.save(&conn).await?;
-    member.save(&conn).await?;
-    collection.save(&conn).await?;
+    conn.transaction(RevisionScope::user(&member.user_uuid), async || {
+        org.save(&conn).await?;
+        member.save(&conn).await?;
+        collection.save(&conn).await
+    })
+    .await?;
 
     Ok(Json(org.to_json()))
 }
@@ -567,8 +570,44 @@ async fn post_organization_collections(
         err!("The Name field is required.")
     };
     let collection = Collection::new(org_id.clone(), name, data.external_id);
-    collection.save(&conn).await?;
+    conn.transaction(RevisionScope::organization(&org_id, std::slice::from_ref(&headers.user.uuid)), async || {
+        collection.save(&conn).await?;
 
+        for group in data.groups {
+            CollectionGroup::new(
+                collection.uuid.clone(),
+                group.id,
+                group.read_only,
+                group.hide_passwords,
+                group.manage,
+            )
+            .save(&org_id, &conn)
+            .await?;
+        }
+
+        for user in data.users {
+            let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
+                err!("User is not part of organization")
+            };
+
+            if member.access_all {
+                continue;
+            }
+
+            CollectionUser::save(
+                &member.user_uuid,
+                &collection.uuid,
+                user.read_only,
+                user.hide_passwords,
+                user.manage,
+                &conn,
+            )
+            .await?;
+        }
+
+        Ok(())
+    })
+    .await?;
     log_event(
         EventType::CollectionCreated,
         &collection.uuid,
@@ -579,32 +618,6 @@ async fn post_organization_collections(
         &conn,
     )
     .await;
-
-    for group in data.groups {
-        CollectionGroup::new(collection.uuid.clone(), group.id, group.read_only, group.hide_passwords, group.manage)
-            .save(&org_id, &conn)
-            .await?;
-    }
-
-    for user in data.users {
-        let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
-            err!("User is not part of organization")
-        };
-
-        if member.access_all {
-            continue;
-        }
-
-        CollectionUser::save(
-            &member.user_uuid,
-            &collection.uuid,
-            user.read_only,
-            user.hide_passwords,
-            user.manage,
-            &conn,
-        )
-        .await?;
-    }
 
     saved_collection_json(collection, org_id, headers.into(), conn).await
 }
@@ -2165,8 +2178,18 @@ async fn validate_org_import_collections(
     if imported.is_empty() && membership.atype < MembershipType::Manager && !import_export {
         err!(Compact, "Not enough privileges to import into this organization.")
     }
-    let existing: HashMap<CollectionId, Collection> =
+    let mut existing: HashMap<CollectionId, Collection> =
         Collection::find_by_organization(org_id, conn).await.into_iter().map(|c| (c.uuid.clone(), c)).collect();
+    let mut destinations: Vec<_> =
+        imported.iter().filter_map(|col| col.id.as_ref()).filter(|id| existing.contains_key(*id)).cloned().collect();
+    destinations.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
+    destinations.dedup();
+    for id in destinations {
+        let Some(collection) = Collection::lock(&id, org_id, &membership.user_uuid, conn).await? else {
+            err!("Import collection no longer exists")
+        };
+        existing.insert(id, collection);
+    }
     let manageable = if membership.atype < MembershipType::Admin
         && !membership.can_edit_any_collection()
         && !membership.has_type(MembershipType::Manager)
@@ -2235,7 +2258,6 @@ async fn post_org_import(
     Cipher::validate_cipher_data(&data.ciphers)?;
 
     // Access import/export includes unassigned organization items. It is effective only for confirmed Custom members.
-    let import_export = headers.membership.has_custom_permission(CustomPermission::AccessImportExport);
     let relations = validate_org_import_relationships(&data)?;
     let ImportData {
         ciphers: imported_ciphers,
@@ -2244,13 +2266,12 @@ async fn post_org_import(
         folder_relationships,
         ..
     } = data;
-    let grant_new_collection_manage = headers.membership.has_type(MembershipType::Custom);
     let importer_uuid = headers.membership.user_uuid.clone();
     let OrgMemberHeaders {
         host,
         device,
         user,
-        membership,
+        membership: _,
         ip,
     } = headers;
     let headers = Headers {
@@ -2263,6 +2284,14 @@ async fn post_org_import(
     // Keep authorization and every write on the same connection. A failure at any later cipher or
     // relationship must also roll back newly created collections and their Manage assignments.
     conn.transaction(RevisionScope::organization(&org_id, std::slice::from_ref(&headers.user.uuid)), async || {
+        let Some(membership) = Membership::lock_by_user_and_org(&headers.user.uuid, &org_id, &conn)
+            .await?
+            .filter(|m| m.status == MembershipStatus::Confirmed as i32)
+        else {
+            err!("You need to be a Member of the Organization to call this endpoint")
+        };
+        let import_export = membership.has_custom_permission(CustomPermission::AccessImportExport);
+        let grant_new_collection_manage = membership.has_type(MembershipType::Custom);
         let existing =
             validate_org_import_collections(&imported_collections, &org_id, &membership, import_export, &conn).await?;
         let mut collections: Vec<CollectionId> = Vec::with_capacity(imported_collections.len());
