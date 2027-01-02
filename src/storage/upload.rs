@@ -56,6 +56,10 @@ impl Failure {
         let status = http_status(error);
         // OpenDAL lets a code in the answer that it knows decide the kind, whatever the status is: a 409 or a 500 with
         // `PreconditionFailed` becomes `ConditionNotMatch`. So the status comes first
+        if status == Some(501) {
+            // The store doesn't have the condition, which no repeat changes
+            return Self::Refused;
+        }
         if error.is_temporary() || status.is_some_and(|status| matches!(status, 408 | 409 | 429 | 500..=599)) {
             return Self::Unavailable;
         }

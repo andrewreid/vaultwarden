@@ -184,7 +184,12 @@ pub(in crate::storage) fn failures() -> Vec<(&'static str, opendal::Error, Failu
         ("no such method", answer("405"), Refused),
         ("no length", answer("411"), Refused),
         ("too large for the server", answer("413"), Refused),
-        ("not implemented", answer("501"), Unavailable),
+        ("not implemented", answer("501"), Refused),
+        ("501 PreconditionFailed", answer_of_kind(ErrorKind::ConditionNotMatch, "501"), Refused),
+        ("502", answer("502"), Unavailable),
+        ("503", answer("503"), Unavailable),
+        ("504", answer("504"), Unavailable),
+        ("505", answer("505"), Unavailable),
         ("a status that is not known", answer("418"), Unavailable),
         // Errors of the system: of the final rename, which are all permanent, and of a folder that is created
         ("timeout", caused_by(io::ErrorKind::TimedOut), Unavailable),

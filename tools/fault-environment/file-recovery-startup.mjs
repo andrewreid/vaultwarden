@@ -72,12 +72,13 @@ export async function startupDrills(t, { root, release, prepared, settings, unav
     });
 
     await t.test("storage that isn't capable", { skip: !S3 && process.getuid?.() === 0 && "folder permissions don't stop root" }, async () => {
-        const inFolder = (folder, operation) => (asked, key) => asked === operation && key.startsWith(folder) ? "denied" : undefined;
+        const inFolder = (folder, operation, outcome = "denied") => (asked, key) => asked === operation && key.startsWith(folder) ? outcome : undefined;
         const cases = S3 ? [
             ["ignored", { mode: "unconditional" }, "ATTACHMENTS_FOLDER", REPLACED],
             ["completion", { mode: "unconditional-complete" }, "ATTACHMENTS_FOLDER", "a second multipart completion replaced an existing object"],
             ["replaced", { mode: "replace" }, "ATTACHMENTS_FOLDER", REPLACED],
             ["write", { refuse: inFolder("attachments", "PUT") }, "ATTACHMENTS_FOLDER", REFUSED],
+            ["condition", { refuse: inFolder("attachments", "PUT", "unsupported") }, "ATTACHMENTS_FOLDER", REFUSED],
             ["sends", { refuse: inFolder("sends", "PUT") }, "SENDS_FOLDER", REFUSED],
             ["delete", { refuse: inFolder("attachments", "DELETE") }, "ATTACHMENTS_FOLDER", REFUSED, 1],
             ["abort", { refuse: inFolder("attachments", "ABORT") }, "ATTACHMENTS_FOLDER", REFUSED, 1],
@@ -139,7 +140,7 @@ export async function startupDrills(t, { root, release, prepared, settings, unav
         const files = { returns: await storage("returns"), late: await storage("late") };
         const servers = {};
         await Promise.all(Object.entries(files).map(async ([name, { store }]) => {
-            // A 409 or a 5xx isn't an answer to the question, whatever its code is
+            // A 409 or a 500 isn't an answer to the question, whatever its code is
             const [attachments, sends] = name === "late" ? ["undecided", "contended"] : ["no bucket, 500", "error"];
             store.refuse = (operation, key) => !WRITES.includes(operation) ? undefined : key.startsWith("attachments/") ? attachments : sends;
             servers[name] = await start(name, files[name]);

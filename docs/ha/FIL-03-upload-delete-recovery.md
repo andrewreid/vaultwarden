@@ -141,7 +141,8 @@ kind: it takes that from the code in the answer if it knows the code, whatever t
 
 | OpenDAL reports | From | It means | Answer | Startup check |
 | --- | --- | --- | --- | --- |
-| Anything with the status 408, 409, 429 or 5xx, whatever its kind and code are | `ConditionalRequestConflict`, `OperationAborted`, and also `PreconditionFailed` or `NoSuchBucket` with such a status | The store didn't decide, or an outage | 503 | Unreachable |
+| Anything with the status 501, whatever its kind and code are | `NotImplemented`: the store doesn't have `If-None-Match` or the operation | Refused | 400 | Incapable |
+| Anything with the status 408, 409, 429 or any other 5xx, whatever its kind and code are | `ConditionalRequestConflict`, `OperationAborted`, and also `PreconditionFailed` or `NoSuchBucket` with such a status | The store didn't decide, or an outage | 503 | Unreachable |
 | Anything marked temporary | 499, `SlowDown`, `RequestTimeout`, connections, timeouts, most errors of the system | Outage | 503 | Unreachable |
 | `ConditionNotMatch`, with the status 412 or from a local folder | `PreconditionFailed`, or the file exists | **Something is at the key** | 400 `File has already been uploaded.` | Incapable, except for the second writer, where it is required |
 | `Unsupported` | `EINVAL`, `ENOSYS`, `EOPNOTSUPP` of the conditional rename | Can't be done | 400 | Incapable |
@@ -157,8 +158,7 @@ condition of this request evaluated and found false, so something is at the key.
 decided: the key can be empty, and the same upload can succeed later. With the code `PreconditionFailed` OpenDAL does report it as `ConditionNotMatch`, so the kind alone isn't enough. A 409 is never "already uploaded".
 
 OpenDAL has the status only in the text of its error, in the part that it writes itself before the answer of the store. If that text
-changes, only the kind is left, and a 409 or 500 with one of those codes would be a refusal again. Drills 13 and 17 send such answers through the real client, so they fail then. A 501 is an outage like any other 5xx: a store that answers
-it to `If-None-Match` leaves the server running without uploads, and doesn't end it with exit code 12. Missing credentials are an outage, since OpenDAL reports the same if the service that issues them can't be reached. Credentials that the
+changes, only the kind is left, and a 409 or 500 with one of those codes would be a refusal again. Drills 13 and 17 send such answers through the real client, so they fail then. Missing credentials are an outage, since OpenDAL reports the same if the service that issues them can't be reached. Credentials that the
 store rejects are a refusal. An item folder that is a mount of its own is `EXDEV`.
 
 A folder that can't be synced, and a file in `TMP_FOLDER` that can't be read, are 503 too. Access helpers that swallow an error can still turn an outage into a refusal, but never into a write or a removal.
@@ -301,7 +301,7 @@ database and the file storage from the same point in time.
 | `a second multipart completion replaced an existing object` | The store ignores it on `CompleteMultipartUpload` |
 | `conditional publication is not supported by this filesystem` | A network mount, see above |
 | `directories cannot be synced` | Permissions, the filesystem, or Windows |
-| `the check object could not be written, read back or deleted (permissions or configuration)` | Permissions, the bucket, credentials that are rejected, or a build without S3 |
+| `the check object could not be written, read back or deleted (permissions or configuration)` | A store that answers 501 to `If-None-Match`, permissions, the bucket, credentials that are rejected, or a build without S3 |
 
 ## Compatibility
 
@@ -398,7 +398,7 @@ VW_BASELINE_FILE_STORAGE=s3 node --test tools/standalone-baseline/fil-03.test.mj
 | 10 | An upload killed after its checks, before and after the commit of the confirmation | `SIGKILL` at the statement |
 | 11 | Each deletion cut at its commit, killed before and after its bytes, and with bytes that can't be removed | Proxy, `DELETE` held, 500, 403, folder permissions |
 | 12 | Bytes first, on purpose. No path asks S3 to delete before its commit | Bytes removed by the test, then the commit is cut |
-| 13 | The startup check | Seven stores that aren't capable, folders that can't be written, outages with 500 and 409, each also with a code that OpenDAL takes for final, and a kill during the check |
+| 13 | The startup check | Eight stores that aren't capable, folders that can't be written, outages with 500 and 409, each also with a code that OpenDAL takes for final, and a kill during the check |
 | 14 | Each leftover is removed twice, and by several at once | – |
 | 15 | The row is deleted during the upload, by attachment, item, purge and Send deletion | Upload held before its publication |
 | 16 | The item is moved, shared or rotated during the upload. Nothing is removed if the uploader can't lock it any more | Same, and the owner changed in SQL |
