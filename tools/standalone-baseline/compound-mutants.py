@@ -79,7 +79,7 @@ MUTANTS = [
      "postgres-api", "DB-06 folder references"),
     ("bulk-collection-permission", "src/api/core/organizations.rs", ".is_some_and(|(read_only, hide_passwords, _manage)| !read_only && !hide_passwords)",
      ".is_some_and(|(_read_only, _hide_passwords, _manage)| true)", "postgres-api", "bulk collection routes"),
-    ("bulk-collection-order", "src/api/core/organizations.rs", "cipher_ids.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));", "cipher_ids.reverse();",
+    ("bulk-collection-order", "src/api/core/organizations.rs", "cipher_ids.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));", "cipher_ids.sort_by(|a, b| b.as_ref().cmp(a.as_ref()));",
      "postgres-api", "DB-06 bulk share move"),
     ("bulk-share-order", CIPHERS, "ids.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));", "let _ = &ids;",
      "postgres-api", "DB-06 bulk share move"),

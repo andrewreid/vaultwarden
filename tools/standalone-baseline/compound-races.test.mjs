@@ -732,9 +732,11 @@ function assertAdministrativeOrder(trips) {
     const gate = body.findIndex((q) => /FROM "organizations".*FOR NO KEY UPDATE/s.test(q.sql));
     const members = body.findIndex((q) => /FROM "users_organizations".*ORDER BY.*FOR NO KEY UPDATE/s.test(q.sql));
     assert.ok(gate >= 0 && members > gate, "administrative gate precedes the ordered membership fence");
+    assert.match(body[members].sql, /ORDER BY "users_organizations"\."uuid"(?: ASC)? FOR NO KEY UPDATE/);
     assert.ok(!body.some((q) => /FROM "(?:organizations|users)".*FOR UPDATE/s.test(q.sql)));
     assert.ok(!body.some((q) => /^INSERT INTO "users" /.test(q.sql)), "no account upsert below parent locks");
     const dataWrites = body.flatMap((q, i) => /^(?:INSERT INTO|UPDATE|DELETE FROM) "(?!users")/.test(q.sql) ? [i] : []);
+    if (dataWrites.length) assert.ok(members < Math.min(...dataWrites), "membership fences precede data writes");
     const revisions = body.flatMap((q, i) => /^UPDATE "users" /.test(q.sql) ? [i] : []);
     for (const revision of revisions) assert.ok(revision > Math.max(...dataWrites), "account revisions follow data writes");
 }
@@ -795,7 +797,7 @@ test("DB-06 member edits serialize with collection edits and bulk access", needs
     });
     for (const route of ["collection", "bulk"]) await t.test(route, async () => {
         const trips = await a.proxy.record(async () => {
-            await writeMustFence(t, f, /^SELECT "users_organizations"\."uuid".*user_uuid.*FOR NO KEY UPDATE/s, edit,
+            await writeMustFence(t, f, /^INSERT INTO "users_collections"/, edit,
                 () => route === "collection"
                     ? ownerB.call("PUT", `/api/organizations/${org}/collections/${collection}`, {
                     name: encrypted("concurrent edit"), externalId: null, groups: [], users: [grant],
@@ -830,18 +832,22 @@ test("DB-06 shared edits and mixed batches lock current items and every actor fe
     await t.test("shared item", async () => {
         const f = await authorityFixture(t);
         const { member, ownerB, org, cipher } = f;
-        await writeMustFence(t, f, /^INSERT INTO "ciphers"/,
+        const trips = await f.a.proxy.record(() => writeMustFence(t, f, /^INSERT INTO "ciphers"/,
             () => member.call("PUT", `/api/ciphers/${cipher.id}`, login("first shared edit", { organizationId: org })),
-            () => ownerB.call("PUT", `/api/ciphers/${cipher.id}`, login("second shared edit", { organizationId: org })));
+            () => ownerB.call("PUT", `/api/ciphers/${cipher.id}`, login("second shared edit", { organizationId: org }))));
+        const fence = trips.find((q) => q.kind === "execute" && q.sql.startsWith("WITH authority AS MATERIALIZED"));
+        assert.ok(fence, "the shared edit fences authority before its cipher");
+        assert.match(fence.sql, /ORDER BY uuid(?: ASC)? FOR NO KEY UPDATE/);
     });
     await t.test("personal item precedes a shared item", async () => {
         const f = await authorityFixture(t);
-        const { member, ownerB, org, cipher, membership } = f;
-        let personal;
-        for (let attempt = 0; attempt < 64; attempt++) {
-            personal = await member.ok("POST", "/api/ciphers", login("earlier personal item"));
-            if (personal.id < cipher.id) break;
-        }
+        const { member, ownerB, org, collection, membership } = f;
+        const items = await Promise.all([0, 1].map((n) => member.ok("POST", "/api/ciphers", login(`mixed item ${n}`))));
+        const [personal, cipher] = items.sort((a, b) => a.id.localeCompare(b.id));
+        await member.ok("PUT", `/api/ciphers/${cipher.id}/share`, {
+            cipher: login("later shared item", { organizationId: org, lastKnownRevisionDate: cipher.revisionDate }),
+            collectionIds: [collection],
+        });
         assert.ok(personal.id < cipher.id);
         await writeMustFence(t, f, /^SELECT .* FROM "ciphers" WHERE .*FOR UPDATE/s,
             () => member.call("POST", "/api/ciphers/move", { ids: [cipher.id, personal.id], folderId: null }),

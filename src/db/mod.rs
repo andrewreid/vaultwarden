@@ -856,7 +856,7 @@ impl DbConn {
                 use diesel::prelude::*;
                 use schema::{organizations, collections, users_organizations};
                 // Administrative coordinators share this gate; NO KEY UPDATE permits child foreign-key checks.
-                // Existing editors never lock this parent, so they can drain through their membership fence.
+                // Existing editors finish before their membership fence is acquired; later editors wait for administration.
                 let orgs = match scope {
                     RevisionScope::Organization(org, _) => organizations::table.filter(organizations::uuid.eq(org))
                         .order(organizations::uuid).select(organizations::uuid).for_no_key_update().load::<OrganizationId>(connection)?,

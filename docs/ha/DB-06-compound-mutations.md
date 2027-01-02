@@ -1,7 +1,8 @@
 # DB-06 Protect compound vault mutations
 
 DB-06 extends DB-04's `DbConn::transaction` and `RevisionScope`. SQL companions and revisions commit together;
-external events, notifications and object operations follow the outer commit. No schema or dependency changes.
+external events, notifications and object operations on the converted vault paths follow the outer commit.
+No schema or dependency changes.
 The key rotation handler is unchanged and remains owned by DB-05.
 
 ## Inventory and boundaries
@@ -18,7 +19,7 @@ The inventory starts at DB-04 on `origin/main`, before this package.
 | Personal folder/favorite partial update | Writes atomic; checks before the transaction | Locked existence/access and folder checks join the writes. |
 | Bulk folder move | Writes atomic; selection and folder validation outside | Reload and authorize every item and validate the destination inside the transaction. A missing/inaccessible item rolls back the whole request. |
 | Personal import | One transaction for all folders, ciphers, relationships and revisions | Retained. Imported data validation still precedes the transaction; row-dependent checks join it. |
-| Organization import | One transaction; membership taken from an earlier request guard | Reload and hold confirmed membership in the transaction. Lock existing destination collections and grants before recomputing import, Manage and collection-creation authority. |
+| Organization import | One transaction; membership taken from an earlier request guard | Reload and hold confirmed membership in the transaction. Fence the actor membership before recomputing current collection/grant, import, Manage and collection-creation authority; collection lookups themselves are plain reads. |
 | Attachment reservation, correction and direct deletion | Row plus revisions atomic; checks before that boundary | Lock the parent before loading attachment metadata and checking access. A disappeared v2 reservation cannot be reinserted by an upload size correction. Delete rows/revise first; remove bytes after commit. |
 | Single cipher trash/restore/hard delete | Each item and revisions atomic; old model checked before the boundary | Lock/reload, check current deletion or restore authority, change rows and revisions in one transaction. Hard deletion returns byte cleanup work from the transaction. |
 | Bulk trash/restore/hard delete/archive/unarchive | Each item committed separately | Shared SQL coordinator applies all items or none. Locks are sorted/deduplicated. Bytes, events and existing notification types remain after commit. |
@@ -119,8 +120,8 @@ operations take that organization gate and the target membership. Direct grant i
 fences its target membership before changing a grant. Ordinary item edits, creation, sharing and imports never lock the organization parent or other actors' memberships; creation/sharing/import use `OrganizationActor`, while existing-item edits acquire the same actor fence through their locking query. Row ordering is
 independent of revision recipients, which remain deduplicated and ordered by user UUID.
 
-Reads after waiting see current committed rows at READ COMMITTED. A revocation/deletion that commits first is
-observed and denied. A mutation already holding its authority fence commits before conflicting revocation can
+For the vault mutations in the inventory, reads after waiting see current committed rows at READ COMMITTED.
+An access revocation or item deletion that commits first is observed and denied. A mutation already holding its authority fence commits before conflicting revocation can
 commit; the next mutation is denied. Hard deletion cannot be undone by an old model. Full content edits refuse a
 trashed item after checking access; favorite/folder partial edits, moves, sharing and attachment operations retain
 their existing support for trashed items. Scheduled trash/Send purges lock and reload the listed row and recheck
@@ -173,6 +174,8 @@ storage back.
 * SQL outages and transient contention at these shared transaction boundaries return the IAM-04 503 shape instead
   of a misleading 400. SQLite's unknown storage errors retain IAM-04's conservative temporary classification.
 * A personal edit interrupted by an ownership transfer returns the temporary 503 response so a new request can plan current authority locks. A concurrent hard deletion retains the missing-item 400 response on both the waiting edit and retry.
+* Administration serializes per organization through its gate and membership fences; member writes wait while broad administration holds them.
+* A large organization purge can hold these locks longer than the five-second acquisition deadline and cause concurrent member writes to return the retryable IAM-04 503.
 * File Send cleanup failure is reported after its SQL deletion, rather than ignored. A rollback preserves its bytes.
 * Ordinary success payloads, notification types, Send token lifetimes and database selection are unchanged. No public
   provider selector, migration, new dependency or protected configuration file was introduced.
@@ -182,6 +185,52 @@ can still check a stale model before its write and overwrite a newer edit. Rollb
 An older binary can also replace a future logical cipher date with wall time, causing clients holding the newer date
 to ignore older item hints until full sync. Inspect the skew warning before rollback and account for client resync;
 there is no automatic data repair or timestamp rewrite on upgrade or downgrade.
+
+## Behaviour under overload and long administrative changes
+
+Broad organization/collection/group administration takes the organization gate and every existing membership row.
+While it owns those fences, other members of that organization cannot write organization items: ordinary editors,
+creators, sharing and import need their own conflicting membership fence. Administration serializes per organization.
+Targeted membership scope locks only its target, and ordinary item/import actor scopes do not themselves acquire
+this broad gate. On an unsaturated host, measured administrative lock spans for 1,000–5,000 memberships were tens
+of milliseconds to about 100 ms. This does not apply to organization purge: it retains the gate and every membership
+for its full item-dependent transaction, measured at 6.614 seconds for 3,000 items even on a quiet host. That is above
+the five-second per-lock wait, so a large purge can cause concurrent members to receive the retryable HTTP 503.
+
+Under host CPU saturation and continuous concurrent administration, waits compound into an organization-wide convoy.
+The bounded interleaved hunt reproduced a convoy in **five of eight head replays**, against **zero of four base
+replays**. Head served 72,361 requests with **49 typed lock-timeout 503s** and four distinct ownership-plan 503s;
+base served 57,943 requests with no 503. Every stalled head replay had weighted host CPU busy of at least 90%.
+The table below compares one high-load base replay (98.4% host CPU) with the mean success count of three stalled
+head replays (98.3–99.6% host CPU). All use a 35-second observation and pool 24 / 1,000 additional memberships.
+Head latency entries pool successful requests from those three replays; success counts are rounded means. This unseeded closed-loop workload also revokes access and deletes items, so legitimate 400 outcomes affect
+successful-request counts. No sync/read route is included; these are writes only.
+
+| Route | Base successes / 35 s | Head successes / 35 s | Base successful p50 / max, ms | Head successful p50 / max, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Member item edit | 615 | 187 | 84 / 4,839 | 321 / 3,092 |
+| Member organization create | 531 | 179 | 87 / 1,707 | 350 / 3,358 |
+| Member move | 387 | 53 | 28 / 671 | 341 / 3,580 |
+| Personal create | 151 | 103 | 33 / 518 | 41 / 679 |
+| Organization import | 319 | 48 | 62 / 1,050 | 653 / 3,505 |
+| Personal purge | 136 | 89 | 207 / 998 | 361 / 1,708 |
+| Group administration | 515 | 12 | 79 / 1,301 | 5,792 / 8,702 |
+| Collection administration | 144 | 6 | 107 / 1,755 | 5,316 / 6,856 |
+| Membership administration | 938 | 17 | 49 / 1,445 | 5,622 / 10,057 |
+| Bulk collection access | 43 | 6 | 530 / 4,627 | 5,277 / 9,357 |
+| Organization purge | 4 | 2 | 4,270 / 6,064 | 6,729 / 9,245 |
+
+Base degrades gradually in these conditions and keeps making substantially more progress without organization-wide
+lock timeouts; the changed fences create a **regression in overload behaviour accepted for DB-06**. Lower-load
+original SWEEP/STARVE/STRESS repetitions, clean full-workload extended cells, and the four final loop-removal replays
+at 51–59% host CPU had no lock-timeout 503. Historical statements of zero deadlocks/503s refer only to their named
+workloads, build, repetition and observed load. They are not a general starvation or latency claim. The cause of
+five-second-plus holds at saturation was not isolated, and purge versus import versus host pressure was not separated.
+
+Follow-up: **Reduce long administrative lock scope** — dedicated gate-plus-actor purge scope with snapshot-scoped
+shared-link cleanup; actor fencing for bulk collection assignment; and an affected-cipher locking plan for collection
+deletion. Set-based purge/import work follows if measurements still justify it. The lock inventory and unimplemented
+options below are the hand-off. This package retains the proven current fences, atomicity and five-second lock deadline.
 
 ## Evidence
 
@@ -417,22 +466,23 @@ limit throughput comparisons.
 | 6 continuous loops | 125/440; 16/266 | 35/109; 28/343 |
 | 12 continuous loops over 6 members | 265/552; 30/120 | 85/210; 123/979 |
 
-Every phase completed with zero deadlocks, request timeouts or 503s. The administrative writer drained in both fixed
-runs; this does not establish identical throughput to base. The mixed workload completed with zero deadlocks on
-both base runs and both fixed runs, and zero 503s on fixed. Fixed group deletion completed 20 and 13 requests (all
+In these two SWEEP repetitions, every phase completed with zero deadlocks, request timeouts or 503s. The
+administrative writer drained in both fixed runs; this does not establish identical throughput to base. In the
+same two historical STRESS repetitions, the mixed workload had zero deadlocks on both base and fixed, and zero 503s
+on fixed. Fixed group deletion completed 20 and 13 requests (all
 200), group edits 40 and 26 (all 200); the slowest requests were 8,710 and 13,019 ms. Base completed 793/435 group edits and 533/301 group deletions in the corresponding runs, all 200,
 versus fixed 40/26 edits and 20/13 deletions. Each broad authority mutation serializes on the organization gate and
 its membership fence, so closed owner loops make far fewer round trips through competing multi-transaction grant
 updates. Base recorded eight database-message 400s in each run (collection assignment: `Error adding cipher to collection`;
 bulk archive: `Error saving archive`). Fixed had zero such responses, panics or
 other BAD results. Serialization and all-or-nothing boundaries have a material throughput cost under this extreme
-18-loop mixed workload. These small local runs establish absence of the observed starvation/deadlock regression,
-not a capacity objective or a production latency guarantee.
+18-loop mixed workload. These particular local runs did not reproduce the earlier starvation/deadlock failure. They establish neither a
+capacity objective nor a production latency guarantee; the saturation regression below was observed later.
 
 With one response-delay proxy, six human-paced editors and one group writer, at 10/20/40 ms database RTT, base group
 p50 was 872/1,386/2,312 ms; fixed was 876/1,681/2,841 ms. Both completed all phases without failures. The earlier
 review's uncoordinated single-run measurement of shared edits was 38 versus 27 RPCs and local medians about
-18/13.6 versus 10.9/12.5 ms; it remains a historical observation, not a new benchmark. The final merged proxy snapshots record 31 warm round trips for shared edits (2 members, overlapping group access, and 11 members), down from the first implementation's 38, versus base 27. Personal edits remain at 19 warm round trips and explicitly assert no membership lock. The proxy counts protocol execute messages: BEGIN and transaction-local SET share one message and round trip, though they are two SQL commands.
+18/13.6 versus 10.9/12.5 ms; it remains a historical observation, not a new benchmark. The first DB-07 merged-head proxy snapshots record 31 warm round trips for shared edits (2 members, overlapping group access, and 11 members), down from the first implementation's 38, versus base 27. In those uncontended proxy snapshots, personal edits remain at 19 warm round trips and explicitly assert no membership lock. This is a protocol count for that path, not an assertion that member writes cannot wait behind administration. The proxy counts protocol execute messages: BEGIN and transaction-local SET share one message and round trip, though they are two SQL commands.
 
 The permanent large-organization fixture inserts synthetic memberships to exactly 1,000 and 5,000 rows. Group-change
 fences lock one organization row and exactly those membership rows. Seven requests measured p50/max of 30.3/34.7 ms
@@ -739,10 +789,10 @@ The diff of this merge in `src/db/mod.rs` leaves `RevisionScope`, authority prep
 and one frozen harness; final compile/baseline checks use the merged source.
 
 
-### Bounded long-coordinator diagnosis; push held
+### Bounded long-coordinator diagnosis
 
-This phase is diagnostic. It does not authorize merging the current performance regression, and no narrowing
-of production locks was implemented. Comparisons use the immutable pre-DB-07 executable built from the reviewed
+This phase is diagnostic. The overload regression was subsequently accepted for this package with the follow-up
+below; no narrowing of production locks was implemented. Comparisons use the immutable pre-DB-07 executable built from the reviewed
 corrections at `af81908d`, with temporary PID, static route and native-thread diagnostic tags. The application
 runs on the macOS host (15 Rocket workers, blocking maximum 512); only PostgreSQL has a two-CPU container limit.
 The frozen mixed workload uses pool 24, 1,000 additional confirmed members, 256 accepted members and five real
@@ -832,6 +882,66 @@ Final merged-source compilation passed all five feature configurations: main tes
 `sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode`, 289/34 for all three engines, 260/3 for SQLite,
 208/3 for MySQL and 233/32 for PostgreSQL. Every configuration also passed its additional writer/doctest suites;
 Clippy and executable build passed. Four focused new PostgreSQL coordinator cases (36 runner passes including
-subtests) passed. Final full baseline continuation was interrupted to prioritize this bounded diagnosis; it is
-incomplete, not a completed all-backend validation. The new reviewer/own mutation reruns were not executed in this
-phase. Historical tests and mutants above describe their original heads and are not relabelled as merged-head runs.
+subtests) passed. At the diagnostic stop, the final full baseline continuation was interrupted and the new reviewer/own mutation
+reruns had not executed. The completion phase below supersedes that incomplete state. Historical tests and mutants
+above describe their original heads and are not relabelled as merged-head runs.
+
+
+### Merged-head completion after the overload ruling
+
+The campaign accepted the overload behavior above and retained the current fences. No narrowing or load replay
+followed that decision. The frozen executable includes merge `1221386c`; later source changes only clarify the
+administrator/editor wait comment, make the bulk-collection order mutant deterministic (descending sort instead
+of reversing arbitrary HashSet iteration), and make the mixed-item race fixture deterministic by sharing the later
+of two newly created items. Baseline runner checks passed 19/19; formatting, targeted typos and diff
+checks passed.
+
+| Completion command | Passed | Skipped | Failed | Duration |
+| --- | ---: | ---: | ---: | ---: |
+| `tools/standalone-baseline/run.sh sqlite` | 130 | 68 | 0 | 388.9 s |
+| `tools/standalone-baseline/run.sh postgresql` | 376 | 23 | 0 | 608.9 s |
+| `tools/standalone-baseline/run.sh mysql --test-name-pattern='DB-06|DB-04|revision'` | 42 | 42 | 0 | 47.2 s |
+| `tools/fault-environment/run.sh compound` | 1 | 0 | 0 | 4.5 s |
+
+The full baseline runs enabled `VW_BASELINE_BUS_SLOW=1` and `VW_NET01_SLOW=1`, used the immutable matching
+application/test executables, Apple runtime and one two-CPU database at a time. Skips identify backend, opt-in
+storage, preceding-binary, statement-mode, pooler or Linux trust prerequisites; they are not successful coverage.
+This phase did not run `iam06`, a real external object store or a real client profile. Historical broader storage
+and MariaDB results above remain tied to their original heads.
+
+
+The own-source mutation rerun used the existing 40 definition/test entries on the DB-07 merged source, with the
+full six-feature profile. Compilation and execution were separated so builds could run while the independent
+review database matrix was active; execution remained one matrix at a time. Every staged executable was checked
+against its recorded SHA-256 immediately before its killing test. The two named model-unit controls passed before
+unit-mutant execution. All 40 entries compiled; 38 were killed by their tests and two survived: the nested direct-grant
+fence is covered by the outer organization fence on the tested route, and confirmed status is repeated in access
+predicates or the enclosing coordinator. Neither guard was removed from production. The administrative-membership
+fence and organization-purge authority entries apply the same source change and share an executable hash; they use
+different killing tests. There are 39 distinct variants (37 killed, two survivors), exceeding the required 15.
+The machine-readable results retain the killing tests, failure evidence and executable hashes.
+
+
+The reviewer rerun covered every `^DB-06` test for 20 conditional variants, plus the cross-organization assignment
+variant on SQLite and MySQL. The corrected control passed 95 runner tests, one feature skip and zero failures.
+Final PostgreSQL outcomes were 15 killed and five survivors. Cross-organization assignment survives PostgreSQL's
+independent authority guard but is killed on both SQLite and MySQL. Across tested backends, 16 of the 20 variants
+are killed; four remain survivors. All ten originally identified material survivors are now killed on at least one
+relevant backend. Full details, killing tests and survivor assessments are in
+[`review-mutation-results.json`](evidence/DB-06/review-mutation-results.json).
+
+The remaining survivors remove a nested grant-save fence, a nested grant-delete fence, the targeted Membership
+scope fence, or the purge's repeated organization predicate. Enclosing authority fences or the independently
+checked organization protect the tested PostgreSQL paths. This does not establish that lower-level helper guards
+are unnecessary for other callers or backends; all production guards remain. The own-source two survivors are
+similarly retained as defense in depth.
+
+The rerun also corrected proof quality. The mixed-item fixture now creates two items, sorts their IDs and shares
+the later item, instead of relying on 64 random attempts to find an earlier ID. Its previous unrelated setup failure
+is not credited as mutation proof. The member-edit race pauses on the actual grant INSERT rather than on an optional
+nested lock query, so removing that query cannot produce an artificial barrier-missing kill. Required ascending
+membership UUID order and membership-before-data-write assertions now catch descending administration and an
+unordered editor fence. The isolated Rust test process initially cleared the conditional mutation selector;
+only the temporary mutation executable forwards that selector to its child. The resulting session-timeout mutant
+is killed by the existing commit/rollback/pool-reuse test. No selector or temporary instrumentation enters production.
+Superseded observations and the corrected outcomes are distinguished in the result artifact.
