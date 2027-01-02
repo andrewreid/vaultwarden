@@ -458,13 +458,14 @@ impl User {
 
         db_run! { conn:
             mysql {
-                diesel::insert_into(users::table)
-                    .values(&*self)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving user")
+                // MySQL can't limit an upsert to a conflict on the uuid. With the email of another user it would
+                // overwrite that user instead of failing.
+                // Diesel sets CLIENT_FOUND_ROWS, so 0 rows means no user has this uuid, not that nothing changed.
+                match diesel::update(users::table.filter(users::uuid.eq(&self.uuid))).set(&*self).execute(conn) {
+                    Ok(0) => diesel::insert_into(users::table).values(&*self).execute(conn),
+                    result => result,
+                }
+                .map_res("Error saving user")
             }
             postgresql, sqlite {
                 diesel::insert_into(users::table) // Insert or update
