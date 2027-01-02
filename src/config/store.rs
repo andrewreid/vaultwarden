@@ -24,13 +24,15 @@ pub(crate) trait ConfigStore: Send + Sync {
     fn capabilities(&self) -> &'static [Capability];
 }
 
-pub(super) struct JsonFileConfigStore {
+pub(crate) struct JsonFileConfigStore {
     path: String,
     parent_dir: String,
     filename: String,
 }
 
 impl JsonFileConfigStore {
+    pub(crate) const CAPABILITIES: &'static [Capability] = &[];
+
     pub(super) fn new(path: String) -> Self {
         let parent_dir = storage::parent(&path).unwrap_or_else(|| "data".to_owned());
         let filename = storage::file_name(&path).unwrap_or_else(|| "config.json".to_owned());
@@ -76,21 +78,38 @@ impl ConfigStore for JsonFileConfigStore {
     }
 
     fn capabilities(&self) -> &'static [Capability] {
-        &[]
+        Self::CAPABILITIES
     }
 }
 
-#[allow(dead_code, reason = "pending managed startup integration")]
 pub(crate) struct ManagedJsonRelease {
     path: String,
     expected: ExpectedRelease,
 }
 
+/// Reads a file of a managed server. Unlike the Fs operator this doesn't create its folder.
+pub(super) async fn read_file(path: &str) -> Result<Vec<u8>, ReleaseError> {
+    if path.starts_with("s3://") {
+        let parent = storage::parent(path).ok_or(ReleaseError::Unavailable)?;
+        let filename = storage::file_name(path).ok_or(ReleaseError::Unavailable)?;
+        let operator = storage::operator_for_path(&parent).map_err(|_| ReleaseError::Unavailable)?;
+        match operator.read(&filename).await {
+            Ok(bytes) => Ok(bytes.to_vec()),
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => Err(ReleaseError::NotFound),
+            Err(_) => Err(ReleaseError::Unavailable),
+        }
+    } else {
+        match tokio::fs::read(path).await {
+            Ok(bytes) => Ok(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(ReleaseError::NotFound),
+            Err(_) => Err(ReleaseError::Unavailable),
+        }
+    }
+}
+
 impl ManagedJsonRelease {
-    #[allow(dead_code, reason = "pending managed startup integration")]
     pub(crate) const CAPABILITIES: &'static [Capability] = &[Capability::Managed];
 
-    #[allow(dead_code, reason = "pending managed startup integration")]
     pub(super) fn new(path: String, expected: ExpectedRelease) -> Self {
         Self {
             path,
@@ -98,29 +117,11 @@ impl ManagedJsonRelease {
         }
     }
 
-    #[allow(dead_code, reason = "pending managed startup integration")]
     pub(super) async fn load_release(&self) -> Result<Release, ReleaseError> {
         check_s3_path("CONFIG_FILE", &self.path)?;
-        let bytes = if self.path.starts_with("s3://") {
-            let parent = storage::parent(&self.path).ok_or(ReleaseError::Unavailable)?;
-            let filename = storage::file_name(&self.path).ok_or(ReleaseError::Unavailable)?;
-            let operator = storage::operator_for_path(&parent).map_err(|_| ReleaseError::Unavailable)?;
-            match operator.read(&filename).await {
-                Ok(bytes) => bytes.to_vec(),
-                Err(error) if error.kind() == opendal::ErrorKind::NotFound => return Err(ReleaseError::NotFound),
-                Err(_) => return Err(ReleaseError::Unavailable),
-            }
-        } else {
-            match tokio::fs::read(&self.path).await {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(ReleaseError::NotFound),
-                Err(_) => return Err(ReleaseError::Unavailable),
-            }
-        };
-        Release::from_bytes(&bytes, &self.expected)
+        Release::from_bytes(&read_file(&self.path).await?, &self.expected)
     }
 
-    #[allow(dead_code, reason = "pending managed startup integration")]
     fn mutation_refusal() -> Error {
         Error::new_msg("Configuration is managed. Deploy a new release to change it.")
     }
@@ -145,7 +146,7 @@ impl ConfigStore for ManagedJsonRelease {
     }
 }
 
-#[allow(dead_code, reason = "pending managed startup integration")]
+/// The store that `VW_HA_CONFIG_MODE` selects
 pub(super) enum SelectedConfigStore {
     Json(JsonFileConfigStore),
     Managed(ManagedJsonRelease),

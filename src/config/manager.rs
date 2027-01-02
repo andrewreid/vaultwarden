@@ -84,10 +84,12 @@ impl<S: ConfigStore> ConfigManager<S> {
     }
 
     /// Activates a preassembled release. Never reads a store or falls back to another builder.
-    #[allow(dead_code, reason = "pending managed startup integration")]
     pub(super) fn activate(builder: ConfigBuilder, store: S, status: ConfigFileStatus) -> Result<Self, ReleaseError> {
         let config = builder.build();
-        validate_managed(&config, builder.http_request_block_non_global_ips == Some(false))?;
+        if !SKIP_CONFIG_VALIDATION.load(Ordering::Relaxed) {
+            builder.warn_test_only_options();
+            validate_managed(&config, builder.http_request_block_non_global_ips == Some(false))?;
+        }
         Ok(Self::with_snapshot(
             builder,
             store,
