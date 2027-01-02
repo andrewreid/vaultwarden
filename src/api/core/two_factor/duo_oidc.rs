@@ -11,6 +11,7 @@ use url::Url;
 use crate::{
     CONFIG,
     api::{ApiResult, core::two_factor::duo::get_duo_keys_email},
+    auth::state::{self, AuthenticationStateStore},
     crypto,
     db::{
         DbConn, DbPool,
@@ -323,13 +324,14 @@ fn check_provider_availability(status: StatusCode) -> Result<(), Error> {
 // Given a state string, retrieve the associated Duo auth context and
 // delete the retrieved state from the database.
 async fn extract_context(state: &str, conn: &DbConn) -> ApiResult<Option<DuoAuthContext>> {
-    let ctx: TwoFactorDuoContext = match TwoFactorDuoContext::find_by_state(state, conn).await? {
+    let store = state::store(conn);
+    let ctx: TwoFactorDuoContext = match store.find_duo_context(state).await? {
         Some(c) => c,
         None => return Ok(None),
     };
 
     if ctx.exp < Utc::now().timestamp() {
-        ctx.delete(conn).await.ok();
+        store.consume_duo_context(&ctx).await.ok();
         return Ok(None);
     }
 
@@ -342,8 +344,8 @@ async fn extract_context(state: &str, conn: &DbConn) -> ApiResult<Option<DuoAuth
         exp: ctx.exp,
     };
 
-    ctx.delete(conn).await?;
-    Ok(Some(ret_ctx))
+    // Another login can have used it since it was found
+    Ok(store.consume_duo_context(&ctx).await?.then_some(ret_ctx))
 }
 
 // Task to clean up expired Duo authentication contexts that may have accumulated in the database.
@@ -410,7 +412,7 @@ pub async fn get_duo_auth_url(
     let d: Digest = digest(&SHA512_256, format!("{nonce}{device_identifier}").as_bytes());
     let hash: String = HEXLOWER.encode(d.as_ref());
 
-    match TwoFactorDuoContext::save(state.as_str(), email, nonce.as_str(), CTX_VALIDITY_SECS, conn).await {
+    match state::store(conn).save_duo_context(state.as_str(), email, nonce.as_str(), CTX_VALIDITY_SECS).await {
         Ok(()) => client.make_authz_req_url(email, state, hash),
         Err(e) => Err(e.with_msg("Error saving Duo authentication context")),
     }
@@ -499,6 +501,26 @@ mod tests {
 
     use super::*;
     use crate::db::test_db;
+
+    #[test]
+    fn a_context_is_extracted_once_and_before_its_deadline() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let store = state::store(&conn);
+            for (state, ttl, valid) in [("current", 20, true), ("expired", -1, false)] {
+                store.save_duo_context(state, "user@example.test", "nonce", ttl).await.unwrap();
+                let context = extract_context(state, &conn).await.unwrap();
+                assert_eq!(context.is_some(), valid, "{state}");
+                if let Some(context) = context {
+                    assert_eq!((context.state.as_str(), context.nonce.as_str()), (state, "nonce"));
+                    assert_eq!(context.user_email, "user@example.test");
+                }
+                // Either way, it is gone
+                assert!(store.find_duo_context(state).await.unwrap().is_none(), "{state}");
+                assert!(extract_context(state, &conn).await.unwrap().is_none(), "{state}");
+            }
+        });
+    }
 
     #[test]
     fn test_context_must_be_consumed_before_use() {

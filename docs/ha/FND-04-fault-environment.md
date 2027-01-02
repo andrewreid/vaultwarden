@@ -25,6 +25,7 @@ mixed service drill still run. Run the lab on Linux for the full push coverage.
 - `run.sh shared-storage` runs the [FIL-02](FIL-02-shared-storage.md) suite instead of these drills. `VW_FAULT_FILES_A` and
   `VW_FAULT_FILES_B` name two mounts of one file system for it, for example of an NFS export. `real-store.sh` runs it
   on a real S3 server.
+- `run.sh auth-state` runs the suite of [IAM-03](IAM-03-authentication-state-store.md#on-another-replica) instead of these drills.
 - `VW_BASELINE_BIN=/absolute/path/to/vaultwarden` reuses a previously built PostgreSQL binary.
 - `VW_FAULT_STORAGE=s3` uses the S3 stub. A supplied binary must include `s3`. The runner adds that feature to its own build in this mode.
 - `VW_FAULT_EVIDENCE_DIR=/path/to/output` keeps a uniquely named directory with the JSON Lines ledgers, timeline
@@ -37,7 +38,7 @@ mixed service drill still run. Run the lab on Linux for the full push coverage.
   replacing each other's executable.
 
 CI uses a sibling workflow, so the standalone baseline keeps its existing build features and four-backend matrix.
-The fault job builds `postgresql,s3` once and runs both suites in both storage modes, the ledger regression tests, ShellCheck
+The fault job builds `postgresql,s3` once and runs the drills and the shared storage suite in both storage modes, the authentication state suite, the ledger regression tests, ShellCheck
 and the Compose interrupt regression. To repeat the 12 interrupted starts with a prebuilt binary, run
 `VW_BASELINE_BIN=/absolute/path/to/vaultwarden node --test tools/fault-environment/interrupt.test.mjs`.
 
