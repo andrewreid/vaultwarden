@@ -51,36 +51,96 @@ error category without database details. An unreachable writer does not trigger 
 
 ## Compatibility and rollback
 
-The requested additive PostgreSQL migration uses the normal DB-03 serialized migration path. This
-package makes an explicit exception to the FND-05 convention of reserving extension tables for opt-in
-migrations. Standalone PostgreSQL records migration `20270102120000` and creates two empty tables and
-the run identity index. Its local scheduler leaves those tables unused. The startup transcript still
-folds each migration under the same serialized sequence. The standalone schema fixture records the
-new migration, tables and row counts after two local Send purge ticks. SQLite, MySQL and MariaDB
-receive the same migrations and scheduler as before.
+The job schema is an opt-in set in `migrations/job-store-postgresql/`. After core migrations,
+the selected store calls `jobs::migrate_postgresql_jobs`. The lab is the only caller in this
+package. The helper takes DB-03's transaction advisory lock with `exclusively`, reads its own
+`job_store_migrations` table under that lock, and applies the missing migration and its record
+in the same transaction. Unknown extension versions refuse job admission. Core migrations keep
+their own `__diesel_schema_migrations` table and their existing unknown-version behavior.
 
-An older standalone binary can start on the migrated PostgreSQL database with the tables and migration
-record in place. Upstream Diesel runs the missing migrations it knows. DB-03 warns about the extra
-migration and starts in standalone mode. An older managed startup configured to refuse unknown
-migrations will stay unready. Keep the migration record. The down migration is for an intentional
-schema revert and drops the persisted job history. Before returning to local scheduling after a future
-coordinated rollout, stop the coordinated workers and run one local scheduler.
+Default PostgreSQL migrations are byte-identical to the base. Standalone startup adds no job
+tables and no extension version record. Its baseline checks that all default migration versions
+match the core set and that no job tables exist. SQLite, MySQL and MariaDB have no schema change.
+
+An older standalone binary can still start on a database with the extension applied. Its core
+version reader sees exactly its core records, and it leaves the extension tables untouched.
+Keep the extension record during rollback. An intentional down migration removes job history
+and requires all coordinated workers to be stopped first.
 
 ## Hand-offs
 
 - **CFG-05** can dispatch its admitted PostgreSQL jobs selection to
   `jobs::schedule_postgresql_jobs(pool)`. The adapter's declaration is
-  `jobs::PostgresJobStore::CAPABILITIES`. Selection and admission are unchanged by this package.
+  `jobs::PostgresJobStore::CAPABILITIES`. CFG-05 PR 6 must test that the production entry point selects this store and applies its
+  migration set before polling. That production selection is outside this package.
   The two-replica lab starts the ignored `jobs::postgresql::tests::job03_lab_replica` test as each
   server process. The entry point exists only in the test executable and uses disposable probe jobs.
 - **JOB-04** owns lease expiry, heartbeat and takeover. The run already stores process UUID
   `owner`, positive `generation`, database-time `claimed_at` and a nullable `lease_expires_at`
-  for that work. A crashed worker, including one whose claim commit was ambiguous, can leave a
-  permanent current claim. A current claim alone does not fence handler writes.
+  for that work. A crashed worker, a normal restart during a handler, an ambiguous claim commit, or a failed
+  completion or failure write can leave a permanent current claim. A body that finished may still
+  look current, so future recovery can repeat it. A current claim alone does not fence handler writes.
 - **JOB-05** owns retry, retention, same-job overlap across occurrences and coordination between
   emergency timeout and reminder handlers. Finished runs and failed runs remain recorded. There
-  is no pruning policy in this package. Partition-producing jobs should bound names to fit the
+  is no pruning policy in this package. At one run per minute, each job adds 525,600 rows per year
+  (the review estimated about 93 MB). Read from code, a cursor does not advance while nothing is
+  due, so re-enabling a job or changing its schedule can run an occurrence from before the change. Partition-producing jobs should bound names to fit the
   PostgreSQL index and define their partition enumeration and cursor advance together.
+
+### Linux fault-fixture teardown and pool shutdown hand-off
+
+On Ubuntu 24.04 arm64 with the CI features `postgresql,s3`, libpq 16.16
+(`16.16-0ubuntu0.24.04.1`) and OpenSSL 3.0.13 (`3.0.13-0ubuntu3.18`), the original
+fault subprocess passed its Rust assertions and then crashed on exit in 50/100 cuts before
+commit and 24/100 cuts after commit. GDB stopped the main thread in `OPENSSL_cleanup`,
+called by libc `exit`, while two `r2d2-worker` threads were in `PQconnectdb` through
+`DbConnManager::establish_connection` and `r2d2::add_connection`. Continuing caught
+`SIGSEGV` in a worker at `pthread_rwlock_rdlock` or `pthread_rwlock_wrlock`, called by
+`CRYPTO_THREAD_read_lock` or `CRYPTO_THREAD_write_lock`.
+
+Taking a checkout or returning a broken checkout can start background connections to satisfy
+the pool's minimum idle count. Dropping r2d2's pool does not join those workers. They can still be connecting
+when the test process starts the native library's exit cleanup. This fault fixture now
+constructs a single-connection pool with zero minimum idle connections. A failed checkout
+starts no replacement, and Tokio waits for the checkout's blocking teardown. The helper
+exists only under `cfg(all(test, postgresql))`. Both cut points then passed 100/100
+subprocess runs with zero crashes, preserving the original state and handler assertions.
+
+The shipping server's SIGSEGV was not reproduced. An exact `origin/main` build at
+`762c69b5` exited cleanly in 100/100 runs after a severed checkout and reconnect.
+Shutdown averaged 26.4 ms, with a 50.8 ms maximum. Twenty healthy runs averaged 25.7 ms
+with a 26.7 ms maximum. Another 100/100 runs exited cleanly after the proxy endpoint
+was closed and a database request failed while the pool attempted to reconnect.
+Those shutdowns averaged 28.4 ms with a 77.8 ms maximum. The shared pool lifecycle permits the same overlap in source,
+so a production shutdown failure remains a possibility requiring a separate package.
+The observed test crash occurs after its work and Rust assertions finish. It changes
+the exit status and may produce a core dump. SQL commit state is already decided, as
+the before/after checks show. Completeness of logs at process exit was not measured.
+
+Changing the claim transaction's ambiguous result to unavailable made the fixed fault
+scenario fail its Rust result assertion with exit 101. The fault is still injected at
+both original points, and a successful commit still has exactly one current row.
+
+The separate package should evaluate these options.
+
+- An owned worker pool could stop replacement scheduling and join outstanding workers.
+  The current `scheduled-thread-pool` API discards worker join handles. A bounded join
+  requires a dependency or pool change and a defined policy for outstanding connects.
+- OpenSSL initialization with `OPENSSL_INIT_NO_ATEXIT` avoids global cleanup racing
+  with surviving workers. Rust's `openssl-sys::init` sets this option on supported
+  OpenSSL versions. This build uses rustls and has no openssl-sys dependency, so that
+  initialization is absent. Adding it requires a dependency decision, verification
+  that it targets libpq's library instance, and initialization before libpq's first use.
+- Explicitly quiescing and closing application pools could precede normal process exit.
+  It must account for pooled checkouts and reconnect workers and enforce a bounded
+  shutdown deadline when the database is unreachable.
+
+Other pool-based fault fixtures share that lifecycle. For example, DB-03's admission
+fixture terminates a backend and exercises the replacement connection before ending,
+while the JOB-03 failed-commit fixture now successfully claims the occurrence after
+the rollback checks. Those continuations give replacement work time to finish, but the
+pool API itself supplies no worker join. Their passing results do not establish a
+general process-exit guarantee.
 
 ## Acceptance evidence
 
@@ -99,7 +159,7 @@ VW_BASELINE_BIN=/path/to/vaultwarden tools/standalone-baseline/run.sh postgresql
 ```
 
 The arm64 macOS lab used Apple container, PostgreSQL 18.7 and Node.js 24.15.0. The job unit suite
-passed 25 tests. The writer contract passed five tests, including the JOB-02 lifecycle and the
+includes UTC boundaries and previous-year schedules. The writer contract passed seven tests, including the JOB-02 lifecycle and the
 16-contender claim race. In the two-process run, replica A finished its poll while B was waiting
 to commit, with zero committed runs at that point. B then held two current claims in overlapping
 handlers. Polling again left both run and cursor snapshots unchanged, including transaction IDs.
@@ -107,28 +167,39 @@ Cutting the connection before the cursor update left zero run rows and zero hand
 Cutting the reply to a successful commit left one current row, an advanced cursor and zero
 handler calls.
 
-For rollback, set `VW_JOB03_PREVIOUS_BIN` to a PostgreSQL build from `af07e087` and run the
-same fault scenario. That exact binary warned about the additional migration, served `/alive`,
+For rollback, set `VW_JOB03_PREVIOUS_BIN` to a PostgreSQL build from `762c69b5` and run the
+same fault scenario. That exact binary served `/alive`
 and left both completed run rows intact.
 
 ### Standalone and build results
 
-| Baseline backend | Passed | Skipped |
-|---|---:|---:|
-| SQLite | 104 | 31 |
-| MariaDB 12.3.3 | 107 | 28 |
-| MySQL 9.7.4 | 107 | 28 |
-| PostgreSQL 18.7 | 285 in the full run, plus both fixture corrections verified separately | 24 |
+The default PostgreSQL migration directory has a zero-byte diff against `origin/main`.
+The standalone schema test compares columns, defaults, constraints, indexes and core migration
+versions before and after the new binary starts on the preceding binary's database.
+The extension lab checks old standalone startup with the extension already applied.
+The extension's own version reader rejects unknown extension versions under DB-03's lock.
 
-The full PostgreSQL run found two fixture failures. The new schema recording needed the baseline
-snapshot's exact formatting. The DB-03 unknown-migration fixture reverted the organization-key column
-but removed whichever migration happened to be last. It now removes that column's migration record
-by version. The schema check, both original startup transcript checks and the DB-03 lock and
-conversion suite all passed in the targeted PostgreSQL rerun against the final build.
+All five CI feature suites passed, as did workspace Clippy with all targets, formatting,
+workflow validation and spelling checks. The combined BUS-03, BUS-04 and JOB-03 replica
+suites passed 35 tests with two Linux-only TLS cases skipped on macOS. They include the
+older standalone binary starting on the database with the extension already applied.
 
-`cargo test --locked` passed with `sqlite`, `mysql`, `postgresql`, `sqlite,mysql,postgresql`
-and `sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode`. Formatting and workspace Clippy
-with all targets and the last feature set also passed.
+| Final standalone baseline | Passed | Failed | Skipped |
+|---|---:|---:|---:|
+| SQLite | 114 | 0 | 32 |
+| MariaDB | 117 | 0 | 29 |
+| MySQL | 117 | 0 | 29 |
+| PostgreSQL | 297 | 1 | 24 |
+
+The PostgreSQL full run timed out waiting for a second mail from each handler in the
+existing fixture `a run doesn't wait for the one before it`. That fixture passed in
+isolation on both this binary and the preceding binary. Its full-run timeout remains
+unexplained. The default-schema absence check, the byte-for-byte schema comparison,
+the serialized core migrations and all extension tests passed.
+
+The only hand-resolved merge region was the provider-contract workflow step. It retains
+main's GITHUB_ENV export, runs BUS-03 and JOB-03 sequentially, and retains main's separate
+BUS-04 step.
 
 ### Mutation evidence
 
@@ -153,3 +224,29 @@ The test names below have the prefix `jobs::postgresql::tests::job03_`.
 | Swap the completed and failed outcomes | Same lifecycle test |
 | Start generation at two | Same lifecycle test |
 | Create claims with an expiry | Same lifecycle test |
+
+Operators can inspect stuck or still-running claims with this query. JOB-04 will define which
+ones can be recovered safely.
+
+```sql
+SELECT job, occurrence, partition, owner, generation, claimed_at
+FROM job_runs WHERE outcome IS NULL ORDER BY claimed_at;
+```
+
+The plain upstream build at `8c567d95` also exited cleanly in 100/100 unavailable-endpoint
+shutdowns, averaging 25.6 ms with a 26.9 ms maximum. A server-binary crash was not observed
+in any tested shutdown shape.
+
+
+### Additional review mutation evidence
+
+Ten additional mutants were killed with no survivors. Three Rust mutants removed the
+claim error log, removed the outcome error log, and removed the same-year filter. The
+logging test and previous-year schedule test respectively rejected them. Six SQL mutants
+removed each of the three schema checks, changed occurrence storage to timestamp without
+time zone, changed SKIP LOCKED to a blocking lock, and froze the cursor when an existing
+run was polled. The schema and existing-run test rejected five, and the locked-job test
+rejected the lock mutant within its database-enforced deadline. The unmodified SQL
+control passed. Finally, the Linux fault fixture rejected an ambiguous-to-unavailable
+commit-result mutant with assertion failure and exit 101. Together with the original
+20 mutants, 30 were written and 30 killed.

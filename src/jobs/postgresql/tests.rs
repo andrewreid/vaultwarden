@@ -7,13 +7,14 @@ use std::{
     time::Duration,
 };
 
-use diesel::{Connection, connection::SimpleConnection};
+use diesel::Connection;
 use tokio::{sync::Barrier, task::JoinSet, time::timeout};
 
 use super::*;
 use crate::jobs::{Clock, Scheduler, SystemClock, execute, tests::store_lifecycle_contract};
 
-const MIGRATION: &str = include_str!("../../../migrations/postgresql/2027-01-02-120000_persist_job_runs/up.sql");
+const MIGRATION: &str =
+    include_str!("../../../migrations/job-store-postgresql/2027-01-02-120000_persist_job_runs/up.sql");
 const OCCURRENCE: &str = "2026-06-15T10:00:00Z";
 const CADENCE: &str = "0 * * * * * *";
 const ONCE: &str = "0 0 10 15 6 * 2026";
@@ -104,12 +105,13 @@ impl Fixture {
         admin.batch_execute(&format!("CREATE SCHEMA {schema}; SET search_path TO {schema}")).unwrap();
         // Build the fixture before migration so its Drop cleans up after a broken migration too.
         let mut url = url::Url::parse(&url).expect("valid test PostgreSQL URL");
-        url.query_pairs_mut().append_pair("options", &format!("-csearch_path={schema}"));
-        let pool = test_pool(url.as_str());
+        url.query_pairs_mut()
+            .append_pair("options", &format!("-csearch_path={schema} -cstatement_timeout=2000 -clock_timeout=1500"));
+        let pool = test_pool(&url.to_string().replace('+', "%20"));
         let mut fixture = Self {
             admin,
             schema,
-            url: url.into(),
+            url: url.to_string().replace('+', "%20"),
             store: PostgresJobStore::new(pool),
         };
         fixture.admin.batch_execute(MIGRATION).unwrap();
@@ -343,6 +345,7 @@ async fn job03_a_locked_job_does_not_block_another_job_or_partition() {
     db.seed_cursor(job);
     db.seed_cursor(other);
     let mut locker = connection(&db.url);
+    locker.batch_execute("SET statement_timeout = '2s'").unwrap();
     locker.batch_execute("BEGIN; SELECT 1 FROM job_schedule_cursors WHERE job = 'purge-sends' FOR UPDATE").unwrap();
     let schedule: Schedule = ONCE.parse().unwrap();
     assert_eq!(timeout(Duration::from_secs(3), db.store.claim_due(job, &schedule)).await.unwrap(), Ok(None));
@@ -463,11 +466,15 @@ fn job03_lab_replica() {
         crate::auth::initialize_keys().await.unwrap();
         crate::create_dir(&crate::CONFIG.tmp_folder(), "tmp folder");
         let pool = crate::create_db_pool().await;
+        let mut migration_conn =
+            bootstrap::connect(&crate::db::DbConnType::Postgresql, &crate::CONFIG.database_url()).unwrap();
+        migrate(&mut migration_conn).unwrap();
         let store = PostgresJobStore::new(pool.clone());
         let controls = Arc::new(PathBuf::from(std::env::var_os("VW_JOB03_CONTROLS").unwrap()));
         let url = url::Url::parse(&crate::CONFIG.database_url()).unwrap();
         let options: std::collections::HashMap<_, _> = url.query_pairs().collect();
         let replica = options.get("application_name").unwrap().strip_prefix("vw-").unwrap().to_owned();
+        std::fs::write(controls.join(format!("{replica}-owner")), store.owner.to_string()).unwrap();
 
         let workers = tokio::spawn(async move {
             let handler = {
@@ -514,4 +521,79 @@ fn job03_lab_replica() {
         crate::launch_rocket(pool, true).await.unwrap();
         workers.abort();
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job03_extension_migration_is_serialized_and_refuses_unknown_versions() {
+    let mut db = Fixture::new();
+    db.admin.batch_execute("DROP TABLE job_runs; DROP TABLE job_schedule_cursors").unwrap();
+    let mut tasks = JoinSet::new();
+    for _ in 0..4 {
+        let url = db.url.clone();
+        tasks.spawn_blocking(move || {
+            let mut conn = DbConnInner::Postgresql(connection(&url));
+            migrate(&mut conn).unwrap();
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+    assert_eq!(db.count("job_store_migrations"), 1);
+    let snapshot = db.snapshot();
+    let mut conn = DbConnInner::Postgresql(connection(&db.url));
+    migrate(&mut conn).unwrap();
+    assert_eq!(db.snapshot(), snapshot);
+    db.admin.batch_execute("INSERT INTO job_store_migrations VALUES ('29990101000000')").unwrap();
+    assert!(migrate(&mut conn).is_err());
+    assert_eq!(db.snapshot(), snapshot);
+    assert_eq!(db.count("job_store_migrations"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job03_schema_constraints_and_existing_run_advance() {
+    let mut db = Fixture::new();
+    assert_eq!(db.count("pg_attribute WHERE attrelid = 'job_runs'::regclass AND attname = 'occurrence' AND atttypid = 'timestamptz'::regtype"), 1);
+    for columns in [
+        "generation = 0",
+        "outcome = 'other', finished_at = clock_timestamp()",
+        "outcome = 'completed'",
+        "finished_at = clock_timestamp()",
+    ] {
+        let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+        assert!(db.admin.batch_execute(&format!("UPDATE job_runs SET {columns}")).is_err(), "{columns}");
+        db.store.complete(claim).await.unwrap();
+        db.admin.batch_execute("DELETE FROM job_runs").unwrap();
+    }
+    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+    db.seed_cursor(Job::PurgeSends);
+    let before = db.cursor(Job::PurgeSends);
+    assert_eq!(db.store.claim_due(Job::PurgeSends, &ONCE.parse().unwrap()).await, Ok(None));
+    assert!(db.cursor(Job::PurgeSends) > before, "an existing run still advances its cursor");
+    let after = db.snapshot();
+    assert_eq!(db.store.claim_due(Job::PurgeSends, &ONCE.parse().unwrap()).await, Ok(None));
+    assert_eq!(db.snapshot(), after);
+    db.admin.batch_execute("SET TIME ZONE 'Australia/Adelaide'").unwrap();
+    let stored = sql_query("SELECT occurrence AS observed_at, occurrence AS evaluated_through FROM job_runs")
+        .get_result::<Cursor>(&mut db.admin)
+        .unwrap();
+    assert_eq!(stored.observed_at, claim.run.occurrence);
+    let mut other_session = connection(&db.url);
+    other_session.batch_execute("SET TIME ZONE 'Pacific/Honolulu'").unwrap();
+    let stored = sql_query("SELECT occurrence AS observed_at, occurrence AS evaluated_through FROM job_runs")
+        .get_result::<Cursor>(&mut other_session)
+        .unwrap();
+    assert_eq!(stored.observed_at, claim.run.occurrence);
+    db.store.complete(claim).await.unwrap();
+}
+
+#[test]
+fn latest_occurrence_uses_the_full_previous_year() {
+    let schedule = "0 0 0 1 6,12 * 2026".parse().unwrap();
+    let cursor = Cursor {
+        evaluated_through: at("2026-01-01T00:00:00Z"),
+        observed_at: at("2027-06-15T00:00:00Z"),
+    };
+    assert_eq!(due(&schedule, &cursor), Some(at("2026-12-01T00:00:00Z")));
 }

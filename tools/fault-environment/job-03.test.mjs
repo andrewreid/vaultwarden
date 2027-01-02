@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -45,6 +45,9 @@ test("JOB-03 PostgreSQL claims on two replicas", { timeout: 150_000 }, async (t)
     });
 
     await lab.start();
+    const owners = ["A", "B"].map((replica) => readFileSync(join(controls, replica + "-owner"), "utf8"));
+    assert.notEqual(owners[0], owners[1], "replicas have different process owners");
+    assert.ok(owners.every((owner) => owner !== "00000000-0000-0000-0000-000000000000"));
     const replicas = ["A", "B"];
     const sql = (statement) => lab.db.sql(statement);
     const exists = (name) => existsSync(join(controls, name));
@@ -67,8 +70,8 @@ test("JOB-03 PostgreSQL claims on two replicas", { timeout: 150_000 }, async (t)
 
     await t.test("store contract against the writer", async () => {
         const { stdout } = await runTests([module + "job03_", "--skip", "job03_lab_replica"], lab.db.url("contract"));
-        assert.match(stdout, /5 passed; 0 failed/);
-        lab.event("job-03-store-contract", { passed: 5 });
+        assert.match(stdout, /7 passed; 0 failed/);
+        lab.event("job-03-store-contract", { passed: 7 });
     });
 
     await t.test("connection loss before and after commit", async (ctx) => {
@@ -159,7 +162,7 @@ test("JOB-03 PostgreSQL claims on two replicas", { timeout: 150_000 }, async (t)
             process.env.VW_BASELINE_BIN = wrapper;
             const server = await Server.start({ DATABASE_URL: lab.db.url("older"), JOB_POLL_INTERVAL_MS: "0" });
             ctx.after(() => server.stop());
-            assert.match(server.log, /migrations that this version of Vaultwarden doesn't know: 20270102120000/);
+            assert.doesNotMatch(server.log, /migrations that this version of Vaultwarden doesn't know/);
             assert.equal(await sql("SELECT count(*) FROM job_runs WHERE outcome = 'completed'"), "2");
             lab.event("job-03-standalone-rollback", { stillServes: true, historyRows: 2 });
         });

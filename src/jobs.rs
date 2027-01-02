@@ -27,6 +27,9 @@ mod postgresql;
 
 #[cfg(postgresql)]
 pub(crate) use postgresql::PostgresJobStore;
+#[cfg(postgresql)]
+#[allow(unused_imports, reason = "pending provider integration")]
+pub(crate) use postgresql::migrate as migrate_postgresql_jobs;
 
 /// Starts the scheduler, unless `JOB_POLL_INTERVAL_MS` is 0. Takes a `DbPool`, or what a test passes for one to see
 /// whether it is kept.
