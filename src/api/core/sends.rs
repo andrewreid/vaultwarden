@@ -67,9 +67,19 @@ pub async fn purge_sends(pool: DbPool) {
     if let Ok(conn) = pool.get().await {
         // Like upstream's `DeleteSendsJob`, the deletions are logged, as done by the server
         for send in Send::find_by_past_deletion_date(&conn).await {
+            // The file goes first, and no transaction brings it back
+            if !conn.may_continue().await {
+                return;
+            }
             if send.delete(&conn).await.is_ok() {
                 let event_type = send_event_type(&send, EventType::SendDeletedText, EventType::SendDeletedFile);
-                log_send_event(event_type, &send, DeviceType::Server as i32, None, &conn).await;
+                let log = async || {
+                    log_send_event(event_type, &send, DeviceType::Server as i32, None, &conn).await;
+                    Ok(())
+                };
+                if let Err(e) = conn.leased(log).await {
+                    error!("Error logging the deletion of a send: {e}");
+                }
             }
         }
     } else {

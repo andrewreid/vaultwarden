@@ -177,10 +177,13 @@ impl SsoAuth {
         debug!("Purging expired sso_auth");
         if let Ok(conn) = pool.get().await {
             let oldest = crate::jobs::now().naive_utc() - *SSO_AUTH_EXPIRATION;
-            conn.run(move |conn| {
-                diesel::delete(sso_auth::table.filter(sso_auth::created_at.lt(oldest)))
-                    .execute(conn)
-                    .map_res("Error deleting expired SSO nonce")
+            conn.leased(async || {
+                conn.run(move |conn| {
+                    diesel::delete(sso_auth::table.filter(sso_auth::created_at.lt(oldest)))
+                        .execute(conn)
+                        .map_res("Error deleting expired SSO nonce")
+                })
+                .await
             })
             .await
         } else {
