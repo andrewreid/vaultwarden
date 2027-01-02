@@ -109,7 +109,7 @@ async function baseline() {
         process.env.VW_BASELINE_SQL_ADMIN_ARGS = JSON.stringify(admin);
     }
 
-    const fixtures = s3 ? ["file-operations.test.mjs"] : readdirSync(here).filter((file) => file.endsWith(".test.mjs")).sort();
+    const fixtures = s3 ? ["file-operations.test.mjs", "fil-03.test.mjs"] : readdirSync(here).filter((file) => file.endsWith(".test.mjs")).sort();
     // A group member keeps the ID allocated if the runner exits before the supervisor kills its descendants.
     const holdGroup = 'while kill -0 "$1"; do sleep 1; done >/dev/null 2>&1 & shift; exec "$@"';
     return await run("bash", ["-c", holdGroup, "baseline-tests", String(process.pid), process.execPath,

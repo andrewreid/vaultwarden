@@ -207,6 +207,9 @@ function forward(endpoint, request, body, response) {
 //
 // The modes `drop` (acknowledges writes without storing them), `keep` (acknowledges deletions without removing anything)
 // and `unconditional` (ignores If-None-Match) are stores that lie, to prove that the checks notice.
+// How a held request can be refused, without an effect
+const OUTCOMES = { error: [500, "InternalError"], denied: [403, "AccessDenied"], conflict: [409, "ConditionalRequestConflict"] };
+
 export async function s3Stub(upstream) {
     const real = upstream && new ObjectStore(upstream);
     // `now` replaces the clock of the store. `conflicts` makes it refuse a conditional write with 409 when the object is
@@ -247,8 +250,19 @@ export async function s3Stub(upstream) {
             if (held?.operation === operation && key.startsWith(held.prefix)) {
                 const gate = held;
                 held = undefined;
-                gate.item = item;
-                if (await gate.released.promise === "discard") return response.destroy();
+                if (gate.answered) {
+                    const end = response.end.bind(response);
+                    response.end = (...content) => {
+                        gate.item = item;
+                        gate.released.promise.then((outcome) => outcome === "discard" ? response.destroy() : end(...content));
+                        return response;
+                    };
+                } else {
+                    gate.item = item;
+                    const outcome = await gate.released.promise;
+                    if (outcome === "discard") return response.destroy();
+                    if (outcome) return error(...OUTCOMES[outcome]);
+                }
             }
             const { mode } = item;
             if (mode === "hang") return;
@@ -355,10 +369,12 @@ export async function s3Stub(upstream) {
         ...(real && { default_storage_class: real.storageClass }),
     });
     // Holds the next matching request after it arrived in full and before it takes effect. Release it to let it
-    // continue, or release("discard") to lose it.
-    const hold = (operation, prefix) => {
+    // continue, release("discard") to lose it, or release with one of OUTCOMES to refuse it.
+    // With `answered` it takes effect first and only its answer is held, which release("discard") loses. Not for a real server.
+    const hold = (operation, prefix, { answered = false } = {}) => {
         if (held) throw new Error("Another S3 request is already being held");
-        const gate = { operation, prefix, released: Promise.withResolvers() };
+        if (answered && real) throw new Error("The answer of a real server isn't held");
+        const gate = { operation, prefix, answered, released: Promise.withResolvers() };
         held = gate;
         return {
             arrived: () => until(`S3 ${operation} ${prefix} arrives`, () => gate.item, 10_000).catch((error) => {
