@@ -1666,6 +1666,7 @@ impl Config {
             "applied_revision": applied_revision,
             "policy_fingerprint": report.policy_fingerprint,
             "local_settings": report.local_settings,
+            "file_storage": storage::check::states(),
             "providers": {
                 "config": selection.config.name(),
                 "bus": selection.bus.name(),
@@ -1808,16 +1809,23 @@ impl Config {
     }
 
     pub fn opendal_operator_for_path_type(&self, path_type: &PathType) -> Result<opendal::Operator, Error> {
-        let path = match path_type {
+        let path = self.storage_path(path_type)?;
+        if matches!(path_type, PathType::Attachments | PathType::Sends) && storage::ha_mode() {
+            storage::upload::operator(&path)
+        } else {
+            storage::operator_for_path(&path)
+        }
+    }
+
+    pub(crate) fn storage_path(&self, path_type: &PathType) -> Result<String, Error> {
+        Ok(match path_type {
             PathType::Data => self.data_folder(),
             PathType::IconCache => self.icon_cache_folder(),
             PathType::Attachments => self.attachments_folder(),
             PathType::Sends => self.sends_folder(),
             PathType::RsaKey => storage::parent(&self.private_rsa_key())
                 .ok_or_else(|| std::io::Error::other("Failed to get directory of RSA key file"))?,
-        };
-
-        storage::operator_for_path(&path)
+        })
     }
 
     pub fn render_template<T: serde::ser::Serialize>(&self, name: &str, data: &T) -> Result<String, Error> {

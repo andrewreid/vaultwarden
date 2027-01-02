@@ -24,6 +24,7 @@ const LARGE = 24 * 1024 * 1024;
 const MULTIPART = 6 * 1024 * 1024;
 const CIPHER_UPDATE = 0;
 const FOLDER = 7;
+const SEND_DELETE = 14;
 const fill = (letter, size = SMALL) => Buffer.alloc(size, letter);
 
 function ok(answer, status = 200) {
@@ -71,7 +72,7 @@ async function setup(t, env = {}) {
             : db.prepare("SELECT json_extract(data, '$.size') AS size FROM sends WHERE uuid = ?").get(parent)?.size;
         const bytes = object(key);
         if (size === undefined) return bytes ? "Unreferenced" : "Gone";
-        if (!bytes) return "Absent";
+        if (!bytes) return "Reserved";
         return bytes.length === Number(size) ? "Valid" : "Mismatch";
     };
     // Runs `action` while the storage refuses to remove the object
@@ -152,11 +153,11 @@ const share = (owner, target, content, { key = KEY } = {}) => {
     return owner.call("POST", `${target.path}/share`, undefined, { multipart });
 };
 
-test("FIL-03 a reservation is Absent until it is uploaded, and can be deleted twice", only, async (t) => {
+test("FIL-03 a reservation is Reserved until it is uploaded, and can be deleted twice", only, async (t) => {
     const { owner, state } = await setup(t);
     for (const kind of KINDS) {
         const target = await reserve[kind](owner);
-        assert.equal(state(target), "Absent");
+        assert.equal(state(target), "Reserved");
         ok(await remove(owner, target));
         assert.equal(state(target), "Gone");
         ok(await remove(owner, target), target.absent);
@@ -229,7 +230,7 @@ test("FIL-03 killed while S3 handles a write", s3Only, async (t) => {
                 await gate.arrived();
                 await kill();
                 await pending;
-                assert.equal(state(target), "Absent", `${kind} ${operation}`);
+                assert.equal(state(target), "Reserved", `${kind} ${operation}`);
                 gate.release(arrives ? undefined : "discard");
                 const appears = arrives && operation !== "PART";
                 if (appears) await until("the late write takes effect", () => state(target) === "Valid");
@@ -303,6 +304,25 @@ test("FIL-03 the actual size counts for the quota before the bytes are stored", 
     assert.equal(used(), 3 * SMALL);
 });
 
+// The stages, the condition for attachments, the abort and the check at the start are for HA mode only
+test("FIL-03 the requests of a standalone server to S3", s3Only, async (t) => {
+    const { owner, server, store } = await setup(t);
+    assert.deepEqual(store.submissions, [], "nothing is asked at the start");
+    for (const [kind, condition, looks, size] of KINDS.flatMap((kind) => [SMALL, MULTIPART].map((size) =>
+        [kind, kind === "send" ? "*" : undefined, kind === "send" ? ["HEAD"] : [], size]))) {
+        const start = store.submissions.length;
+        const target = await uploaded(owner, kind, fill("s", size));
+        ok(await remove(owner, target));
+        const sent = store.submissions.slice(start);
+        // A Send is deleted as a folder
+        const removal = kind === "send" ? ["LIST", "DELETE"] : ["DELETE"];
+        assert.deepEqual(sent.map(({ operation }) => operation),
+            [...looks, ...(size === SMALL ? ["PUT"] : ["INITIATE", "PART", "PART", "COMPLETE"]), ...removal]);
+        assert.ok(sent.filter(({ operation }) => ["PUT", "COMPLETE"].includes(operation)).every((write) => write.condition === condition));
+    }
+    assert.doesNotMatch(server.log, /File storage|File cleanup/);
+});
+
 test("FIL-03 an answer that S3 loses after the write", s3Only, async (t) => {
     const { owner, store, state } = await setup(t);
     for (const kind of KINDS) {
@@ -360,8 +380,7 @@ test("FIL-03 a deletion whose bytes can't be removed", unprivileged, async (t) =
         const { answer, types } = await typesAfter(owner, hub, () => failDeletion(target, () => remove(owner, target)));
         ok(answer, 400);
         assert.equal(state(target), "Unreferenced");
-        // Today other devices aren't told about the attachment, although its row is gone
-        assert.equal(types.length, kind === "attachment" ? 0 : 1);
+        assert.deepEqual(types, [kind === "attachment" ? CIPHER_UPDATE : SEND_DELETE], "the deletion is committed, so the other devices are told");
         ok(await remove(owner, target), target.absent);
     }
 });
@@ -418,5 +437,5 @@ test("FIL-03 a refused or interrupted legacy share", only, async (t) => {
     ok(await failed, 400);
     assert.equal(state(current), "Gone");
     const [absent] = rows(old.parent);
-    assert.equal(state({ ...current, file: absent, key: `attachments/${old.parent}/${absent}` }), "Absent");
+    assert.equal(state({ ...current, file: absent, key: `attachments/${old.parent}/${absent}` }), "Reserved");
 });

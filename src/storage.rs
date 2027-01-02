@@ -1,5 +1,14 @@
 use std::sync::LazyLock;
 
+pub(crate) mod check;
+pub(crate) mod upload;
+
+/// Whether the server may share its storage with others. Without a provider selection of its own it is a standalone server,
+/// which stores files as it always has.
+pub(crate) fn ha_mode() -> bool {
+    crate::provider::selection().independent.is_some()
+}
+
 pub(crate) fn join_path(base: &str, child: &str) -> String {
     #[cfg(s3)]
     if s3::is_uri(base) {

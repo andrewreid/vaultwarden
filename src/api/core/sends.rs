@@ -4,6 +4,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use rocket::{
     form::Form,
     fs::{NamedFile, TempFile},
+    http::Status,
     serde::json::Json,
 };
 use serde_json::Value;
@@ -20,8 +21,11 @@ use crate::{
         },
     },
     error::Error,
+    storage::{self, upload::ALREADY_UPLOADED},
     util::{NumberOrString, save_temp_file},
 };
+
+use super::found;
 
 const SEND_INACCESSIBLE_MSG: &str = "Send does not exist or is no longer available";
 static ANON_PUSH_DEVICE: LazyLock<Device> = LazyLock::new(|| {
@@ -286,6 +290,7 @@ struct UploadDataV2<'f> {
 // Upstream: https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/Tools/Controllers/SendsController.cs#L165
 #[post("/sends/file/v2", data = "<data>")]
 async fn post_send_file_v2(data: Json<SendData>, headers: Headers, conn: DbConn) -> JsonResult {
+    storage::check::admit(&PathType::Sends)?;
     let data = data.into_inner();
 
     if data.r#type != SendType::File {
@@ -306,7 +311,12 @@ async fn post_send_file_v2(data: Json<SendData>, headers: Headers, conn: DbConn)
             let size_limit = match CONFIG.user_send_limit() {
                 Some(0) => err!("File uploads are disabled"),
                 Some(limit_kb) => {
-                    let Some(already_used) = Send::size_by_user(&headers.user.uuid, &conn).await else {
+                    let used = if storage::ha_mode() {
+                        Send::try_size_by_user(&headers.user.uuid, &conn).await.map_err(Error::auth_storage)?
+                    } else {
+                        Send::size_by_user(&headers.user.uuid, &conn).await
+                    };
+                    let Some(already_used) = used else {
                         err!("Existing sends overflow")
                     };
                     let Some(left) = limit_kb.checked_mul(1024).and_then(|l| l.checked_sub(already_used)) else {
@@ -370,9 +380,10 @@ async fn post_send_file_v2_data(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
+    storage::check::admit(&PathType::Sends)?;
     let data = data.into_inner();
 
-    let Some(send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
+    let Some(send) = found(Send::try_find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await)? else {
         err_code!("Resource not found.", "Invalid send uuid or does not belong to user.", 404)
     };
 
@@ -409,12 +420,22 @@ async fn post_send_file_v2_data(
     let file_path = format!("{send_id}/{file_id}");
 
     // Like upstream, checked first, so that another upload can't delete a Send whose file was uploaded
-    if CONFIG.opendal_operator_for_path_type(&PathType::Sends)?.exists(&file_path).await? {
-        err!("File has already been uploaded.")
+    if CONFIG
+        .opendal_operator_for_path_type(&PathType::Sends)?
+        .exists(&file_path)
+        .await
+        .map_err(storage::upload::file_error)?
+    {
+        err!(ALREADY_UPLOADED)
     }
 
     let size = data.data.len();
     if size != send_data.size {
+        let details = format!("Expected a file size of {} got {size}", send_data.size);
+        // Another upload to this Send may have been acknowledged since the check above, so this one deletes nothing
+        if storage::ha_mode() {
+            err!("Send file size does not match.", details)
+        }
         // Like upstream, a file of another size than announced deletes its Send, which is logged
         send.delete_rows(&conn).await?;
         let cleanup = send.delete_file().await;
@@ -428,11 +449,24 @@ async fn post_send_file_v2_data(
         .await;
         log_send_event(EventType::SendDeletedFile, &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
         cleanup?;
-        err!("Send file size does not match.", format!("Expected a file size of {} got {size}", send_data.size));
+        err!("Send file size does not match.", details);
     }
 
-    save_temp_file(&PathType::Sends, &file_path, data.data, false).await?;
-    User::update_uuid_revision(&send.user_uuid, &conn).await;
+    if storage::ha_mode() {
+        storage::upload::store(
+            &PathType::Sends,
+            &file_path,
+            &data.data,
+            || send.confirm_upload(&file_id, &conn),
+            || send.delete_file(),
+            Error::new("Resource not found.", "The Send was deleted while its file was uploaded")
+                .with_code(Status::NotFound.code),
+        )
+        .await?;
+    } else {
+        save_temp_file(&PathType::Sends, &file_path, data.data, false).await?;
+        User::update_uuid_revision(&send.user_uuid, &conn).await;
+    }
 
     nt.send_send_update(
         UpdateType::SyncSendCreate,
@@ -559,7 +593,7 @@ async fn process_access_file(
 async fn download_url(host: &Host, send_id: &SendId, file_id: &SendFileId) -> Result<String, Error> {
     let operator = CONFIG.opendal_operator_for_path_type(&PathType::Sends)?;
 
-    if crate::storage::is_fs_operator(&operator) {
+    if storage::is_fs_operator(&operator) {
         let token_claims = crate::auth::generate_send_claims(send_id, file_id);
         let token = crate::auth::encode_jwt(&token_claims);
 
@@ -688,7 +722,7 @@ async fn update_send_from_data(
 
 #[delete("/sends/<send_id>")]
 async fn delete_send(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
-    let Some(send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
+    let Some(send) = found(Send::try_find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await)? else {
         err_code!("Resource not found.", "Invalid send uuid, or does not belong to user", 404)
     };
 

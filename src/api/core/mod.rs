@@ -31,9 +31,18 @@ use crate::{
     },
     error::Error,
     http_client::make_http_request,
-    mail,
+    mail, storage,
     util::{FeatureFlagFilter, parse_experimental_client_feature_flags},
 };
+
+/// For the routes of the files: a query that fails doesn't say that there is no row. In HA mode it is an outage. A
+/// standalone server keeps answering as if there was none.
+fn found<T>(row: diesel::QueryResult<Option<T>>) -> Result<Option<T>, Error> {
+    match row {
+        Err(error) if storage::ha_mode() => Err(Error::auth_storage(error)),
+        row => Ok(row.ok().flatten()),
+    }
+}
 
 pub fn routes() -> Vec<Route> {
     let mut eq_domains_routes = routes![get_settings_domains, post_settings_domains, put_settings_domains];

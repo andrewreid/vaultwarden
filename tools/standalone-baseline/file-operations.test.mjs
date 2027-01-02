@@ -667,7 +667,7 @@ test("FIL-01 storage faults leave reservations or orphaned objects", {
     outcomes.sendGet = wire(sendGet);
 
     const removed = await observe(owner, hub, () =>
-        fault("DELETE", attachmentKey(id, existing), 403, () => deleteAttachment(owner, id, existing)), []);
+        fault("DELETE", attachmentKey(id, existing), 403, () => deleteAttachment(owner, id, existing)), [TYPE.cipher]);
     expectStatus(removed, 400);
     assert.equal(await bytes(attachmentKey(id, existing)), CONTENT);
     expectStatus(await getAttachment(owner, id, existing), 400);

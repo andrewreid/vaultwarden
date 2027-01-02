@@ -15,6 +15,7 @@ use crate::{
         schema::{attachments, ciphers},
     },
     error::MapResult,
+    storage::upload::file_error,
 };
 use macros::IdFromParam;
 
@@ -209,23 +210,57 @@ impl Attachment {
     }
 
     pub(crate) async fn delete_file(&self) -> EmptyResult {
+        Self::delete_file_of(&self.cipher_uuid, &self.id).await
+    }
+
+    pub(crate) async fn delete_file_of(cipher_uuid: &CipherId, id: &AttachmentId) -> EmptyResult {
         let operator = CONFIG.opendal_operator_for_path_type(&PathType::Attachments)?;
-        let file_path = self.get_file_path();
+        let file_path = format!("{cipher_uuid}/{id}");
 
         if let Err(e) = operator.delete(&file_path).await {
             if e.kind() == opendal::ErrorKind::NotFound {
                 debug!("File '{file_path}' already deleted.");
             } else {
-                return Err(e.into());
+                return Err(file_error(e));
             }
         }
 
         Ok(())
     }
 
+    /// Whether the upload of this attachment can be acknowledged, as of a transaction that started after the file was
+    /// stored. Everything that deletes the attachment locks its cipher, and so does this.
+    ///
+    /// Only without the row is the answer no. Without a cipher that `user` can lock it is an error if the row is there.
+    pub(crate) async fn confirm_upload(
+        id: &AttachmentId,
+        cipher_id: &CipherId,
+        user: &UserId,
+        conn: &DbConn,
+    ) -> Result<bool, crate::Error> {
+        conn.transaction(RevisionScope::Cipher(cipher_id.clone(), user.clone()), async || {
+            let is_locked = Cipher::lock(cipher_id, user, conn).await?.is_some();
+            let is_present = Self::try_find_by_id(id, conn)
+                .await
+                .map_res("Error reading attachment after its upload")?
+                .is_some_and(|attachment| &attachment.cipher_uuid == cipher_id);
+            if is_present && !is_locked {
+                err!("The attachment exists, but not its cipher")
+            }
+            Ok(is_present)
+        })
+        .await
+    }
+
     pub async fn find_by_id(id: &AttachmentId, conn: &DbConn) -> Option<Self> {
-        conn.run(move |conn| attachments::table.filter(attachments::id.eq(id.to_lowercase())).first::<Self>(conn).ok())
-            .await
+        Self::try_find_by_id(id, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_id(id: &AttachmentId, conn: &DbConn) -> QueryResult<Option<Self>> {
+        conn.run(move |conn| {
+            attachments::table.filter(attachments::id.eq(id.to_lowercase())).first::<Self>(conn).optional()
+        })
+        .await
     }
 
     pub async fn find_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) -> Vec<Self> {
@@ -238,19 +273,17 @@ impl Attachment {
     }
 
     pub async fn size_by_user(user_uuid: &UserId, conn: &DbConn) -> i64 {
+        Self::try_size_by_user(user_uuid, conn).await.expect("Error loading user attachment total size")
+    }
+
+    pub(crate) async fn try_size_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<i64> {
         conn.run(move |conn| {
-            let result: Option<BigDecimal> = attachments::table
+            attachments::table
                 .left_join(ciphers::table.on(ciphers::uuid.eq(attachments::cipher_uuid)))
                 .filter(ciphers::user_uuid.eq(user_uuid))
                 .select(diesel::dsl::sum(attachments::file_size))
                 .first(conn)
-                .expect("Error loading user attachment total size");
-
-            match result.map(|r| r.to_i64()) {
-                Some(Some(r)) => r,
-                Some(None) => i64::MAX,
-                None => 0,
-            }
+                .map(total_size)
         })
         .await
     }
@@ -282,33 +315,24 @@ impl Attachment {
                 .load::<(UserId, i64, Option<BigDecimal>)>(conn)
                 .expect("Error loading attachment count and size per user")
                 .into_iter()
-                .map(|(user_uuid, count, size)| {
-                    let size = match size.map(|s| s.to_i64()) {
-                        Some(Some(s)) => s,
-                        Some(None) => i64::MAX,
-                        None => 0,
-                    };
-                    (user_uuid, count, size)
-                })
+                .map(|(user_uuid, count, size)| (user_uuid, count, total_size(size)))
                 .collect()
         })
         .await
     }
 
     pub async fn size_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> i64 {
+        Self::try_size_by_org(org_uuid, conn).await.expect("Error loading user attachment total size")
+    }
+
+    pub(crate) async fn try_size_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> QueryResult<i64> {
         conn.run(move |conn| {
-            let result: Option<BigDecimal> = attachments::table
+            attachments::table
                 .left_join(ciphers::table.on(ciphers::uuid.eq(attachments::cipher_uuid)))
                 .filter(ciphers::organization_uuid.eq(org_uuid))
                 .select(diesel::dsl::sum(attachments::file_size))
                 .first(conn)
-                .expect("Error loading user attachment total size");
-
-            match result.map(|r| r.to_i64()) {
-                Some(Some(r)) => r,
-                Some(None) => i64::MAX,
-                None => 0,
-            }
+                .map(total_size)
         })
         .await
     }
@@ -343,6 +367,10 @@ impl Attachment {
         })
         .await
     }
+}
+
+fn total_size(sum: Option<BigDecimal>) -> i64 {
+    sum.map_or(0, |sum| sum.to_i64().unwrap_or(i64::MAX))
 }
 
 #[derive(

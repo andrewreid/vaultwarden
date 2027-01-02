@@ -18,6 +18,7 @@ use crate::{
         schema::{sends, sends_otp},
     },
     error::MapResult,
+    storage::upload::file_error,
     util::{LowerCase, NumberOrString, format_date},
 };
 
@@ -354,7 +355,7 @@ impl Send {
     pub(crate) async fn delete_file(&self) -> EmptyResult {
         if self.atype == SendType::File as i32 {
             let operator = CONFIG.opendal_operator_for_path_type(&PathType::Sends)?;
-            operator.delete_with(&format!("{}/", self.uuid)).recursive(true).await?;
+            operator.delete_with(&format!("{}/", self.uuid)).recursive(true).await.map_err(file_error)?;
         }
         Ok(())
     }
@@ -407,8 +408,41 @@ impl Send {
     }
 
     pub async fn find_by_uuid_and_user(uuid: &SendId, user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
+        Self::try_find_by_uuid_and_user(uuid, user_uuid, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_uuid_and_user(
+        uuid: &SendId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
-            sends::table.filter(sends::uuid.eq(uuid)).filter(sends::user_uuid.eq(user_uuid)).first::<Self>(conn).ok()
+            sends::table
+                .filter(sends::uuid.eq(uuid))
+                .filter(sends::user_uuid.eq(user_uuid))
+                .first::<Self>(conn)
+                .optional()
+        })
+        .await
+    }
+
+    /// Whether the upload of `file` to this Send can be acknowledged, as of a transaction that started after it was stored.
+    /// It is then committed together with the revision of the owner.
+    pub(crate) async fn confirm_upload(&self, file: &SendFileId, conn: &DbConn) -> Result<bool, crate::Error> {
+        #[derive(serde::Deserialize)]
+        struct FileData {
+            id: SendFileId,
+        }
+
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+            let Some(current) = Self::lock(&self.uuid, conn).await? else {
+                return Ok(false);
+            };
+            if &serde_json::from_str::<FileData>(&current.data)?.id != file {
+                return Ok(false);
+            }
+            User::try_update_uuid_revision(&current.user_uuid, conn).await?;
+            Ok(true)
         })
         .await
     }
@@ -422,23 +456,27 @@ impl Send {
     }
 
     pub async fn size_by_user(user_uuid: &UserId, conn: &DbConn) -> Option<i64> {
+        Self::try_size_by_user(user_uuid, conn).await.expect("Error loading sends")
+    }
+
+    pub(crate) async fn try_size_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Option<i64>> {
         #[derive(serde::Deserialize)]
         struct FileData {
             size: NumberOrString,
         }
 
-        let sends = Self::find_by_user(user_uuid, conn).await;
-        let mut total: i64 = 0;
+        let sends = Self::try_find_by_user(user_uuid, conn).await?;
+        let mut total = Some(0i64);
         for send in sends {
             if send.atype == SendType::File as i32
                 && let Ok(size) =
                     serde_json::from_str::<FileData>(&send.data).map_err(Into::into).and_then(|d| d.size.into_i64())
             {
-                total = total.checked_add(size)?;
+                total = total.and_then(|total| total.checked_add(size));
             }
         }
 
-        Some(total)
+        Ok(total)
     }
 
     pub async fn find_by_past_deletion_date(conn: &DbConn) -> Vec<Self> {

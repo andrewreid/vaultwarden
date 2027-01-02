@@ -15,6 +15,10 @@
             <dd class="col-sm-7">
                 {{#each page_data.ha.local_settings}}{{this}}{{#unless @last}}, {{/unless}}{{else}}None{{/each}}
             </dd>
+            <dt class="col-sm-5">File storage check</dt>
+            <dd class="col-sm-7">
+                Attachments: {{page_data.ha.file_storage.attachments}}, Sends: {{page_data.ha.file_storage.sends}}
+            </dd>
         </dl>
         {{/if}}
         <h3>Versions</h3>

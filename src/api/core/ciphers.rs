@@ -28,10 +28,11 @@ use crate::{
         },
     },
     error::{Error, MapResult},
+    storage::{self, upload::ALREADY_UPLOADED},
     util::{NumberOrString, deser_opt_nonempty_str, save_temp_file},
 };
 
-use super::{folders::FolderData, sends::SIZE_525_MB};
+use super::{folders::FolderData, found, sends::SIZE_525_MB};
 
 pub fn routes() -> Vec<Route> {
     // Note that many routes have an `admin` variant; this seems to be
@@ -1904,12 +1905,22 @@ async fn check_attachment_space(cipher: &Cipher, size: i64, size_adjust: i64, co
         let Some(limit_kb) = CONFIG.user_attachment_limit() else {
             return Ok(());
         };
-        (limit_kb, Attachment::size_by_user(user_id, conn).await)
+        let used = if storage::ha_mode() {
+            Attachment::try_size_by_user(user_id, conn).await.map_err(Error::auth_storage)?
+        } else {
+            Attachment::size_by_user(user_id, conn).await
+        };
+        (limit_kb, used)
     } else if let Some(ref org_id) = cipher.organization_uuid {
         let Some(limit_kb) = CONFIG.org_attachment_limit() else {
             return Ok(());
         };
-        (limit_kb, Attachment::size_by_org(org_id, conn).await)
+        let used = if storage::ha_mode() {
+            Attachment::try_size_by_org(org_id, conn).await.map_err(Error::auth_storage)?
+        } else {
+            Attachment::size_by_org(org_id, conn).await
+        };
+        (limit_kb, used)
     } else {
         err!("Cipher is neither owned by a user nor an organization");
     };
@@ -1946,6 +1957,7 @@ async fn post_attachment_v2(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
+    storage::check::admit(&PathType::Attachments)?;
     let data: AttachmentRequestData = data.into_inner();
 
     let scope = CipherAccessScope::requested(data.admin_request);
@@ -2010,6 +2022,9 @@ struct UploadData<'f> {
 ///
 /// When used with the v2 API, post_attachment_v2() has already created the
 /// database record, which is passed in as `attachment`.
+///
+/// In HA mode an upload never changes a record that exists, nor deletes one: another upload to the same attachment may
+/// have been acknowledged meanwhile. See docs/ha/FIL-03-upload-delete-recovery.md.
 async fn save_attachment(
     mut attachment: Option<Attachment>,
     cipher_id: CipherId,
@@ -2019,6 +2034,8 @@ async fn save_attachment(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> Result<(Cipher, DbConn), Error> {
+    storage::check::admit(&PathType::Attachments)?;
+    let ha_mode = storage::ha_mode();
     let data = data.into_inner();
 
     let Ok(size) = i64::try_from(data.data.len()) else {
@@ -2039,11 +2056,14 @@ async fn save_attachment(
             }
 
             if let Some(old) = &attachment {
-                let Some(current) = Attachment::find_by_id(&old.id, &conn).await else {
+                let Some(current) = found(Attachment::try_find_by_id(&old.id, &conn).await)? else {
                     err!("Attachment doesn't exist")
                 };
                 if current.cipher_uuid != cipher_id {
                     err!("Attachment from other cipher")
+                }
+                if ha_mode && size != current.file_size {
+                    err!(format!("Attachment size mismatch (expected {}, got {size})", current.file_size))
                 }
                 attachment = Some(current);
             }
@@ -2124,7 +2144,30 @@ async fn save_attachment(
         err!(message)
     }
 
-    save_temp_file(&PathType::Attachments, &format!("{cipher_id}/{file_id}"), data.data, true).await?;
+    let file_path = format!("{cipher_id}/{file_id}");
+    if ha_mode {
+        // The name of a new attachment can't be taken. Otherwise this only saves the transfer, it protects nothing.
+        if legacy_users.is_none()
+            && CONFIG
+                .opendal_operator_for_path_type(&PathType::Attachments)?
+                .exists(&file_path)
+                .await
+                .map_err(storage::upload::file_error)?
+        {
+            err!(ALREADY_UPLOADED)
+        }
+        storage::upload::store(
+            &PathType::Attachments,
+            &file_path,
+            &data.data,
+            || Attachment::confirm_upload(&file_id, &cipher_id, &headers.user.uuid, &conn),
+            || Attachment::delete_file_of(&cipher_id, &file_id),
+            Error::new_msg("Attachment doesn't exist"),
+        )
+        .await?;
+    } else {
+        save_temp_file(&PathType::Attachments, &file_path, data.data, true).await?;
+    }
 
     // With the v2 API, post_attachment_v2() already did this when it created the attachment record
     if let Some(users) = legacy_users {
@@ -2171,14 +2214,15 @@ async fn post_attachment_v2_data(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    let attachment = match Attachment::find_by_id(&attachment_id, &conn).await {
+    storage::check::admit(&PathType::Attachments)?;
+    let attachment = match found(Attachment::try_find_by_id(&attachment_id, &conn).await)? {
         Some(attachment) if cipher_id == attachment.cipher_uuid => Some(attachment),
         Some(_) => err!("Attachment doesn't belong to cipher"),
         None => err!("Attachment doesn't exist"),
     };
 
     // This request does not tell whether it is administrative, the member's own membership decides
-    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
+    let Some(cipher) = found(Cipher::try_find_by_uuid(&cipher_id, &conn).await)? else {
         err!("Cipher doesn't exist")
     };
     let scope = cipher_scope_for_member(&cipher, &headers.user.uuid, &conn).await;
@@ -2246,6 +2290,10 @@ async fn post_attachment_share(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
+    // The old attachment is deleted before the new one is stored, so it would be lost if that failed
+    if storage::ha_mode() {
+        err!("Sharing an attachment through this request is not supported in high-availability mode.")
+    }
     delete_cipher_attachment_by_id(&cipher_id, &attachment_id, &headers, CipherAccessScope::User, &conn, &nt).await?;
     post_attachment(cipher_id, data, headers, conn, nt).await
 }
@@ -2920,7 +2968,7 @@ async fn delete_cipher_attachment_by_id(
                 err!("Cipher doesn't exist")
             };
 
-            let Some(attachment) = Attachment::find_by_id(attachment_id, conn).await else {
+            let Some(attachment) = found(Attachment::try_find_by_id(attachment_id, conn).await)? else {
                 err!("Attachment doesn't exist")
             };
 
@@ -2938,7 +2986,8 @@ async fn delete_cipher_attachment_by_id(
             Ok((cipher, attachment, users))
         })
         .await?;
-    attachment.delete_file().await?;
+    // The attachment is deleted already, so the others have to know even if its file stays
+    let cleanup = attachment.delete_file().await;
     nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &users, &headers.device, None, conn).await;
 
     if let Some(ref org_id) = cipher.organization_uuid {
@@ -2953,6 +3002,7 @@ async fn delete_cipher_attachment_by_id(
         )
         .await;
     }
+    cleanup?;
     let cipher_json = cipher_json_for_scope(&cipher, headers, scope, conn).await?;
     Ok(Json(json!({"cipher":cipher_json})))
 }
