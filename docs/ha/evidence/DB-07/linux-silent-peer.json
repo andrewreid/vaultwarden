@@ -1,0 +1,700 @@
+{
+  "utc": "2027-01-02T07:13:20.739100+00:00",
+  "kernel": "6.18.62",
+  "binarySha256": "5b73721ed0947c544ab10cfc36d6eec6e37a32a2d36e51575a87fefdebd4faf5",
+  "visibleCpus": 5,
+  "memoryTotalKiB": 6204180,
+  "results": [
+    {
+      "repetition": 1,
+      "negative": false,
+      "postgresql": "18.7 (Debian 18.7-1.pgdg13+5)",
+      "faultUtc": "2027-01-02T07:11:46.385042+00:00",
+      "responses": [
+        {
+          "event": "ready"
+        },
+        {
+          "event": "query-lost",
+          "ms": 5119,
+          "observedMs": 5070.178376999991
+        },
+        {
+          "event": "get",
+          "id": "silent9",
+          "status": 200,
+          "ms": 4578,
+          "observedMs": 5074.676959999977
+        },
+        {
+          "event": "get",
+          "id": "silent2",
+          "status": 503,
+          "ms": 5002,
+          "observedMs": 5498.536585000011
+        },
+        {
+          "event": "get",
+          "id": "silent3",
+          "status": 503,
+          "ms": 5002,
+          "observedMs": 5498.567417999993
+        },
+        {
+          "event": "get",
+          "id": "silent1",
+          "status": 503,
+          "ms": 5002,
+          "observedMs": 5498.570126999994
+        },
+        {
+          "event": "get",
+          "id": "silent0",
+          "status": 503,
+          "ms": 5003,
+          "observedMs": 5498.572002000003
+        },
+        {
+          "event": "get",
+          "id": "silent6",
+          "status": 503,
+          "ms": 5002,
+          "observedMs": 5498.573584999975
+        },
+        {
+          "event": "get",
+          "id": "silent7",
+          "status": 503,
+          "ms": 5002,
+          "observedMs": 5498.574959999985
+        },
+        {
+          "event": "get",
+          "id": "silent4",
+          "status": 503,
+          "ms": 5002,
+          "observedMs": 5498.576501999992
+        },
+        {
+          "event": "get",
+          "id": "silent8",
+          "status": 503,
+          "ms": 5002,
+          "observedMs": 5498.637042999973
+        },
+        {
+          "event": "get",
+          "id": "silent5",
+          "status": 503,
+          "ms": 5002,
+          "observedMs": 5498.685917999978
+        },
+        {
+          "event": "get",
+          "id": "first0",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5499.340877000009
+        },
+        {
+          "event": "get",
+          "id": "full0",
+          "status": 200,
+          "ms": 250,
+          "observedMs": 5749.610584999971
+        },
+        {
+          "event": "get",
+          "id": "full1",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5750.562876999993
+        },
+        {
+          "event": "get",
+          "id": "full2",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5752.572334999968
+        },
+        {
+          "event": "get",
+          "id": "full3",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5753.7455439999685
+        },
+        {
+          "event": "get",
+          "id": "full4",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5754.332376999969
+        },
+        {
+          "event": "get",
+          "id": "full5",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5754.911751999998
+        },
+        {
+          "event": "get",
+          "id": "full6",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5755.450959999962
+        },
+        {
+          "event": "get",
+          "id": "full7",
+          "status": 200,
+          "ms": 2,
+          "observedMs": 5758.591084999978
+        },
+        {
+          "event": "get",
+          "id": "full8",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5759.005919000003
+        },
+        {
+          "event": "state",
+          "permits": 0,
+          "observedMs": 5759.109876999957
+        }
+      ],
+      "firstSuccessMs": 5074.676959999977,
+      "fullCapacityMs": 5759.035168999958,
+      "capacity": 10,
+      "inFlightLostMs": 5119,
+      "promotionMs": 494.5828329999813,
+      "oldStreams": 10
+    },
+    {
+      "repetition": 2,
+      "negative": false,
+      "postgresql": "18.7 (Debian 18.7-1.pgdg13+5)",
+      "faultUtc": "2027-01-02T07:11:55.241082+00:00",
+      "responses": [
+        {
+          "event": "ready"
+        },
+        {
+          "event": "query-lost",
+          "ms": 5126,
+          "observedMs": 5082.561628000008
+        },
+        {
+          "event": "get",
+          "id": "silent7",
+          "status": 200,
+          "ms": 4732,
+          "observedMs": 5093.714127999988
+        },
+        {
+          "event": "get",
+          "id": "silent4",
+          "status": 503,
+          "ms": 5005,
+          "observedMs": 5363.679919999981
+        },
+        {
+          "event": "get",
+          "id": "silent0",
+          "status": 503,
+          "ms": 5005,
+          "observedMs": 5363.701628000001
+        },
+        {
+          "event": "get",
+          "id": "silent8",
+          "status": 503,
+          "ms": 5003,
+          "observedMs": 5363.70425299998
+        },
+        {
+          "event": "get",
+          "id": "silent6",
+          "status": 503,
+          "ms": 5003,
+          "observedMs": 5363.706377999961
+        },
+        {
+          "event": "get",
+          "id": "silent5",
+          "status": 503,
+          "ms": 5004,
+          "observedMs": 5363.707669999996
+        },
+        {
+          "event": "get",
+          "id": "silent9",
+          "status": 503,
+          "ms": 5002,
+          "observedMs": 5363.708836000001
+        },
+        {
+          "event": "get",
+          "id": "silent2",
+          "status": 503,
+          "ms": 5002,
+          "observedMs": 5363.720002999969
+        },
+        {
+          "event": "get",
+          "id": "silent3",
+          "status": 503,
+          "ms": 5002,
+          "observedMs": 5363.7218779999785
+        },
+        {
+          "event": "get",
+          "id": "silent1",
+          "status": 503,
+          "ms": 5005,
+          "observedMs": 5363.724085999991
+        },
+        {
+          "event": "get",
+          "id": "first0",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5364.556377999975
+        },
+        {
+          "event": "get",
+          "id": "full0",
+          "status": 200,
+          "ms": 233,
+          "observedMs": 5598.617835999959
+        },
+        {
+          "event": "get",
+          "id": "full1",
+          "status": 200,
+          "ms": 1,
+          "observedMs": 5600.461795000001
+        },
+        {
+          "event": "get",
+          "id": "full2",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5601.670669999976
+        },
+        {
+          "event": "get",
+          "id": "full3",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5602.1491699999615
+        },
+        {
+          "event": "get",
+          "id": "full4",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5602.948460999983
+        },
+        {
+          "event": "get",
+          "id": "full5",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5603.522544999976
+        },
+        {
+          "event": "get",
+          "id": "full6",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5605.791044999989
+        },
+        {
+          "event": "get",
+          "id": "full7",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5606.5425449999675
+        },
+        {
+          "event": "get",
+          "id": "full8",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5606.9421699999675
+        },
+        {
+          "event": "state",
+          "permits": 0,
+          "observedMs": 5607.066627999984
+        }
+      ],
+      "firstSuccessMs": 5093.714127999988,
+      "fullCapacityMs": 5606.968044999974,
+      "capacity": 10,
+      "inFlightLostMs": 5126,
+      "promotionMs": 356.2134590000028,
+      "oldStreams": 10
+    },
+    {
+      "repetition": 3,
+      "negative": false,
+      "postgresql": "18.7 (Debian 18.7-1.pgdg13+5)",
+      "faultUtc": "2027-01-02T07:12:04.992124+00:00",
+      "responses": [
+        {
+          "event": "ready"
+        },
+        {
+          "event": "query-lost",
+          "ms": 5131,
+          "observedMs": 5026.333711000007
+        },
+        {
+          "event": "get",
+          "id": "silent6",
+          "status": 200,
+          "ms": 4527,
+          "observedMs": 5034.4048360000215
+        },
+        {
+          "event": "get",
+          "id": "silent8",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 5508.074335999992
+        },
+        {
+          "event": "get",
+          "id": "silent3",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 5508.210544999997
+        },
+        {
+          "event": "get",
+          "id": "silent0",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 5508.234960999971
+        },
+        {
+          "event": "get",
+          "id": "silent4",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 5508.238210999991
+        },
+        {
+          "event": "get",
+          "id": "silent7",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 5508.240335999972
+        },
+        {
+          "event": "get",
+          "id": "silent5",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 5508.242585999995
+        },
+        {
+          "event": "get",
+          "id": "silent9",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 5508.244252999986
+        },
+        {
+          "event": "get",
+          "id": "silent1",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 5508.367711000005
+        },
+        {
+          "event": "get",
+          "id": "silent2",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 5508.46450299997
+        },
+        {
+          "event": "get",
+          "id": "first0",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5509.135628000024
+        },
+        {
+          "event": "get",
+          "id": "full0",
+          "status": 200,
+          "ms": 323,
+          "observedMs": 5832.583295000006
+        },
+        {
+          "event": "get",
+          "id": "full1",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5833.080837000011
+        },
+        {
+          "event": "get",
+          "id": "full2",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5833.34537799999
+        },
+        {
+          "event": "get",
+          "id": "full3",
+          "status": 200,
+          "ms": 1,
+          "observedMs": 5834.868420000021
+        },
+        {
+          "event": "get",
+          "id": "full4",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5835.739752999984
+        },
+        {
+          "event": "get",
+          "id": "full5",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5836.391086999982
+        },
+        {
+          "event": "get",
+          "id": "full6",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5837.206378000019
+        },
+        {
+          "event": "get",
+          "id": "full7",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5837.540961999992
+        },
+        {
+          "event": "get",
+          "id": "full8",
+          "status": 200,
+          "ms": 0,
+          "observedMs": 5837.82804499998
+        },
+        {
+          "event": "state",
+          "permits": 0,
+          "observedMs": 5837.899752999988
+        }
+      ],
+      "firstSuccessMs": 5034.4048360000215,
+      "fullCapacityMs": 5837.851502999967,
+      "capacity": 10,
+      "inFlightLostMs": 5131,
+      "promotionMs": 505.0514590000148,
+      "oldStreams": 10
+    },
+    {
+      "negative": true,
+      "postgresql": "18.7 (Debian 18.7-1.pgdg13+5)",
+      "faultUtc": "2027-01-02T07:12:14.672507+00:00",
+      "responses": [
+        {
+          "event": "ready"
+        },
+        {
+          "event": "get",
+          "id": "silent9",
+          "status": 503,
+          "ms": 5003,
+          "observedMs": 5537.039585999992
+        },
+        {
+          "event": "get",
+          "id": "silent8",
+          "status": 503,
+          "ms": 5003,
+          "observedMs": 5537.072878000004
+        },
+        {
+          "event": "get",
+          "id": "silent4",
+          "status": 503,
+          "ms": 5004,
+          "observedMs": 5537.075377999998
+        },
+        {
+          "event": "get",
+          "id": "silent6",
+          "status": 503,
+          "ms": 5003,
+          "observedMs": 5537.077503000035
+        },
+        {
+          "event": "get",
+          "id": "silent7",
+          "status": 503,
+          "ms": 5004,
+          "observedMs": 5537.084585999992
+        },
+        {
+          "event": "get",
+          "id": "silent3",
+          "status": 503,
+          "ms": 5004,
+          "observedMs": 5537.129752999988
+        },
+        {
+          "event": "get",
+          "id": "silent0",
+          "status": 503,
+          "ms": 5004,
+          "observedMs": 5537.140086000022
+        },
+        {
+          "event": "get",
+          "id": "silent2",
+          "status": 503,
+          "ms": 5004,
+          "observedMs": 5537.177085999985
+        },
+        {
+          "event": "get",
+          "id": "silent5",
+          "status": 503,
+          "ms": 5004,
+          "observedMs": 5537.217503000022
+        },
+        {
+          "event": "get",
+          "id": "silent1",
+          "status": 503,
+          "ms": 5004,
+          "observedMs": 5537.251960999982
+        },
+        {
+          "event": "get",
+          "id": "negative0",
+          "status": 503,
+          "ms": 5004,
+          "observedMs": 10541.637003999995
+        },
+        {
+          "event": "get",
+          "id": "negative1",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 15543.759007000006
+        },
+        {
+          "event": "get",
+          "id": "negative2",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 20545.450968000012
+        },
+        {
+          "event": "get",
+          "id": "negative3",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 25547.796177999997
+        },
+        {
+          "event": "get",
+          "id": "negative4",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 30549.315638999986
+        },
+        {
+          "event": "get",
+          "id": "negative5",
+          "status": 503,
+          "ms": 5005,
+          "observedMs": 35554.87301599999
+        },
+        {
+          "event": "get",
+          "id": "negative6",
+          "status": 503,
+          "ms": 5004,
+          "observedMs": 40560.152684999994
+        },
+        {
+          "event": "get",
+          "id": "negative7",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 45562.87976999999
+        },
+        {
+          "event": "get",
+          "id": "negative8",
+          "status": 503,
+          "ms": 5002,
+          "observedMs": 50565.55523100002
+        },
+        {
+          "event": "get",
+          "id": "negative9",
+          "status": 503,
+          "ms": 5002,
+          "observedMs": 55568.701525
+        },
+        {
+          "event": "get",
+          "id": "negative10",
+          "status": 503,
+          "ms": 5001,
+          "observedMs": 60570.21661100003
+        },
+        {
+          "event": "get",
+          "id": "negative11",
+          "status": 503,
+          "ms": 5005,
+          "observedMs": 65576.03453000002
+        },
+        {
+          "event": "state",
+          "permits": 0,
+          "observedMs": 65576.20365500003
+        }
+      ],
+      "observedStuckMs": 65576.23215500002,
+      "outages": 22,
+      "releasedCapacity": 0,
+      "inFlightStillBlocked": true
+    }
+  ],
+  "sourceSha256": {
+    "src/db/mod.rs": "44527b5f7663f3a021e5a6b242b04058fefe1eb5ec6264eee564dc28bc3edf00",
+    "src/db/bootstrap.rs": "d4d240c883b57928f5e43e87d3d405c50b064b6778791602983776e923d03585",
+    "src/db/writer.rs": "a486932fcf8e87b6250b30257fe84df715e77909e9582c662f88b822f2db71c1",
+    "src/db/writer/tests.rs": "e32ba66b94de273562582da2dc73fa42b2ca66c72073777018bfc2aba6a81742",
+    "Cargo.toml": "10aed693b673d75e02da8b7a4f8f816575067b2b2ee49f03cec58729a901cf11",
+    "Cargo.lock": "f942f48a1eab8830a13719dcc3522ed020a6b744a29f47ab4d1f38073b0f404a"
+  },
+  "sourceSnapshotCommit": "6b248743c2b3839c83e50013d978642917dce1eb",
+  "harnessSha256": "3241c4972f07570f6c1d6b2b9d7bfb09a35bd9afd0fb81eb102efc16f8ca7987",
+  "configuredResources": {
+    "cpus": 4,
+    "memoryGiB": 6,
+    "capability": "CAP_NET_ADMIN",
+    "swap": false
+  },
+  "scope": "Linux local production deployment pool; three positive silent-peer cases and one negative override control; no application mutation; single-copy after promotion is lab-only."
+}

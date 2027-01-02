@@ -2,6 +2,7 @@ pub(crate) mod bootstrap;
 mod query_logger;
 #[cfg(test)]
 mod tests;
+mod writer;
 
 use std::{
     sync::{
@@ -123,6 +124,9 @@ impl diesel::r2d2::ManageConnection for DbConnManager {
 
     fn is_valid(&self, conn: &mut Self::Connection) -> Result<(), Self::Error> {
         use diesel::r2d2::R2D2Connection;
+        if matches!(self.database, Database::Deployment(_)) {
+            return writer::verify(conn).map_err(|_| pool_error(&"the database writer is unavailable"));
+        }
         conn.ping().map_err(|e| match self.database {
             Database::Standalone(_) => diesel::r2d2::Error::QueryError(e),
             Database::Deployment(_) => pool_error(&"the connection to the database was lost"),
@@ -148,6 +152,7 @@ pub enum DbConnType {
 pub static ACTIVE_DB_TYPE: OnceLock<DbConnType> = OnceLock::new();
 
 pub struct DbConn {
+    deployment: bool,
     conn: Arc<Mutex<Option<PooledConnection<DbConnManager>>>>,
     permit: Option<OwnedSemaphorePermit>,
     transaction_open: AtomicBool,
@@ -262,12 +267,14 @@ impl CustomizeConnection<DbConnInner, diesel::r2d2::Error> for PoolConnOptions {
         };
         // First, as the statements of the options aren't meant for the database of another deployment
         bootstrap::verify_deployment(conn, deployment_id).map_err(|e| pool_error(&e))?;
-        self.options.on_acquire(conn).map_err(|_| pool_error(&"DATABASE_CONN_INIT failed"))
+        self.options.on_acquire(conn).map_err(|_| pool_error(&"DATABASE_CONN_INIT failed"))?;
+        writer::verify(conn).map_err(|_| pool_error(&"the database writer is unavailable"))
     }
 }
 
 #[derive(Clone)]
 pub struct DbPool {
+    deployment: bool,
     // This is an 'Option' so that we can drop the pool in a 'spawn_blocking'.
     pool: Option<Pool<DbConnManager>>,
     semaphore: Arc<Semaphore>,
@@ -327,6 +334,7 @@ impl DbPool {
             .build(DbConnManager::new(url))
             .unwrap_or_else(|_| panic!("could not open the fault fixture pool"));
         Self {
+            deployment: false,
             pool: Some(pool),
             semaphore: Arc::new(Semaphore::new(1)),
             #[cfg(mysql)]
@@ -398,6 +406,7 @@ impl DbPool {
                     return Err(Error::new("Failed to run DATABASE_CONN_INIT", e.to_string()));
                 }
                 Err(MigrationError::Unavailable(e)) => return Err(e.into()),
+                Err(MigrationError::NotWriter) => return Err(writer::unavailable()),
             }
         }
 
@@ -413,7 +422,7 @@ impl DbPool {
     /// The same for an independent bootstrap. Each new connection is only used if its database belongs to the deployment.
     #[allow(dead_code, reason = "pending provider integration")]
     pub(crate) fn open_deployment(writer: &WriterUrl, deployment_id: &str) -> Result<Self, Error> {
-        let limit = Duration::from_secs(u64::from(CONFIG.database_timeout()));
+        let limit = Duration::from_secs(u64::from(CONFIG.database_timeout())).min(writer::ACQUIRE_LIMIT);
         let manager = DbConnManager {
             database: Database::Deployment(writer.for_libpq(limit)),
         };
@@ -421,13 +430,25 @@ impl DbPool {
     }
 
     fn open_with(manager: DbConnManager, deployment_id: Option<String>) -> Result<Self, Error> {
+        let deployment = deployment_id.is_some();
         let conn_type = manager.conn_type()?;
         let max_conns = CONFIG.database_max_conns();
-        let pool = Pool::builder()
-            .max_size(max_conns)
-            .min_idle(Some(CONFIG.database_min_conns()))
-            .idle_timeout(Some(Duration::from_secs(u64::from(CONFIG.database_idle_timeout()))))
-            .connection_timeout(Duration::from_secs(u64::from(CONFIG.database_timeout())))
+        let idle = Duration::from_secs(u64::from(CONFIG.database_idle_timeout()));
+        let idle = if deployment {
+            idle.min(writer::POOL_IDLE)
+        } else {
+            idle
+        };
+        let builder =
+            Pool::builder().max_size(max_conns).min_idle(Some(CONFIG.database_min_conns())).idle_timeout(Some(idle));
+        let duration = Duration::from_secs(u64::from(CONFIG.database_timeout()));
+        let duration = if deployment {
+            duration.min(writer::ACQUIRE_LIMIT)
+        } else {
+            duration
+        };
+        let pool = builder
+            .connection_timeout(duration)
             .connection_customizer(Box::new(PoolConnOptions {
                 deployment_id,
                 options: DbConnOptions {
@@ -446,6 +467,7 @@ impl DbPool {
         }
 
         Ok(Self {
+            deployment,
             #[cfg(mysql)]
             mysql,
             pool: Some(pool),
@@ -455,6 +477,9 @@ impl DbPool {
 
     // Get a connection from the pool
     pub async fn get(&self) -> Result<DbConn, Error> {
+        if self.deployment {
+            return self.get_writer().await;
+        }
         let duration = Duration::from_secs(u64::from(CONFIG.database_timeout()));
         let permit = match timeout(duration, Arc::clone(&self.semaphore).acquire_owned()).await {
             Ok(p) => p.expect("Semaphore should be open"),
@@ -468,6 +493,7 @@ impl DbPool {
         let c =
             run_blocking(move || pool.get_timeout(duration)).await.map_res("Error retrieving connection from pool")?;
         Ok(DbConn {
+            deployment: false,
             conn: Arc::new(Mutex::new(Some(c))),
             permit: Some(permit),
             transaction_open: AtomicBool::new(false),
@@ -654,14 +680,26 @@ impl DbConn {
             } else {
                 drop(self.rollback_transaction().await);
             }
-            committed.map_res("Error committing database transaction")?;
+            let committed = committed.map_res("Error committing database transaction");
+            if self.deployment {
+                committed.map_err(Error::auth_storage)?;
+            } else {
+                committed?;
+            }
         } else if self.transaction_open.load(Ordering::Acquire) {
             drop(self.rollback_transaction().await);
         }
-        result
+        if self.deployment {
+            result.map_err(Error::auth_storage)
+        } else {
+            result
+        }
     }
 
     async fn begin_transaction(&self) -> Result<(), Error> {
+        if self.deployment {
+            self.run(writer::verify).await.map_err(|_| writer::unavailable())?;
+        }
         self.run(|conn| {
             #[cfg(mysql)]
             if matches!(self.mysql, Some(MysqlTransactionMode::ReadCommitted)) {
@@ -1158,6 +1196,7 @@ pub mod test_db {
 
         pub fn conn(&self) -> DbConn {
             DbConn {
+                deployment: false,
                 conn: Arc::new(Mutex::new(Some(self.pool.get().unwrap()))),
                 permit: None,
                 transaction_open: AtomicBool::new(false),
