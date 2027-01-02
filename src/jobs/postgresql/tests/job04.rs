@@ -449,7 +449,7 @@ async fn job04_an_active_statement_ends_with_the_lease() {
     }
 }
 
-/// The same with the times of production, which takes a minute. By then the pool of a deployment has looked twice for
+/// The same with the times of production, which takes a minute. Meanwhile the pool of a deployment looks for
 /// connections to retire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "launched explicitly by the JOB-04 fault harness"]
@@ -582,11 +582,15 @@ async fn job04_a_commit_that_is_under_way_is_not_cut_off() {
     let mut db = Fixture::without_limits().and_effects();
     db.admin
         .batch_execute(
-            "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$;
+            "CREATE TABLE gate AS SELECT 1 AS id;
+             CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN PERFORM 1 FROM gate FOR UPDATE; RETURN NULL; END $$;
              CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON effects DEFERRABLE INITIALLY DEFERRED
                  FOR EACH ROW EXECUTE FUNCTION slow_commit()",
         )
         .unwrap();
+    let mut gate = connection(&db.url);
+    gate.batch_execute("BEGIN; SELECT 1 FROM gate FOR UPDATE").unwrap();
     let peer = db.peer();
     let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
     let lease = lease_of(&db.store, &claim);
@@ -594,7 +598,7 @@ async fn job04_a_commit_that_is_under_way_is_not_cut_off() {
     let handler = tokio::spawn(async move { conn.leased(async || effect(&conn, "stored").await).await.is_ok() });
     timeout(Duration::from_secs(5), async {
         while db.count(
-            "pg_stat_activity WHERE datname = current_database() AND query = 'COMMIT' AND wait_event = 'PgSleep'",
+            "pg_stat_activity WHERE datname = current_database() AND query = 'COMMIT' AND wait_event_type = 'Lock'",
         ) == 0
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -606,6 +610,7 @@ async fn job04_a_commit_that_is_under_way_is_not_cut_off() {
     db.store.release(&lease).await.unwrap();
     db.set_clock(EXPIRED);
     assert_eq!(peer.recover(Job::PurgeSends).await, Ok(None));
+    gate.batch_execute("COMMIT").unwrap();
     assert!(handler.await.unwrap(), "it knows that it is stored");
     assert_eq!(db.effects(), ["stored"]);
     assert_eq!(peer.recover(Job::PurgeSends).await.unwrap().unwrap().generation, 2);
