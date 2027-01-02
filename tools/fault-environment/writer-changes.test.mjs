@@ -119,7 +119,7 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
             let activeRead;
             let heldRead;
             if (scenario === "forced-demotion") {
-                heldRead = lab.proxies.A.interrupt("hold", /FROM "ciphers"/);
+                heldRead = lab.proxies.A.interrupt("hold", /FROM\s+\(*"ciphers"/);
                 activeRead = sync("A");
                 await reached(heldRead); // The handler already owns its DbConn; this is beyond checkout validation.
             }
