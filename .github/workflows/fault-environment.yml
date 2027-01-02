@@ -118,9 +118,13 @@ jobs:
         run: node --test tools/fault-environment/bus-04.test.mjs
 
       - name: Subscription gaps and revision reconciliation
+        env:
+          # Forty reset repetitions qualify this head; the follow-up package will lower this again.
+          VW_BUS05_RESET_REPETITIONS: "40"
         if: ${{ !cancelled() && env.VW_BASELINE_TEST_BIN != '' }}
         run: |
-          node --test tools/fault-environment/bus-05.test.mjs
+          reset_cpus="$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')"
+          taskset -c "$reset_cpus" node --test tools/fault-environment/bus-05.test.mjs
           node --test tools/fault-environment/bus-05-audience.test.mjs tools/fault-environment/bus-05-client-sync.test.mjs
           node --test tools/fault-environment/bus-05-cost.test.mjs
 

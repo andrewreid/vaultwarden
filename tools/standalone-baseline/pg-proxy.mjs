@@ -120,12 +120,13 @@ export class PostgresProxy {
     // "ping" when the pool checks the connection that it hands out. The result is what PostgreSQL says it did, such as
     // "UPDATE 1". With `connections` there is also an entry of the kind "connect" and "disconnect" for each connection,
     // and all have the number of their `connection`, counted in the order that they start.
+    // action receives the live array so a caller can wait for durable completion before releasing a fault.
     async record(action, { connections = false, parameters = false } = {}) {
         const trips = (this.#trips = []);
         this.#recordsConnections = connections;
         this.#recordsParameters = parameters;
         try {
-            await action();
+            await action(trips);
         } finally {
             this.#trips = undefined;
             this.#recordsParameters = false;

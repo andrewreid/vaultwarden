@@ -1,0 +1,7 @@
+2027-01-02T17:15:22.7452294Z 
+2027-01-02T17:15:22.7452679Z test at tools/fault-environment/bus-05.test.mjs:141:1
+2027-01-02T17:15:22.7453678Z ✖ BUS-05 reset gap preserves sockets, recovers missed revision and anonymous approval #4 (66540.997404ms)
+2027-01-02T17:15:22.7454435Z   Error: Timed out waiting until the hub sends a message
+2027-01-02T17:15:22.7455249Z       at Timeout._onTimeout (file:///home/runner/work/vaultwarden/vaultwarden/tools/standalone-baseline/lib.mjs:429:24)
+2027-01-02T17:15:22.7456449Z       at listOnTimeout (node:internal/timers:685:17)
+2027-01-02T17:15:22.7457035Z       at process.processTimers (node:internal/timers:618:7)

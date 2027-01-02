@@ -531,6 +531,8 @@ export class Lab {
                 "Error acquiring connection", "Error retrieving connection from pool", "Timeout waiting for database connection",
                 "Unauthorized Error: Error getting DB",
                 "Received SIGTERM", "Received SIGINT",
+                "PostgreSQL notification subscription lost", "PostgreSQL notification subscription restored",
+                "PostgreSQL notification revision reconciliation unavailable",
             ].find((prefix) => message.startsWith(prefix));
             return safe ? [`${time} ${level} ${safe}`] : [];
         });

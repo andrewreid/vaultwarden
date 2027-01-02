@@ -12,7 +12,7 @@ Failed comparisons preserve existing marks and retry; they never certify an empt
 A missing account row counts as changed independently of the server clock.
 
 A revision ahead of the covered mark schedules a hint after a two-second grace plus 0–1 second jitter. Coverage arriving
-during the grace cancels the hint. Dispatch uses the 100 ms ticker, six frames per tick without catch-up bursts. This is a
+during the grace cancels the hint. Dispatch uses the 100 ms ticker, at most six frames per tick. After a slow comparison, an overdue tick and the next scheduled tick can dispatch twelve frames within roughly 50 ms. This is a
 60/s ceiling per replica, independent of pool size, not a cluster-wide limiter. Unchanged covered accounts receive no
 recovery frame. At 1,500 sockets the sizing budget is 23 seconds to the next comparison + 3 seconds grace/jitter + 25
 seconds dispatch = 51 seconds, leaving nine seconds for read windows and successful client retrieval. At 5,000 sockets,
@@ -73,7 +73,7 @@ PostgreSQL session with a real two-second deadline covering connect, role verifi
 also starts with two-second statement and lock timeouts; a timed-out operation cannot remain an unbounded server query.
 The revision statement is prepared once per pass and reused for the batches. A peer that ACKs
 TCP without returning SQL cannot freeze publication, listener-loss detection or shutdown. These reads are independent of
-the blocking Diesel request tasks. The async session uses the same writer address and TLS policy; CFG-05 must also apply
+the blocking Diesel request tasks. Dispatch shares the comparison task and pauses during each read; repeated two-second read deadlines plus the one-second retry interval reduce the effective dispatch rate to roughly one third. The async session uses the same writer address and TLS policy; CFG-05 must also apply
 deployment-identity admission to this session when integrating runtime selection.
 
 After subscribing and on each five-second probe cycle, the listener checks pending anonymous IDs for approved, unused
@@ -309,6 +309,48 @@ run above as control. Selection exists only in test builds; shipping code cannot
 | `approval-consumed` | `never announces unapproved` |
 | `writer-check-skipped` | `writer admission refuses` |
 | `no-restore-comparison` | `reset gap preserves` |
+
+## CI reset-wait investigation after 3403167b
+
+CI run 53327399550, fault job 165149822183, reset repetition four timed out in the forcing-revision waiter, before
+any token refresh or subsequent `/sync`. The artifact proves the gap-detected and resubscribed predicates completed,
+but its server-log allowlist removed bus diagnostics and it saved no received frames, so queued/dispatched/covered
+state cannot be reconstructed. Delayed publication racing resubscription is the most likely explanation, demonstrated
+below; **it is not proven to be the cause of that original CI failure**.
+
+The test had treated a successful B HTTP response as proof that its NOTIFY had completed while A was disconnected.
+The publisher is asynchronous: restoring A can instead let its ordinary cipher frame and coverage arrive before the
+recovery grace expires. The old waiter discards that frame, waits exclusively for type 17 and times out even though
+ordinary delivery correctly cancels recovery. The harness cache remains its initial pre-write snapshot because that
+waiter never reaches its simulated token refresh and `/sync`; the original artifact cannot establish what an actual
+client would have done with any discarded frame.
+
+The deterministic regression holds B's publication until after A resubscribes, then releases it. It executes the old
+forcing-only waiter for its full 60-second timeout, records the ordinary cipher frame and absence of type 17, then
+verifies the same committed item revision by a real HTTP `/sync`. This is an observed retrieval, not an assertion that
+queue delivery alone establishes cache correctness. Two maximum comparison cycles fit inside that observation:
+`2 × (23 s period + 2 s read + 3 s grace + 0.1 s tick) = 56.2 s < 60 s`.
+
+The corrected reset scenario keeps A's LISTEN blocked until the SQL proxy observes CommandComplete **and ReadyForQuery** for all three B NOTIFY
+statements (cipher, anonymous approval, authenticated approval). The barrier bound is `3 × 2 s publication deadline +
+2 s scheduling allowance = 8 s`; a missing completion fails by name rather than silently changing the fault being
+exercised. The existing 30-second resubscription and 60-second end-to-end N2 bounds remain, as does the stricter
+8-second immediate-restoration control in this small fixture; none was widened. Every repetition emits gap,
+publication-barrier, subscription and received-frame diagnostics and explicitly asserts its disposition is `hinted`
+or `ordinary`, never `neither`; the missed-publication scenario also continues to require type 17 and retrieval of R.
+Only frame types and synthetic identifiers are retained, never keys, tokens or notification bodies. The safe server-log
+allowlist now retains subscription loss/restoration and comparison-unavailable diagnostics.
+
+Local final controls: **5/5 passed, zero timeouts, five hinted, zero neither**, with convergence from 2193.0 to 2540.8 ms. All five observed three complete broker publications while A remained unsubscribed. The deterministic regression passed once; five earlier CommandComplete-barrier controls also passed before the final ReadyForQuery tightening. Proxy tests passed 3/3, syntax and fmt passed. Logs, per-repetition frames/stages and original CI evidence are recorded in [the correction manifest](evidence/BUS-05/ci-reset/validation.json). Local application
+processes run natively; only their database is configured for two CPUs, so these are **not** a hard two-CPU qualification.
+The corrected forty-reset qualification on Actions is **pending**. The existing workflow has one reset-count variable;
+other repeated scenarios stay at five. `taskset` restricts Node and its application children to two available CPUs;
+the existing database harness separately limits PostgreSQL to two CPUs. Per-repetition CPU availability is recorded.
+The result will be recorded on the PR after that run; no forty-pass claim is made here.
+
+No production Rust changes accompany this correction. The two review notes above clarify the short adjacent-tick
+burst after a slow comparison and the reduced dispatch rate during read timeouts. Mutant-hook placement, the six
+additional surviving mutation ideas and folder-date clock skew remain follow-up work.
 
 ## Hand-offs
 

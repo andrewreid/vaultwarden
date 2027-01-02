@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { createPrivateKey, randomUUID, sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { availableParallelism } from 'node:os';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { event, expectStatus, sqlLiteral, startBusLab } from './bus-lab.mjs';
@@ -124,6 +125,8 @@ test('BUS-05 a frame between baseline read and registration stays uncovered',{ti
 });
 
 const repetitions = Number(process.env.VW_BUS05_REPETITIONS ?? 5);
+const resetRepetitions = Number(process.env.VW_BUS05_RESET_REPETITIONS ?? repetitions);
+assert.ok(Number.isInteger(resetRepetitions) && resetRepetitions >= 1 && resetRepetitions <= 100);
 assert.ok(Number.isInteger(repetitions) && repetitions >= 1 && repetitions <= 5);
 
 test('BUS-05 rejects a signed token for an absent account without a storage failure', { timeout: 60_000 }, async (t) => {
@@ -137,10 +140,36 @@ test('BUS-05 rejects a signed token for an absent account without a storage fail
     await e.finish();
 });
 
-for (let repetition = 1; repetition <= repetitions; repetition++) {
+test('BUS-05 delayed publication across resubscription needs no forcing hint', {timeout: 90_000}, async(t) => {
+    const e = await setup(t, 'bus05-delayed-publication'); const {lab,until} = e;
+    const socket = await e.sockets('A',t);
+    const listen = lab.proxies.A.interrupt('hold', /^LISTEN vaultwarden_bus$/, {always:true});
+    const before = await e.pid('A','listen');
+    await lab.db.sql(`SELECT pg_terminate_backend(${before})`); await reached(listen);
+    const publish = lab.proxies.B.interrupt('hold', /^SELECT pg_catalog.pg_notify/);
+    const item = expectStatus(await e.write('B'),200); await reached(publish);
+    lab.proxies.A.clear();
+    await until('A subscribed before delayed publication',()=>lab.server('A').log.includes(restored),30_000);
+    publish.release();
+    const frames=[],next=socket.next.bind(socket);
+    socket.next=async(...args)=>{const frame=await next(...args),update=event(frame);
+        frames.push({type:update?.Type??frame[0],id:update?.Payload?.Id});return frame;};
+    // Run the original forcing-only predicate: it discards the ordinary frame, then times out.
+    // Two maximum comparison cycles (23s + 2s read + 3s grace + 100ms tick each) fit in 60s.
+    await assert.rejects(e.nextRefresh(socket,60_000),/Timed out waiting until the hub sends a message/);
+    assert.ok(frames.some(({type,id})=>type===1&&id===item.id));
+    assert.ok(frames.every(({type})=>type!==17));
+    const sync=expectStatus(await lab.call('A','GET','/api/sync',e.auth),200);
+    assert.equal(sync.ciphers.find(({id})=>id===item.id)?.revisionDate,item.revisionDate);
+    lab.event('bus05-delayed-publication-result',{ordinaryType:1,forcingHints:0,observationMs:60_000,
+        authoritativeRetrieval:true,frames}); await e.finish();
+});
+
+for (let repetition = 1; repetition <= resetRepetitions; repetition++) {
 test(`BUS-05 reset gap preserves sockets, recovers missed revision and anonymous approval #${repetition}`, { timeout: 120_000 }, async (t) => {
     const e = await setup(t, 'bus05-reset');
     const { lab, editor, auth, Hub, until } = e;
+    lab.event('bus05-reset-runner',{repetition,availableCpus:availableParallelism()});
     const requester = new e.Enrollment(lab.server('A')).device(editor.account, 'requester');
     expectStatus(await requester.login(), 200);
     const [a, b] = await Promise.all([e.sockets('A', t), e.sockets('B', t)]);
@@ -154,11 +183,21 @@ test(`BUS-05 reset gap preserves sockets, recovers missed revision and anonymous
     assert.equal(await lab.db.sql(`SELECT pg_terminate_backend(${before})`), 't');
     await until('gap detected on A', () => lab.server('A').log.includes(lost));
     const detectedMs = performance.now() - interruptedAt;
+    lab.event('bus05-reset-stage', {repetition,stage:'gap-detected',detectedMs});
     await reached(block);
-    const item = expectStatus(await e.write('B'), 200);
-    expectStatus(await lab.call('B', 'PUT', `/api/auth-requests/${pending.id}`, { ...auth, json: {
-        deviceIdentifier: editor.id, key: e.encrypted('approved key'), masterPasswordHash: null, requestApproved: true,
-    } }, { ledger: e.ledger, effect: { kind: 'approval', id: pending.id } }), 200);
+    let item;
+    const publications = await lab.proxies.B.record(async (trips) => {
+        item = expectStatus(await e.write('B'), 200);
+        expectStatus(await lab.call('B', 'PUT', `/api/auth-requests/${pending.id}`, { ...auth, json: {
+            deviceIdentifier: editor.id, key: e.encrypted('approved key'), masterPasswordHash: null, requestApproved: true,
+        } }, { ledger: e.ledger, effect: { kind: 'approval', id: pending.id } }), 200);
+        // HTTP success only enqueues publications. Keep A unsubscribed until the broker has
+        // completed all three: cipher, anonymous approval and authenticated approval.
+        await until('three publications completed while A is unsubscribed', () => trips.filter(({kind,sql,result,elapsedMs}) =>
+            kind === 'execute' && /^SELECT pg_catalog.pg_notify/.test(sql) && result === 'SELECT 1' && Number.isFinite(elapsedMs)).length === 3, 8_000);
+    });
+    lab.event('bus05-reset-publication-barrier', { completed: publications.filter(({kind,sql,result,elapsedMs}) =>
+        kind === 'execute' && /^SELECT pg_catalog.pg_notify/.test(sql) && result === 'SELECT 1' && Number.isFinite(elapsedMs)).length });
     const polls = [];
     for (const replica of ['A', 'B']) {
         const pollAt = performance.now();
@@ -172,7 +211,18 @@ test(`BUS-05 reset gap preserves sockets, recovers missed revision and anonymous
     lab.proxies.A.clear();
     await until('fresh subscribed session on A', async () => (await e.pid('A', 'listen')) !== before && lab.server('A').log.includes(restored), 30_000);
     const subscribedMs = performance.now() - usable;
-    const convergedMs = await e.converge(a, 'A', item.id, item.revisionDate, usable);
+    lab.event('bus05-reset-stage',{repetition,stage:'resubscribed',subscribedMs});
+    const frames = [], next = a.next.bind(a);
+    a.next = async (...args) => { const frame = await next(...args); const update = event(frame);
+        frames.push({ type: update?.Type ?? frame[0], id: update?.Payload?.Id }); return frame; };
+    let convergedMs;
+    try { convergedMs = await e.converge(a, 'A', item.id, item.revisionDate, usable); }
+    finally {
+        const disposition = frames.some(({type})=>type===17) ? 'hinted' :
+            frames.some(({type,id})=>type===1 && id===item.id) ? 'ordinary' : 'neither';
+        lab.event('bus05-reset-revision-frames', {repetition,frames,disposition,elapsedMs:performance.now()-usable});
+        assert.notEqual(disposition,'neither','changed account must receive its ordinary frame or forcing hint');
+    }
     assert.ok(convergedMs < 10_000,'restoration comparison must beat the periodic backstop');
     let approval;
     await until('anonymous approval recovery frame', async () => {
@@ -222,6 +272,9 @@ test(`BUS-05 reset gap preserves sockets, recovers missed revision and anonymous
     await e.finish();
 });
 
+}
+
+for (let repetition = 1; repetition <= repetitions; repetition++) {
 test(`BUS-05 periodic revision comparison repairs an origin killed after commit before publication #${repetition}`, { timeout: 120_000 }, async (t) => {
     const e = await setup(t, 'bus05-origin');
     const { lab, until } = e;
