@@ -880,7 +880,7 @@ no such exception was introduced. No proposed narrowing or performance tuning wa
 
 Final merged-source compilation passed all five feature configurations: main tests 297 passed/34 ignored for
 `sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode`, 289/34 for all three engines, 260/3 for SQLite,
-208/3 for MySQL and 233/32 for PostgreSQL. Every configuration also passed its additional writer/doctest suites;
+208/3 for MySQL and 233/32 for PostgreSQL. Every configuration also passed its additional integration suites;
 Clippy and executable build passed. Four focused new PostgreSQL coordinator cases (36 runner passes including
 subtests) passed. At the diagnostic stop, the final full baseline continuation was interrupted and the new reviewer/own mutation
 reruns had not executed. The completion phase below supersedes that incomplete state. Historical tests and mutants
@@ -945,3 +945,37 @@ unordered editor fence. The isolated Rust test process initially cleared the con
 only the temporary mutation executable forwards that selector to its child. The resulting session-timeout mutant
 is killed by the existing commit/rollback/pool-reuse test. No selector or temporary instrumentation enters production.
 Superseded observations and the corrected outcomes are distinguished in the result artifact.
+
+
+### CFG-05 integration on current main
+
+Merged `origin/main` at `4d3c647f` as `5e57140f`, with zero conflicts and no manual merge regions. The revision-scope
+and pool-type prefix is byte-identical to `85f19acb`; the entire transaction/authority tail starting at
+`begin_transaction_stmt` is also byte-identical. The incoming database-module changes concern bootstrap admission,
+query-logger installation and capability declarations. No revision, authority or row-lock path changed in this merge.
+The original mutation and all-backend evidence remains tied to its DB-07 source; it was not relabelled or rerun as a
+CFG-05 measurement. No further load replay was made.
+
+As requested for this clean merge, all five feature unit/integration configurations, all-target Clippy with warnings
+denied, and the regular three-engine executable build were repeated. Every configuration passed:
+
+| Features | Main unit passed / ignored | Additional integration passed | Failures |
+| --- | ---: | ---: | ---: |
+| SQLite, MySQL, PostgreSQL, mimalloc, S3, unsafe test mode | 306 / 38 | 52 | 0 |
+| SQLite, MySQL, PostgreSQL | 298 / 38 | 52 | 0 |
+| SQLite | 265 / 3 | 40 | 0 |
+| MySQL | 213 / 3 | 24 | 0 |
+| PostgreSQL | 240 / 36 | 34 | 0 |
+
+Additional suites are `availability_api`, `database_bootstrap`, `managed_startup`, and `provider_startup`.
+Managed startup contributes nine cases on PostgreSQL-enabled configurations and is inapplicable to the others.
+Ignored Rust tests retain their fixture prerequisites; this table does not count them as passes. The final full
+PostgreSQL baseline uses fresh immutable executable copies from this merged source, with the matching test binary.
+
+
+The final complete PostgreSQL baseline on `5e57140f` passed **376 runner tests, 23 skips, zero failures** in
+596.6 seconds, including every DB-06 case, the corrected race/order assertions, forced contention/deadlock mapping,
+and the existing slow network fixtures. No source fix or additional test retry was needed after the clean merge.
+The retained final counts and executable hashes are in [`validation.json`](evidence/DB-06/validation.json).
+The earlier full SQLite, MySQL subset, compound and mutation results remain the explicitly approved pre-CFG phase;
+they were not repeated after this unchanged-transaction integration.
