@@ -47,10 +47,11 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
                 { postgresPair: true });
             const pair = new WriterPair(lab.db);
             let clean = false;
+            let completed = false;
             t.after(async () => {
                 try { await lab.close(); clean = true; }
                 finally {
-                    if (clean && !lab.keepEvidence && !t.failed) rmSync(lab.evidence, { recursive: true, force: true });
+                    if (clean && completed && !lab.keepEvidence) rmSync(lab.evidence, { recursive: true, force: true });
                     else t.diagnostic(`Evidence: ${lab.evidence}`);
                 }
             });
@@ -61,7 +62,8 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
             await lab.start();
             lab.event("db07-scope", { scenario, repetition, targets: "FND-02 PROPOSED: withdraw 10s, API restore 60s, SQL RPO 0",
                 clock: "one host monotonic performance.now; UTC wall clock; cross-host offset not qualified",
-                workload: "diagnostic two-replica workload, not FND-02 steady load", build: process.env.VW_DB07_BUILD ?? "unrecorded" });
+                workload: "diagnostic two-replica workload, not FND-02 steady load",
+                build: process.env.VW_DB07_BUILD ?? process.env.GITHUB_SHA ?? "unrecorded" });
 
             const enrollment = lab.ledger("enrollment");
             const editor = await signUp(new Enrollment(lab, "A", enrollment), "db07-editor");
@@ -232,6 +234,7 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
                     });
                 lab.event("unsafe-old-history", await reconcile(ledger.path, (effect, witness) => probe(effect, witness, 5432)));
                 await pair.stopPrimary();
+                completed = true;
                 return;
             }
 
@@ -300,6 +303,7 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
             lab.event("reconciled-writes", await reconcile(ledger.path, probe));
             lab.event("reconciled-enrollment", await reconcile(enrollment.path, probe));
             lab.event("reconciled-returned-standby", await reconcile(ledger.path, (effect, witness) => probe(effect, witness, 5432)));
+            completed = true;
         });
     }
 }
