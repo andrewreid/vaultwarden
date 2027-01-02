@@ -104,18 +104,18 @@ enum Event {
 /// Answers a claim as it is told to, and reports what it is asked for. All else is up to the local store.
 #[derive(Clone)]
 struct TestStore {
-    capabilities: &'static [Capability],
     events: UnboundedSender<Event>,
     refusal: Option<Result<Option<()>, JobStoreError>>,
+    end_error: Option<JobStoreError>,
 }
 
 impl TestStore {
     fn new() -> (Self, UnboundedReceiver<Event>) {
         let (events, receiver) = unbounded_channel();
         let store = Self {
-            capabilities: LocalJobStore.capabilities(),
             events,
             refusal: None,
+            end_error: None,
         };
         (store, receiver)
     }
@@ -123,7 +123,7 @@ impl TestStore {
 
 impl JobStore for TestStore {
     fn capabilities(&self) -> &'static [Capability] {
-        self.capabilities
+        LocalJobStore.capabilities()
     }
 
     async fn claim(&self, run: Run) -> Result<Option<Claim>, JobStoreError> {
@@ -140,12 +140,12 @@ impl JobStore for TestStore {
 
     async fn complete(&self, claim: Claim) -> Result<(), JobStoreError> {
         self.events.send(Event::Completed(claim.run.clone())).unwrap();
-        LocalJobStore.complete(claim).await
+        self.end_error.map_or(LocalJobStore.complete(claim).await, Err)
     }
 
     async fn fail(&self, claim: Claim) -> Result<(), JobStoreError> {
         self.events.send(Event::Failed(claim.run.clone())).unwrap();
-        LocalJobStore.fail(claim).await
+        self.end_error.map_or(LocalJobStore.fail(claim).await, Err)
     }
 
     async fn recover(&self, job: Job) -> Result<Option<Claim>, JobStoreError> {
@@ -471,12 +471,8 @@ async fn the_scheduler_ticks_first_then_sleeps_and_never_waits_for_a_run() {
     }
 }
 
-/// Takes claims through their life, one way and the other. **This is a smoke test and doesn't show that a store works.**
-/// A store may discard all that it is told, as the local one does, and nothing that it promises is broken by that. What a
-/// store declares beyond this is what can be tested, so one that declares something needs tests of its own for that.
-async fn lifecycle_smoke_test<S: JobStore>(store: S) {
-    assert_eq!(store.capabilities(), [], "this test says nothing about what these promise, see JOB-03");
-
+/// Shared lifecycle contract. Each provider also tests the guarantees that it declares.
+pub(super) async fn store_lifecycle_contract<S: JobStore>(store: S) {
     let run = run_of(Job::PurgeSends, "2026-06-15T10:05:00Z");
     let claim = store.claim(run.clone()).await.unwrap().expect("nobody else has it");
     assert_eq!(claim.run, run);
@@ -515,16 +511,8 @@ async fn lifecycle_smoke_test<S: JobStore>(store: S) {
 
 #[tokio::test]
 async fn local_store_passes_the_smoke_test() {
-    lifecycle_smoke_test(LocalJobStore).await;
-}
-
-/// It grants everything and discards the rest, so it must not get away with a promise of more
-#[tokio::test]
-#[should_panic(expected = "this test says nothing about what these promise")]
-async fn smoke_test_is_not_enough_for_a_store_that_promises_more() {
-    let (mut store, _events) = TestStore::new();
-    store.capabilities = &[Capability::Fenced];
-    lifecycle_smoke_test(store).await;
+    assert_eq!(LocalJobStore.capabilities(), []);
+    store_lifecycle_contract(LocalJobStore).await;
 }
 
 /// Each run has its own clock, also if they take turns. Everything else has the one of the system.
@@ -661,7 +649,7 @@ fn default_schedules_over_a_day() {
                 .map(|(job, schedule)| {
                     let scheduled = ScheduledJob {
                         job,
-                        schedule,
+                        schedule: schedule.into(),
                         last_tick: None,
                     };
                     (scheduled, Vec::new())
@@ -1057,4 +1045,67 @@ mod limits {
             });
         });
     }
+}
+
+#[test]
+fn store_errors_are_logged() {
+    const CHILD: &str = "VW_JOB03_LOG_TEST";
+    struct Logger(Mutex<Vec<String>>);
+    impl log::Log for Logger {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            self.0.lock().unwrap().push(record.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+    static LOGGER: Logger = Logger(Mutex::new(Vec::new()));
+    if env::var_os(CHILD).is_none() {
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "jobs::tests::store_errors_are_logged"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        return;
+    }
+    log::set_logger(&LOGGER).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
+    let runtime = Runtime::new().unwrap();
+    runtime.block_on(async {
+        let (mut store, _events) = TestStore::new();
+        store.refusal = Some(Err(JobStoreError::Unavailable));
+        let job = Job::PurgeSends;
+        execute(store.clone(), job, store.claim(run_of(job, "2026-06-15T10:00:00Z")), |_| ready(Ok(()))).await;
+        assert!(
+            LOGGER
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("Could not claim scheduled job") && line.contains("Unavailable"))
+        );
+        store.refusal = None;
+        store.end_error = Some(JobStoreError::Ambiguous);
+        for success in [true, false] {
+            LOGGER.0.lock().unwrap().clear();
+            execute(store.clone(), job, store.claim(run_of(job, "2026-06-15T10:00:00Z")), |_| {
+                ready(if success {
+                    Ok(())
+                } else {
+                    Err(Error::new("synthetic failure", ""))
+                })
+            })
+            .await;
+            assert!(
+                LOGGER
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line.contains("Could not record the outcome") && line.contains("Ambiguous"))
+            );
+        }
+    });
 }

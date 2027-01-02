@@ -406,8 +406,10 @@ fixture("a run doesn't wait for the one before it", async () => {
         await requestAccess(context, "past-1", PAST_DEADLINE);
         await requestAccess(context, "past-2", PAST_DEADLINE);
 
-        // Each run is held up by its first mail, so two mails are from two runs
-        const release = mail.hold();
+        // Each run is held up by its first mail about this fixture, so two such mails are from two runs. What earlier
+        // fixtures left in a shared database may be due by now and is mailed too. Holding that up as well would keep every
+        // run at the same mail, before it gets to any of this fixture.
+        const release = mail.hold(({ to }) => to.includes(recorder.suffix));
         await server.restart({ ...eager(MAIL_JOBS), ...mail.env });
         await until("a second run of each job sends mail", () => {
             const { incomplete, reminders, grantors } = count(mails());

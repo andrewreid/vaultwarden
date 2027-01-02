@@ -334,7 +334,7 @@ pub(super) fn assemble(release: Release, env: ConfigBuilder, boot: &Independent)
 |---|---|
 | CFG-06 | Add `SelectedConfigStore::Postgres(..)` and wire `ConfigProvider::Postgresql` to it. Reuse `classify_deployment`. |
 | CFG-07 | `Revision` becomes the store's revision and replaces the byte digest for distributed mode. |
-| JOB-03/04 | Add `PostgresJobStore::CAPABILITIES` and match on `selection().jobs` in `schedule_jobs`. |
+| JOB-03/04 | Add `PostgresJobStore::CAPABILITIES` and match on `selection().jobs` in `schedule_jobs`. Apply the job-store extension migrations after core migrations as described in [JOB-03](JOB-03-persisted-runs.md). |
 | AVL-03 | Enable `availability`, build `Availability` from `selection().availability` and read `provider::report()` for readiness. |
 | DB-07 | `DbConnType::Postgresql` declares D S W in all builds. The writer check may require `target_session_attrs=read-write`. |
 | IAM-05 | The auth-state store declares D S C |
