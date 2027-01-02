@@ -117,7 +117,7 @@ memberships of those organizations with `FOR NO KEY UPDATE`. This intentionally 
 fences deleted and changed grants and groups without locking each grant chain. Administrative membership insertion takes the same explicit parent gate. Foreign-key `KEY SHARE` references remain
 compatible with this gate, preventing the member/provisioning insertion cycle caused by `FOR UPDATE`. Targeted membership
 operations take that organization gate and the target membership. Direct grant insertion/removal independently
-fences its target membership before changing a grant. Ordinary item edits, creation, sharing and imports never lock the organization parent or other actors' memberships; creation/sharing/import use `OrganizationActor`, while existing-item edits acquire the same actor fence through their locking query. Row ordering is
+fences its target membership before changing a grant. On PostgreSQL, ordinary item edits, creation, sharing, imports and bulk collection assignment never lock the organization parent or other actors' memberships; creation/sharing/import/assignment use `OrganizationActor`, while existing-item edits acquire the same actor fence through their locking query. Row ordering is
 independent of revision recipients, which remain deduplicated and ordered by user UUID.
 
 For the vault mutations in the inventory, reads after waiting see current committed rows at READ COMMITTED.
@@ -1004,3 +1004,63 @@ and the existing slow network fixtures. No source fix or additional test retry w
 The retained final counts and executable hashes are in [`validation.json`](evidence/DB-06/validation.json).
 The earlier full SQLite, MySQL subset, compound and mutation results remain the explicitly approved pre-CFG phase;
 they were not repeated after this unchanged-transaction integration.
+
+
+### Third review: bulk assignment scope and independent confirmation guards
+
+The production delta from `321d0de4` changes bulk collection assignment to `OrganizationActor`, reusing the scope
+already used by organization import. Sorted cipher locks and transaction-local permission checks are unchanged.
+A held batch permits another member to edit a different cipher; a destination grant revocation waits for its actor
+fence and the next assignment is denied after revocation commits. A multi-organization actor fixture pins ascending
+membership UUID order, and the sharing fixture now also covers bulk share's absence of an administrative gate.
+
+Confirmation has separate status and policy recheck fixtures with mail disabled. Each pauses before BEGIN, commits
+a conflicting state change, then requires a 400 without changing the membership or key. The policy fixture changes
+only the policy row: using the policy API also revokes accepted members, which would mask a missing policy check.
+The BUS-04 document now reflects the existing atomic provisioning test: a refused My Items collection leaves the
+member accepted and announces no confirmation.
+
+Merged `origin/main` at `3d2fc2b8` as `4f6eb062`, with no conflicts. Built the three-engine application and matching
+test executable with `CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=4`. Commands, hashes and mutation assertion evidence
+are in [`review-round3.json`](evidence/DB-06/review-round3.json). All counts below are Node runner counts including
+subtests and file entries; an empty file entry is not additional behavioral coverage.
+
+| Command / variant | Passed | Skipped | Failed |
+|---|---:|---:|---:|
+| `run.sh postgresql --test-name-pattern=^DB-06` | 100 | 1 | 0 |
+| `run.sh mysql --test-name-pattern=^DB-06` | 36 | 43 | 0 |
+| `run.sh sqlite --test-name-pattern=^DB-06` | 36 | 43 | 0 |
+| Instrumented positive control, only the new/extended fixtures | 34 | 0 | 0 |
+
+The backend skips are PostgreSQL-proxy fixtures on other engines and the opt-in SQLite/S3 byte-cleanup fixture.
+The regular application/test build and syntax, formatting and spelling checks passed. CI owns the full feature
+matrix and full baselines this round; they were not repeated locally. MariaDB and broader fault/object-store
+campaigns were not rerun for this one-line scope change. Earlier evidence remains tied to its named source.
+
+The unchanged reviewer B7 cell was reused once before and once after the fix, with `LARGE_RTT=1 LARGE_SIZE=1000
+LARGE_WRITERS=6 LARGE_ONLY='bulk assignment, 500 items'`, a two-CPU / 2 GiB PostgreSQL container and immutable
+three-engine debug executables. This is a bounded reproduction, not a capacity guarantee:
+
+| Observation | Before (`321d0de4`) | Actor scope |
+|---|---:|---:|
+| Assignment status / duration | 200 / 5,328 ms | 200 / 5,606 ms |
+| Member writes during assignment, success / 503 | 6 / 5 | 125 / 0 |
+| Member write p50 / maximum | 5,014 / 5,097 ms | 74 / 163 ms |
+| Other user's folder reads, success / maximum | 88 / 20 ms | 92 / 59 ms |
+| Host CPU busy / database throttling | 20% / 0 ms | 33% / 0 ms |
+
+Five temporary conditional variants compiled together; the selector was forwarded only by the exported test harness.
+Its unselected control passed all new/extended fixtures. Each executable hash was checked before execution. All five
+variants were killed by intended assertions, rather than setup, compilation or missing-barrier failures:
+
+| Mutant | Killing fixture / observed failure |
+|---|---|
+| Remove transaction-local confirmation status recheck | `confirmation rechecks status`: confirmation returns 200 instead of 400 after revocation |
+| Remove transaction-local confirmation policy recheck | `confirmation rechecks policy`: confirmation returns 200 instead of 400 with 2FA required |
+| Restore broad bulk-assignment scope | `bulk assignment permits an unrelated member write while held`: that member gets 503 instead of 200 |
+| Restore broad bulk-share scope | `sharing and import …`, bulk-sharing subtest: SQL acquires the organization gate |
+| Reverse actor membership fence order | `item creation uses only actor memberships …`: SQL contains descending UUID order for a real two-organization actor |
+
+No mutation selector or instrumentation enters production. Other minor/redundant survivors retain their guards;
+this bounded round does not reopen the earlier mutation campaign. Purge narrowing, collection-deletion planning,
+redundant per-grant round trips and MySQL/MariaDB recipient-prelock scope remain documented follow-ups.
