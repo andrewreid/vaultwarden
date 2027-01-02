@@ -1,0 +1,181 @@
+{
+  "jobId": 165048219818,
+  "head": "47d9cf1f979be494e6b86d5d79490cc3498cef5a",
+  "steps": [
+    {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 1
+    },
+    {
+      "name": "Install dependencies Ubuntu",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 2
+    },
+    {
+      "name": "Checkout",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 3
+    },
+    {
+      "name": "Setup Node",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 4
+    },
+    {
+      "name": "Runner checks",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 5
+    },
+    {
+      "name": "Build",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 6
+    },
+    {
+      "name": "Build the unit tests",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 7
+    },
+    {
+      "name": "SQLite",
+      "status": "completed",
+      "conclusion": "failure",
+      "number": 8
+    },
+    {
+      "name": "MariaDB",
+      "status": "completed",
+      "conclusion": "failure",
+      "number": 9
+    },
+    {
+      "name": "MySQL",
+      "status": "completed",
+      "conclusion": "failure",
+      "number": 10
+    },
+    {
+      "name": "PostgreSQL",
+      "status": "completed",
+      "conclusion": "failure",
+      "number": 11
+    },
+    {
+      "name": "InnoDB with statement-based binary logging",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 12
+    },
+    {
+      "name": "Loopback S3",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 13
+    },
+    {
+      "name": "Post Setup Node",
+      "status": "completed",
+      "conclusion": "skipped",
+      "number": 25
+    },
+    {
+      "name": "Post Checkout",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 26
+    },
+    {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 27
+    }
+  ],
+  "failures": [
+    "2027-01-02T12:19:48.4796355Z test at tools/standalone-baseline/bus-01.test.mjs:12:1",
+    "2027-01-02T12:19:48.4797249Z   TypeError [Error]: hub.assertQuiet is not a function",
+    "2027-01-02T12:25:03.3965154Z test at tools/standalone-baseline/bus-01.test.mjs:12:1",
+    "2027-01-02T12:25:03.3966153Z   TypeError [Error]: hub.assertQuiet is not a function",
+    "2027-01-02T12:30:47.8222058Z test at tools/standalone-baseline/bus-01.test.mjs:12:1",
+    "2027-01-02T12:30:47.8223236Z   TypeError [Error]: hub.assertQuiet is not a function",
+    "2027-01-02T12:38:27.2997160Z test at tools/standalone-baseline/bus-01.test.mjs:12:1",
+    "2027-01-02T12:38:27.2998398Z   TypeError [Error]: hub.assertQuiet is not a function"
+  ],
+  "fix": "Only explicit HA recovery mode invokes Subscription.assertQuiet. Ordinary/push mode retains main's original hasPendingFrame === false assertion for every hub.",
+  "productionChanges": false,
+  "ciSummary": {
+    "sqlite": {
+      "passed": 121,
+      "failed": 1,
+      "skipped": 27
+    },
+    "mariadb": {
+      "passed": 121,
+      "failed": 1,
+      "skipped": 27
+    },
+    "mysql": {
+      "passed": 121,
+      "failed": 1,
+      "skipped": 27
+    },
+    "postgresql": {
+      "passed": 301,
+      "failed": 1,
+      "skipped": 23
+    },
+    "laterInnoDBAndS3": "completed successfully"
+  },
+  "local": {
+    "build": {
+      "cpus": 4,
+      "memoryGiB": 6,
+      "cargoJobs": 1,
+      "features": "sqlite,postgresql",
+      "profile": "dev,debug=0",
+      "resourceReadings": [
+        "400000 100000",
+        "6442450944",
+        "5687287808"
+      ]
+    },
+    "runtime": {
+      "cpus": 2,
+      "memoryGiB": 3,
+      "addedCapabilities": [],
+      "resourceReadings": [
+        "Linux 6.18.62",
+        "200000 100000",
+        "3221225472",
+        "v24.15.0"
+      ]
+    },
+    "binarySha256": "df80063514943465ca3992d3368cc1a0ab8f60d8201578ba25fae368c7a19e42",
+    "fixtureSha256": "77c19b052bfd7aa6d73f9f3e730c7839459ed4ba48a18e31b06c9cc1d7e72ba2",
+    "command": "node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='push submissions' tools/standalone-baseline/bus-01.test.mjs tools/standalone-baseline/bus-02.test.mjs",
+    "results": {
+      "sqlite": {
+        "tests": 2,
+        "pass": 2,
+        "fail": 0,
+        "skipped": 0,
+        "log": "linux-push-fix-sqlite.log.gz"
+      },
+      "postgresql": {
+        "tests": 2,
+        "pass": 2,
+        "fail": 0,
+        "skipped": 0,
+        "log": "linux-push-fix-postgresql.log.gz"
+      }
+    }
+  }
+}

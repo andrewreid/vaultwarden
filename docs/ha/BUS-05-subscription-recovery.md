@@ -360,6 +360,16 @@ All names below are under `api::notifications::postgres::recovery::tests::`:
 
 ## Hand-offs and limits
 
+### Linux push harness correction
+
+CI on `47d9cf1f` exposed a test-only regression: the push fixture also stores a raw peer `Hub`, which has no
+`Subscription.assertQuiet` method. The quiet check now uses that method only in the explicit HA recovery mode. In the
+ordinary/push path it restores `main`'s original `hasPendingFrame === false` assertion for every hub. No production code
+or expected snapshot changes. The follow-up [Linux push evidence](evidence/BUS-05/linux-push-fix.json) records real
+BUS-01 (sockets enabled) and BUS-02 (sockets disabled) push executions on SQLite and PostgreSQL. It also audits the
+original CI job: all four database legs completed with this single failure each; the later InnoDB and S3 legs ran and
+passed, rather than being blocked behind the PostgreSQL failure.
+
 | Owner | Integration / remaining qualification |
 |---|---|
 | CFG-05 PR 6 | Keep selection blocked until full admission. Supply the already verified writer URL **and deployment pool** to `start`. For the selected adapter only, call `revision_baseline(user)` before socket insertion, then `register_connection(user, connection_uuid, baseline)` immediately after insertion. Replace the lab hooks in the hub. Verify deployment identity on each listener/publisher reconnect and declare Writer capability in its owning provider code; this package changes neither selection nor the declaration. |

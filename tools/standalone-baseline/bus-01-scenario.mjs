@@ -425,7 +425,10 @@ export async function exercise(t, origin, push, { sockets = true, listeners = [o
         }));
         const quietUntil = performance.now() + 250;
         await until("all sockets stay quiet after their final marker", async () => {
-            for (const [label, { hub }] of hubs) await hub.assertQuiet(label);
+            for (const [label, { hub }] of hubs) {
+                if (recoveryHints) await hub.assertQuiet(label);
+                else assert.equal(hub.hasPendingFrame, false, `${label} got an extra frame`);
+            }
             return performance.now() >= quietUntil;
         }, 1_000);
         if (recoveryHints) t.diagnostic(`Validated ${[...hubs.values()].reduce((n, { hub }) => n + hub.recoveries, 0)} additional HA recovery hints`);
