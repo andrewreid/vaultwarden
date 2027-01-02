@@ -14,6 +14,7 @@ use crate::jobs::{Clock, Scheduler, SystemClock, execute, tests::store_lifecycle
 
 mod job04;
 
+const DEPLOYMENT_ID: &str = "job04-contract";
 const OCCURRENCE: &str = "2026-06-15T10:00:00Z";
 const CADENCE: &str = "0 * * * * * *";
 const ONCE: &str = "0 0 10 15 6 * 2026";
@@ -92,8 +93,7 @@ fn job_keys_are_stable_and_distinct() {
 struct Fixture {
     admin: PgConnection,
     schema: String,
-    /// Whether there is a role with the name of the schema
-    has_role: bool,
+    roles: Vec<String>,
     url: String,
     store: PostgresJobStore,
 }
@@ -129,7 +129,7 @@ impl Fixture {
         let mut fixture = Self {
             admin,
             schema,
-            has_role: false,
+            roles: Vec::new(),
             url: url.to_string().replace('+', "%20"),
             store: PostgresJobStore::new(pool),
         };
@@ -139,30 +139,32 @@ impl Fixture {
         fixture
     }
 
-    /// With the pool of a deployment. Its URL can't have options, so a role of its own has the settings of the fixture.
+    /// With the pool of a deployment. Its URL can't have options, so a role has the settings of the fixture.
     fn deployment() -> Self {
-        const ID: &str = "job04-contract";
         let mut db = Self::without_limits();
-        let role = &db.schema;
-        db.admin
+        db.url = db.role_url(&db.schema.clone());
+        db.store.pool = deployment_pool(&db.url);
+        db
+    }
+
+    /// The URL for a new role that can use the tables of the fixture, but isn't a superuser
+    fn role_url(&mut self, role: &str) -> String {
+        let schema = &self.schema;
+        self.admin
             .batch_execute(&format!(
-                "CREATE ROLE {role} SUPERUSER LOGIN PASSWORD 'synthetic';
-                 ALTER ROLE {role} SET search_path = {role}, pg_catalog;
-                 DO $$ BEGIN
-                     PERFORM pg_advisory_xact_lock(4);
-                     EXECUTE format('COMMENT ON DATABASE %I IS %L', current_database(), 'vaultwarden deployment {ID}');
-                 END $$"
+                "CREATE ROLE {role} LOGIN PASSWORD 'synthetic';
+                 ALTER ROLE {role} SET search_path = {schema}, pg_catalog;
+                 GRANT ALL ON SCHEMA {schema} TO {role};
+                 GRANT ALL ON ALL TABLES IN SCHEMA {schema} TO {role};
+                 ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} GRANT ALL ON TABLES TO {role}"
             ))
             .unwrap();
-        db.has_role = true;
-        let mut url = url::Url::parse(&db.url).unwrap();
+        self.roles.push(role.to_owned());
+        let mut url = url::Url::parse(&self.url).unwrap();
         url.set_username(role).unwrap();
         url.set_password(Some("synthetic")).unwrap();
         url.set_query(Some("sslmode=disable"));
-        db.url = url.into();
-        let writer = bootstrap::WriterUrl::parse(&db.url).unwrap();
-        db.store.pool = DbPool::open_deployment(&writer, ID).unwrap();
-        db
+        url.into()
     }
 
     /// Stops the clock of the database at this time
@@ -227,14 +229,27 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.admin.batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema)).unwrap();
-        if self.has_role {
-            self.admin.batch_execute(&format!("DROP ROLE {}", self.schema)).unwrap();
+        for role in &self.roles {
+            self.admin.batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}")).unwrap();
         }
     }
 }
 
 fn connection(url: &str) -> PgConnection {
     PgConnection::establish(url).unwrap_or_else(|_| panic!("could not connect to the test database"))
+}
+
+fn deployment_pool(url: &str) -> DbPool {
+    let mut owner = connection(&std::env::var("VW_JOB03_TEST_DATABASE_URL").unwrap_or_else(|_| url.to_owned()));
+    owner
+        .batch_execute(&format!(
+            "DO $$ BEGIN
+                 PERFORM pg_advisory_xact_lock(4);
+                 EXECUTE format('COMMENT ON DATABASE %I IS %L', current_database(), 'vaultwarden deployment {DEPLOYMENT_ID}');
+             END $$"
+        ))
+        .unwrap();
+    DbPool::open_deployment(&bootstrap::WriterUrl::parse(url).unwrap(), DEPLOYMENT_ID).unwrap()
 }
 
 fn test_pool(url: &str) -> DbPool {

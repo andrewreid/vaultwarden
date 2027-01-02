@@ -28,13 +28,28 @@ impl Fixture {
     }
 
     async fn until_a_claim_waits(&mut self) {
-        timeout(Duration::from_secs(5), async {
-            while self.count("pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'WITH claim%'") == 0 {
+        self.until_it_waits("WITH claim").await;
+    }
+
+    /// Waits until a statement that starts like this waits for a lock. The other tests have their schemas in this database.
+    async fn until_it_waits(&mut self, statement: &str) {
+        let waits = format!(
+            "EXISTS (SELECT FROM pg_stat_activity JOIN pg_locks USING (pid) JOIN pg_class ON pg_class.oid = relation
+              WHERE wait_event_type = 'Lock' AND relnamespace = current_schema()::regnamespace
+                AND starts_with(query, '{statement}'))"
+        );
+        self.until(statement, 5, &waits).await;
+    }
+
+    /// Waits until this is true in the database
+    async fn until(&mut self, what: &str, seconds: u64, condition: &str) {
+        timeout(Duration::from_secs(seconds), async {
+            while self.count(&format!("(SELECT 1 WHERE {condition}) AS holds")) == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("it waits for the lock");
+        .unwrap_or_else(|_| panic!("{what}"));
     }
 
     fn effects(&mut self) -> Vec<String> {
@@ -278,8 +293,9 @@ async fn job04_a_transaction_of_a_handler_holds_its_claim_until_it_ends() {
         effect(&conn, "first").await?;
         // It doesn't wait for the handler
         db.store.renew(&claim).await.unwrap();
-        db.set_clock("2026-06-15 10:30:00+00");
         assert_eq!(peer.recover(job).await, Ok(None));
+        // It was let in before the claim expired, and nobody has taken the run since
+        db.set_clock("2026-06-15 10:30:00+00");
         effect(&conn, "second").await
     })
     .await
@@ -362,18 +378,17 @@ async fn job04_a_handler_that_was_told_to_stop_writes_nothing_more() {
     assert_eq!(db.effects(), ["other"]);
 }
 
-/// A process that hangs between two statements would otherwise keep its claim for as long
+/// A process that hangs between two statements would otherwise keep its other locks for as long, also if nobody takes over
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL test database"]
-async fn job04_a_transaction_that_hangs_loses_its_claim() {
+async fn job04_a_transaction_that_hangs_is_ended() {
     let mut db = Fixture::without_limits().and_effects();
-    let peer = db.peer();
     let job = Job::PurgeSends;
     let claim = db.store.claim(run(job)).await.unwrap().unwrap();
     let conn = handler_conn(&db.store, &claim).await;
     // The same for the transaction of a claim, which would keep everybody from the job
     db.seed_cursor(Job::EventCleanup);
-    let (store, other) = (db.store.clone(), db.peer());
+    let (store, peer) = (db.store.clone(), db.peer());
     let hung_claim = tokio::spawn(async move {
         store
             .transaction(|conn| {
@@ -385,27 +400,21 @@ async fn job04_a_transaction_that_hangs_loses_its_claim() {
     });
     let hung = conn.transaction(RevisionScope::Users(Vec::new()), async || {
         effect(&conn, "hung").await?;
-        db.set_clock(EXPIRED);
-        assert_eq!(peer.recover(job).await, Ok(None));
+        let pid = conn.run(session_state).await.0;
         let started = Instant::now();
-        let taken = timeout(Duration::from_secs(14), async {
-            loop {
-                if let Some(claim) = peer.recover(job).await.unwrap() {
-                    break claim;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .expect("PostgreSQL ends the session");
+        db.until(
+            "the handler's session is ended",
+            14,
+            &format!("NOT EXISTS (SELECT FROM pg_stat_activity WHERE pid = {pid})"),
+        )
+        .await;
         assert!(started.elapsed() > Duration::from_secs(8));
-        assert_eq!(taken.generation, 2);
         Ok(())
     });
     assert!(hung.await.is_err(), "the transaction can't be committed");
     assert_eq!(db.effects(), [""; 0]);
     timeout(Duration::from_secs(2), async {
-        while other.claim_due(Job::EventCleanup, &ONCE.parse().unwrap()).await.unwrap().is_none() {
+        while peer.claim_due(Job::EventCleanup, &ONCE.parse().unwrap()).await.unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -561,7 +570,7 @@ async fn job04_the_limits_end_with_the_transaction() {
     for works in [true, false] {
         let conn = handler_conn(&db.store, &claim).await;
         let result = conn.transaction(RevisionScope::Users(Vec::new()), async || {
-            assert_eq!(conn.run(session_state).await.1, "t 10s 10s");
+            assert_eq!(conn.run(session_state).await.1, "t 0 10s");
             if works {
                 Ok(())
             } else {
@@ -574,135 +583,307 @@ async fn job04_the_limits_end_with_the_transaction() {
     }
 }
 
-/// A handler goes by the result of its commit, as it deletes the files of a row once that is gone. So the end of its lease
-/// doesn't cut off one that is under way.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Neither the worker nor PostgreSQL ends the transaction of these holders: each keeps its lease, as that of a process
+/// that is frozen. A single poll of somebody else has to do, whatever the transaction is at. Nobody else is hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable PostgreSQL test database"]
-async fn job04_a_commit_that_is_under_way_is_not_cut_off() {
-    let mut db = Fixture::without_limits().and_effects();
+async fn job04_a_holder_that_cannot_act_loses_its_run_at_once() {
+    for (is_deployment, mut db) in [(false, Fixture::without_limits()), (true, Fixture::deployment())] {
+        db.admin
+            .batch_execute(
+                "CREATE TABLE gates AS SELECT generate_series(1, 4) AS id;
+                 CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS
+                     $$ BEGIN PERFORM 1 FROM gates WHERE id = 4 FOR UPDATE; RETURN NULL; END $$",
+            )
+            .unwrap();
+        let mut db = db.and_effects();
+        db.admin
+            .batch_execute(
+                "CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON effects DEFERRABLE INITIALLY DEFERRED
+                     FOR EACH ROW WHEN (NEW.step = 'PurgeDuoContexts') EXECUTE FUNCTION slow_commit()",
+            )
+            .unwrap();
+        let mut rival = connection(&db.url);
+        rival.batch_execute("BEGIN; SELECT 1 FROM gates WHERE id IN (1, 3, 4) FOR UPDATE").unwrap();
+        let mut rival = DbConnInner::Postgresql(rival);
+        let rival_pid = session_state(&mut rival).0;
+        let mut first_rival = connection(&db.url);
+        first_rival.batch_execute("BEGIN; SELECT 1 FROM gates WHERE id = 2 FOR UPDATE").unwrap();
+
+        let stuck = [
+            (Job::PurgeSends, "SELECT pg_sleep(60)", "pid = {pid} AND wait_event = 'PgSleep'"),
+            (
+                Job::PurgeAuthRequests,
+                "SELECT 1 FROM gates WHERE id = 1 FOR UPDATE",
+                "pid = {pid} AND wait_event_type = 'Lock'",
+            ),
+            (
+                Job::PurgeTrashedCiphers,
+                "SELECT 1 FROM gates WHERE id IN (2, 3) ORDER BY id FOR UPDATE",
+                "pid = {pid} AND wait_event_type = 'Lock'",
+            ),
+            (Job::PurgeSendsOtp, "", "pid = {pid} AND state = 'idle in transaction'"),
+            (Job::PurgeDuoContexts, "COMMIT", "pid = {pid} AND query = 'COMMIT' AND wait_event_type = 'Lock'"),
+        ];
+        let mut holders = Vec::new();
+        for (job, statement, _) in stuck {
+            let store = PostgresJobStore {
+                owner: Uuid::new_v4(),
+                pool: if is_deployment {
+                    deployment_pool(&db.url)
+                } else {
+                    test_pool(&db.url)
+                },
+                ..db.store.clone()
+            };
+            let claim = store.claim(run(job)).await.unwrap().unwrap();
+            let (tell, backend) = tokio::sync::oneshot::channel();
+            let holder = tokio::spawn(async move {
+                let conn = handler_conn(&store, &claim).await;
+                conn.transaction(RevisionScope::Users(Vec::new()), async || {
+                    effect(&conn, &format!("{job:?}")).await?;
+                    tell.send(conn.run(session_state).await.0).unwrap();
+                    match statement {
+                        "COMMIT" => {}
+                        "" => tokio::time::sleep(Duration::from_secs(4)).await,
+                        statement => conn.run(|conn| conn.batch_execute(statement)).await?,
+                    }
+                    Ok(())
+                })
+                .await
+                .is_ok()
+            });
+            holders.push((job, holder, backend.await.unwrap()));
+        }
+
+        // All that looks like one of them, but isn't: the same locks with another class, object, form or database, and a
+        // handler whose claim is fine
+        let healthy = db
+            .store
+            .claim(Run {
+                occurrence: at("2026-06-15T09:59:00Z"),
+                ..run(Job::PurgeSends)
+            })
+            .await;
+        let healthy = handler_conn(&db.store, &healthy.unwrap().unwrap()).await;
+        let other_database = format!("{}_other", db.schema);
+        db.admin.batch_execute(&format!("CREATE DATABASE {other_database}")).unwrap();
+        let mut elsewhere = url::Url::parse(&db.url).unwrap();
+        elsewhere.set_path(&other_database);
+        elsewhere.set_query(Some("sslmode=disable"));
+        let table = sql_query("SELECT 'job_runs'::regclass::oid::bigint AS generation")
+            .get_result::<Generation>(&mut db.admin)
+            .unwrap()
+            .generation;
+        let mut decoys = [
+            (&db.url, format!("{table} + 1, id")),
+            (&db.url, format!("{table}, id + 100")),
+            (&db.url, format!("({table}::bigint << 32) + id")),
+            (&elsewhere.to_string(), format!("{table}, id")),
+        ]
+        .map(|(url, lock)| {
+            (connection(url), format!("SELECT pg_advisory_xact_lock_shared({lock}) FROM generate_series(1, 20) AS id"))
+        });
+        for (decoy, locks) in &mut decoys {
+            decoy.batch_execute(&format!("BEGIN; {locks}")).unwrap();
+        }
+
+        for ((_, _, is_stuck), (job, _, pid)) in stuck.iter().zip(&holders) {
+            let is_stuck = is_stuck.replace("{pid}", &pid.to_string());
+            db.until(
+                &format!("{job:?} is stuck"),
+                5,
+                &format!("EXISTS (SELECT FROM pg_stat_activity WHERE {is_stuck})"),
+            )
+            .await;
+        }
+        first_rival.batch_execute("COMMIT").unwrap();
+        let second = format!("(SELECT {} = ANY(pg_blocking_pids({})))", rival_pid, holders[2].2);
+        db.until("the second lock is waited for", 5, &second).await;
+        // And another schema with the same runs, whose handler has the same ID for its own
+        let neighbour = Fixture::without_limits().and_effects();
+        let claim = neighbour.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+        let next_door = handler_conn(&neighbour.store, &claim).await;
+        let peer = db.peer();
+        for (job, ..) in &holders {
+            assert_eq!(peer.recover(*job).await, Ok(None), "{job:?} hasn't expired");
+        }
+
+        let takeovers = async || {
+            effect(&healthy, "healthy").await?;
+            db.admin
+                .batch_execute("UPDATE job_runs SET lease_expires_at = '2026-06-15 11:00:00+00' WHERE occurrence < '2026-06-15 10:00:00+00'")
+                .unwrap();
+            db.set_clock(EXPIRED);
+            for (job, holder, _) in holders {
+                let started = Instant::now();
+                let taken = peer.recover(job).await.unwrap().expect("a single poll takes it");
+                assert!(started.elapsed() < Duration::from_secs(1), "{job:?} {:?}", started.elapsed());
+                assert_eq!(taken.generation, 2, "{job:?}");
+                assert_eq!(peer.recover(job).await, Ok(None));
+                assert!(!holder.await.unwrap(), "{job:?} can't store what it has");
+                peer.complete(taken).await.unwrap();
+            }
+            Ok(())
+        };
+        let kept = healthy.transaction(RevisionScope::Users(Vec::new()), async || {
+            let scope = RevisionScope::Users(Vec::new());
+            next_door.transaction(scope, takeovers).await
+        });
+        kept.await.expect("a handler with a claim isn't hit");
+        assert_eq!(db.effects(), ["healthy"]);
+        assert_eq!(db.count("job_runs WHERE outcome = 'completed' AND generation = 2"), 5);
+        assert_eq!(db.count("job_runs WHERE outcome IS NULL AND generation = 1"), 1);
+        for (decoy, locks) in &mut decoys {
+            decoy.batch_execute("COMMIT").unwrap_or_else(|error| panic!("{locks}: {error}"));
+        }
+        drop(decoys);
+        db.admin.batch_execute(&format!("DROP DATABASE {other_database} WITH (FORCE)")).unwrap();
+    }
+}
+
+/// Holds up whoever closes a session, after it has found it and before it does so
+fn hold_up_ends(db: &mut Fixture) -> PgConnection {
     db.admin
         .batch_execute(
             "CREATE TABLE gate AS SELECT 1 AS id;
-             CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS
-                 $$ BEGIN PERFORM 1 FROM gate FOR UPDATE; RETURN NULL; END $$;
-             CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON effects DEFERRABLE INITIALLY DEFERRED
-                 FOR EACH ROW EXECUTE FUNCTION slow_commit()",
+             CREATE FUNCTION pg_terminate_backend(pid INTEGER) RETURNS boolean LANGUAGE plpgsql AS
+                 $$ BEGIN PERFORM 1 FROM gate FOR SHARE; RETURN pg_catalog.pg_terminate_backend(pid); END $$",
         )
         .unwrap();
     let mut gate = connection(&db.url);
     gate.batch_execute("BEGIN; SELECT 1 FROM gate FOR UPDATE").unwrap();
-    let peer = db.peer();
-    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
-    let lease = lease_of(&db.store, &claim);
-    let conn = db.store.pool.clone().with_lease(Some(lease.clone())).get().await.unwrap();
-    let handler = tokio::spawn(async move { conn.leased(async || effect(&conn, "stored").await).await.is_ok() });
-    timeout(Duration::from_secs(5), async {
-        while db.count(
-            "pg_stat_activity WHERE datname = current_database() AND query = 'COMMIT' AND wait_event_type = 'Lock'",
-        ) == 0
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the commit is under way");
-    lease.lose("synthetic");
-    db.store.release(&lease).await.unwrap();
-    db.set_clock(EXPIRED);
-    assert_eq!(peer.recover(Job::PurgeSends).await, Ok(None));
-    gate.batch_execute("COMMIT").unwrap();
-    assert!(handler.await.unwrap(), "it knows that it is stored");
-    assert_eq!(db.effects(), ["stored"]);
-    assert_eq!(peer.recover(Job::PurgeSends).await.unwrap().unwrap().generation, 2);
+    gate
 }
 
-/// A worker that is frozen or cut off can't end its own session. PostgreSQL then ends the wait for the lock.
+const ENDS: &str = "SELECT pg_terminate_backend(pid)";
+
+/// The transaction of a handler ends right after it was found, and its connection goes back to the pool. Whoever waits for
+/// one must not get it while it can still be closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL test database"]
-async fn job04_a_wait_for_a_lock_ends_without_the_worker() {
-    let mut db = Fixture::without_limits().and_effects();
-    db.admin.batch_execute("INSERT INTO effects VALUES ('locked')").unwrap();
-    let mut rival = connection(&db.url);
-    rival.batch_execute("BEGIN; SELECT 1 FROM effects FOR UPDATE").unwrap();
+async fn job04_a_connection_that_went_back_is_not_closed() {
+    // The second one gives up waiting for the lock, so it can't say whether its session will be closed
+    for (options, waits) in [("", true), (" -clock_timeout=100", false)] {
+        let mut db = Fixture::with_options(options).and_effects();
+        let taker = db.peer();
+        db.store.pool = DbPool::job_fault_fixture(&db.url);
+        let mut gate = hold_up_ends(&mut db);
+        let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+        let conn = handler_conn(&db.store, &claim).await;
+        let found = conn.run(session_state).await.0;
+        let mut takeover = None;
+        conn.transaction(RevisionScope::Users(Vec::new()), async || {
+            effect(&conn, "stored").await?;
+            db.set_clock(EXPIRED);
+            takeover = Some(tokio::spawn(async move { taker.recover(Job::PurgeSends).await }));
+            db.until_it_waits(ENDS).await;
+            Ok(())
+        })
+        .await
+        .expect("the run is still that of this claim");
+        drop(conn);
+        let pool = db.store.pool.clone();
+        let request = tokio::spawn(async move { pool.get().await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(request.is_finished(), !waits, "the only connection isn't back yet");
+        gate.batch_execute("COMMIT").unwrap();
+
+        assert_eq!(takeover.unwrap().await.unwrap().unwrap().unwrap().generation, 2);
+        let request = request.await.unwrap();
+        let given = request.run(session_state).await.0;
+        assert_ne!(given, found);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(request.run(session_state).await.0, given, "the request keeps it");
+        assert_eq!(db.effects(), ["stored"]);
+    }
+}
+
+/// A session can be closed by its own role, and else by one with `pg_signal_backend`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job04_a_takeover_says_if_it_may_not_end_a_session() {
+    let mut db = Fixture::deployment().and_effects();
+    let role = format!("{}_other", db.schema);
+    let url = db.role_url(&role);
+    let other = PostgresJobStore {
+        pool: test_pool(&url),
+        ..db.peer()
+    };
     let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
     let conn = handler_conn(&db.store, &claim).await;
-    let started = Instant::now();
-    let waited = conn.transaction(RevisionScope::Users(Vec::new()), async || {
-        conn.run(|conn| conn.batch_execute("DELETE FROM effects")).await.map_err(Into::into)
-    });
-    assert!(waited.await.is_err());
-    assert!((9..13).contains(&started.elapsed().as_secs()), "{:?}", started.elapsed());
-    db.set_clock(EXPIRED);
-    assert_eq!(db.peer().recover(Job::PurgeSends).await.unwrap().unwrap().generation, 2);
-}
-
-/// The session of a handler may be used for something else once its transaction has ended
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a disposable PostgreSQL test database"]
-async fn job04_only_an_open_transaction_is_ended() {
-    let mut db = Fixture::without_limits().and_effects();
-    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
-    let lease = lease_of(&db.store, &claim);
-    let pool = db.store.pool.clone().with_lease(Some(lease.clone()));
-    let (ended, open) = (pool.get().await.unwrap(), pool.get().await.unwrap());
-    let fail = async |conn: &DbConn| {
-        let fails = conn.leased(async || {
-            effect(conn, "ended").await?;
-            Err::<(), _>(Error::new_msg("synthetic"))
-        });
-        assert!(fails.await.is_err());
-    };
-    // One that goes back to the pool isn't even looked at
-    let returned = pool.get().await.unwrap();
-    fail(&returned).await;
-    assert_eq!(lease.release(|_| Err("looked at")), Err("looked at"));
-    drop(returned);
-    timeout(Duration::from_secs(5), async {
-        while lease.release(|_| Err("looked at")).is_err() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("it is back in the pool");
-
-    fail(&ended).await;
-    // As the next one to have it would do
-    ended.run(|conn| conn.batch_execute("BEGIN; INSERT INTO effects VALUES ('next')")).await.unwrap();
-    let result = open.transaction(RevisionScope::Users(Vec::new()), async || {
-        effect(&open, "open").await?;
-        lease.lose("synthetic");
-        db.store.release(&lease).await.unwrap();
-        ended.run(|conn| conn.batch_execute("COMMIT")).await.expect("this is another transaction");
-        assert!(open.run(|conn| conn.batch_execute("SELECT 1")).await.is_err());
-        Ok(())
-    });
-    assert!(result.await.is_err());
-    assert_eq!(db.effects(), ["next"]);
-}
-
-/// The pool of a deployment only works with the writer. So does what ends a session: another server would say that there is
-/// nothing to end.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a disposable PostgreSQL test database"]
-async fn job04_a_session_is_only_ended_through_the_writer_of_a_deployment() {
-    let mut db = Fixture::deployment().and_effects();
-    let role = db.schema.clone();
-    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
-    let lease = lease_of(&db.store, &claim);
-    let conn = db.store.pool.clone().with_lease(Some(lease.clone())).get().await.unwrap();
     let result = conn.transaction(RevisionScope::Users(Vec::new()), async || {
         effect(&conn, "open").await?;
-        lease.lose("synthetic");
-        db.admin.batch_execute(&format!("ALTER ROLE {role} SET default_transaction_read_only = on")).unwrap();
-        assert_eq!(db.store.release(&lease).await, Err(JobStoreError::Unavailable));
+        db.set_clock(EXPIRED);
+        assert_eq!(other.recover(Job::PurgeSends).await, Err(JobStoreError::NotPermitted));
         conn.run(|conn| conn.batch_execute("SELECT 1")).await.expect("it is still open");
-        db.admin.batch_execute(&format!("ALTER ROLE {role} RESET default_transaction_read_only")).unwrap();
-        db.store.release(&lease).await.unwrap();
-        assert!(conn.run(|conn| conn.batch_execute("SELECT 1")).await.is_err());
+        db.admin.batch_execute(&format!("GRANT pg_signal_backend TO {role}")).unwrap();
+        assert_eq!(other.recover(Job::PurgeSends).await.unwrap().unwrap().generation, 2);
         Ok(())
     });
     assert!(result.await.is_err());
     assert_eq!(db.effects(), [""; 0]);
+}
+
+/// So a worker that hangs can't keep the others from a run or from a job for longer
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job04_the_store_waits_ten_seconds_for_a_lock() {
+    let mut db = Fixture::without_limits().and_effects();
+    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+    db.admin.batch_execute("BEGIN; SELECT 1 FROM job_runs FOR UPDATE").unwrap();
+    let started = Instant::now();
+    assert!(db.store.renew(&claim).await.is_err());
+    assert!((9..13).contains(&started.elapsed().as_secs()), "{:?}", started.elapsed());
+    db.admin.batch_execute("COMMIT").unwrap();
+}
+
+/// Either the renewal is first, and the takeover finds a claim that is fine. Or the takeover is, and the renewal is too late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn job04_a_renewal_and_a_takeover_wait_for_each_other() {
+    let mut db = Fixture::without_limits().and_effects();
+    let peer = db.peer();
+    let claim = db.store.claim(run(Job::PurgeSends)).await.unwrap().unwrap();
+    let conn = handler_conn(&db.store, &claim).await;
+    conn.transaction(RevisionScope::Users(Vec::new()), async || {
+        effect(&conn, "renewed").await?;
+        // A renewal that found the claim in time, and isn't committed when that expires
+        let mut renewal = connection(&db.url);
+        renewal
+            .batch_execute(&format!(
+                "BEGIN; UPDATE job_runs SET lease_expires_at = '{EXPIRED}'::timestamptz + interval '1 min'"
+            ))
+            .unwrap();
+        db.set_clock(EXPIRED);
+        let (taker, job) = (peer.clone(), claim.run.job);
+        let takeover = tokio::spawn(async move { taker.recover(job).await });
+        db.until_it_waits("SELECT id FROM job_runs").await;
+        renewal.batch_execute("COMMIT").unwrap();
+        assert_eq!(takeover.await.unwrap(), Ok(None));
+        Ok(())
+    })
+    .await
+    .expect("its session isn't closed");
+
+    let mut gate = hold_up_ends(&mut db);
+    let stuck = conn.transaction(RevisionScope::Users(Vec::new()), async || {
+        effect(&conn, "late").await?;
+        db.set_clock("2026-06-15 10:02:10+00");
+        let (taker, job) = (peer.clone(), claim.run.job);
+        let takeover = tokio::spawn(async move { taker.recover(job).await });
+        db.until_it_waits(ENDS).await;
+        let (store, late) = (db.store.clone(), same(&claim));
+        let renewal = tokio::spawn(async move { store.renew(&late).await });
+        db.until_it_waits("WITH claim").await;
+        gate.batch_execute("COMMIT").unwrap();
+        // Nor do they wait for each other at the same time
+        assert_eq!(takeover.await.unwrap().unwrap().unwrap().generation, 2);
+        assert_eq!(renewal.await.unwrap(), Err(JobStoreError::Stale));
+        Ok(())
+    });
+    assert!(stuck.await.is_err());
+    assert_eq!(db.effects(), ["renewed"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1152,13 +1333,20 @@ impl Replica {
         };
         match (job, generation) {
             (Job::PurgeAuthRequests, _) => conn.leased(async || effect(&conn, "quick").await).await,
-            // Is paused in the middle of a transaction
-            (Job::PurgeTrashedCiphers, 1) => {
+            // Is paused in the middle of a transaction: between two statements, in one, or while one waits for two locks
+            (Job::PurgeTrashedCiphers | Job::PurgeSendsOtp | Job::PurgeIncompleteSsoAuth, 1) => {
                 let result = conn
                     .transaction(RevisionScope::Users(Vec::new()), async || {
                         effect(&conn, "half").await?;
-                        self.report(&format!("{id}-started"), "");
-                        self.go(&format!("{id}-go")).await;
+                        self.report(&format!("{id}-started"), &conn.run(session_state).await.0.to_string());
+                        match job {
+                            Job::PurgeSendsOtp => conn.run(|conn| conn.batch_execute("SELECT pg_sleep(60)")).await?,
+                            Job::PurgeIncompleteSsoAuth => {
+                                let locks = "SELECT 1 FROM job04_gates ORDER BY id FOR UPDATE";
+                                conn.run(|conn| conn.batch_execute(locks)).await?;
+                            }
+                            _ => self.go(&format!("{id}-go")).await,
+                        }
                         effect(&conn, "rest").await
                     })
                     .await;
@@ -1235,6 +1423,13 @@ fn lab_replica() {
         migrate(&mut DbConnInner::Postgresql(connection(&crate::CONFIG.database_url()))).unwrap();
         let mut store = PostgresJobStore::new(pool.clone());
         store.times = TENTH;
+        if std::env::var_os("VW_JOB04_DEPLOYMENT").is_some() {
+            let mut url = url::Url::parse(&crate::CONFIG.database_url()).unwrap();
+            if !url.query_pairs().any(|(name, _)| name == "sslmode") {
+                url.query_pairs_mut().append_pair("sslmode", "disable");
+            }
+            store.pool = deployment_pool(url.as_str());
+        }
         let url = url::Url::parse(&crate::CONFIG.database_url()).unwrap();
         let options: std::collections::HashMap<_, _> = url.query_pairs().collect();
         let replica = Replica {
@@ -1248,6 +1443,8 @@ fn lab_replica() {
             let mut schedulers: Vec<_> = [
                 (Job::PurgeSends, ONCE),
                 (Job::PurgeTrashedCiphers, ONCE),
+                (Job::PurgeSendsOtp, ONCE),
+                (Job::PurgeIncompleteSsoAuth, ONCE),
                 (Job::EventCleanup, ONCE),
                 (Job::PurgeAuthRequests, "* * * * * *"),
             ]

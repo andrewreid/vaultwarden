@@ -39,7 +39,7 @@ fn writer_session_contract() {
         use diesel::r2d2::ManageConnection;
         let writer = bootstrap::WriterUrl::parse(&url).unwrap();
         let manager = crate::db::DbConnManager {
-            database: Arc::new(crate::db::Database::Deployment(writer.for_libpq(Duration::from_secs(2)))),
+            database: crate::db::Database::Deployment(writer.for_libpq(Duration::from_secs(2))),
         };
         assert!(manager.is_valid(&mut conn).is_err(), "checkout checks role, not only a ping");
     }

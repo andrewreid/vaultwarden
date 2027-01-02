@@ -7,7 +7,7 @@ use diesel::QueryResult;
 use tokio::time::{Instant, timeout_at};
 
 use super::{DbConn, DbConnInner, DbPool};
-use crate::{CONFIG, error::Error, jobs::Lease};
+use crate::{CONFIG, error::Error};
 
 /// Leave room within FND-02's proposed ten-second withdrawal target. One deadline covers both queues and validation.
 pub(super) const ACQUIRE_LIMIT: Duration = Duration::from_secs(5);
@@ -73,7 +73,7 @@ impl DbPool {
             permit: Some(permit),
             transaction_open: std::sync::atomic::AtomicBool::new(false),
             revision_transaction: std::sync::Mutex::default(),
-            lease: self.lease.as_ref().map(Lease::session),
+            lease: self.lease.clone(),
             #[cfg(mysql)]
             mysql: None,
         })

@@ -55,7 +55,8 @@ class Network {
     }
 }
 
-test("JOB-04 leases on two replicas", { timeout: 240_000 }, async (t) => {
+// Two replicas with the jobs of `lab_replica`, and what controls them
+async function start(t, settings = {}, options = {}) {
     assert.ok(process.env.VW_BASELINE_TEST_BIN, "set VW_BASELINE_TEST_BIN to the PostgreSQL vaultwarden test binary");
     const bin = resolve(process.env.VW_BASELINE_TEST_BIN);
     const scratch = mkdtempSync(join(tmpdir(), "vw-job04-"));
@@ -67,8 +68,7 @@ test("JOB-04 leases on two replicas", { timeout: 240_000 }, async (t) => {
     process.env.VW_BASELINE_BIN = wrapper;
     const { Lab } = await import("./lab.mjs");
     const { until } = await import("../standalone-baseline/lib.mjs");
-    const { PostgresProxy } = await import("../standalone-baseline/pg-proxy.mjs");
-    const lab = new Lab({ VW_JOB04_CONTROLS: controls, JOB_POLL_INTERVAL_MS: "0" });
+    const lab = new Lab({ VW_JOB04_CONTROLS: controls, JOB_POLL_INTERVAL_MS: "0", ...settings }, options);
     const network = new Network();
     let closing;
     const close = () => closing ??= (async () => {
@@ -94,7 +94,7 @@ test("JOB-04 leases on two replicas", { timeout: 240_000 }, async (t) => {
     });
 
     await lab.start();
-    const sql = (statement, options) => lab.db.sql(statement, options);
+    const sql = (statement, where) => lab.db.sql(statement, where);
     await sql("CREATE TABLE job04_effects (job TEXT, owner UUID, generation BIGINT, step TEXT, stored TIMESTAMPTZ DEFAULT clock_timestamp())");
     const control = (name) => join(controls, name);
     const signal = (name) => writeFileSync(control(name), "");
@@ -107,6 +107,20 @@ test("JOB-04 leases on two replicas", { timeout: 240_000 }, async (t) => {
     const effects = async (job) => (await sql(`SELECT generation || ' ' || step FROM job04_effects WHERE job = '${job}' ORDER BY generation, step`))
         .split("\n");
     const owner = (replica) => read(`${replica}-owner`);
+    // Has A take the run of this job and freezes it there, once PostgreSQL says that its session is in this state
+    const stall = async (job, state) => {
+        await due(job);
+        signal(`A-poll-${job}`);
+        await observe(`A-${job}-g1-started`);
+        const pid = read(`A-${job}-g1-started`);
+        await until(`${job} is stuck`, async () => await sql(`SELECT count(*) FROM pg_stat_activity WHERE pid = ${pid} AND ${state}`) === "1", 8_000);
+    };
+    return { bin, scratch, lab, network, until, sql, control, signal, silence, read, observe, due, current, effects, owner, stall };
+}
+
+test("JOB-04 leases on two replicas", { timeout: 240_000 }, async (t) => {
+    const { bin, scratch, lab, network, until, sql, control, signal, silence, read, observe, due, current, effects, owner, stall } = await start(t);
+    const { PostgresProxy } = await import("../standalone-baseline/pg-proxy.mjs");
 
     const runTest = (name, url, env = {}, timeout = 60_000) => exec(bin, ["--ignored", ...name], {
         timeout,
@@ -122,8 +136,8 @@ test("JOB-04 leases on two replicas", { timeout: 240_000 }, async (t) => {
 
     await t.test("lease contract against the writer", async () => {
         const { stdout } = await runTest([module + "job04_"], lab.db.url("contract"));
-        assert.match(stdout, /15 passed; 0 failed/);
-        lab.event("job-04-lease-contract", { passed: 14 });
+        assert.match(stdout, /16 passed; 0 failed/);
+        lab.event("job-04-lease-contract", { passed: 16 });
     });
 
     await t.test("every handler writes only under its claim", async () => {
@@ -224,23 +238,50 @@ test("JOB-04 leases on two replicas", { timeout: 240_000 }, async (t) => {
         lab.event("job-04-paused-worker", { attempts, outcome: "completed", generation: 2, effects: await effects("purge-sends") });
     });
 
-    await t.test("a worker that is paused inside of a transaction can't commit it", async () => {
-        await due("purge-trashed-ciphers");
-        signal("A-poll-purge-trashed-ciphers");
-        await observe("A-purge-trashed-ciphers-g1-started");
+    await t.test("a worker that is paused inside of a transaction doesn't keep its run", async (ctx) => {
+        // As the replicas do, but with nothing of a job
+        const decoy = sql("BEGIN; SELECT pg_advisory_xact_lock_shared(1, 1); SELECT pg_sleep(20); COMMIT", { timeout: 40_000, application: "decoy" });
+        await sql("CREATE TABLE job04_gates AS SELECT generate_series(1, 2) AS id");
+        const holders = [[1, 5], [2, 60]].map(([id, seconds]) => sql(`BEGIN; SELECT 1 FROM job04_gates WHERE id = ${id} FOR UPDATE; SELECT pg_sleep(${seconds})`,
+            { timeout: 70_000, application: `gate-${id}` }).catch(() => undefined));
+        await until("both locks are held", async () => await sql("SELECT count(*) FROM pg_stat_activity WHERE application_name LIKE 'gate-%' AND wait_event = 'PgSleep'") === "2");
+        for (const [job, state] of [
+            ["purge-incomplete-sso-auth", "wait_event_type = 'Lock'"],
+            ["purge-sends-otp", "wait_event = 'PgSleep'"],
+            ["purge-trashed-ciphers", "state = 'idle in transaction'"],
+        ]) await stall(job, state);
         await lab.replicaFault("A", "pause");
-        signal("B-poll-purge-trashed-ciphers");
-        // PostgreSQL ends the session after ten seconds
-        await observe("B-purge-trashed-ciphers-g2-started", 16_000);
-        signal("A-purge-trashed-ciphers-g1-go");
+        const [second] = (await sql("SELECT pid FROM pg_stat_activity WHERE application_name = 'gate-2'")).split("\n");
+        await until("the second lock is waited for", async () =>
+            await sql(`SELECT ${second} = ANY(pg_blocking_pids(${read("A-purge-incomplete-sso-auth-g1-started")}))`) === "t", 10_000);
+        const jobs = ["purge-trashed-ciphers", "purge-sends-otp", "purge-incomplete-sso-auth"];
+        for (const job of jobs) {
+            await ctx.test(job, async () => {
+                assert.equal(await sql(`SELECT count(*) FROM pg_stat_activity WHERE pid = ${read(`A-${job}-g1-started`)}`), "1", "nothing else has ended it");
+                const expiry = await sql(`SELECT lease_expires_at FROM job_runs WHERE job = '${job}'`);
+                const from = await sql("SELECT clock_timestamp()");
+                signal(`B-poll-${job}`);
+                await observe(`B-${job}-g2-started`, LEASE_MS + 6_000);
+                // B looks each half second
+                const late = Number(await sql(`SELECT extract(epoch FROM claimed_at - greatest('${expiry}'::timestamptz, '${from}')) * 1000 FROM job_runs WHERE job = '${job}'`));
+                assert.ok(late >= 0 && late < 2_000, `taken over ${late} ms after it could be`);
+                assert.equal(await current(job), `2 ${owner("B")} current`);
+                lab.event("job-04-stalled-worker", { job, takenAfterMs: Math.round(late) });
+            });
+        }
+        for (const job of jobs) signal(`A-${job}-g1-go`);
         await lab.replicaFault("A", "resume");
-        await observe("A-purge-trashed-ciphers-g1-result");
-        assert.equal(read("A-purge-trashed-ciphers-g1-result"), "rejected");
-        signal("B-purge-trashed-ciphers-g2-go");
-        await until("B completes the run", async () =>
-            await current("purge-trashed-ciphers") === `2 ${owner("B")} completed`, 8_000);
-        assert.deepEqual(await effects("purge-trashed-ciphers"), ["2 first", "2 second"]);
-        lab.event("job-04-paused-transaction", { stored: await effects("purge-trashed-ciphers") });
+        for (const job of jobs) {
+            await observe(`A-${job}-g1-result`);
+            assert.equal(read(`A-${job}-g1-result`), "rejected");
+            signal(`B-${job}-g2-go`);
+            await until("B completes the run", async () => await current(job) === `2 ${owner("B")} completed`, 8_000);
+            assert.deepEqual(await effects(job), ["2 first", "2 second"]);
+        }
+        assert.match(lab.server("B").log, /Ended 1 database session\(s\) of scheduled job PurgeSendsOtp, whose claim has expired/);
+        await decoy;
+        await sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'gate-2'");
+        await Promise.all(holders);
     });
 
     await t.test("a worker that can't reach the database takes no work", async (ctx) => {
@@ -301,4 +342,49 @@ test("JOB-04 leases on two replicas", { timeout: 240_000 }, async (t) => {
         assert.match(stdout, /1 passed; 0 failed/);
         lab.event("job-04-production-times", { releasedWithinMs: 500 });
     });
+});
+
+// PostgreSQL 18 on both sides, in one container. The old writer is fenced before the other one is promoted, as DB-07 asks for.
+test("JOB-04 takeover on a new writer", { timeout: 180_000 }, async (t) => {
+    const { lab, until, sql, signal, read, observe, current, effects, owner, stall } =
+        await start(t, { VW_JOB04_DEPLOYMENT: "1" }, { postgresPair: true });
+    const { WriterPair } = await import("./writer-pair.mjs");
+    const pair = new WriterPair(lab.db);
+    await pair.seed();
+    const jobs = ["purge-sends-otp", "purge-trashed-ciphers"];
+    await stall("purge-sends-otp", "wait_event = 'PgSleep'");
+    await stall("purge-trashed-ciphers", "state = 'idle in transaction'");
+    await lab.replicaFault("A", "pause");
+    const before = Object.fromEntries(await Promise.all(jobs.map(async (job) => [job, await current(job)])));
+    for (const job of jobs) assert.equal(before[job], `1 ${owner("A")} current`);
+
+    await pair.stopPrimary();
+    await pair.promote();
+    for (const job of jobs) assert.equal(await current(job), before[job], "the new writer has the claim");
+    const from = await sql("SELECT clock_timestamp()");
+    for (const job of jobs) signal(`B-poll-${job}`);
+    for (const job of jobs) {
+        await observe(`B-${job}-g2-started`, LEASE_MS + 6_000);
+        const late = Number(await sql(`SELECT extract(epoch FROM claimed_at - '${from}') * 1000 FROM job_runs WHERE job = '${job}'`));
+        assert.equal(await current(job), `2 ${owner("B")} current`);
+        lab.event("job-04-takeover-on-new-writer", { job, afterPromotionMs: Math.round(late) });
+    }
+
+    // The old writer, on its own: no replica gets to it
+    await pair.postgres(`pg_ctl -D "$PGDATA" -l /tmp/job04-old.log -o '-p 5432 -c shared_buffers=32MB' -w start`);
+    for (const job of jobs) {
+        assert.equal(await sql(`SELECT generation || ' ' || owner || ' ' || coalesce(outcome, 'current') FROM job_runs WHERE job = '${job}'`, { port: 5432 }), before[job]);
+    }
+    assert.equal(await sql("SELECT count(*) FROM job04_effects", { port: 5432 }), "0", "nothing of the stalled worker is stored there");
+    await pair.postgres(`pg_ctl -D "$PGDATA" -m fast -w stop`);
+
+    for (const job of jobs) signal(`A-${job}-g1-go`);
+    await lab.replicaFault("A", "resume");
+    for (const job of jobs) {
+        await observe(`A-${job}-g1-result`);
+        assert.equal(read(`A-${job}-g1-result`), "rejected");
+        signal(`B-${job}-g2-go`);
+        await until("B completes the run", async () => await current(job) === `2 ${owner("B")} completed`, 8_000);
+        assert.deepEqual(await effects(job), ["2 first", "2 second"], "nor here");
+    }
 });
