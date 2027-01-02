@@ -399,6 +399,10 @@ pub async fn send_emergency_access_invite_confirmed(address: &str, grantor_name:
 }
 
 pub async fn send_emergency_access_recovery_approved(address: &str, grantor_name: &str) -> EmptyResult {
+    send_with_selected_transport(build_emergency_access_recovery_approved(address, grantor_name)?).await
+}
+
+pub(crate) fn build_emergency_access_recovery_approved(address: &str, grantor_name: &str) -> Result<Message, Error> {
     let (subject, body_html, body_text) = get_text(
         "email/emergency_access_recovery_approved",
         json!({
@@ -408,7 +412,7 @@ pub async fn send_emergency_access_recovery_approved(address: &str, grantor_name
         }),
     )?;
 
-    send_email(address, &subject, body_html, body_text).await
+    build_email(address, &subject, body_html, body_text)
 }
 
 pub async fn send_emergency_access_recovery_initiated(
@@ -437,6 +441,16 @@ pub async fn send_emergency_access_recovery_reminder(
     atype: &str,
     days_left: &str,
 ) -> EmptyResult {
+    send_with_selected_transport(build_emergency_access_recovery_reminder(address, grantee_name, atype, days_left)?)
+        .await
+}
+
+pub(crate) fn build_emergency_access_recovery_reminder(
+    address: &str,
+    grantee_name: &str,
+    atype: &str,
+    days_left: &str,
+) -> Result<Message, Error> {
     let (subject, body_html, body_text) = get_text(
         "email/emergency_access_recovery_reminder",
         json!({
@@ -448,7 +462,7 @@ pub async fn send_emergency_access_recovery_reminder(
         }),
     )?;
 
-    send_email(address, &subject, body_html, body_text).await
+    build_email(address, &subject, body_html, body_text)
 }
 
 pub async fn send_emergency_access_recovery_rejected(address: &str, grantor_name: &str) -> EmptyResult {
@@ -465,6 +479,14 @@ pub async fn send_emergency_access_recovery_rejected(address: &str, grantor_name
 }
 
 pub async fn send_emergency_access_recovery_timed_out(address: &str, grantee_name: &str, atype: &str) -> EmptyResult {
+    send_with_selected_transport(build_emergency_access_recovery_timed_out(address, grantee_name, atype)?).await
+}
+
+pub(crate) fn build_emergency_access_recovery_timed_out(
+    address: &str,
+    grantee_name: &str,
+    atype: &str,
+) -> Result<Message, Error> {
     let (subject, body_html, body_text) = get_text(
         "email/emergency_access_recovery_timed_out",
         json!({
@@ -475,7 +497,7 @@ pub async fn send_emergency_access_recovery_timed_out(address: &str, grantee_nam
         }),
     )?;
 
-    send_email(address, &subject, body_html, body_text).await
+    build_email(address, &subject, body_html, body_text)
 }
 
 pub async fn send_invite_accepted(new_user_email: &str, address: &str, org_name: &str) -> EmptyResult {
@@ -550,6 +572,16 @@ pub async fn send_incomplete_2fa_login(
     device_name: &str,
     device_type: &str,
 ) -> EmptyResult {
+    send_with_selected_transport(build_incomplete_2fa_login(address, ip, dt, device_name, device_type)?).await
+}
+
+pub(crate) fn build_incomplete_2fa_login(
+    address: &str,
+    ip: &str,
+    dt: &NaiveDateTime,
+    device_name: &str,
+    device_type: &str,
+) -> Result<Message, Error> {
     let fmt = "%A, %B %_d, %Y at %r %Z";
     let (subject, body_html, body_text) = get_text(
         "email/incomplete_2fa_login",
@@ -564,7 +596,7 @@ pub async fn send_incomplete_2fa_login(
         }),
     )?;
 
-    send_email(address, &subject, body_html, body_text).await
+    build_email(address, &subject, body_html, body_text)
 }
 
 pub async fn send_token(address: &str, token: &str) -> EmptyResult {
@@ -744,6 +776,34 @@ async fn send_with_selected_transport(email: Message) -> EmptyResult {
     }
 }
 
+/// The transport attested that it rejected the message, or the failure proves that
+/// an SMTP connection was never established. Other errors can follow acceptance.
+#[cfg(postgresql)]
+pub(crate) async fn submit_job_mail(email: Message) -> Result<(), (Error, bool)> {
+    if CONFIG.use_sendmail() {
+        return sendmail_transport()
+            .send(email)
+            .await
+            .map_err(|_| (Error::new_msg("Scheduled sendmail failed"), false));
+    }
+    smtp_transport().send(email).await.map(|_| ()).map_err(|error| {
+        let rejected = job_mail_rejected(&error);
+        (Error::new_msg("Scheduled SMTP submission failed"), rejected)
+    })
+}
+
+#[cfg(postgresql)]
+fn job_mail_rejected(error: &lettre::transport::smtp::Error) -> bool {
+    // Lettre 0.11.26 keeps Connection private and exposes no predicate for it. Its
+    // source can be the same I/O error as an ambiguous failure after submission.
+    // Pin the display discriminator in a transport test. Connection covers DNS,
+    // TCP establishment and TLS handshakes, all before offering the message.
+    error.is_transient()
+        || error.is_permanent()
+        || error.is_tls()
+        || error.to_string().starts_with("Connection error: ")
+}
+
 async fn send_email(address: &str, subject: &str, body_html: String, body_text: String) -> EmptyResult {
     send_with_selected_transport(build_email(address, subject, body_html, body_text)?).await
 }
@@ -783,4 +843,62 @@ fn build_email(address: &str, subject: &str, body_html: String, body_text: Strin
         .multipart(body)?;
 
     Ok(email)
+}
+
+#[cfg(all(test, postgresql))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    fn message() -> Message {
+        Message::builder()
+            .from("from@example.com".parse().unwrap())
+            .to("to@example.com".parse().unwrap())
+            .body(String::from("fixture"))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn job_mail_refunds_connection_failures() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        for (host, port) in [("127.0.0.1", port), ("invalid..", 25)] {
+            let error = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
+                .port(port)
+                .timeout(Some(Duration::from_secs(1)))
+                .build()
+                .send(message())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().starts_with("Connection error: "), "{error:?}");
+            assert!(job_mail_rejected(&error), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn job_mail_distinguishes_handshake_and_uncertain_session_failures() {
+        crate::crypto::install_rustls_crypto_provider();
+        for (tls, refunded) in
+            [(Tls::None, false), (Tls::Wrapper(TlsParameters::new("localhost".to_owned()).unwrap()), true)]
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                drop(socket);
+            });
+            let error = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
+                .port(port)
+                .tls(tls)
+                .timeout(Some(Duration::from_secs(1)))
+                .build()
+                .send(message())
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            assert_eq!(job_mail_rejected(&error), refunded, "{error:?}");
+        }
+    }
 }

@@ -171,23 +171,20 @@ async fn post_emergency_access(
 async fn delete_emergency_access(emer_id: EmergencyAccessId, headers: Headers, conn: DbConn) -> EmptyResult {
     check_emergency_access_enabled()?;
 
-    let emergency_access = match (
+    match (
         EmergencyAccess::find_by_uuid_and_grantor_uuid(&emer_id, &headers.user.uuid, &conn).await,
         EmergencyAccess::find_by_uuid_and_grantee_uuid(&emer_id, &headers.user.uuid, &conn).await,
     ) {
         (Some(grantor_emer), None) => {
             info!("Grantor deleted emergency access {emer_id}");
-            grantor_emer
+            grantor_emer.delete_as_grantor(&conn).await
         }
         (None, Some(grantee_emer)) => {
             info!("Grantee deleted emergency access {emer_id}");
-            grantee_emer
+            grantee_emer.delete(&conn).await
         }
         _ => err!("Emergency access not valid."),
-    };
-
-    emergency_access.delete(&conn).await?;
-    Ok(())
+    }
 }
 
 #[post("/emergency-access/<emer_id>/delete")]
@@ -566,7 +563,7 @@ async fn reject_emergency_access(emer_id: EmergencyAccessId, headers: Headers, c
         };
 
         emergency_access.status = EmergencyAccessStatus::Confirmed as i32;
-        emergency_access.save(&conn).await?;
+        emergency_access.save_rejection(&conn).await?;
 
         if CONFIG.mail_enabled() {
             mail::send_emergency_access_recovery_rejected(&grantee_user.email, &headers.user.name).await?;

@@ -518,6 +518,11 @@ impl DbPool {
         self
     }
 
+    #[cfg(postgresql)]
+    pub(crate) fn has_job_lease(&self) -> bool {
+        self.lease.is_some()
+    }
+
     // Get a connection from the pool
     pub async fn get(&self) -> Result<DbConn, Error> {
         if self.deployment {
@@ -843,6 +848,26 @@ impl DbConn {
             lease.lose("the claim can't be checked");
         }
         is_held
+    }
+
+    #[cfg(postgresql)]
+    pub(crate) fn job_allows(&self, duration: Duration) -> bool {
+        self.lease.as_ref().is_some_and(|lease| lease.allows(duration))
+    }
+
+    /// Wait outside the transaction so a renewal may give the next mail a full submission window.
+    #[cfg(postgresql)]
+    pub(crate) async fn wait_for_job_mail_budget(&self) -> Result<Duration, Error> {
+        let lease = self.lease.as_ref().ok_or_else(|| Error::new_msg(LEASE_LOST))?;
+        let timeout = lease.mail_timeout();
+        let budget = timeout + Duration::from_millis(250);
+        while lease.is_active() {
+            if lease.allows(budget) {
+                return Ok(timeout);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(Error::new_msg(LEASE_LOST))
     }
 
     fn require_active_lease(&self) -> Result<(), Error> {
