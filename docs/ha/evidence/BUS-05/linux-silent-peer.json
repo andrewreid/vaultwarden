@@ -1,0 +1,109 @@
+{
+  "utc": "2027-01-02T11:08:48.446351+00:00",
+  "kernel": "6.18.62",
+  "binarySha256": "a32819ce43c69252b1eb4b3c3650a6be0150dbad8a2ea0e29dd2b0494e3685eb",
+  "visibleCpus": 3,
+  "memoryTotalKiB": 3120140,
+  "results": [
+    {
+      "repetition": 1,
+      "faultUtc": "2027-01-02T11:08:04.108923+00:00",
+      "droppedListenerTuples": 2,
+      "dropDirections": 2,
+      "keepalives": false,
+      "lostEvents": 2,
+      "detectedMs": 6614.158544999998,
+      "subscribedMs": 6463.484710999999,
+      "recoveryHintMs": 7367.941587,
+      "committedRevision": "2027-01-02 11:08:04.392975",
+      "delivered": [
+        1,
+        1
+      ],
+      "recoveredRevision": "2027-01-02 11:08:04.392975",
+      "postgresql": "18.7 (Debian 18.7-1.pgdg13+5)"
+    },
+    {
+      "repetition": 2,
+      "faultUtc": "2027-01-02T11:08:13.411242+00:00",
+      "droppedListenerTuples": 2,
+      "dropDirections": 2,
+      "keepalives": false,
+      "lostEvents": 2,
+      "detectedMs": 6604.530045,
+      "subscribedMs": 6465.093503000002,
+      "recoveryHintMs": 7166.189420000002,
+      "committedRevision": "2027-01-02 11:08:13.679747",
+      "delivered": [
+        1,
+        1
+      ],
+      "recoveredRevision": "2027-01-02 11:08:13.679747",
+      "postgresql": "18.7 (Debian 18.7-1.pgdg13+5)"
+    },
+    {
+      "repetition": 3,
+      "faultUtc": "2027-01-02T11:08:22.080528+00:00",
+      "droppedListenerTuples": 2,
+      "dropDirections": 2,
+      "keepalives": false,
+      "lostEvents": 2,
+      "detectedMs": 6730.219002999998,
+      "subscribedMs": 6606.939336,
+      "recoveryHintMs": 7628.739794000001,
+      "committedRevision": "2027-01-02 11:08:22.333723",
+      "delivered": [
+        1,
+        1
+      ],
+      "recoveredRevision": "2027-01-02 11:08:22.333723",
+      "postgresql": "18.7 (Debian 18.7-1.pgdg13+5)"
+    },
+    {
+      "repetition": 4,
+      "faultUtc": "2027-01-02T11:08:31.089229+00:00",
+      "droppedListenerTuples": 2,
+      "dropDirections": 2,
+      "keepalives": false,
+      "lostEvents": 2,
+      "detectedMs": 6664.945211000003,
+      "subscribedMs": 6546.226252999993,
+      "recoveryHintMs": 7632.232503999994,
+      "committedRevision": "2027-01-02 11:08:31.357239",
+      "delivered": [
+        1,
+        1
+      ],
+      "recoveredRevision": "2027-01-02 11:08:31.357239",
+      "postgresql": "18.7 (Debian 18.7-1.pgdg13+5)"
+    },
+    {
+      "repetition": 5,
+      "faultUtc": "2027-01-02T11:08:40.423014+00:00",
+      "droppedListenerTuples": 2,
+      "dropDirections": 2,
+      "keepalives": false,
+      "lostEvents": 2,
+      "detectedMs": 6682.215127999996,
+      "subscribedMs": 6529.428670000001,
+      "recoveryHintMs": 7546.255879,
+      "committedRevision": "2027-01-02 11:08:40.695741",
+      "delivered": [
+        1,
+        1
+      ],
+      "recoveredRevision": "2027-01-02 11:08:40.695741",
+      "postgresql": "18.7 (Debian 18.7-1.pgdg13+5)"
+    }
+  ],
+  "resourceVerification": {
+    "configuredCpus": 2,
+    "cpuOverhead": 1,
+    "cpuMax": "200000 100000",
+    "memoryInBytes": 3221225472,
+    "capAdd": [
+      "CAP_NET_ADMIN"
+    ],
+    "verification": "Host container inspect plus post-run cpu.max read on the same owned guest; visibleCpus includes the extra VM CPU, but the workload quota is two CPUs."
+  }
+}

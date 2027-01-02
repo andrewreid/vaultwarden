@@ -53,23 +53,35 @@ impl NotificationBus for LocalNotificationBus<'_> {
 
 #[cfg(postgresql)]
 impl LocalNotificationBus<'_> {
-    /// A gap has no reliable recipient list. Each authenticated account gets only
-    /// its own sync hint. Pending anonymous approvals keep their existing sockets.
+    /// Recovery uses the existing frame, targeting one connection at a time to bound sync bursts.
     #[allow(dead_code, reason = "pending provider integration")]
-    pub(super) fn refresh(&self) {
-        let date = chrono::Utc::now().naive_utc();
-        let users: Vec<_> = self.users.map.iter().map(|entry| UserId::from(entry.key().clone())).collect();
-        for user_id in users {
-            let frame = create_update(
-                encode_payload(UpdatePayload::User {
-                    user_id: &user_id,
-                    date,
-                    reason: None,
-                }),
-                UpdateType::SyncVault,
-                None,
-            );
-            self.users.send_update(&user_id, &frame);
+    pub(super) fn refresh_connection(&self, user_id: &UserId, connection: uuid::Uuid, date: NaiveDateTime) -> bool {
+        let frame = create_update(
+            encode_payload(UpdatePayload::User {
+                user_id,
+                date,
+                reason: None,
+            }),
+            UpdateType::SyncVault,
+            None,
+        );
+        let sender = self
+            .users
+            .map
+            .get(user_id.as_ref())
+            .and_then(|senders| senders.iter().find(|(id, _)| *id == connection).map(|(_, sender)| sender.clone()));
+        let Some(sender) = sender else {
+            return false;
+        };
+        match sender.try_send(Message::binary(frame)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                if let Some(mut entry) = self.users.map.get_mut(user_id.as_ref()) {
+                    entry.retain(|(id, _)| *id != connection);
+                }
+                false
+            }
+            Err(TrySendError::Closed(_)) => false,
         }
     }
 }

@@ -29,9 +29,10 @@ jobs:
   fault-environment:
     name: Two-replica PostgreSQL fault scenarios
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_JOBS: "4"
       VW_BASELINE_BIN: ${{ github.workspace }}/target/debug/vaultwarden
       VW_FAULT_EVIDENCE_DIR: ${{ github.workspace }}/fault-evidence
     steps:
@@ -51,7 +52,7 @@ jobs:
       - name: Check runner
         run: |
           shellcheck tools/fault-environment/run.sh tools/fault-environment/real-store.sh
-          node --test tools/fault-environment/ledger.test.mjs tools/fault-environment/qualify-object-store.test.mjs
+          node --test tools/fault-environment/ledger.test.mjs tools/fault-environment/qualify-object-store.test.mjs tools/standalone-baseline/pg-proxy.test.mjs tools/standalone-baseline/bus-recovery-hints.test.mjs
 
       - name: Build PostgreSQL and S3 binary
         id: build
@@ -106,6 +107,23 @@ jobs:
       - name: Committed events across replicas
         if: ${{ !cancelled() && env.VW_BASELINE_TEST_BIN != '' }}
         run: node --test tools/fault-environment/bus-04.test.mjs
+
+      - name: Subscription gaps and revision reconciliation
+        if: ${{ !cancelled() && env.VW_BASELINE_TEST_BIN != '' }}
+        run: |
+          node --test tools/fault-environment/bus-05.test.mjs
+          node --test tools/fault-environment/bus-05-cost.test.mjs
+
+      - name: Silent notification peers on Linux
+        if: ${{ !cancelled() && env.VW_BASELINE_TEST_BIN != '' }}
+        run: |
+          test_relative="${VW_BASELINE_TEST_BIN#"$GITHUB_WORKSPACE"/}"
+          docker run --rm --cap-add NET_ADMIN --cpus 2 --memory 3g --user root --entrypoint sh \
+            -v "$GITHUB_WORKSPACE:/source:ro" -v "$VW_FAULT_EVIDENCE_DIR:/evidence" \
+            -e "VW_TEST_BIN=/source/$test_relative" postgres:18.7 -ec '
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends python3 iproute2 iptables
+              python3 /source/tools/fault-environment/bus-05-silent-linux.py "$VW_TEST_BIN" /evidence/bus05-silent.json'
 
       - name: Upload fault evidence
         if: ${{ !cancelled() }}

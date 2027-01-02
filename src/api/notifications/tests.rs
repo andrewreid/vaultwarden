@@ -522,11 +522,17 @@ async fn postgres_bus_satisfies_publish_contract() {
             subscribe(&sockets.anonymous.map, "ffffffff-ffff-4fff-8fff-ffffffffffff"),
         ]
     };
-    let origin = PostgresNotificationBus::start(&url, origin_sockets.users.clone(), origin_sockets.anonymous.clone())
-        .await
-        .unwrap();
+    let origin = PostgresNotificationBus::start(
+        &url,
+        crate::db::DbPool::open(&url).unwrap(),
+        origin_sockets.users.clone(),
+        origin_sockets.anonymous.clone(),
+    )
+    .await
+    .unwrap();
     let peer = PostgresNotificationBus::start_with_origin(
         &url,
+        crate::db::DbPool::open(&url).unwrap(),
         peer_sockets.users.clone(),
         peer_sockets.anonymous.clone(),
         uuid::Uuid::new_v4(),

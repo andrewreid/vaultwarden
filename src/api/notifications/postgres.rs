@@ -1,5 +1,6 @@
 //! PostgreSQL transport. The application continues to use Diesel for all durable operations.
 
+mod recovery;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -39,9 +40,10 @@ type Connection = tokio_postgres::Connection<Socket, <MakeRustlsConnect as MakeT
 
 const CHANNEL: &str = "vaultwarden_bus";
 const LISTEN: &str = "LISTEN vaultwarden_bus";
-const PROBE: &str = "SELECT NOT pg_catalog.pg_is_in_recovery() \
-    AND pg_catalog.current_setting('transaction_read_only') = 'off' \
-    AND (NOT $2 OR EXISTS (SELECT 1 FROM pg_catalog.pg_listening_channels() AS channel WHERE channel = $1))";
+const SUBSCRIBED: &str =
+    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_listening_channels() AS channel WHERE channel = $1)";
+const APPROVALS: &str = "SELECT uuid, user_uuid FROM auth_requests WHERE uuid = ANY($1) \
+    AND approved = true AND authentication_date IS NULL";
 const PUBLISH: &str = "SELECT pg_catalog.pg_notify($1, $2)";
 const PUBLISH_CAPACITY: usize = 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -66,6 +68,8 @@ pub(super) enum StartError {
 #[allow(dead_code, reason = "pending provider integration")]
 pub(super) struct PostgresNotificationBus {
     publisher: PostgresPublisher,
+    pool: crate::db::DbPool,
+    readiness: watch::Receiver<bool>,
     worker: JoinHandle<()>,
     draining: Arc<Notify>,
 }
@@ -78,6 +82,7 @@ struct PostgresPublisher {
     outbound: mpsc::Sender<String>,
     overflow: Arc<Notify>,
     lost: Arc<AtomicU64>,
+    refreshes: Arc<std::sync::Mutex<recovery::Refreshes>>,
 }
 
 #[allow(dead_code, reason = "pending provider integration")]
@@ -85,14 +90,16 @@ impl PostgresNotificationBus {
     /// The caller supplies the already verified application writer. This admits no traffic itself.
     pub(super) async fn start(
         writer_url: &str,
+        pool: crate::db::DbPool,
         users: WebSocketUsers,
         anonymous: AnonymousWebSocketSubscriptions,
     ) -> Result<Self, StartError> {
-        Self::start_with_origin(writer_url, users, anonymous, *INSTANCE_ID).await
+        Self::start_with_origin(writer_url, pool, users, anonymous, *INSTANCE_ID).await
     }
 
     pub(super) async fn start_with_origin(
         writer_url: &str,
+        pool: crate::db::DbPool,
         users: WebSocketUsers,
         anonymous: AnonymousWebSocketSubscriptions,
         origin: Uuid,
@@ -108,21 +115,24 @@ impl PostgresNotificationBus {
             outbound,
             overflow,
             lost: Arc::default(),
+            refreshes: Arc::default(),
         };
         let delivery = publisher.clone();
         let draining = Arc::new(Notify::new());
         let worker_draining = Arc::clone(&draining);
+        let recovery_pool = pool.clone();
         let worker = tokio::spawn(async move {
             let refresh = Notify::new();
-            let local = delivery.local();
             tokio::select! {
                 () = listen(&writer, &delivery, &ready, &refresh) => (),
-                () = refresh_local(&local, &refresh) => (),
+                () = recovery::run(&recovery_pool, &delivery, &refresh) => (),
                 () = publish(&writer, &delivery, incoming, &worker_draining) => (),
             }
         });
         let bus = Self {
             publisher,
+            pool,
+            readiness: readiness.clone(),
             worker,
             draining,
         };
@@ -140,6 +150,42 @@ impl PostgresNotificationBus {
             drop((&mut self.worker).await);
         }
     }
+
+    pub(super) fn is_ready(&self) -> bool {
+        !self.worker.is_finished() && *self.readiness.borrow()
+    }
+
+    /// Read before inserting the socket in the local registry, then register its baseline immediately
+    /// after insertion. A commit between these steps is found by the next revision comparison.
+    pub(super) async fn revision_baseline(
+        &self,
+        user: &crate::db::models::UserId,
+    ) -> Result<chrono::NaiveDateTime, crate::Error> {
+        connection_revision(&self.pool, user).await
+    }
+
+    pub(super) fn register_connection(
+        &self,
+        user: crate::db::models::UserId,
+        id: Uuid,
+        revision: chrono::NaiveDateTime,
+    ) {
+        self.publisher.refreshes.lock().unwrap().register(user, id, revision);
+    }
+}
+
+async fn connection_revision(
+    pool: &crate::db::DbPool,
+    user: &crate::db::models::UserId,
+) -> Result<chrono::NaiveDateTime, crate::Error> {
+    let conn = pool.get().await?;
+    let revisions = crate::db::models::User::revision_dates(std::slice::from_ref(user), &conn)
+        .await
+        .map_err(crate::Error::auth_storage)?;
+    let Some((_, revision)) = revisions.into_iter().next() else {
+        err_code!("Invalid token", 401)
+    };
+    Ok(revision)
 }
 
 impl Drop for PostgresNotificationBus {
@@ -295,6 +341,8 @@ async fn listen(writer: &Writer, delivery: &PostgresPublisher, ready: &watch::Se
                 probes.set_missed_tick_behavior(MissedTickBehavior::Delay);
                 probes.tick().await;
                 loop {
+                    // A fresh snapshot also covers a requester reconnecting after its replica was replaced.
+                    timeout(IO_TIMEOUT, recover_approvals(&client, delivery)).await.map_err(|_| ())??;
                     probes.tick().await;
                     if check_writer(&client, true).await.is_err() {
                         return Err::<(), ()>(());
@@ -342,27 +390,44 @@ fn deliver_received(payload: &str, delivery: &PostgresPublisher, refresh: &Notif
     }
 }
 
-async fn refresh_local(local: &LocalNotificationBus<'_>, refresh: &Notify) {
-    loop {
-        refresh.notified().await;
-        local.refresh();
-        // Keep one pending permit during the cooldown so the last burst still refreshes.
-        sleep(GAP_INTERVAL).await;
+async fn recover_approvals(client: &Client, delivery: &PostgresPublisher) -> Result<(), ()> {
+    use crate::db::models::{AuthRequestId, UserId};
+    let requests: Vec<_> = delivery
+        .anonymous
+        .map
+        .iter()
+        .filter(|entry| !entry.value().is_empty() && Uuid::parse_str(entry.key()).is_ok())
+        .map(|entry| entry.key().clone())
+        .collect();
+    if requests.is_empty() {
+        return Ok(());
     }
+    let rows = client.query(APPROVALS, &[&requests]).await.map_err(|_| ())?;
+    for row in rows {
+        // Identifiers only, exactly the ordinary anonymous frame. Retrieval still checks the independent
+        // access code, device type and client IP. Never read keys or proof material into the transport.
+        delivery.local().publish(NotificationEnvelope::new(super::NotificationEvent::AnonymousApproval {
+            user_id: &UserId::from(row.get::<_, String>(1)),
+            request_id: &AuthRequestId::from(row.get::<_, String>(0)),
+        }));
+    }
+    Ok(())
 }
 
 // Keep admission evidence for both sessions here. CFG-05 will also verify the
 // deployment identity on each new session before LISTEN or NOTIFY.
 async fn check_writer(client: &Client, subscribed: bool) -> Result<(), ()> {
-    let row = timeout(IO_TIMEOUT, client.query_one(PROBE, &[&CHANNEL, &subscribed]))
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
-    if row.get::<_, bool>(0) {
+    timeout(IO_TIMEOUT, async {
+        if !client.query_one(crate::db::writer::WRITER_QUERY, &[]).await.map_err(|_| ())?.get::<_, bool>(0) {
+            return Err(());
+        }
+        if subscribed && !client.query_one(SUBSCRIBED, &[&CHANNEL]).await.map_err(|_| ())?.get::<_, bool>(0) {
+            return Err(());
+        }
         Ok(())
-    } else {
-        Err(())
-    }
+    })
+    .await
+    .map_err(|_| ())?
 }
 
 async fn publish(
@@ -467,4 +532,4 @@ async fn next_publication(
 }
 
 #[cfg(test)]
-pub(super) use tests::lab_bus;
+pub(super) use tests::{lab_bus, lab_register, lab_revision};

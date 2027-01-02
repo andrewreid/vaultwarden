@@ -133,6 +133,8 @@ export class PostgresProxy {
     //   then what PostgreSQL said that it did.
     // - "fail": PostgreSQL answers with an error, and the connection stays. With `always`, to all that match from then on.
     // - "hold": it waits until `release()` is called. `held` resolves once it waits.
+    // - "hold-after": PostgreSQL completes the statement, but its answer waits for `release()`; `held` and
+    //   `completed` establish that the effect is durable before the client can continue.
     // Returns the fault. `fault.fired` tells whether it happened. `clear()` takes it away, and releases it.
     interrupt(mode, sql, { skip = 0, always = false } = {}) {
         const fault = { mode, sql, skip, always, fired: false };
@@ -181,6 +183,7 @@ export class PostgresProxy {
         // The statement that is under way, and the fault whose answer must not reach the client
         let current;
         let swallow;
+        let heldResponses = [];
         server.on("data", messageReader((type, bytes) => {
             const { query } = connection;
             if (query) {
@@ -194,6 +197,20 @@ export class PostgresProxy {
             // It is done, and ready for the next
             if (type === "Z") connection.idle = String.fromCharCode(bytes[5]) === "I";
             if (!swallow) return client.write(bytes);
+            if (swallow.mode === "hold-after") {
+                heldResponses.push(bytes);
+                if (type === "Z") {
+                    const fault = swallow;
+                    fault.completed = current.result;
+                    fault.onHeld();
+                    void fault.released.then(() => {
+                        swallow = undefined;
+                        if (!client.destroyed) heldResponses.forEach((response) => client.write(response));
+                        heldResponses = [];
+                    });
+                }
+                return;
+            }
             if (type === "Z") {
                 swallow.completed = current.result;
                 cut();
@@ -216,7 +233,7 @@ export class PostgresProxy {
             this.#trips?.push(current);
             const fault = this.#matchingFault(current);
             if (fault?.mode === "cut") return cut();
-            if (fault?.mode === "cut-after") swallow = fault;
+            if (["cut-after", "hold-after"].includes(fault?.mode)) swallow = fault;
             if (fault?.mode === "fail") return server.write(FAILING_QUERY);
             if (fault?.mode === "hold") {
                 fault.onHeld();

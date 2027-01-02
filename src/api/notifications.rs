@@ -226,7 +226,11 @@ impl Drop for WSAnonymousEntryMapGuard {
 }
 
 #[get("/hub?<data..>")]
-fn websockets_hub(
+#[cfg_attr(
+    not(all(postgresql, test)),
+    allow(clippy::unused_async, reason = "only the lab selects the PostgreSQL bus until CFG-05")
+)]
+async fn websockets_hub(
     ws: WebSocket,
     data: WsAccessToken,
     ip: ClientIp,
@@ -246,6 +250,9 @@ fn websockets_hub(
         err_code!("Invalid token", 401)
     };
 
+    #[cfg(all(postgresql, test))]
+    let revision = postgres::lab_revision(&claims.sub).await?;
+
     let (rx, guard) = {
         let users = Arc::clone(&WS_USERS);
 
@@ -253,6 +260,10 @@ fn websockets_hub(
         let entry_uuid = uuid::Uuid::new_v4();
         let (tx, rx) = tokio::sync::mpsc::channel::<Message>(100);
         users.map.entry(claims.sub.to_string()).or_default().push((entry_uuid, tx));
+        #[cfg(all(postgresql, test))]
+        if let Some(revision) = revision {
+            postgres::lab_register(claims.sub.clone(), entry_uuid, revision);
+        }
 
         // Once the guard goes out of scope, the connection will have been closed and the entry will be deleted from the map
         (rx, WSEntryMapGuard::new(users, claims.sub, entry_uuid, ip.ip))

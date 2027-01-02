@@ -38,7 +38,9 @@ test("BUS-03 PostgreSQL transport on two replicas", { timeout: 180_000 }, async 
         writeFileSync(passwordFile, `${writer.hostname}:${writer.port}:${writer.pathname.slice(1)}:${writer.username}:${writer.password}\n`, { mode: 0o600 });
         for (const name of [contract, writerProbe, drainProbe]) {
             const { stdout } = await exec(bin, ["--ignored", "--exact", name], {
-                timeout: 20_000, env: { ...process.env, PGPASSFILE: passwordFile, VW_BUS03_TEST_DATABASE_URL: writer.href },
+                timeout: 20_000, env: { ...process.env, ENV_FILE: "/dev/null", DATA_FOLDER: scratch,
+                    DATABASE_URL: writer.href, DATABASE_MIN_CONNS: "1", DATABASE_MAX_CONNS: "2",
+                    PGPASSFILE: passwordFile, VW_BUS03_TEST_DATABASE_URL: writer.href },
             });
             assert.match(stdout, /1 passed; 0 failed/);
         }

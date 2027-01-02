@@ -1,3 +1,4 @@
+use diesel::connection::SimpleConnection;
 use std::sync::OnceLock;
 
 use crate::{
@@ -10,6 +11,8 @@ use super::{
     *,
 };
 
+static LAB_POOL: OnceLock<crate::db::DbPool> = OnceLock::new();
+
 static LAB_BUS: OnceLock<PostgresPublisher> = OnceLock::new();
 
 pub(in crate::api::notifications) fn lab_bus() -> Option<&'static impl NotificationBus> {
@@ -21,6 +24,16 @@ pub(in crate::api::notifications) fn lab_bus() -> Option<&'static impl Notificat
 #[test]
 #[ignore = "launched as a server by tools/fault-environment/bus-03.test.mjs"]
 fn postgres_bus_lab_replica() {
+    run_lab_replica(false);
+}
+
+#[test]
+#[ignore = "started by BUS-05 fault scenarios"]
+fn postgres_bus_recovery_lab_replica() {
+    run_lab_replica(true);
+}
+
+fn run_lab_replica(deployment: bool) {
     rocket::execute(async {
         crate::crypto::install_rustls_crypto_provider();
         crate::init_logging().unwrap();
@@ -28,19 +41,41 @@ fn postgres_bus_lab_replica() {
         crate::auth::initialize_keys().await.unwrap();
         crate::create_dir(&CONFIG.tmp_folder(), "tmp folder");
         let pool = crate::create_db_pool().await;
+        let pool = if deployment {
+            use crate::db::{DbConnType, bootstrap};
+            let mut conn = bootstrap::connect(&DbConnType::Postgresql, CONFIG.database_url().as_str()).unwrap();
+            conn.batch_execute("DO $$ BEGIN EXECUTE format('COMMENT ON DATABASE %I IS %L', current_database(), 'vaultwarden deployment bus05-lab'); END $$").unwrap();
+            drop(conn);
+            drop(pool);
+            let mut url = url::Url::parse(CONFIG.database_url().as_str()).unwrap();
+            if !url.query_pairs().any(|(key, _)| key == "sslmode") {
+                url.query_pairs_mut().append_pair("sslmode", "disable");
+            }
+            crate::db::DbPool::open_deployment(&bootstrap::WriterUrl::parse(url.as_str()).unwrap(), "bus05-lab")
+                .unwrap()
+        } else {
+            pool
+        };
         let mut url = url::Url::parse(CONFIG.database_url().as_str()).unwrap();
-        url.query_pairs_mut().append_pair("sslmode", "disable"); // The lab's private loopback PostgreSQL.
-        let bus =
-            PostgresNotificationBus::start(url.as_str(), (**WS_USERS).clone(), (**WS_ANONYMOUS_SUBSCRIPTIONS).clone())
-                .await
-                .unwrap();
+        if !url.query_pairs().any(|(key, _)| key == "sslmode") {
+            url.query_pairs_mut().append_pair("sslmode", "disable");
+        } // The lab's private loopback PostgreSQL.
+        let bus = PostgresNotificationBus::start(
+            url.as_str(),
+            pool.clone(),
+            (**WS_USERS).clone(),
+            (**WS_ANONYMOUS_SUBSCRIPTIONS).clone(),
+        )
+        .await
+        .unwrap();
+        assert!(LAB_POOL.set(pool.clone()).is_ok());
         assert!(LAB_BUS.set(bus.publisher.clone()).is_ok());
         crate::launch_rocket(pool, true).await.unwrap();
         bus.shutdown().await;
     });
 }
 
-fn publisher() -> (PostgresPublisher, mpsc::Receiver<String>) {
+pub(super) fn publisher() -> (PostgresPublisher, mpsc::Receiver<String>) {
     let (outbound, incoming) = mpsc::channel(PUBLISH_CAPACITY);
     let origin = Uuid::new_v4();
     let sender = PostgresPublisher {
@@ -55,6 +90,7 @@ fn publisher() -> (PostgresPublisher, mpsc::Receiver<String>) {
         outbound,
         overflow: Arc::new(Notify::new()),
         lost: Arc::default(),
+        refreshes: Arc::default(),
     };
     (sender, incoming)
 }
@@ -121,51 +157,6 @@ fn postgres_bus_suppresses_own_listener_echo() {
     assert!(socket.try_recv().is_ok(), "the publisher keeps local delivery");
     assert_eq!(socket.try_recv(), Err(mpsc::error::TryRecvError::Empty), "the listener suppresses its origin's echo");
     assert!(incoming.is_empty(), "receiving a hint does not republish it");
-}
-
-#[tokio::test]
-async fn postgres_bus_refreshes_all_accounts_and_preserves_pending_approvals() {
-    let (sender, _incoming) = publisher();
-    let user = UserId::from(Uuid::new_v4().to_string());
-    let request = AuthRequestId::from(Uuid::new_v4().to_string());
-    let mut accounts = [user.to_string(), Uuid::new_v4().to_string()].map(|id| {
-        let (tx, rx) = mpsc::channel(4);
-        sender.users.map.insert(id, vec![(Uuid::new_v4(), tx)]);
-        rx
-    });
-    let (tx, mut approval) = mpsc::channel(4);
-    sender.anonymous.map.insert(request.to_string(), vec![(Uuid::new_v4(), tx)]);
-    let gap = WireEnvelope::gap(Uuid::new_v4());
-    let unknown = gap.replacen("[1,", "[2,", 1);
-    let refresh = Notify::new();
-    let local = sender.local();
-    let check = async {
-        deliver_received(&unknown, &sender, &refresh);
-        let first = Instant::now();
-        for rx in &mut accounts {
-            assert!(timeout(Duration::from_millis(500), rx.recv()).await.unwrap().is_some());
-        }
-        for _ in 0..500 {
-            deliver_received(&gap, &sender, &refresh);
-        }
-        assert_eq!(approval.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-        for rx in &mut accounts {
-            assert!(timeout(GAP_INTERVAL * 2, rx.recv()).await.unwrap().is_some());
-            assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-        }
-        assert!(first.elapsed() >= GAP_INTERVAL);
-        let mut envelope = NotificationEnvelope::new(NotificationEvent::AnonymousApproval {
-            user_id: &user,
-            request_id: &request,
-        });
-        envelope.origin = Uuid::new_v4();
-        deliver_received(&WireEnvelope::encode(&envelope), &sender, &refresh);
-        assert!(approval.try_recv().is_ok(), "an approval that arrives after a gap is still delivered");
-    };
-    tokio::select! {
-        () = refresh_local(&local, &refresh) => unreachable!(),
-        () = check => (),
-    }
 }
 
 #[tokio::test]
@@ -283,10 +274,24 @@ async fn postgres_bus_shutdown_drains_healthy_publications() {
     let request_id = AuthRequestId::from(Uuid::new_v4().to_string());
     let (socket, mut received) = mpsc::channel(PUBLISH_CAPACITY);
     peer.anonymous.map.insert(request_id.to_string(), vec![(Uuid::new_v4(), socket)]);
-    let sender =
-        PostgresNotificationBus::start_with_origin(&url, origin.users, origin.anonymous, origin.origin).await.unwrap();
-    let peer_bus =
-        PostgresNotificationBus::start_with_origin(&url, peer.users, peer.anonymous, peer.origin).await.unwrap();
+    let sender = PostgresNotificationBus::start_with_origin(
+        &url,
+        crate::db::DbPool::open(&url).unwrap(),
+        origin.users,
+        origin.anonymous,
+        origin.origin,
+    )
+    .await
+    .unwrap();
+    let peer_bus = PostgresNotificationBus::start_with_origin(
+        &url,
+        crate::db::DbPool::open(&url).unwrap(),
+        peer.users,
+        peer.anonymous,
+        peer.origin,
+    )
+    .await
+    .unwrap();
     let publication = || {
         NotificationEnvelope::new(NotificationEvent::AnonymousApproval {
             user_id: &user_id,
@@ -309,6 +314,16 @@ async fn postgres_bus_shutdown_drains_healthy_publications() {
     })
     .await;
     assert_eq!(delivered, QUEUED_HINTS, "shutdown drain ended with {completion:?}");
+    assert!(peer_bus.is_ready());
+    peer_bus.worker.abort();
+    timeout(IO_TIMEOUT, async {
+        while !peer_bus.worker.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!peer_bus.is_ready(), "a stopped worker cannot retain its last healthy subscription state");
     peer_bus.shutdown().await;
 }
 
@@ -329,4 +344,94 @@ fn zero_keepalive_count_retains_the_listener_os_default() {
                 .unwrap();
         assert_eq!(writer.config.get_keepalives_retries(), None);
     }
+}
+
+// Read the baseline before adding a lab HA socket. Standalone never enters this path.
+pub(in crate::api::notifications) async fn lab_revision(
+    user: &UserId,
+) -> Result<Option<chrono::NaiveDateTime>, crate::Error> {
+    let Some(pool) = LAB_POOL.get() else {
+        return Ok(None);
+    };
+    connection_revision(pool, user).await.map(Some)
+}
+
+pub(in crate::api::notifications) fn lab_register(user: UserId, id: Uuid, revision: chrono::NaiveDateTime) {
+    LAB_BUS.get().unwrap().refreshes.lock().unwrap().register(user, id, revision);
+}
+
+#[test]
+#[ignore = "Linux packet-drop fixture: tools/fault-environment/bus-05-silent-linux.py"]
+fn postgres_bus_silent_driver() {
+    rocket::execute(async {
+        use crate::db::{DbConnType, bootstrap, models::User};
+        use std::io::{BufRead, Write};
+        crate::init_logging().unwrap();
+        let url = std::env::var("VW_BUS05_DATABASE_URL").unwrap();
+        let mut conn = bootstrap::connect(&DbConnType::Postgresql, &url).unwrap();
+        let mut turns = bootstrap::Turns::new(bootstrap::MIGRATION_WAIT, bootstrap::Incompatible::Refuse);
+        bootstrap::migrate(&mut conn, false, &mut turns).unwrap();
+        conn.batch_execute("COMMENT ON DATABASE vault IS 'vaultwarden deployment bus05-lab'").unwrap();
+        drop(conn);
+        let writer = bootstrap::WriterUrl::parse(&url).unwrap();
+        let pool = crate::db::DbPool::open_deployment(&writer, "bus05-lab").unwrap();
+        let conn = pool.get().await.unwrap();
+        let mut user = User::new("bus05-silent@baseline.example", None);
+        user.save(&conn).await.unwrap();
+        let revision = User::revision_date(&user.uuid, &conn).await.unwrap();
+        drop(conn);
+        let mut buses = Vec::new();
+        let mut sockets = Vec::new();
+        for replica in ["A", "B"] {
+            let (fixture, _) = publisher();
+            let (tx, rx) = mpsc::channel(100);
+            let id = Uuid::new_v4();
+            fixture.users.map.insert(user.uuid.to_string(), vec![(id, tx)]);
+            let mut endpoint = url::Url::parse(&url).unwrap();
+            endpoint.query_pairs_mut().append_pair("application_name", &format!("bus05-{replica}"));
+            let bus = PostgresNotificationBus::start_with_origin(
+                endpoint.as_str(),
+                pool.clone(),
+                fixture.users,
+                fixture.anonymous,
+                fixture.origin,
+            )
+            .await
+            .unwrap();
+            bus.register_connection(user.uuid.clone(), id, revision);
+            buses.push(bus);
+            sockets.push(rx);
+        }
+        println!("BUS05 {{\"event\":\"ready\"}}");
+        std::io::stdout().flush().unwrap();
+        let (commands, mut incoming) = mpsc::channel(8);
+        let input = tokio::task::spawn_blocking(move || {
+            for line in std::io::stdin().lock().lines() {
+                let line = line.unwrap();
+                if line == "stop" {
+                    break;
+                }
+                if commands.blocking_send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut delivered = [0, 0];
+        while incoming.recv().await.is_some() {
+            for (index, rx) in sockets.iter_mut().enumerate() {
+                while rx.try_recv().is_ok() {
+                    delivered[index] += 1;
+                }
+            }
+            println!(
+                "BUS05 {}",
+                json!({"event":"state", "ready":buses.iter().map(PostgresNotificationBus::is_ready).collect::<Vec<_>>(), "delivered":delivered})
+            );
+            std::io::stdout().flush().unwrap();
+        }
+        for bus in buses {
+            bus.shutdown().await;
+        }
+        input.await.unwrap();
+    });
 }

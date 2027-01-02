@@ -777,6 +777,16 @@ impl User {
             .map_res("Error reading user revision")
     }
 
+    /// Recovery reads only connected accounts, through the same authoritative pool as requests.
+    #[cfg(postgresql)]
+    pub(crate) async fn revision_dates(ids: &[UserId], conn: &DbConn) -> Result<Vec<(UserId, NaiveDateTime)>, Error> {
+        conn.run(move |conn| {
+            users::table.filter(users::uuid.eq_any(ids)).select((users::uuid, users::updated_at)).load(conn)
+        })
+        .await
+        .map_res("Error reading account revisions")
+    }
+
     pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {
         Self::try_find_by_mail(mail, conn).await.ok().flatten()
     }

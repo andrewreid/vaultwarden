@@ -2,7 +2,7 @@ pub(crate) mod bootstrap;
 mod query_logger;
 #[cfg(test)]
 mod tests;
-mod writer;
+pub(crate) mod writer;
 
 use std::{
     sync::{

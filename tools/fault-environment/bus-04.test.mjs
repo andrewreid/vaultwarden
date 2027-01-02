@@ -4,6 +4,7 @@ import test from "node:test";
 
 import { drain, event, expectStatus, quiet, sqlLiteral, startBusLab } from "./bus-lab.mjs";
 import { reconcile } from "./ledger.mjs";
+import { isVaultRecoveryUpdate } from "../standalone-baseline/bus-recovery-hints.mjs";
 
 const VAULT = 5;
 const other = { A: "B", B: "A" };
@@ -25,16 +26,17 @@ test("BUS-04 committed events reach the clients of both replicas", { timeout: 24
     // members with and without access, with the acting device, on the authenticated and on the anonymous hub.
     for (const origin of ["A", "B"]) {
         await t.test(`writes on ${origin} give both replicas the frames of a single node`, (t) =>
-            exercise(t, lab.server(origin), undefined, { listeners: [lab.server(origin), lab.server(other[origin])] }));
+            exercise(t, lab.server(origin), undefined, { listeners: [lab.server(origin), lab.server(other[origin])], recoveryHints: true }));
     }
 
     for (const origin of ["A", "B"]) {
         await t.test(`writes on ${origin} reach a member with overlapping grants once per connection`, (t) =>
-            exerciseOverlappingGrants(t, { origin: lab.server(origin), listeners: [lab.server(origin), lab.server(other[origin])] }));
+            exerciseOverlappingGrants(t, { origin: lab.server(origin), listeners: [lab.server(origin), lab.server(other[origin])], recoveryHints: true }));
     }
 
     await t.test("a refused write is announced on neither replica", (t) => exerciseCommitOrder(t, {
         origin: lab.server("A"), listeners: [lab.server("A"), lab.server("B")],
+        recoveryHints: true,
         async refuse(row) {
             const { create, drop } = refusal("postgresql", row);
             await lab.db.sql(create);
@@ -46,6 +48,16 @@ test("BUS-04 committed events reach the clients of both replicas", { timeout: 24
     const editor = await signUp(enrolled, "editor");
     const phone = enrolled.device(editor.account, "phone");
     const tablet = enrolled.device(editor.account, "tablet");
+    const editorUser = (await editor.ok("GET", "/api/accounts/profile")).id;
+    const drainOrdinary = async (socket, duration) => (await drain(socket, duration))
+        .filter((update) => !isVaultRecoveryUpdate(update, editorUser));
+    const nextOrdinary = async (socket) => {
+        const deadline = performance.now() + 15_000;
+        for (;;) {
+            const update = event(await socket.next(deadline - performance.now()));
+            if (!isVaultRecoveryUpdate(update, editorUser)) return update;
+        }
+    };
     for (const device of [phone, tablet]) {
         assert.equal((await device.login(PASSWORD_HASH, "0")).status, 200);
         if (pushEnabled) await device.ok("PUT", `/api/devices/identifier/${device.id}/token`, { pushToken: `fixture-bus04-${device.name}` });
@@ -63,7 +75,7 @@ test("BUS-04 committed events reach the clients of both replicas", { timeout: 24
                 for (const device of [editor, phone]) sockets.push({ device, hub: await hub(replica, device, t) });
             }
             const { id } = expectStatus(await write(origin, { device: phone }), 200);
-            const received = await Promise.all(sockets.map(({ hub }) => drain(hub)));
+            const received = await Promise.all(sockets.map(({ hub }) => drainOrdinary(hub)));
             for (const [index, { device }] of sockets.entries()) {
                 const [update, ...extra] = received[index];
                 assert.equal(update.Payload.Id, id);
@@ -78,18 +90,18 @@ test("BUS-04 committed events reach the clients of both replicas", { timeout: 24
         const [onA, onB] = await Promise.all([hub("A", editor, t), hub("B", editor, t)]);
         const object = randomUUID();
         const { id } = expectStatus(await write("A", { marker: object }), 200);
-        for (const socket of [onA, onB]) assert.equal(event(await socket.next()).Payload.Id, id);
+        for (const socket of [onA, onB]) assert.equal((await nextOrdinary(socket)).Payload.Id, id);
         const revisions = [];
         for (let edit = 0; edit < 25; edit++) {
             const written = write("A", { id, object });
-            const update = event(await onB.next());
+            const update = await nextOrdinary(onB);
             const visible = expectStatus(await read("B", id), 200);
             assert.ok(visible.revisionDate >= update.Payload.RevisionDate, "the hint came before its change");
             revisions.push(expectStatus(await written, 200).revisionDate);
             assert.equal(update.Payload.RevisionDate, revisions.at(-1));
         }
-        assert.deepEqual((await drain(onA)).map(({ Payload }) => Payload.RevisionDate), revisions);
-        await quiet(onB);
+        assert.deepEqual((await drainOrdinary(onA)).map(({ Payload }) => Payload.RevisionDate), revisions);
+        assert.deepEqual(await drainOrdinary(onB), []);
     });
 
     await t.test("one NOTIFY per event, from its origin only, with nothing but identifiers and dates", async (t) => {
@@ -115,7 +127,7 @@ test("BUS-04 committed events reach the clients of both replicas", { timeout: 24
             origins.set(origin, [...origins.get(origin) ?? [], cipher]);
         }
         assert.deepEqual([...origins.values()].sort((a, b) => b.length - a.length), [ids.A, ids.B]);
-        for (const socket of sockets) assert.equal((await drain(socket)).length, 6);
+        for (const socket of sockets) assert.equal((await drainOrdinary(socket)).length, 6);
         lab.event("bus-04-notify", { events: events.length, origins: origins.size });
     });
 
@@ -126,7 +138,7 @@ test("BUS-04 committed events reach the clients of both replicas", { timeout: 24
         for (const replica of ["A", "B", "A", "B"]) ids.push(expectStatus(await write(replica), 200).id);
         const folder = await editor.ok("POST", "/api/folders", { name: encrypted("pushed folder") });
         await editor.ok("PUT", "/api/settings/domains", { equivalentDomains: [] });
-        for (const socket of sockets) assert.equal((await drain(socket, 1_500)).length, 6);
+        for (const socket of sockets) assert.equal((await drainOrdinary(socket, 1_500)).length, 6);
         const pushed = relayed().slice(start).map(({ type, item }) => [type, item ?? null]);
         const expected = [...ids.map((id) => [1, id]), [7, folder.id], [10, null]];
         const sorted = (rows) => rows.map((row) => JSON.stringify(row)).sort();
@@ -142,7 +154,7 @@ test("BUS-04 committed events reach the clients of both replicas", { timeout: 24
             const { id } = expectStatus(await write("A"), 200);
             const elapsedMs = Math.round(performance.now() - start);
             assert.ok(elapsedMs < 1_500, `the write took ${elapsedMs} ms`);
-            for (const socket of sockets) assert.equal(event(await socket.next()).Payload.Id, id);
+            for (const socket of sockets) assert.equal((await nextOrdinary(socket)).Payload.Id, id);
             await until("the relay was asked", () => relayed().some(({ item, mode }) => item === id && mode === "hang"));
             lab.event("bus-04-stalled-push", { acknowledgedMs: elapsedMs });
         } finally {
@@ -163,7 +175,7 @@ test("BUS-04 committed events reach the clients of both replicas", { timeout: 24
             ({ id } = expectStatus(await write("A"), 200));
             await until("the failure is logged", () => failures() > before, 5_000);
         });
-        assert.deepEqual((await drain(onA)).map(({ Payload }) => Payload.Id), [id]);
+        assert.deepEqual((await drainOrdinary(onA)).map(({ Payload }) => Payload.Id), [id]);
         const types = (await drain(onB, 4_000)).map(({ Type }) => Type);
         assert.ok(types.length && types.every((type) => type === VAULT), `B received ${types}`);
         assert.deepEqual(reports().slice(reported).map(([missed]) => missed), [1]);
@@ -188,7 +200,7 @@ test("BUS-04 committed events reach the clients of both replicas", { timeout: 24
             await until("the failure is logged", () => failures() > before, 5_000);
         });
         assert.ok(slowest < 1_500, `the slowest write took ${Math.round(slowest)} ms`);
-        const local = (await drain(onA)).map(({ Payload }) => Payload.Id);
+        const local = (await drainOrdinary(onA)).map(({ Payload }) => Payload.Id);
         assert.deepEqual(local.toSorted(), ids.toSorted(), "the clients of A got every hint");
         const remote = await drain(onB, 4_000);
         assert.ok(remote.some(({ Type }) => Type === VAULT), "the clients of B are told to sync");
@@ -202,7 +214,7 @@ test("BUS-04 committed events reach the clients of both replicas", { timeout: 24
         lab.event("bus-04-stalled-transport", { writes: count, slowestMs: Math.round(slowest), lost, hinted: hinted.length });
         await drain(onA);
         const { id } = expectStatus(await write("A"), 200);
-        for (const socket of [onA, onB]) assert.equal(event(await socket.next()).Payload.Id, id, "forwarding goes on");
+        for (const socket of [onA, onB]) assert.equal((await nextOrdinary(socket)).Payload.Id, id, "forwarding goes on");
     });
 
     lab.seal(ledger);

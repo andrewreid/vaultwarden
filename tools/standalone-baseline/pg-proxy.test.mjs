@@ -4,8 +4,10 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { connect, createServer } from "node:net";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { PostgresProxy } from "./pg-proxy.mjs";
+import { until } from "./lib.mjs";
 
 const SSL_REQUEST = Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]);
 const CANCEL_REQUEST = Buffer.from([0, 0, 0, 16, 4, 210, 22, 46, 0, 0, 0, 1, 0, 0, 0, 2]);
@@ -50,4 +52,35 @@ test("connections are numbered in the order that they start", { timeout: 10_000 
         await send(second, TERMINATE);
     }, { connections: true });
     assert.deepEqual(events.map(({ kind, connection }) => `${connection} ${kind}`), ["1 connect", "2 connect", "2 execute", "1 disconnect"]);
+});
+
+test("hold-after withholds a completed COMMIT answer until released", { timeout: 10_000 }, async (t) => {
+    const upstream = createServer().listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const proxy = await PostgresProxy.start(`postgresql://user:password@127.0.0.1:${upstream.address().port}/database`);
+    t.after(async () => {
+        await proxy.stop();
+        upstream.close();
+    });
+    const accepted = once(upstream, "connection");
+    const client = connect(Number(new URL(proxy.url).port), "127.0.0.1");
+    const [server] = await accepted;
+    const startup = once(server, "data");
+    client.write(STARTUP);
+    assert.deepEqual((await startup)[0], STARTUP);
+    const received = [];
+    client.on("data", (bytes) => received.push(bytes));
+    const fault = proxy.interrupt("hold-after", /^COMMIT$/);
+    const query = once(server, "data");
+    client.write(Buffer.from("Q\0\0\0\x0bCOMMIT\0", "latin1"));
+    assert.equal((await query)[0].subarray(5).toString(), "COMMIT\0");
+    const answer = Buffer.from("C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05I", "latin1");
+    server.write(answer);
+    await fault.held;
+    assert.equal(fault.completed, "COMMIT");
+    await delay(50);
+    assert.equal(received.length, 0, "the client cannot resume after the committed effect");
+    proxy.clear();
+    await until("released COMMIT answer", () => Buffer.concat(received).length === answer.length);
+    assert.deepEqual(Buffer.concat(received), answer, "release preserves the exact PostgreSQL response");
 });

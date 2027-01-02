@@ -16,6 +16,11 @@ pub(super) const ACQUIRE_LIMIT: Duration = Duration::from_secs(5);
 /// idle retirement interval of 35 seconds. In-use handles survive long external steps; failover must fence them.
 pub(super) const POOL_IDLE: Duration = Duration::from_secs(5);
 
+#[cfg(postgresql)]
+pub(crate) const WRITER_QUERY: &str = "SELECT NOT pg_catalog.pg_is_in_recovery() \
+    AND pg_catalog.current_setting('transaction_read_only') = 'off' \
+    AND pg_catalog.current_setting('default_transaction_read_only') = 'off'";
+
 /// A ping proves neither writer role nor authorization freshness. Check both physical recovery and this session's
 /// current/default read-only state. Nothing authoritative is read until this succeeds at checkout.
 #[cfg_attr(not(any(mysql, sqlite)), allow(irrefutable_let_patterns))]
@@ -23,12 +28,7 @@ pub(super) fn verify(conn: &mut DbConnInner) -> QueryResult<()> {
     #[cfg(postgresql)]
     if let DbConnInner::Postgresql(conn) = conn {
         use diesel::{RunQueryDsl, sql_types::Bool};
-        let writer = diesel::dsl::sql::<Bool>(
-            "SELECT NOT pg_catalog.pg_is_in_recovery() \
-             AND pg_catalog.current_setting('transaction_read_only') = 'off' \
-             AND pg_catalog.current_setting('default_transaction_read_only') = 'off'",
-        )
-        .get_result::<bool>(conn)?;
+        let writer = diesel::dsl::sql::<Bool>(WRITER_QUERY).get_result::<bool>(conn)?;
         if writer {
             return Ok(());
         }

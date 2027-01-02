@@ -1,0 +1,109 @@
+{
+  "utc": "2027-01-02T10:40:11.560Z",
+  "node": "v24.15.0",
+  "platform": "linux",
+  "sourceSha256": "8ab4512702a0aede3af0706fcdde4f92342ea3e9434582b7c1986db2c498459a",
+  "results": [
+    {
+      "name": "period-200s",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_delays_leave_room_for_sync"
+    },
+    {
+      "name": "period-without-jitter",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_delays_leave_room_for_sync"
+    },
+    {
+      "name": "gap-without-jitter",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_compares_committed_revisions_and_marks_only_queued_frames"
+    },
+    {
+      "name": "unchanged-always-refreshes",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_compares_committed_revisions_and_marks_only_queued_frames"
+    },
+    {
+      "name": "changed-revision-ignored",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_compares_committed_revisions_and_marks_only_queued_frames"
+    },
+    {
+      "name": "millisecond-change-ignored",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_compares_committed_revisions_and_marks_only_queued_frames"
+    },
+    {
+      "name": "gap-ignored",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_spreads_caps_coalesces_and_prunes_connections"
+    },
+    {
+      "name": "read-marks-delivered",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_compares_committed_revisions_and_marks_only_queued_frames"
+    },
+    {
+      "name": "failed-queue-marks-delivered",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_compares_committed_revisions_and_marks_only_queued_frames"
+    },
+    {
+      "name": "pending-not-cleared",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_spreads_caps_coalesces_and_prunes_connections"
+    },
+    {
+      "name": "cap-removed",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_spreads_caps_coalesces_and_prunes_connections"
+    },
+    {
+      "name": "drain-too-slow",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_spreads_caps_coalesces_and_prunes_connections"
+    },
+    {
+      "name": "connection-skipped",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_spreads_caps_coalesces_and_prunes_connections"
+    },
+    {
+      "name": "closed-state-retained",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_spreads_caps_coalesces_and_prunes_connections"
+    },
+    {
+      "name": "users-not-deduplicated",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_spreads_caps_coalesces_and_prunes_connections"
+    },
+    {
+      "name": "deleted-account-ignored",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_refreshes_deleted_accounts_and_drops_stalled_sockets"
+    },
+    {
+      "name": "connect-baseline-fabricated",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_compares_committed_revisions_and_marks_only_queued_frames"
+    },
+    {
+      "name": "unqueried-connection-is-deleted",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_preserves_connection_baselines_across_concurrent_reads"
+    },
+    {
+      "name": "failed-connections-starve",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_failed_connections_cannot_starve_healthy_clients"
+    },
+    {
+      "name": "revision-mark-not-advanced",
+      "result": "killed",
+      "killingTest": "api::notifications::postgres::recovery::tests::recovery_compares_committed_revisions_and_marks_only_queued_frames"
+    }
+  ],
+  "baselineBinarySha256": "e809ad488261065a9720f683a82d8d66fefe2b8fac834afc615f34868d95fd4b"
+}

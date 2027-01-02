@@ -7,6 +7,7 @@ import {
 } from "./lib.mjs";
 import { startRelay } from "./bus-01-relay.mjs";
 import { openSocket } from "./bus-01-socket.mjs";
+import { isVaultRecovery } from "./bus-recovery-hints.mjs";
 
 const HANDSHAKE = "7b7d1e";
 const event = (message) => message[4][0];
@@ -58,8 +59,10 @@ function recording(recorder) {
 
 // One subscription held on several replicas, which all have to receive the same bytes in the same order
 class Subscription {
-    static async connect(t, listeners, path) {
+    static async connect(t, listeners, path, recoveryHints = false) {
         const subscription = new Subscription();
+        subscription.recoveryHints = recoveryHints;
+        subscription.recoveries = 0;
         subscription.hubs = await Promise.all(listeners.map(({ url }) => Hub.connect(t, url + path)));
         for (const { handshake } of subscription.hubs) assert.equal(handshake, subscription.handshake);
         return subscription;
@@ -77,11 +80,36 @@ class Subscription {
         for (const hub of this.hubs) hub.sendFrame(frame);
     }
 
-    async nextFrame(description, timeout) {
-        const [first, ...others] = await Promise.all(this.hubs.map((hub, index) =>
-            hub.nextFrame(description && `${description} on replica ${index + 1}`, timeout)));
+    async nextFrame(description, timeout, expectedType) {
+        const [first, ...others] = await Promise.all(this.hubs.map(async (hub, index) => {
+            if (!this.recoveryHints) return hub.nextFrame(description && `${description} on replica ${index + 1}`, timeout);
+            const deadline = performance.now() + (timeout ?? 15_000);
+            for (;;) {
+                const frame = await hub.nextFrame(description && `${description} on replica ${index + 1}`, deadline - performance.now());
+                if (!this.recovery(frame, expectedType)) return frame;
+            }
+        }));
         for (const frame of others) assert.deepEqual(frame, first, `${description} with the same bytes on every replica`);
         return first;
+    }
+
+    recovery(frame, expectedType) {
+        if (!this.recoveryHints) return false;
+        // An ordinary import uses the same SyncVault frame. Its expected delivery must remain in the byte snapshot.
+        if (expectedType === 5) return false;
+        // Only a byte-identical repeat of an approval already checked by delivered() can be ignored.
+        if (this.approvedFrame?.equals(frame) || isVaultRecovery(decodeMessage(frame), this.user)) {
+            this.recoveries++;
+            return true;
+        }
+        return false;
+    }
+
+    async assertQuiet(label) {
+        for (const hub of this.hubs) {
+            if (!this.recoveryHints) assert.equal(hub.hasPendingFrame, false, `${label} got an extra frame`);
+            else while (hub.hasPendingFrame) assert.ok(this.recovery(await hub.nextFrame()), `${label} got an extra ordinary frame`);
+        }
     }
 
     async next() {
@@ -90,16 +118,18 @@ class Subscription {
 }
 
 // Every write goes to `origin`. The sockets are on the `listeners`: by default there too, as in a standalone installation.
-export async function exercise(t, origin, push, { sockets = true, listeners = [origin] } = {}) {
+export async function exercise(t, origin, push, { sockets = true, listeners = [origin], recoveryHints = false } = {}) {
     const recorder = new Recorder(origin);
     const { remember, normalize, wire } = recording(recorder);
     const steps = {};
     const hubs = new Map();
+    const users = new Map();
     const pushEvents = [];
-    const authenticated = ({ token }) => Subscription.connect(t, listeners, `/notifications/hub?access_token=${token}`);
+    const authenticated = ({ token }) => Subscription.connect(t, listeners, `/notifications/hub?access_token=${token}`, recoveryHints);
     function watch(label, hub, device) {
         assert.equal(Buffer.from(hub.handshake).toString("hex"), HANDSHAKE, `${label} handshake`);
-        hubs.set(label, { hub, device: device?.id });
+        hub.user = users.get(device?.account);
+        hubs.set(label, { hub, device: device?.id, account: device?.account });
     }
 
     const web = await signUp(recorder, "alice");
@@ -131,7 +161,12 @@ export async function exercise(t, origin, push, { sockets = true, listeners = [o
         if (push && type) await registerPush(label, device, type);
         if (sockets) watch(label, await authenticated(device), device);
     }
-    const userId = async (device, label) => remember((await device.ok("GET", "/api/accounts/profile")).id, label);
+    const userId = async (device, label) => {
+        const id = remember((await device.ok("GET", "/api/accounts/profile")).id, label);
+        users.set(device.account, id);
+        for (const { hub, account } of hubs.values()) if (account === device.account) hub.user = id;
+        return id;
+    };
     const aliceId = await userId(web, "alice");
     const bobId = await userId(member, "bob");
     await userId(outsider, "outsider account");
@@ -145,13 +180,16 @@ export async function exercise(t, origin, push, { sockets = true, listeners = [o
 
     async function delivered(label, recipients, type, { id, revision } = {}) {
         if (!sockets) return;
-        const frames = await Promise.all(recipients.map((key) => hubs.get(key).hub.nextFrame(`${key} receives ${label}`)));
+        const frames = await Promise.all(recipients.map((key) => hubs.get(key).hub.nextFrame(`${key} receives ${label}`, undefined, type)));
         const [first, ...others] = frames;
         const update = event(decodeMessage(first));
         assert.equal(update.Type, type, `${label} update type`);
         if (id !== undefined) assert.equal(update.Payload.Id, id, `${label} payload ID`);
         if (revision !== undefined) assert.equal(update.Payload.RevisionDate, revision, `${label} revision date`);
         for (const frame of others) assert.deepEqual(frame, first, `${label} must deliver identical bytes to every socket`);
+        if (recoveryHints && type === 16) {
+            for (const key of recipients) if (!hubs.get(key).device) hubs.get(key).hub.approvedFrame = first;
+        }
         if (push) pushEvents.push({ process: "origin", update });
         steps[label] = {
             sockets: recipients,
@@ -269,7 +307,7 @@ export async function exercise(t, origin, push, { sockets = true, listeners = [o
         await delivered(`${label} created`, alice, 15, { id });
         return id;
     }
-    const anonymous = (id, query) => Subscription.connect(t, listeners, `/notifications/anonymous-hub?${query}=${id}`);
+    const anonymous = (id, query) => Subscription.connect(t, listeners, `/notifications/anonymous-hub?${query}=${id}`, recoveryHints);
     const first = await request("approval A");
     const second = await request("approval B");
     const denied = await request("denied request");
@@ -386,10 +424,11 @@ export async function exercise(t, origin, push, { sockets = true, listeners = [o
             assert.deepEqual(reply, ping, `${label} receives the keep-alive echo before any extra update`);
         }));
         const quietUntil = performance.now() + 250;
-        await until("all sockets stay quiet after their final marker", () => {
-            for (const [label, { hub }] of hubs) assert.equal(hub.hasPendingFrame, false, `${label} got an extra frame`);
+        await until("all sockets stay quiet after their final marker", async () => {
+            for (const [label, { hub }] of hubs) await hub.assertQuiet(label);
             return performance.now() >= quietUntil;
         }, 1_000);
+        if (recoveryHints) t.diagnostic(`Validated ${[...hubs.values()].reduce((n, { hub }) => n + hub.recoveries, 0)} additional HA recovery hints`);
     }
 
     if (!push) {
