@@ -1,5 +1,7 @@
 //! Shared scheduling and claims on the admitted PostgreSQL writer.
 
+use std::time::{Duration, Instant};
+
 use chrono::{DateTime, Datelike, TimeDelta, TimeZone, Utc};
 use diesel::{
     OptionalExtension, QueryableByName, RunQueryDsl,
@@ -7,13 +9,18 @@ use diesel::{
     pg::PgConnection,
     result::QueryResult,
     sql_query,
-    sql_types::{BigInt, Nullable, Text, Timestamptz},
+    sql_types::{BigInt, Bool, Double, Nullable, Text, Timestamptz},
 };
 use job_scheduler_ng::Schedule;
+use rocket::http::Status;
 use uuid::Uuid;
 
-use super::{Claim, Job, JobStore, JobStoreError, Run, ScheduledJob};
+use super::{
+    Claim, Job, JobStore, JobStoreError, Lease, Run, ScheduledJob,
+    lease::{LeaseTimes, TIMES},
+};
 use crate::{
+    Error,
     db::{
         DbConnInner, DbPool,
         bootstrap::{self, Incompatible, MigrationError, Turns},
@@ -24,13 +31,32 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-const MIGRATION_VERSION: &str = "20270102120000";
-const MIGRATION_SQL: &str =
-    include_str!("../../migrations/job-store-postgresql/2027-01-02-120000_persist_job_runs/up.sql");
+struct Migration {
+    version: &'static str,
+    sql: &'static str,
+}
+
+/// In the order in which they are applied. A migration that was released stays as it is.
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: "20270102120000",
+        sql: include_str!("../../migrations/job-store-postgresql/2027-01-02-120000_persist_job_runs/up.sql"),
+    },
+    Migration {
+        version: "20270102180000",
+        sql: include_str!("../../migrations/job-store-postgresql/2027-01-02-180000_lease_job_runs/up.sql"),
+    },
+];
 
 /// Apply only after core migrations and only for a selected PostgreSQL job store.
 /// A separate version table keeps standalone and older core migration readers independent.
 pub(crate) fn migrate(conn: &mut DbConnInner) -> Result<(), MigrationError> {
+    migrate_to(conn, MIGRATIONS)
+}
+
+/// Applies what is missing of a list in one transaction, so either all of it is stored or nothing. A build refuses a
+/// database that has a version which its own list doesn't, whether that is from a newer build or another one.
+fn migrate_to(conn: &mut DbConnInner, migrations: &[Migration]) -> Result<(), MigrationError> {
     let mut turns = Turns::new(bootstrap::MIGRATION_WAIT, Incompatible::Refuse);
     bootstrap::exclusively(conn, &mut turns, |conn| {
         #[cfg_attr(not(any(mysql, sqlite)), allow(irrefutable_let_patterns))]
@@ -46,18 +72,21 @@ pub(crate) fn migrate(conn: &mut DbConnInner) -> Result<(), MigrationError> {
             let failed = |_| MigrationError::Failed("PostgreSQL job schema migration failed".to_owned());
             conn.batch_execute("CREATE TABLE IF NOT EXISTS job_store_migrations (version TEXT PRIMARY KEY)")
                 .map_err(failed)?;
-            let versions = sql_query("SELECT version FROM job_store_migrations ORDER BY version")
+            let applied: Vec<_> = sql_query("SELECT version FROM job_store_migrations ORDER BY version")
                 .load::<Version>(conn)
-                .map_err(failed)?;
+                .map_err(failed)?
+                .into_iter()
+                .map(|row| row.version)
+                .collect();
             let unknown: Vec<_> =
-                versions.iter().filter(|v| v.version != MIGRATION_VERSION).map(|v| v.version.clone()).collect();
+                applied.iter().filter(|version| !migrations.iter().any(|m| m.version == *version)).cloned().collect();
             if !unknown.is_empty() {
                 return Err(MigrationError::Unknown(unknown));
             }
-            if versions.is_empty() {
-                conn.batch_execute(MIGRATION_SQL).map_err(failed)?;
+            for migration in migrations.iter().filter(|m| !applied.iter().any(|version| version == m.version)) {
+                conn.batch_execute(migration.sql).map_err(failed)?;
                 sql_query("INSERT INTO job_store_migrations (version) VALUES ($1)")
-                    .bind::<Text, _>(MIGRATION_VERSION)
+                    .bind::<Text, _>(migration.version)
                     .execute(conn)
                     .map_err(failed)?;
             }
@@ -67,25 +96,32 @@ pub(crate) fn migrate(conn: &mut DbConnInner) -> Result<(), MigrationError> {
     })
 }
 
+/// A worker that hangs or is gone between two statements keeps its locks, and with them its claim, its job's cursor or
+/// both. PostgreSQL then ends its session after this time, which is a part of what a takeover can take. Nothing in these
+/// transactions waits for anything else than the database.
+const IDLE_LIMIT: &str = "SET LOCAL idle_in_transaction_session_timeout = '10s'";
+
 #[derive(Clone)]
 pub(crate) struct PostgresJobStore {
     pool: DbPool,
     owner: Uuid,
+    times: LeaseTimes,
 }
 
 impl PostgresJobStore {
     pub(crate) const CAPABILITIES: &'static [Capability] =
-        &[Capability::Durable, Capability::Shared, Capability::Conditional];
+        &[Capability::Durable, Capability::Shared, Capability::Conditional, Capability::Fenced];
 
     pub(super) fn new(pool: DbPool) -> Self {
         Self {
             pool,
             owner: *INSTANCE_ID,
+            times: TIMES,
         }
     }
 
     async fn claim_due(&self, job: Job, schedule: &Schedule) -> Result<Option<Claim>, JobStoreError> {
-        let owner = self.owner;
+        let (owner, length) = (self.owner, self.times.length);
         self.transaction(|conn| {
             let cursor = sql_query(
                 "SELECT evaluated_through, clock_timestamp() AS observed_at
@@ -116,6 +152,7 @@ impl PostgresJobStore {
                     partition: None,
                 },
                 owner,
+                length,
             )?;
             // Even if the occurrence was already recorded, the cursor can move past it.
             sql_query("UPDATE job_schedule_cursors SET evaluated_through = $2 WHERE job = $1")
@@ -128,24 +165,36 @@ impl PostgresJobStore {
     }
 
     async fn finish(&self, claim: Claim, outcome: &'static str) -> Result<(), JobStoreError> {
-        let owner = self.owner;
-        let changed = self
+        self.update_held(&claim, |conn, job, occurrence, partition| {
+            sql_query(
+                "UPDATE job_runs SET outcome = $4, finished_at = clock_timestamp()
+                  WHERE job = $1 AND occurrence = $2 AND partition IS NOT DISTINCT FROM $3",
+            )
+            .bind::<Text, _>(job)
+            .bind::<Timestamptz, _>(occurrence)
+            .bind::<Nullable<Text>, _>(partition)
+            .bind::<Text, _>(outcome)
+            .execute(conn)
+        })
+        .await
+    }
+
+    /// Writes to the run of a claim, in the transaction that first makes sure that it is still held
+    async fn update_held(
+        &self,
+        claim: &Claim,
+        write: impl FnOnce(&mut PgConnection, &str, DateTime<Utc>, Option<&str>) -> QueryResult<usize> + Send,
+    ) -> Result<(), JobStoreError> {
+        let (owner, run) = (self.owner, &claim.run);
+        let held = self
             .transaction(move |conn| {
-                sql_query(
-                    "UPDATE job_runs SET outcome = $6, finished_at = clock_timestamp()
-                      WHERE job = $1 AND occurrence = $2 AND partition IS NOT DISTINCT FROM $3
-                        AND owner = $4::uuid AND generation = $5 AND outcome IS NULL",
-                )
-                .bind::<Text, _>(claim.run.job.key())
-                .bind::<Timestamptz, _>(claim.run.occurrence)
-                .bind::<Nullable<Text>, _>(claim.run.partition)
-                .bind::<Text, _>(owner.to_string())
-                .bind::<BigInt, _>(claim.generation)
-                .bind::<Text, _>(outcome)
-                .execute(conn)
+                if !lock_held(conn, run, owner, claim.generation, "FOR NO KEY UPDATE")? {
+                    return Ok(false);
+                }
+                write(conn, run.job.key(), run.occurrence, run.partition.as_deref()).map(|rows| rows == 1)
             })
             .await?;
-        if changed == 1 {
+        if held {
             Ok(())
         } else {
             Err(JobStoreError::Stale)
@@ -168,15 +217,16 @@ impl PostgresJobStore {
             conn.build_transaction()
                 .read_committed()
                 .run(|conn| {
+                    conn.batch_execute(IDLE_LIMIT)?;
                     let value = operation(conn)?;
                     reached_commit = true;
                     Ok::<_, diesel::result::Error>(value)
                 })
-                .map_err(|_| {
+                .map_err(|error| {
                     if reached_commit {
                         JobStoreError::Ambiguous
                     } else {
-                        JobStoreError::Unavailable
+                        classify(error)
                     }
                 })
         })
@@ -201,28 +251,28 @@ impl JobStore for PostgresJobStore {
     }
 
     async fn claim(&self, run: Run) -> Result<Option<Claim>, JobStoreError> {
-        let owner = self.owner;
-        self.transaction(move |conn| insert_claim(conn, run, owner)).await
+        let (owner, length) = (self.owner, self.times.length);
+        self.transaction(move |conn| insert_claim(conn, run, owner, length)).await
+    }
+
+    fn lease(&self, claim: &Claim, requested: Instant) -> Option<Lease> {
+        Some(Lease::new(claim, self.owner, self.times, requested))
     }
 
     async fn renew(&self, claim: &Claim) -> Result<(), JobStoreError> {
-        let current = self
-            .transaction(|conn| {
-                sql_query(
-                    "SELECT generation FROM job_runs
-                      WHERE job = $1 AND occurrence = $2 AND partition IS NOT DISTINCT FROM $3
-                        AND owner = $4::uuid AND generation = $5 AND outcome IS NULL",
-                )
-                .bind::<Text, _>(claim.run.job.key())
-                .bind::<Timestamptz, _>(claim.run.occurrence)
-                .bind::<Nullable<Text>, _>(&claim.run.partition)
-                .bind::<Text, _>(self.owner.to_string())
-                .bind::<BigInt, _>(claim.generation)
-                .get_result::<Generation>(conn)
-                .optional()
-            })
-            .await?;
-        current.map(|_| ()).ok_or(JobStoreError::Stale)
+        let length = self.times.length.as_secs_f64();
+        self.update_held(claim, |conn, job, occurrence, partition| {
+            sql_query(
+                "UPDATE job_runs SET lease_expires_at = clock_timestamp() + make_interval(secs => $4)
+                  WHERE job = $1 AND occurrence = $2 AND partition IS NOT DISTINCT FROM $3",
+            )
+            .bind::<Text, _>(job)
+            .bind::<Timestamptz, _>(occurrence)
+            .bind::<Nullable<Text>, _>(partition)
+            .bind::<Double, _>(length)
+            .execute(conn)
+        })
+        .await
     }
 
     async fn complete(&self, claim: Claim) -> Result<(), JobStoreError> {
@@ -233,9 +283,105 @@ impl JobStore for PostgresJobStore {
         self.finish(claim, "failed").await
     }
 
-    fn recover(&self, _job: Job) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send {
-        std::future::ready(Ok(None))
+    /// Takes over the run whose claim expired first. The lock skips a run that somebody else is taking over, and one
+    /// whose holder is in a transaction, which was let in before the claim expired.
+    async fn recover(&self, job: Job) -> Result<Option<Claim>, JobStoreError> {
+        let (owner, length) = (self.owner.to_string(), self.times.length.as_secs_f64());
+        let taken = self
+            .transaction(move |conn| {
+                sql_query(
+                    "WITH expired AS MATERIALIZED (
+                         SELECT occurrence, partition, owner FROM job_runs
+                          WHERE job = $1 AND outcome IS NULL AND lease_expires_at <= clock_timestamp()
+                          ORDER BY lease_expires_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+                     UPDATE job_runs AS run
+                        SET owner = $2::uuid, generation = run.generation + 1, claimed_at = clock_timestamp(),
+                            lease_expires_at = clock_timestamp() + make_interval(secs => $3)
+                       FROM expired
+                      WHERE run.job = $1 AND run.occurrence = expired.occurrence
+                        AND run.partition IS NOT DISTINCT FROM expired.partition
+                     RETURNING run.occurrence, run.partition, run.generation, expired.owner::text AS previous_owner",
+                )
+                .bind::<Text, _>(job.key())
+                .bind::<Text, _>(owner)
+                .bind::<Double, _>(length)
+                .get_result::<Taken>(conn)
+                .optional()
+            })
+            .await?;
+        Ok(taken.map(|taken| {
+            info!(
+                "Taking over scheduled job {job:?} of {} from process {} as generation {}",
+                taken.occurrence, taken.previous_owner, taken.generation
+            );
+            Claim {
+                run: Run {
+                    job,
+                    occurrence: taken.occurrence,
+                    partition: taken.partition,
+                },
+                generation: taken.generation,
+            }
+        }))
     }
+}
+
+/// The transaction was rolled back. This says whether that can pass on its own.
+fn classify(error: diesel::result::Error) -> JobStoreError {
+    if Error::auth_storage(error).get_code() == Status::ServiceUnavailable.code {
+        JobStoreError::Unavailable
+    } else {
+        JobStoreError::Failed
+    }
+}
+
+/// Lets a transaction of a handler write, if its claim is the current one and hasn't expired. The claim then can't be
+/// taken over before the transaction ends, so that what it writes is stored under this claim or not at all. The lock is
+/// one that doesn't get in the way of a renewal in the meantime.
+pub(crate) fn hold(conn: &mut DbConnInner, lease: &Lease) -> QueryResult<bool> {
+    #[cfg_attr(not(any(mysql, sqlite)), allow(irrefutable_let_patterns))]
+    let DbConnInner::Postgresql(conn) = conn else {
+        return Ok(false);
+    };
+    conn.batch_execute(IDLE_LIMIT)?;
+    lock_held(conn, lease.run(), lease.owner(), lease.generation(), "FOR KEY SHARE")
+}
+
+/// Locks the run of a claim, and tells whether this claim is the current one. The lock can take a while, so the clock is
+/// read after it, outside of the query that gets it. This is what makes a claim valid, for whatever it is used.
+fn lock_held(conn: &mut PgConnection, run: &Run, owner: Uuid, generation: i64, lock: &str) -> QueryResult<bool> {
+    #[derive(QueryableByName)]
+    struct Held {
+        #[diesel(sql_type = Bool)]
+        held: bool,
+    }
+    let held = sql_query(format!(
+        "WITH claim AS MATERIALIZED (
+             SELECT lease_expires_at FROM job_runs
+              WHERE job = $1 AND occurrence = $2 AND partition IS NOT DISTINCT FROM $3
+                AND owner = $4::uuid AND generation = $5 AND outcome IS NULL {lock})
+         SELECT lease_expires_at > clock_timestamp() AS held FROM claim"
+    ))
+    .bind::<Text, _>(run.job.key())
+    .bind::<Timestamptz, _>(run.occurrence)
+    .bind::<Nullable<Text>, _>(&run.partition)
+    .bind::<Text, _>(owner.to_string())
+    .bind::<BigInt, _>(generation)
+    .get_result::<Held>(conn)
+    .optional()?;
+    Ok(held.is_some_and(|row| row.held))
+}
+
+#[derive(QueryableByName)]
+struct Taken {
+    #[diesel(sql_type = Timestamptz)]
+    occurrence: DateTime<Utc>,
+    #[diesel(sql_type = Nullable<Text>)]
+    partition: Option<String>,
+    #[diesel(sql_type = BigInt)]
+    generation: i64,
+    #[diesel(sql_type = Text)]
+    previous_owner: String,
 }
 
 #[derive(QueryableByName)]
@@ -272,9 +418,10 @@ struct Generation {
     generation: i64,
 }
 
-fn insert_claim(conn: &mut PgConnection, run: Run, owner: Uuid) -> QueryResult<Option<Claim>> {
+fn insert_claim(conn: &mut PgConnection, run: Run, owner: Uuid, length: Duration) -> QueryResult<Option<Claim>> {
     let inserted = sql_query(
-        "INSERT INTO job_runs (job, occurrence, partition, owner) VALUES ($1, $2, $3, $4::uuid)
+        "INSERT INTO job_runs (job, occurrence, partition, owner, lease_expires_at)
+         VALUES ($1, $2, $3, $4::uuid, clock_timestamp() + make_interval(secs => $5))
          ON CONFLICT (job, occurrence, (partition IS NULL), (COALESCE(partition, ''))) DO NOTHING
          RETURNING generation",
     )
@@ -282,6 +429,7 @@ fn insert_claim(conn: &mut PgConnection, run: Run, owner: Uuid) -> QueryResult<O
     .bind::<Timestamptz, _>(run.occurrence)
     .bind::<Nullable<Text>, _>(&run.partition)
     .bind::<Text, _>(owner.to_string())
+    .bind::<Double, _>(length.as_secs_f64())
     .get_result::<Generation>(conn)
     .optional()?;
     Ok(inserted.map(|inserted| Claim {

@@ -555,10 +555,15 @@ impl SendOTP {
     pub async fn delete_expired(pool: DbPool) -> EmptyResult {
         debug!("Purging expired sends_otp");
         if let Ok(conn) = pool.get().await {
-            conn.run(move |conn| {
-                diesel::delete(sends_otp::table.filter(sends_otp::expiration_date.lt(crate::jobs::now().naive_utc())))
+            conn.leased(async || {
+                conn.run(move |conn| {
+                    diesel::delete(
+                        sends_otp::table.filter(sends_otp::expiration_date.lt(crate::jobs::now().naive_utc())),
+                    )
                     .execute(conn)
                     .map_res("Error deleting expired Sends OTP")
+                })
+                .await
             })
             .await
         } else {

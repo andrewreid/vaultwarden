@@ -116,7 +116,8 @@ locally. A store that retries does, so JOB-05 has to make those handlers return 
 
 | `JobStoreError` | Meaning | What the holder or caller does |
 |---|---|---|
-| `Unavailable` | Nothing was done | No new run. A claim lasts until the time that it had |
+| `Unavailable` | Nothing was done, and it may work later | No new run. A claim lasts until the time that it had |
+| `Failed` | Nothing was done, and it isn't an outage. Added by [JOB-04](JOB-04-leases.md) | The same |
 | `Stale` | The claim isn't current | Stop: no more durable work, and nothing sent |
 | `Ambiguous` | It may have been done or not | After `claim`: don't run. If it was granted, it expires and is recovered. After `renew`: count from the last renewal that is known to have worked. After `complete` or `fail`: leave it, as the run may be recovered and done again |
 
@@ -235,7 +236,8 @@ evaluations of jobs and 13,200 runs agreed, over three days of all default sched
     of a claim whose grant was ambiguous when the store declares `Fenced`.
   - `Job` has no persisted name yet. Give each one that doesn't change when the code does.
   - Handlers still go by the clock of the process, see JOB-01. `jobs::now()` is the one place to change that.
-- **JOB-04**: the check inside the transactions of the handlers, and the stop at 50 s.
+- **JOB-04**: the check inside the transactions of the handlers, and the stop at 50 s. Done, see
+  [JOB-04](JOB-04-leases.md). Handlers are now called with the lease of their run, which is `None` for the local store.
 - **JOB-05**
   - Eight handlers report success even when they have logged a failure. Retries need outcomes with types.
   - The order of the jobs can't enforce that timeouts are evaluated before reminders. It only orders their dispatch, and
