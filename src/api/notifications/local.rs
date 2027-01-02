@@ -13,14 +13,18 @@ use super::{
 
 const DELIVERY_LOG_TARGET: &str = "vaultwarden::api::notifications";
 
-pub(super) struct LocalNotificationBus<'a> {
+pub(crate) struct LocalNotificationBus<'a> {
     pub(super) users: &'a WebSocketUsers,
     pub(super) anonymous: &'a AnonymousWebSocketSubscriptions,
 }
 
+impl LocalNotificationBus<'_> {
+    pub(crate) const CAPABILITIES: &'static [crate::provider::Capability] = &[];
+}
+
 impl NotificationBus for LocalNotificationBus<'_> {
     fn capabilities(&self) -> &'static [crate::provider::Capability] {
-        &[]
+        Self::CAPABILITIES
     }
 
     fn publish(&self, envelope: NotificationEnvelope<'_>) {

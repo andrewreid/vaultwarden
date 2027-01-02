@@ -45,9 +45,13 @@ export class WriterPair {
 
     async promote() {
         // Before promotion, no committed WAL may be left waiting for replay. synchronous_commit=on confirms flush,
-        // not replay, so wait for replay explicitly as well.
+        // not replay, so wait for replay explicitly as well. A killed primary can leave the first part of a record that no
+        // commit waited for, so the two never become equal. Without a receiver, recovery only pauses between its looks for
+        // more WAL once it has replayed every whole record.
         await until("standby has replayed its received WAL", async () => await this.sql(5433,
-            "SELECT pg_last_wal_replay_lsn() = pg_last_wal_receive_lsn()") === "t");
+            `SELECT pg_last_wal_replay_lsn() = pg_last_wal_receive_lsn() OR (NOT EXISTS (SELECT FROM pg_stat_wal_receiver)
+                AND EXISTS (SELECT FROM pg_stat_activity WHERE backend_type = 'startup'
+                    AND wait_event = 'RecoveryRetrieveRetryInterval'))`) === "t");
         await this.postgres(`pg_ctl -D ${standby} -w promote`);
         await this.sql(5433, "ALTER SYSTEM SET synchronous_standby_names = ''");
         await this.sql(5433, "SELECT pg_reload_conf()");

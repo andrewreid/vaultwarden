@@ -82,7 +82,9 @@ async fn main() -> Result<(), Error> {
 
     check_data_folder().await;
     auth::initialize_keys().await.unwrap_or_else(|e| {
-        error!("Error creating/reading private key '{}'\n{e:?}\nExiting Vaultwarden!", CONFIG.private_rsa_key());
+        let path = CONFIG.private_rsa_key();
+        let (path, e) = (provider::path_label("rsa_key_filename", &path), provider::error_label(&e));
+        error!("Error creating/reading private key '{path}'\n{e}\nExiting Vaultwarden!");
         exit(1);
     });
     check_web_vault();
@@ -90,6 +92,7 @@ async fn main() -> Result<(), Error> {
     create_dir(&CONFIG.tmp_folder(), "tmp folder");
 
     let pool = create_db_pool().await;
+    provider::announce();
     jobs::schedule_jobs(pool.clone());
     // Where several servers can share the database, `create_db_pool` has done this already
     if !db::ACTIVE_DB_TYPE.get().is_some_and(db::DbConnType::serializes_migrations) {
@@ -134,6 +137,7 @@ fn parse_args() {
         exit(0);
     } else if pargs.contains(["-v", "--version"]) {
         config::SKIP_CONFIG_VALIDATION.store(true, Ordering::Relaxed);
+        provider::OFFLINE_COMMAND.store(true, Ordering::Relaxed);
         let web_vault_version = util::get_active_web_release();
         println!("Vaultwarden {version}");
         println!("Web-Vault {web_vault_version}");
@@ -190,6 +194,7 @@ fn parse_args() {
                 exit(1);
             }
         } else if command == "backup" {
+            provider::OFFLINE_COMMAND.store(true, Ordering::Relaxed);
             match db::backup_sqlite() {
                 Ok(f) => {
                     println!("Backup to '{f}' was successful");
@@ -231,9 +236,7 @@ fn launch_info() {
 }
 
 fn init_logging() -> Result<log::LevelFilter, Error> {
-    let levels = log::LevelFilter::iter().map(|lvl| lvl.as_str().to_lowercase()).collect::<Vec<String>>().join("|");
-    let log_level_rgx_str = format!("^({levels})((,[^,=]+=({levels}))*)$");
-    let log_level_rgx = regex::Regex::new(&log_level_rgx_str)?;
+    let log_level_rgx = config::log_level_format()?;
     let config_str = CONFIG.log_level().to_lowercase();
 
     let (level, levels_override) = if let Some(caps) = log_level_rgx.captures(&config_str) {
@@ -445,16 +448,19 @@ async fn check_data_folder() {
     let data_folder = &CONFIG.data_folder();
 
     if data_folder.starts_with("s3://") {
+        let label = provider::path_label("DATA_FOLDER", data_folder);
         if let Err(e) = CONFIG
             .opendal_operator_for_path_type(&PathType::Data)
             .unwrap_or_else(|e| {
-                error!("Failed to create S3 operator for data folder '{data_folder}': {e:?}");
+                let e = provider::error_label(&e);
+                error!("Failed to create S3 operator for data folder '{label}': {e}");
                 exit(1);
             })
             .check()
             .await
         {
-            error!("Could not access S3 data folder '{data_folder}': {e:?}");
+            let e = provider::error_label(&e);
+            error!("Could not access S3 data folder '{label}': {e}");
             exit(1);
         }
 
@@ -549,7 +555,10 @@ fn convert_credentials(conn: &mut db::DbConnInner) {
 }
 
 async fn create_db_pool() -> db::DbPool {
-    let connect = || db::DbPool::from_config(convert_credentials, db::bootstrap::Incompatible::Warn);
+    let connect = || match &provider::selection().independent {
+        Some(independent) => db::DbPool::open_deployment(&independent.database, &independent.deployment_id),
+        None => db::DbPool::from_config(convert_credentials, db::bootstrap::Incompatible::Warn),
+    };
     match util::retry_db(connect, CONFIG.db_connection_retries()).await {
         Ok(p) => p,
         Err(e) => {

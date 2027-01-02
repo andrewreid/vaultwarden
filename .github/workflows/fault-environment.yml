@@ -67,6 +67,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: node --test tools/fault-environment/iam04.test.mjs
 
+      - name: Managed startup
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: node --test tools/fault-environment/cfg-05.test.mjs
+
       - name: Loopback S3
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:

@@ -38,7 +38,7 @@ mod postgres;
 #[cfg(test)]
 mod tests;
 
-use local::LocalNotificationBus;
+pub(crate) use local::LocalNotificationBus;
 
 const ENVELOPE_VERSION: u16 = 1;
 

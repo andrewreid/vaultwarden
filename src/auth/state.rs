@@ -152,9 +152,13 @@ pub(crate) fn store(conn: &DbConn) -> SqlAuthenticationStateStore<'_> {
     }
 }
 
+impl SqlAuthenticationStateStore<'_> {
+    pub(crate) const CAPABILITIES: &'static [Capability] = &[];
+}
+
 impl AuthenticationStateStore for SqlAuthenticationStateStore<'_> {
     fn capabilities(&self) -> &'static [Capability] {
-        &[]
+        Self::CAPABILITIES
     }
 
     async fn save_sso(&self, sso_auth: &SsoAuth) -> EmptyResult {
