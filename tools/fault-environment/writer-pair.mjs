@@ -31,12 +31,16 @@ export class WriterPair {
     }
 
     async stopPrimary(crash = false) {
+        const sessions = await this.sql(5432,
+            "SELECT coalesce(string_agg(pid::text, ','), '') FROM pg_stat_activity WHERE application_name IN ('vw-A','vw-B')");
+        const pids = sessions ? sessions.split(",").map(Number) : [];
         if (crash) {
             await this.root('kill -KILL "$(head -1 "$PGDATA/postmaster.pid")"');
         } else {
             await this.postgres(`pg_ctl -D ${primary} -m fast -w stop`);
         }
-        this.db.event("old-writer-fenced", { mode: crash ? "SIGKILL" : "fast-shutdown" });
+        await this.db.backendsExited(pids);
+        this.db.event("old-writer-fenced", { mode: crash ? "SIGKILL" : "fast-shutdown", appSessions: pids.length });
     }
 
     async promote() {
