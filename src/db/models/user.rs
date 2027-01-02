@@ -157,6 +157,11 @@ pub struct LockedAccount {
     pub updated_at: NaiveDateTime,
     pub akey: String,
     pub private_key: Option<String>,
+    pub public_key: Option<String>,
+    pub key_id: Option<KeyId>,
+    pub signed_public_key: Option<String>,
+    pub security_state: Option<String>,
+    pub security_version: Option<i32>,
     pub v2_upgrade_token: Option<String>,
 }
 
@@ -549,15 +554,16 @@ impl User {
     /// was read, and saving the copy would bring the previous keys back. The rotation itself uses
     /// [`Self::save_rotated`].
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        self.save_over(self.private_key.clone(), conn).await
+        self.save_over(self.private_key.clone(), false, conn).await
     }
 
-    /// [`Self::save`] with new keys, for an account that still has the private key `previous`.
+    /// [`Self::save`] with new keys, for an account that still has the private key `previous`, after
+    /// [`Self::lock_for_rotation`].
     pub async fn save_rotated(&mut self, previous: Option<String>, conn: &DbConn) -> EmptyResult {
-        self.save_over(previous, conn).await
+        self.save_over(previous, true, conn).await
     }
 
-    async fn save_over(&mut self, previous: Option<String>, conn: &DbConn) -> EmptyResult {
+    async fn save_over(&mut self, previous: Option<String>, is_rotation: bool, conn: &DbConn) -> EmptyResult {
         if !crate::util::is_valid_email(&self.email) {
             err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
         }
@@ -565,6 +571,9 @@ impl User {
         let now = Utc::now().naive_utc();
         self.updated_at = now;
         let user = &*self;
+        // The other databases lock the account before anything else
+        #[cfg(not(postgresql))]
+        let _ = is_rotation;
         let unrotated = users::private_key.is_null().or(users::private_key.eq(previous));
         // The revision that it was saved with, where the database returns it, or `None` if the keys were replaced
         let saved: Option<Option<NaiveDateTime>> = db_run! { conn:
@@ -590,14 +599,25 @@ impl User {
                     .map_res("Error saving user")
             }
             postgresql {
-                let upsert = diesel::insert_into(users::table)
-                    .values(user)
-                    .on_conflict(users::uuid)
-                    .do_update()
-                    .set((user, users::updated_at.eq(postgresql_revision_at!(now))));
-                diesel::query_dsl::methods::FilterDsl::filter(upsert, unrotated)
-                    .returning(users::updated_at)
-                    .get_result(conn)
+                let changes = (user, users::updated_at.eq(postgresql_revision_at!(now)));
+                let revision = if is_rotation {
+                    // An upsert waits for whoever has added a row that refers to the account, as its `SET` has the email,
+                    // which is unique. An update only does when the email really changes.
+                    diesel::update(users::table.find(&user.uuid).filter(unrotated))
+                        .set(changes)
+                        .returning(users::updated_at)
+                        .get_result(conn)
+                } else {
+                    let upsert = diesel::insert_into(users::table)
+                        .values(user)
+                        .on_conflict(users::uuid)
+                        .do_update()
+                        .set(changes);
+                    diesel::query_dsl::methods::FilterDsl::filter(upsert, unrotated)
+                        .returning(users::updated_at)
+                        .get_result(conn)
+                };
+                revision
                     .optional()
                     .map(|revision| revision.map(Some))
                     .map_res("Error saving user")
@@ -633,50 +653,63 @@ impl User {
     }
 
     /// Lock the account in a transaction. Nobody else can revise it until that ends, and what is read after this is what
-    /// the last change left. Take it before any write to the devices of the user.
+    /// the last change left. Take it before any write to the devices of the user. On PostgreSQL it has to be the first
+    /// lock of the transaction, which then can't write anything but the account and what belongs to it alone, such as its
+    /// devices and passkeys: others lock the items first and the account last.
     pub async fn lock(uuid: &UserId, conn: &DbConn) -> ApiResult<LockedAccount> {
+        Self::lock_account(uuid, false, conn).await
+    }
+
+    /// [`Self::lock`] for a key rotation, which goes on to write the items of the user. On PostgreSQL it locks all of them
+    /// before the account, in the order that is in docs/ha/DB-05-atomic-key-rotation.md. MySQL locks the account first
+    /// everywhere, and SQLite has one writer.
+    pub async fn lock_for_rotation(uuid: &UserId, conn: &DbConn) -> ApiResult<LockedAccount> {
+        Self::lock_account(uuid, true, conn).await
+    }
+
+    async fn lock_account(uuid: &UserId, is_rotation: bool, conn: &DbConn) -> ApiResult<LockedAccount> {
         macro_rules! account {
             () => {
                 users::table.find(uuid).select(LockedAccount::as_select())
             };
         }
+        #[cfg(not(postgresql))]
+        let _ = is_rotation;
         let account: QueryResult<Option<LockedAccount>> = db_run! { conn:
-            // Saving the user later takes this lock as well. With a weaker one now, that would have to wait for whoever has
-            // added a row that refers to the account, who in turn waits to revise the account.
-            postgresql, mysql { account!().for_update().first(conn).optional() }
+            postgresql {
+                if is_rotation {
+                    for rows in [
+                        "users_organizations WHERE user_uuid = $1 ORDER BY uuid",
+                        "ciphers WHERE user_uuid = $1 ORDER BY uuid",
+                        "attachments WHERE cipher_uuid IN \
+                         (SELECT uuid FROM ciphers WHERE user_uuid = $1 AND organization_uuid IS NULL) ORDER BY id",
+                        "folders WHERE user_uuid = $1 ORDER BY uuid",
+                        "sends WHERE user_uuid = $1 ORDER BY uuid",
+                        "emergency_access WHERE grantor_uuid = $1 ORDER BY uuid",
+                    ] {
+                        diesel::sql_query(format!("SELECT 1 FROM {rows} FOR NO KEY UPDATE"))
+                            .bind::<diesel::sql_types::Text, _>(uuid)
+                            .execute(conn)?;
+                    }
+                    // Whoever has added a row that refers to the account holds a share lock on it, and may wait for one of
+                    // the rows above. This lock doesn't wait for that, unlike `FOR UPDATE`.
+                    account!().for_no_key_update().first(conn).optional()
+                } else {
+                    // Saving the user later takes this lock as well, see `save_over()`. With a weaker one now, that would
+                    // have to wait for whoever has added a row that refers to the account, who in turn waits to revise it.
+                    account!().for_update().first(conn).optional()
+                }
+            }
+            mysql { account!().for_update().first(conn).optional() }
             // The transaction already has the writer lock
             sqlite { account!().first(conn).optional() }
         };
         account.map_err(Error::auth_storage)?.ok_or_else(Self::stale_key_error)
     }
 
-    /// [`Self::lock`] for a key rotation, which goes on to write the items of the user. Other writers on PostgreSQL lock
-    /// the item first and the account last, so this does too. MySQL locks the account first everywhere, and SQLite has
-    /// one writer.
-    pub async fn lock_for_rotation(uuid: &UserId, conn: &DbConn) -> ApiResult<LockedAccount> {
-        let () = db_run! { conn:
-            postgresql {
-                for (table, owner) in [
-                    ("ciphers", "user_uuid"),
-                    ("folders", "user_uuid"),
-                    ("sends", "user_uuid"),
-                    ("emergency_access", "grantor_uuid"),
-                    ("users_organizations", "user_uuid"),
-                ] {
-                    diesel::sql_query(format!("SELECT 1 FROM {table} WHERE {owner} = $1 ORDER BY uuid FOR NO KEY UPDATE"))
-                        .bind::<diesel::sql_types::Text, _>(uuid)
-                        .execute(conn)
-                        .map_err(Error::auth_storage)?;
-                }
-                ApiResult::Ok(())
-            }
-            mysql, sqlite { let _ = (conn, uuid); ApiResult::Ok(()) }
-        }?;
-        Self::lock(uuid, conn).await
-    }
-
-    /// Runs `operation`, which stores a copy of the user key or something under it outside the vault, in a transaction
-    /// that a key rotation can't overlap with. Refused if one has replaced the user key since the request authenticated.
+    /// Runs `operation`, which stores something that depends on the user key, in a transaction that a key rotation can't
+    /// overlap with. Refused if one has replaced the user key since the request authenticated. For what a rotation has to
+    /// encrypt again see [`Self::replace_key_copy`].
     pub async fn with_current_key<F, Fut, T>(uuid: &UserId, conn: &DbConn, operation: F) -> ApiResult<T>
     where
         F: FnOnce() -> Fut,
@@ -691,6 +724,22 @@ impl User {
                 return Err(Self::stale_key_error());
             }
             operation().await
+        })
+        .await
+    }
+
+    /// [`Self::with_current_key`] for a copy of the user key that isn't part of the vault, or the key pair that it is
+    /// for. This revises the account. A rotation that has authenticated before was made for the previous key pair, and
+    /// notices that it is another one by the revision.
+    pub async fn replace_key_copy<F, Fut, T>(uuid: &UserId, conn: &DbConn, operation: F) -> ApiResult<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ApiResult<T>>,
+    {
+        Self::with_current_key(uuid, conn, async || {
+            let value = operation().await?;
+            Self::try_update_uuid_revision(uuid, conn).await?;
+            Ok(value)
         })
         .await
     }

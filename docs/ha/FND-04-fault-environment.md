@@ -169,7 +169,7 @@ baseline extensions.
 | DB-07 and LAB-01 | Persist the received acknowledgement before collecting its SQL witness. If PostgreSQL dies in between today, the missing response record makes the outcome unverified. |
 | DB-06 | Creating a cipher is several autocommit statements. After the row commits, a database failure still answers HTTP 400, and the change notification is not sent. Revision updates retry for about 4.5 seconds each on the lost connection before the reply. |
 | DB-06 | Key cipher history by cipher ID. The current name marker cannot follow a rename, and the ledger has no trash or restore operation model. |
-| DB-05 | Check the full intended state when a registration or login response is ambiguous. Those probes currently establish row presence. |
+| IAM-05 | Check the full intended state when a registration or login response is ambiguous. Those probes currently establish row presence. |
 | JOB-04 | The deletion probe of these drills checks the cipher SQL row. The [FIL-02](FIL-02-shared-storage.md) suite also checks attachment rows and bytes. |
 
 LAB-01 can move the replicas, clients and dependencies into separate network namespaces or hosts, add a proxy

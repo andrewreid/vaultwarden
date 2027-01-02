@@ -8,6 +8,7 @@ import { collectionsOf, createOrganization, join } from "./through-proxy.mjs";
 
 const ORG_KEYS = 6;
 const LOG_OUT = 11;
+const PASSWORD_CHANGED = 1001;
 const USER_REMOVED = 1503;
 const NEW_PASSWORD = Buffer.from("another synthetic hash").toString("base64");
 const event = (message) => message[4][0];
@@ -48,6 +49,7 @@ export function refusal(dialect, { table, operation, column = "uuid", value }) {
 export async function exerciseCommitOrder(t, { origin, listeners, refuse }) {
     const recorder = new Recorder(origin);
     const secret = { masterPasswordHash: PASSWORD_HASH };
+    const eventRange = new URLSearchParams({ start: recorder.inOneWeek.toISOString().replace(/^\d+/, "2000"), end: recorder.inOneWeek.toISOString() });
     const revisionOf = (device) => device.ok("GET", "/api/accounts/revision-date");
 
     async function connect(t, { token }) {
@@ -108,8 +110,15 @@ export async function exerciseCommitOrder(t, { origin, listeners, refuse }) {
 
     {
         const { device, id } = await account("password");
+        const { id: orgId } = await createOrganization(device);
         await announcesOnce("password change", {
             device, refused: userRow(id), type: LOG_OUT, context: device.id,
+            async logged() {
+                const path = `/api/organizations/${orgId}/events?${eventRange}`;
+                // The change ends this session as well
+                if ((await device.call("GET", path)).status === 401) assert.equal((await device.login(NEW_PASSWORD)).status, 200);
+                return (await device.ok("GET", path)).data.filter(({ type }) => type === PASSWORD_CHANGED).length;
+            },
             run: () => device.call("POST", "/api/accounts/password", {
                 ...secret, newMasterPasswordHash: NEW_PASSWORD, key: encrypted("password key"),
             }),
@@ -160,8 +169,7 @@ export async function exerciseCommitOrder(t, { origin, listeners, refuse }) {
     await announcesOnce("member removal", {
         device: member, refused: memberRow("DELETE"), type: ORG_KEYS,
         async logged() {
-            const range = new URLSearchParams({ start: recorder.inOneWeek.toISOString().replace(/^\d+/, "2000"), end: recorder.inOneWeek.toISOString() });
-            const { data } = await owner.ok("GET", `/api/organizations/${org.id}/events?${range}`);
+            const { data } = await owner.ok("GET", `/api/organizations/${org.id}/events?${eventRange}`);
             return data.filter((event) => event.type === USER_REMOVED && event.organizationUserId === membership).length;
         },
         run: () => owner.call("DELETE", `/api/organizations/${org.id}/users/${membership}`),

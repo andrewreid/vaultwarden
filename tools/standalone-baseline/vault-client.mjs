@@ -116,6 +116,7 @@ export class Vault {
         // A trusted device, a passkey, an emergency contact and an organization, which all have the user key
         this.deviceKey = newKey();
         this.deviceKeys = keyPair();
+        this.isTrusted = true;
         await device.ok("PUT", `/api/devices/${device.id}/keys`, this.trust(userKey));
         this.passkeyKeys = keyPair();
         await this.#addPasskey();
@@ -221,12 +222,40 @@ export class Vault {
     }
 
     // What a trusted device has: the user key for the key pair of the device
-    trust(key) {
+    trust(key, { deviceKey, deviceKeys } = this) {
         return {
-            encryptedUserKey: share(this.deviceKeys.public, key),
-            encryptedPublicKey: seal(key, this.deviceKeys.public),
-            encryptedPrivateKey: seal(this.deviceKey, this.deviceKeys.private),
+            encryptedUserKey: share(deviceKeys.public, key),
+            encryptedPublicKey: seal(key, deviceKeys.public),
+            encryptedPrivateKey: seal(deviceKey, deviceKeys.private),
         };
+    }
+
+    // A request that trusts the device again, with another key pair
+    trustAgain(device) {
+        const next = { deviceKey: newKey(), deviceKeys: keyPair(), isTrusted: true };
+        const body = this.trust(this.userKey, next);
+        return Object.assign(
+            () => device.call("PUT", `/api/devices/${this.device.id}/keys`, body, { token: this.device.token }),
+            { done: () => void Object.assign(this, next) },
+        );
+    }
+
+    untrust(device) {
+        return Object.assign(
+            () => device.call("POST", "/api/devices/untrust", { devices: [this.device.id] }),
+            { done: () => void (this.isTrusted = false) },
+        );
+    }
+
+    // A change of the membership by the owner of the organization, which gives access to its collection
+    async memberChange() {
+        const { data: [{ id }] } = await this.owner.device.ok("GET", `/api/organizations/${this.organizationId}/collections`);
+        const body = {
+            ...{ type: 2, groups: [], permissions: {} },
+            collections: [{ id, readOnly: false, hidePasswords: false, manage: false }],
+        };
+        const path = `/api/organizations/${this.organizationId}/users/${this.membershipId}`;
+        return Object.assign((device = this.owner.device) => device.call("PUT", path, body), { collectionId: id });
     }
 
     // The administrators of the organization can recover the account
@@ -236,8 +265,10 @@ export class Vault {
         });
     }
 
-    sync(device = this.device) {
-        return device.ok("GET", "/api/sync?excludeDomains=true");
+    // Without the items of organizations, which are under the key of those
+    async sync(device = this.device) {
+        const { ciphers, ...rest } = await device.ok("GET", "/api/sync?excludeDomains=true");
+        return { ...rest, ciphers: ciphers.filter(({ organizationId }) => !organizationId) };
     }
 
     async itemNamed(name, device) {
@@ -273,7 +304,7 @@ export class Vault {
                 sends: sends.map(({ id, key, name, text, deletionDate }) => ({
                     ...{ id, type: 0, authType: 2, disabled: false, deletionDate, key: again(key), name, text },
                 })),
-                ciphers: ciphers.filter((c) => !c.organizationId).map(rotatedCipher),
+                ciphers: ciphers.map(rotatedCipher),
             },
             unlockData: {
                 emergencyAccessUnlockData: [
@@ -289,7 +320,7 @@ export class Vault {
                     ...{ id: this.passkeyId, encryptedUserKey: share(this.passkeyKeys.public, next) },
                     encryptedPublicKey: seal(next, this.passkeyKeys.public),
                 }],
-                deviceKeyUnlockData: [{ deviceId: this.device.id, ...this.trust(next) }],
+                deviceKeyUnlockData: this.isTrusted ? [{ deviceId: this.device.id, ...this.trust(next) }] : [],
                 v2UpgradeToken: null,
             },
             privateKey: seal(next, this.keys.private, type),
@@ -380,17 +411,37 @@ export class Vault {
         return share(this.contactKeys.public, this.userKey);
     }
 
-    // A request that replaces the keys of the passkey, once the passkey has confirmed it
+    // A request that replaces the keys of the passkey with another pair, once the passkey has confirmed it
     async passkeyUpdate(device) {
+        const passkeyKeys = keyPair();
         const secret = { masterPasswordHash: this.masterPasswordHash };
         const { options, token } = await device.ok("POST", "/api/webauthn/assertion-options", secret);
         const body = {
             ...{ token, deviceResponse: this.authenticator.sign(options) },
-            encryptedUserKey: share(this.passkeyKeys.public, this.userKey),
-            encryptedPublicKey: seal(this.userKey, this.passkeyKeys.public),
-            encryptedPrivateKey: seal(newKey(), this.passkeyKeys.private),
+            encryptedUserKey: share(passkeyKeys.public, this.userKey),
+            encryptedPublicKey: seal(this.userKey, passkeyKeys.public),
+            encryptedPrivateKey: seal(newKey(), passkeyKeys.private),
         };
-        return () => device.call("PUT", "/api/webauthn", body);
+        return Object.assign(() => device.call("PUT", "/api/webauthn", body), { done: () => void (this.passkeyKeys = passkeyKeys) });
+    }
+
+    // A device without a session asks for the user key, and the request of `device` that approves it. `received()` is what
+    // the one that asked gets.
+    async approval(device) {
+        const { public: publicKey, private: privateKey } = keyPair();
+        const accessCode = "synthetic code";
+        const asks = (method, path, json) => this.recorder.call("requester", method, `/api/auth-requests${path}`, { json });
+        const { status, body } = await asks("POST", "", {
+            ...{ email: this.email, deviceIdentifier: this.device.id, publicKey, accessCode, type: 0 },
+        });
+        assert.equal(status, 200);
+        const answer = { deviceIdentifier: device.id, key: share(publicKey, this.userKey), masterPasswordHash: null, requestApproved: true };
+        return Object.assign(() => device.call("PUT", `/api/auth-requests/${body.id}`, answer), {
+            received: async () => {
+                const { body: response } = await asks("GET", `/${body.id}/response?code=${encodeURIComponent(accessCode)}`);
+                return { approved: response.requestApproved, userKey: response.key && unshare(privateKey, response.key).toString("hex") };
+            },
+        });
     }
 
     // The content of the vault as a client finds it that only has one of `passwords`. Everything has to open with the
@@ -423,8 +474,13 @@ export class Vault {
         }
 
         const shared = await this.#sharedKeys();
-        isUserKey("the trusted device", open(this.deviceKey, shared["device private key"]), shared["device user key"]);
-        assert.equal(opens("the device public key", () => text(userKey, shared["device public key"])), this.deviceKeys.public);
+        if (this.isTrusted) {
+            const privateKey = opens("the private key of the device", () => open(this.deviceKey, shared["device private key"]));
+            isUserKey("the trusted device", privateKey, shared["device user key"]);
+            assert.equal(opens("the device public key", () => text(userKey, shared["device public key"])), this.deviceKeys.public);
+        } else {
+            for (const kind of ["user", "public", "private"]) assert.equal(shared[`device ${kind} key`], "", "the device is trusted");
+        }
         isUserKey("the passkey", this.passkeyKeys.private, shared["passkey user key"]);
         assert.equal(opens("the passkey public key", () => text(userKey, shared["passkey public key"])), this.passkeyKeys.public);
         isUserKey("the emergency contact", this.contactKeys.private, shared["contact"]);

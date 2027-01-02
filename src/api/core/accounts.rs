@@ -27,8 +27,8 @@ use crate::{
         models::{
             Attachment, AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceType,
             DeviceWithAuthRequest, EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation, KeyId,
-            Membership, MembershipId, OrgPolicy, OrgPolicyType, Organization, OrganizationId, Send, SendId,
-            SignatureAlgorithm, SsoUser, User, UserId, UserKdfType, UserSignatureKeyPair, WebauthnCredential,
+            LockedAccount, Membership, MembershipId, OrgPolicy, OrgPolicyType, Organization, OrganizationId, Send,
+            SendId, SignatureAlgorithm, SsoUser, User, UserId, UserKdfType, UserSignatureKeyPair, WebauthnCredential,
         },
     },
     error::Error,
@@ -1050,8 +1050,6 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
         err!("Invalid password")
     }
 
-    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-
     let (new_master_password_hash, new_key) =
         if let (Some(unlock_data), Some(authentication_data)) = (data.unlock_data, data.authentication_data) {
             if authentication_data.kdf != unlock_data.kdf {
@@ -1092,6 +1090,8 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
     .await?;
 
     save_and_end_sessions(&mut user, &conn).await?;
+
+    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
@@ -1787,9 +1787,13 @@ async fn rotate_stored_data(
     let stored = User::lock_for_rotation(&user.uuid, conn).await?;
 
     // The same request again, as the client didn't get the answer to the first: there is nothing left to do but to tell
-    // the other sessions. Encrypting gives another result every time, so no other rotation has these keys.
+    // the other sessions. Encrypting gives another result every time, so no other rotation has these keys. Items aren't
+    // compared, as they may have been changed since, with the new key.
     let is_same_private_key = stored.private_key.as_ref() == Some(&data.account_keys.private_key);
     if is_same_private_key && stored.akey == data.wrapped_user_key {
+        if !is_rotation_stored(&data, &user.uuid, &stored, conn).await? {
+            return Err(User::stale_key_error());
+        }
         user.v2_upgrade_token = stored.v2_upgrade_token;
         return Ok(());
     }
@@ -1971,6 +1975,37 @@ async fn rotate_stored_data(
     }
     data.account_keys.save_signature_key_pair(&user.uuid, conn).await?;
     user.save_rotated(previous_private_key, conn).await
+}
+
+/// Whether the account has all the keys of this rotation, and not only the two that identify it.
+async fn is_rotation_stored(
+    data: &RotateData,
+    user_id: &UserId,
+    stored: &LockedAccount,
+    conn: &DbConn,
+) -> ApiResult<bool> {
+    let upgrade_token = data.unlock_data.v2_upgrade_token.as_ref().map(serde_json::to_string).transpose()?;
+    // A rotation of an account on v2 drops the token
+    if stored.v2_upgrade_token.is_some() && stored.v2_upgrade_token != upgrade_token {
+        return Ok(false);
+    }
+    let keys = &data.account_keys;
+    let v2 = keys.v2.as_ref();
+    // A client that sends no key id can have reported it since
+    let is_account_stored = (data.new_user_key_id.is_none() || stored.key_id == data.new_user_key_id)
+        && stored.public_key.as_ref() == Some(&keys.public_key)
+        && stored.signed_public_key.as_ref() == v2.map(|v2| &v2.signed_public_key)
+        && stored.security_state.as_ref() == v2.map(|v2| &v2.security_state)
+        && stored.security_version == v2.map(|v2| v2.security_version);
+    let (true, Some(v2)) = (is_account_stored, v2) else {
+        return Ok(is_account_stored);
+    };
+    let key_pair = UserSignatureKeyPair::try_find_by_user(user_id, conn).await.map_err(Error::auth_storage)?;
+    Ok(key_pair.is_some_and(|key_pair| {
+        key_pair.signature_algorithm == v2.signature_algorithm as i32
+            && key_pair.signing_key == v2.signing_key
+            && key_pair.verifying_key == v2.verifying_key
+    }))
 }
 
 /// Rotates the keys without changing the master password; like upstream, the session is the only proof.
@@ -2570,7 +2605,7 @@ async fn post_device_lost_trust(headers: Headers, conn: DbConn) -> EmptyResult {
 
     // Still ensure that it's the case.
     if device.lost_trust() {
-        device.save_trust(&conn).await?;
+        User::replace_key_copy(&headers.user.uuid, &conn, async || device.save_trust(&conn).await).await?;
     }
 
     Ok(())
@@ -2585,9 +2620,15 @@ struct DevicesUntrusted {
 #[post("/devices/untrust", data = "<data>")]
 async fn post_devices_untrust(headers: Headers, data: Json<DevicesUntrusted>, conn: DbConn) -> EmptyResult {
     let untrusted = data.into_inner();
-    if !untrusted.devices.is_empty() {
+    if untrusted.devices.is_empty() {
+        return Ok(());
+    }
+
+    // A key rotation at the same time would otherwise save the keys again that it has read before
+    User::replace_key_copy(&headers.user.uuid, &conn, async || {
         for device_id in untrusted.devices {
-            if let Some(mut device) = Device::find_by_uuid_and_user(&device_id, &headers.user.uuid, &conn).await {
+            let device = Device::try_find_by_uuid_and_user(&device_id, &headers.user.uuid, &conn).await;
+            if let Some(mut device) = device.map_err(Error::auth_storage)? {
                 if device.lost_trust() {
                     device.save_trust(&conn).await?;
                 }
@@ -2599,9 +2640,9 @@ async fn post_devices_untrust(headers: Headers, data: Json<DevicesUntrusted>, co
                 );
             }
         }
-    }
-
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[get("/devices/identifier/<device_id>")]
@@ -2705,7 +2746,7 @@ async fn put_device_keys(
     device.encrypted_public_key = Some(data.encrypted_public_key);
     device.encrypted_private_key = Some(data.encrypted_private_key);
     let user_id = device.user_uuid.clone();
-    User::with_current_key(&user_id, &conn, async || device.save_trust(&conn).await).await?;
+    User::replace_key_copy(&user_id, &conn, async || device.save_trust(&conn).await).await?;
 
     Ok(Json(device.to_json()))
 }
@@ -2833,7 +2874,12 @@ async fn put_auth_request(
         auth_request.enc_key = Some(data.key);
         auth_request.master_password_hash = data.master_password_hash;
         auth_request.response_device_id = Some(data.device_identifier.clone());
-        if !store.approve_auth_request(&auth_request).await? {
+        // The key is the user key, for the device that asks
+        let is_stored =
+            User::with_current_key(&headers.user.uuid, &conn, async || store.approve_auth_request(&auth_request).await)
+                .await
+                .map_err(Error::auth_storage)?;
+        if !is_stored {
             err!(answered_before)
         }
 

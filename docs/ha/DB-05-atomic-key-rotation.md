@@ -55,23 +55,67 @@ under the lock of the account:
 - **`User::save`**, which writes the whole row, keys included. It only updates a row that still has the same private key,
   and a rotation states which one it replaces. Without this, a change of the name that was read before the rotation and
   saved after would bring the old keys back.
-- **`User::with_current_key`**, for what holds a copy of the user key without revising the account: trusting a device,
-  adding a passkey and changing the keys of one.
+- **`User::with_current_key`**, for what stores the user key without being a part of the vault. That is the approval of a
+  login request by itself, and the copies below with `User::replace_key_copy`.
 
 All three answer 409, and their transaction is rolled back.
 
+The comparison covers a write that comes after the rotation. A write that comes before has to be noticed by the rotation,
+and for that it has to revise the account. Otherwise the rotation would store a copy of the key for a public key that it
+was told about earlier, next to a private key that is new. `User::replace_key_copy` does both.
+
 The copies of the user key that are in the rows of emergency contacts, memberships and devices are no longer part of
-saving such a row. A change of the membership by an administrator that was read
-before the rotation would otherwise write the old ones back. They have methods of their own: `save_with_key`, `save_with_recovery_key`, `save_trust`.
+saving such a row. A change of the membership by an administrator that was read before the rotation would otherwise write
+the old ones back. They have methods of their own: `save_with_key`, `save_with_recovery_key`, `save_trust`.
+
+These are all places that store the user key, or something that is encrypted with it:
+
+| Stored | Written by | Revises the account |
+|---|---|---|
+| `users.akey`, `private_key`, `security_state`, `v2_upgrade_token` | Registration, first password, first keys, change of the password, address or KDF, recovery, takeover | Yes, `User::save` |
+| `user_signature_key_pairs` | Registration, first password and first keys, before the account has a private key | With the save of the account that follows |
+| `ciphers`, `attachments`, `folders`, `sends` | Their own routes | Yes, since DB-04 |
+| `emergency_access.key_encrypted` | Confirming a contact, editing it | Yes, that of the grantor |
+| `users_organizations.reset_password_key`, `v2_upgrade_token` | Enrolling, accepting an invitation, withdrawing | Yes |
+| `devices.encrypted_user_key` and its key pair | Trusting a device, `untrust` and `lost-trust` | **New**, `User::replace_key_copy` |
+| `webauthn_credentials.encrypted_user_key` and its key pair | Adding a passkey, replacing its keys | **New**, `User::replace_key_copy` |
+| `auth_requests.enc_key` | Approving a login request | No. A rotation doesn't encrypt it again, so it has nothing to notice. The comparison of the key applies |
+
+Deleting a passkey doesn't revise the account. A rotation at the same time then updates no row. `organizations.private_key`
+and `users_organizations.akey` are under other keys.
 
 ### Order of the locks
 
-On PostgreSQL an edit locks its item first and the account last, when it revises it. A rotation does the same: it first
-locks the rows of the user that it is going to write, and then the account. Devices come after the account. The lock of the
-account is `FOR UPDATE`. With the weaker `FOR NO KEY UPDATE` the tests ran into deadlocks: a request that adds an item holds
-a share lock on the account because of the foreign key, and the save of the account at the end of the rotation has to wait
-for that, while the other request waits to revise the account. On MySQL and MariaDB every transaction locks the accounts
-first, as in DB-04. SQLite has one writer.
+On PostgreSQL a transaction takes its row locks in this order, and within a table by id. A rotation takes them with one
+statement per table, all before its first write.
+
+| | Rows | By a rotation |
+|---:|---|---|
+| 1 | The organization, for administrative changes | - |
+| 2 | Memberships | Those of the user, which can have a recovery key |
+| 3 | Items, and under them their attachments, folder links, favorites and archive dates | The personal items, and then their attachments |
+| 4 | Folders | All of the user |
+| 5 | Sends | All of the user |
+| 6 | Emergency access | What the user has granted |
+| 7 | The account, or several accounts | The own account, `FOR NO KEY UPDATE` |
+| 8 | What belongs to one account alone: devices, passkeys, signature keys, second factors | Written after the account is locked |
+
+The order is that of the other writers, which change a row and revise the account last, when they commit. The attachments
+have a place of their own because a session that deletes one, or corrects its size, doesn't lock the item for that in a way
+that a rotation would notice.
+
+The strength of the lock of the account matters as much as its place. Whoever adds a row that refers to the account, such as
+an item or an access right to a collection, has a share lock on the account from the foreign key. It goes on to lock other
+rows, or to revise the account. `FOR UPDATE` waits for that share lock while it holds everything that the other one needs,
+and PostgreSQL ends one of the two. `FOR NO KEY UPDATE` doesn't wait. For the same reason the rotation saves the account with
+an `UPDATE`. The upsert of `User::save` names the email among the columns that it sets, which is a unique column, so it
+takes the stronger lock even if the email stays as it is.
+
+`User::lock` still takes `FOR UPDATE`. It is for transactions that lock the account first and then only write that account
+and rows of the last kind: a change of the password, the address or the stamp, `replace_key_copy` and the approval of a
+login. They hold nothing that somebody else could wait for, and save the account with the upsert.
+
+On MySQL and MariaDB every transaction locks the accounts first, as in DB-04. SQLite has one writer. Nothing changes there.
 
 ### A lost answer
 
@@ -80,10 +124,20 @@ tells the other sessions nothing. The same goes for a client that doesn't get th
 again:
 
 - Nothing was stored: the rotation runs.
-- It was stored: the private key and the wrapped user key in the request are the stored ones. Encryption is randomized, so
-  no other rotation has them. The answer is 200, nothing is written, and the other sessions are told now.
+- It was stored: the answer is 200, nothing is written, and the logout is announced to the other sessions, **each time** that
+  the request is repeated.
 - It was stored and came with a new password: the session has ended, so the answer is 401. The client logs in with the new
   password and gets the new key.
+
+A request is a repeated one if the wrapped user key and the encrypted private key in it are the stored ones, byte by byte.
+Encryption is randomized, so no other rotation has them. All other keys of the account then have to be the stored ones as
+well: the public key, the signed public key, the security state and its version, the signature key pair with its algorithm,
+the key id if the request has one, and the upgrade token if the account has one. If one differs the answer is 409.
+
+The folders, items, Sends and the copies of the key for others in a repeated request aren't compared. What is in them is
+ignored. A client that repeats a request sends the same bytes, and the server could only compare those with what is stored
+now. Another session may have changed an item with the new key since, and then the client would be refused although its
+rotation is stored. A digest of the request would tell them apart, but needs a column and a migration on each database.
 
 ### Password, address and security stamp
 
@@ -106,7 +160,8 @@ wraps is encrypted the same way in the envelope of version 2. The server looks a
 
 | Criterion | Evidence |
 |---|---|
-| Revalidate the account version and guard concurrent edits inside the transaction | *it is refused when it does not match what is stored*: eight requests that don't match, seven of them because something changed between the client's sync and its rotation. *both write at the same time*: 18 kinds of writes by another session, each sent before and after the rotation while both wait for the account. On the database servers the other session is on a second server process. One wins, the other gets 409, and everything opens with the key that the password gives |
+| Revalidate the account version and guard concurrent edits inside the transaction | *it is refused when it does not match what is stored*: eight requests that don't match, seven of them because something changed between the client's sync and its rotation. *both write at the same time*: 20 kinds of writes by another session, each sent before and after the rotation while both wait for the account. A device and a passkey get another key pair there. On the database servers the other session is on a second server process. One wins, the other gets 409, and everything opens with the key that the password gives. An approval that comes first succeeds together with the rotation, and one that comes after is refused, without the key being stored or anybody being told |
+| Nobody waits for each other in a circle | *the rotation locks in the order of everybody* (PostgreSQL): the locking statements that the proxy sees, their order and strength, that nothing is written before them, and that the account isn't saved with an upsert. *another session has stored something and not committed it* (PostgreSQL): an administrator who changes the membership, a session that deletes an attachment or corrects its size, and one that adds an item are each held before they go on, until the rotation is done or waits. None gets a 503, and everything opens. *two members change the same items* (all databases): the account and another member change two items of the organization, both favorites of both, in opposite order, while the account rotates |
 | Interrupt the rotation at every write | *each step*: the connection is cut at every statement from `BEGIN` to `COMMIT` (PostgreSQL, MySQL, MariaDB), the database refuses every statement (PostgreSQL), or every row write (SQLite, MySQL, MariaDB). After each the answer is 503, the snapshot is the one from before, and the same request succeeds once it isn't interrupted |
 | Lose a commit response | *the answer to the commit is lost*: the database commits, and the connection is cut before its answer arrives. The snapshot has everything under the new key. *the client sends the same request again* covers the answer of the server, also on SQLite |
 | A test client can open all affected items with the matching old or new key | The snapshot, after each of the above |
@@ -136,19 +191,27 @@ Commands, with the results of the last run, after the merge of DB-03 and BUS-04:
 | `cargo clippy --workspace --all-targets` with the features of `build.yml`, `cargo fmt --all -- --check` | clean |
 | `node --test tools/standalone-baseline/checks/*.test.mjs` | 18 passed |
 
+Who is first isn't always up to the test. A writer that waits for SQLite asks again after a while. On PostgreSQL a session
+that has added an item, a folder or a Send shares a lock on the account already, and gets no place in the queue of those who
+want to change it. The test sends those again, up to eight times, until the order is the one that it is about, and reports
+it if that doesn't happen. Whoever is first, the checks of the outcome apply.
+
 The databases ran in Apple `container` on macOS. The skipped tests need
 another database, Linux or an opt-in.
 
 The push relay needs a server that trusts a certificate for the length of a test, which works on Linux. On macOS the
 suite reports that it ran without push. The interrupted rotations were also run there on each database with a build that
-accepts a relay over HTTP. CI runs them as they are, with push, and passed on each database.
+accepts a relay over HTTP. CI runs them as they are, with push, and passed on each database. Mutant 30 only changes what is
+pushed, so a run on macOS without that build doesn't notice it. With it, and in CI, *each step* fails because the relay got
+a logout for a rotation that wasn't stored.
 
 `consistency.test.mjs` has its three lines for this package at `TARGET`: *rotation, interrupted*, *rotation, item added
 meanwhile* and *password change, interrupted*.
 
 ### Mutants
 
-30 changes of the production code, each built and tested by itself. All are killed.
+45 changes of the production code, each built and tested by itself. 44 are killed. The last one changes
+nothing that a client can see: `DbConn::transaction` has locked the account on MySQL before the rotation does.
 
 | # | Mutant | Killed by |
 |---:|---|---|
@@ -169,9 +232,9 @@ meanwhile* and *password change, interrupted*.
 | 15 | Trusting a device or a passkey doesn't compare the key | changes the keys of the passkey, and a unit test |
 | 16 | The account is saved over any key, SQLite | changes the profile, and a unit test |
 | 17 | The account is saved over any key, PostgreSQL | changes the profile |
-| 18 | The account isn't locked | both write at the same time |
-| 19 | The account has the weaker lock | adds an item, a folder or a Send: deadlocks |
-| 20 | The account is locked before the items | both write at the same time: deadlocks |
+| 18 | The account isn't locked, PostgreSQL | both write at the same time |
+| 19 | The rotation locks the account `FOR UPDATE` | the rotation locks in the order of everybody, another session has stored something: deadlocks |
+| 20 | Only the account is locked before the writes | the rotation locks in the order of everybody, both write at the same time: deadlocks |
 | 21 | The recovery key is saved with the membership | `stale_rows_keep_the_rotated_keys` |
 | 22 | The key of the contact is saved with the grant | `stale_rows_keep_the_rotated_keys` |
 | 23 | The keys of a trusted device are saved with the device | `stale_rows_keep_the_rotated_keys` |
@@ -182,6 +245,21 @@ meanwhile* and *password change, interrupted*.
 | 28 | The upgrade token isn't stored on the membership | each step |
 | 29 | The account is saved over any key, MySQL | changes the profile |
 | 30 | Only the push of the logout is sent before the transaction | each step, and the answer to the commit is lost |
+| 31 | A copy of the key is replaced without revising the account | trusts its device again, changes the key pair of the passkey |
+| 32 | The rotation keeps the key pair of a device that it read before the lock | trusts its device again |
+| 33 | The same for a passkey | changes the key pair of the passkey |
+| 34 | An approval is stored whatever the key | approves the login of another device |
+| 35 | An approval revises the account | approves the login of another device |
+| 36 | An approval is announced before it is stored | approves the login of another device |
+| 37 | Ending the trust of devices doesn't lock the account | no longer trusts the device |
+| 38 | The event about the password is logged before the change is stored | password change, in bus-04.test.mjs |
+| 39 | The other account keys of a repeated request aren't compared | the client sends the same request again |
+| 40 | Its signature keys aren't compared | the client sends the same request again |
+| 41 | Its upgrade token isn't compared | the client sends the same request again |
+| 42 | The memberships are locked last | the rotation locks in the order of everybody |
+| 43 | The attachments aren't locked before the account | another session has stored something: a deadlock |
+| 44 | The rotation saves the account with the upsert | another session has stored something: deadlocks |
+| 45 | The account isn't locked a second time, MySQL | survives, see above |
 
 The second and third survived at first. The trigger that refuses a write lost its count when the statement was undone, so
 every later write failed too and hid the ignored error. It keeps its count now.
@@ -190,6 +268,11 @@ every later write failed too and hid the ignored error. It keeps its count now.
 
 Standalone servers answer as before, other than in these cases:
 
+- **409 is an ordinary failure for the clients.** `api.service.ts` and `cipher.service.ts` of the
+  [pinned web client](NET-01-client-proxy-requirements.md) have no case for it: no sync and no second try. The user has to
+  sync and repeat what they did. How browser, desktop and mobile clients show it, and whether a form keeps its content, is
+  unverified. For the table of
+  [REL-00](REL-00-standalone-compatibility.md#intentional-fixes-and-documented-side-effects).
 - **A write that was overtaken by a rotation is refused with 409**, and a rotation that was overtaken by a write as well.
   Before, both succeeded, and one of them left something that can't be decrypted or was lost. That also goes for a change of
   the profile that was sent during a rotation.
@@ -203,7 +286,13 @@ Standalone servers answer as before, other than in these cases:
   like upstream. Before, it also saved those from the request.
 - **The private key has to be encrypted again.** A request with the stored one was accepted, and the account lost its
   private key.
-- **Repeating a stored rotation answers 200** and writes nothing.
+- **Repeating a stored rotation answers 200**, writes nothing and announces the logout again. With other keys of the account
+  in it the answer is 409.
+- **Trusting a device, ending that trust, adding a passkey and replacing its keys revise the account.** Clients that compare
+  the revision date sync once more.
+- **Ending the trust of several devices is all or nothing.** An unreadable device is an error, and was skipped before.
+- **The event about a changed password is logged after the change is stored.** It was logged before, also when the change
+  then failed. Changes of the address, the stamp and the KDF, and rotations, log no event.
 - **An outage during a rotation, or a change of the password, the address or the stamp, is a 503** with the body of
   [IAM-04](IAM-04-outages-and-rejection.md). It was a 400. Other errors of the database are a 500.
 - **A change of the password, the address or the stamp that fails keeps the sessions.** Their refresh tokens were replaced
@@ -215,6 +304,11 @@ Standalone servers answer as before, other than in these cases:
   used one statement for the data and the revision. That can't be refused after it has compared the keys, as it would have
   stored the data already, so they are transactions like the other writes. Saving a text Send changes in the same way.
 
+A failure of the database that isn't temporary is a 500, as the failure contract has it: trying again won't help. A trigger
+that refuses a row shows the difference. PostgreSQL gives its error the SQLSTATE P0001, which is none of an outage, so the
+answer is 500. Diesel passes on no code from SQLite, so IAM-04 takes every unknown error of SQLite for a temporary one and
+answers 503. That is on the safe side for clients, which keep their session and what they have cached.
+
 A transient failure keeps the classification of `Error::auth_storage`, which the rotation calls on the result of its
 transaction. DB-06 is changing where that happens for all transactions. Nothing here depends on the place.
 
@@ -222,26 +316,39 @@ transaction. DB-06 is changing where that happens for all transactions. Nothing 
 
 - **Access tokens from before `rotate-user-keys` stay valid until they expire**, two hours by default, as upstream. A client
   that missed the logout can use one to add an item under the old key *after* the rotation. It is refused if the client
-  sends `encryptedByKeyId` and the account has a key id. With a new password the old tokens end with the rotation.
-- **Organization recovery and emergency takeover** still change the account in several steps, hazard 9 of DB-01. They don't
-  rotate the user key. DB-01 has DB-05 as their owner *to confirm*, and that is still open.
+  sends `encryptedByKeyId` and the account has a key id. With a new password the old tokens end with the rotation. For
+  **IAM-05**.
+- **Organization recovery and emergency takeover** still change the account in several steps, hazard 9 of DB-01. They keep
+  the user key. They belong to a follow-up package, see [below](#for-other-packages).
 - **The push of a logout is an attempt.** After the commit the server asks the database whether the user has a device to
   push to. If that fails it pushes nothing, as before, and the rotation still answers 200. The sockets don't depend on it.
 - **Folders have no revision in the request.** A folder that was renamed after the client's sync and before the request gets
   the name that the client had.
+- **A rotation holds all rows of the user until it commits.** On PostgreSQL another writer waits up to 5 seconds for one of
+  them, and then gets a 503. MySQL and MariaDB wait as long as `innodb_lock_wait_timeout` says, 50 seconds by default.
 - **The comparison of the account is strict.** Any revision between authentication and the lock refuses the rotation, such as
   a change in an organization of the user. Nothing is written and the client can repeat it.
-- **Approved login requests of other devices** contain the user key from when they were approved. One that is approved before
-  a rotation and collected after gives the device the old key. It expires within minutes.
-- **Registration and login with an ambiguous answer** are as they were. [FND-04](FND-04-fault-environment.md) names DB-05 for
-  a check of their full state in the two-replica drills. A rotation has neither, so that check isn't part of this.
+- **A login request that is approved before a rotation commits** keeps the user key that it was approved with. The rotation
+  doesn't wait for it to be collected, and doesn't remove it. The device that asked gets the previous key if it collects the
+  answer afterwards. It can do so until the job that purges these requests finds this one older than 15 minutes. An
+  approval that is stored after the rotation is refused.
+- **Another key pair for a device or passkey, stored after the client has read the old one and before its rotation
+  authenticates,** isn't noticed. The request doesn't say which public key the copies in it are for, or when they were read.
+  The copy can't be opened then, and the device has to be trusted again. Items have `lastKnownRevisionDate` for this.
 - **An account without a private key** has no mark by which the writes of others notice a rotation. It can't rotate either.
 
 ## For other packages
 
-- **DB-06** A write that is encrypted with the user key is covered when it revises the account in a `DbConn::transaction`, and
-  needs no check of its own. Use the methods above to save a copy of the user key. Lock items before the account on
-  PostgreSQL, and the account before its devices.
+- **DB-06** A write that is encrypted with the user key is covered when it revises the account in a `DbConn::transaction`,
+  and needs no check of its own. Use the methods above to save a copy of the user key. The [order of the
+  locks](#order-of-the-locks) holds for its transactions as well: memberships before items, and the accounts after both.
 - **BUS-04** The logout of a rotation is sent after the commit, and again when the client repeats a rotation that it
   doesn't know the end of. If the process ends right after the commit, nobody is told. The refresh tokens are replaced in
   the transaction, so the sessions notice at their next refresh.
+- **IAM-05** A device row that is saved as a whole from a copy that was read before the sessions ended can restore session
+  state that was revoked, as [IAM-03](IAM-03-authentication-state-store.md#hand-offs) has it. Ending the sessions in one
+  transaction doesn't change that. The access tokens above, and the check of the full state after a registration or login
+  with an ambiguous answer, which [FND-04](FND-04-fault-environment.md) had for DB-05, are its as well. A rotation has
+  neither a registration nor a login.
+- **Follow-up: organization recovery and emergency takeover, atomic with ending the sessions.** The rest of hazard 9, and
+  what [IAM-04](IAM-04-outages-and-rejection.md#hand-offs) left for a takeover whose memberships can't be read or removed.

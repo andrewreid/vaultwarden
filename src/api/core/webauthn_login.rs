@@ -365,7 +365,7 @@ async fn post_credential(data: Json<CreateCredentialData>, headers: Headers, con
     if credential.credential_id.len() > 256 || existing.iter().any(|c| c.credential_id == credential.credential_id) {
         err!("Unable to complete WebAuthn registration.")
     }
-    User::with_current_key(&credential.user_uuid, &conn, async || credential.insert(&conn).await).await?;
+    User::replace_key_copy(&credential.user_uuid, &conn, async || credential.insert(&conn).await).await?;
 
     Ok(Json(credential.to_json()))
 }
@@ -398,7 +398,7 @@ async fn put_credential(data: Json<UpdateCredentialData>, headers: Headers, conn
         err!("Unable to update credential.")
     }
 
-    User::with_current_key(&user.uuid, &conn, async || {
+    User::replace_key_copy(&user.uuid, &conn, async || {
         credential
             .set_prf_keys(data.encrypted_user_key, data.encrypted_public_key, data.encrypted_private_key, &conn)
             .await

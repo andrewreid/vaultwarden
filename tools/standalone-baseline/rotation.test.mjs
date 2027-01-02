@@ -19,11 +19,13 @@ import { Vault, newKey } from "./vault-client.mjs";
 const DATABASE_URL = process.env.VW_BASELINE_DATABASE_URL;
 const BACKEND = DATABASE_URL ? new URL(DATABASE_URL).protocol.slice(0, -1) : "sqlite";
 const Proxy = { postgresql: PostgresProxy, mysql: MysqlProxy }[BACKEND];
+const needsPostgres = { skip: BACKEND !== "postgresql" && "needs PostgreSQL" };
 const ownServer = { skip: EXTERNAL_URL && "needs a server of its own" };
 
 const ORIGIN = "http://localhost";
 const FOLDER_UPDATED = 8;
 const LOG_OUT = 11;
+const AUTH_RESPONSE = 16;
 const KEY_ROTATION = 1;
 
 // With a proxy in front of a database server. `settings` adds to the configuration.
@@ -288,6 +290,32 @@ describe("a key rotation that is interrupted", { ...ownServer, concurrency: BACK
             assert.equal((await rotation.send()).status, afterwards.access);
             assert.equal(await revision(), stored, "there was nothing left to write");
             assert.deepEqual(await vault.snapshot(), rotated(previous, rotation));
+            if (afterwards.access !== 200) return;
+
+            // What has been changed with the new key since then is no reason to refuse it, and stays
+            const [{ id }] = (await vault.sync()).folders;
+            await vault.device.ok("PUT", `/api/folders/${id}`, vault.folderData("renamed"));
+            const changed = await vault.snapshot();
+            assert.equal((await rotation.send()).status, 200);
+            assert.deepEqual(await vault.snapshot(), changed);
+
+            // With other keys of the account it isn't the same rotation
+            const { wrappedAccountCryptographicState: keys, unlockData } = rotation.body;
+            for (const [what, object, field, value] of [
+                ["the verifying key", keys.signatureKeyPair, "verifyingKey", "another verifying key"],
+                ["the signing key", keys.signatureKeyPair, "wrappedSigningKey", `${keys.signatureKeyPair.wrappedSigningKey.slice(0, -4)}AAAA`],
+                ["the signed public key", keys.publicKeyEncryptionKeyPair, "signedPublicKey", "another"],
+                ["the security state", keys.securityState, "securityState", "another state"],
+                ["the security version", keys.securityState, "securityVersion", 3],
+                ...(afterwards.reason ? [["the upgrade token", unlockData.v2UpgradeToken, "wrappedUserKey1", vault.sealed("another")]] : []),
+            ]) {
+                const before = object[field];
+                object[field] = value;
+                assert.equal((await rotation.send()).status, 409, what);
+                object[field] = before;
+            }
+            assert.equal((await rotation.send()).status, 200);
+            assert.deepEqual(await vault.snapshot(), changed);
         });
     }
 });
@@ -349,12 +377,29 @@ const CONCURRENT = {
         return () => other.call("PUT", `/api/sends/${id}`, { id, ...vault.sendData("changed") });
     },
     "changes the profile": (vault, other) => () => other.call("PUT", "/api/accounts/profile", { name: "changed", culture: "en-US" }),
-    "trusts its device": (vault, other) => () =>
-        other.call("PUT", `/api/devices/${vault.device.id}/keys`, vault.trust(vault.userKey), { token: vault.device.token }),
+    "trusts its device again, with another key pair": (vault, other) => vault.trustAgain(other),
+    "no longer trusts the device": (vault, other) => vault.untrust(other),
+    "approves the login of another device": async (vault, other, t) => {
+        const { userKey } = vault;
+        const approve = await vault.approval(other);
+        const hub = await other.hub(t);
+        return Object.assign(approve, {
+            async check(answer, rotationAnswer) {
+                // Nothing that a rotation replaces depends on an approval, so this is refused only when it comes too late
+                assert.equal(rotationAnswer.status, 200);
+                const isApproved = answer.status === 200;
+                const expected = isApproved ? { approved: true, userKey: userKey.toString("hex") } : { approved: false, userKey: null };
+                assert.deepEqual(await approve.received(), expected);
+                if (isApproved) await hub.through((m) => m[4]?.[0].Type === AUTH_RESPONSE);
+                await pause(300);
+                while (hub.hasPendingFrame) assert.notEqual((await hub.next())[4]?.[0].Type, AUTH_RESPONSE, "it was announced");
+            },
+        });
+    },
     "shares the key with the contact": (vault, other) => () =>
         other.call("PUT", `/api/emergency-access/${vault.contactId}`, { type: 1, waitTimeDays: 7, keyEncrypted: vault.keyForContact() }),
     "shares the key with the organization": (vault, other) => () => vault.enroll(other),
-    "changes the keys of the passkey": async (vault, other) => vault.passkeyUpdate(other),
+    "changes the key pair of the passkey": async (vault, other) => vault.passkeyUpdate(other),
     "changes the password": (vault, other) => {
         const change = vault.passwordChange(other, `changed ${vault.password}`);
         return Object.assign(change.send, { done: change.done });
@@ -365,9 +410,44 @@ const CONCURRENT = {
     },
 };
 
+// What another session has stored but not committed when the rotation comes. It waits at the statement `at`, by default
+// the last one before the commit, which revises the account. `waits` tells whether the rotation has to wait for it, and
+// `expected` how the rotation and the write are answered.
+const REVISION = /^UPDATE "users" SET "updated_at"/;
+const PAUSED = {
+    // The new row in `users_collections` refers to the account, and the membership is saved after it
+    "an administrator who changes the membership": {
+        ...{ at: /^DELETE FROM "groups_users"/, waits: false, expected: [200, 200] },
+        prepare: (vault) => vault.memberChange(),
+    },
+    "a session that deletes an attachment": {
+        ...{ at: REVISION, waits: true, expected: [409, 200] },
+        async prepare(vault) {
+            const { id, attachments } = await vault.itemNamed("plain item");
+            return () => vault.device.call("DELETE", `/api/ciphers/${id}/attachment/${attachments[0].id}`);
+        },
+    },
+    "a session that corrects the size of an attachment": {
+        ...{ at: REVISION, waits: true, expected: [409, 200] },
+        async prepare(vault) {
+            const { id } = await vault.itemNamed("plain item");
+            const data = { key: vault.sealed(newKey()), fileName: vault.sealed("added.txt"), fileSize: 400 };
+            const { attachmentId } = await vault.device.ok("POST", `/api/ciphers/${id}/attachment/v2`, data);
+            return () => vault.device.upload(`/api/ciphers/${id}/attachment/${attachmentId}`, "file", "file");
+        },
+    },
+    // The new item refers to the account
+    "a session that adds an item": {
+        ...{ at: REVISION, waits: false, expected: [200, 409] },
+        prepare: (vault) => () => vault.device.call("POST", "/api/ciphers", vault.itemData("added")),
+    },
+};
+
 // Holds everybody who wants to write to the account until `action` is done
 async function withAccountLocked(server, id, action) {
-    if (BACKEND !== "sqlite") return withRowLock(`SELECT uuid FROM users WHERE uuid = '${id}' FOR UPDATE`, action);
+    // On PostgreSQL this is what a revision takes, which lets others add a row that refers to the account, but not commit it
+    const strength = BACKEND === "postgresql" ? "NO KEY UPDATE" : "UPDATE";
+    if (BACKEND !== "sqlite") return withRowLock(`SELECT uuid FROM users WHERE uuid = '${id}' FOR ${strength}`, action);
     const database = new DatabaseSync(join(server.dataFolder, "db.sqlite3"), { timeout: 5_000 });
     try {
         database.exec("BEGIN IMMEDIATE");
@@ -416,42 +496,146 @@ describe("a key rotation and another session", { ...ownServer, concurrency: 5 },
         const replica = Proxy
             ? (await start(t, { ...mail.env, RSA_KEY_FILENAME: join(server.dataFolder, "rsa_key") })).recorder
             : recorder;
-        for (const [what, prepare] of writes) {
-            for (const isFirst of [true, false]) {
-                await t.test(`${what}, ${isFirst ? "sent after the rotation" : "sent before the rotation"}`, async (t) => {
-                    assert.equal((await vault.device.login(vault.masterPasswordHash)).status, 200);
-                    const other = await vault.session("other", replica);
-                    const write = await prepare(vault, other);
-                    const previous = await vault.snapshot();
-                    const { password } = vault;
-                    const rotation = await vault.passwordRotation();
-                    const requests = isFirst ? [() => rotation.send(), write] : [write, () => rotation.send()];
-                    const answers = await withAccountLocked(server, vault.id, async () => {
-                        const sent = [];
-                        for (const request of requests) {
-                            sent.push(request());
-                            // Longer than it takes to hash the new password, which comes before the lock
-                            await pause(600);
-                        }
-                        return sent;
-                    }).then((sent) => Promise.all(sent));
-                    const [rotationAnswer, answer] = isFirst ? answers : answers.reverse();
-                    const statuses = [rotationAnswer.status, answer.status];
-                    t.diagnostic([rotationAnswer, answer].map(({ status, body }) => `${status} ${body.message ?? ""}`).join(", "));
-                    for (const status of statuses) assert.ok([200, 409].includes(status), `answered with ${statuses}`);
-                    assert.ok(statuses.includes(200), `neither was done: ${statuses}`);
 
-                    if (rotationAnswer.status === 200) rotation.done();
-                    else if (answer.status === 200) write.done?.();
-                    // This fails if anything is under another key than the account
-                    const found = await vault.snapshot([password, vault.password]);
-                    assert.equal(found.userKey, vault.userKey.toString("hex"));
-                    assert.equal(found.password, vault.password);
-                    if (answer.status !== 200) assert.deepEqual(found.content, previous.content, "a refused write left something");
-                    // Only what has no content of its own can be done together with the rotation
-                    if (rotationAnswer.status === 200 && answer.status === 200) assert.deepEqual(found.content, previous.content);
+        // Sends one after the other while both have to wait. Returns whether the rotation was the first to be served.
+        async function race(t, prepare, rotationFirst) {
+            assert.equal((await vault.device.login(vault.masterPasswordHash)).status, 200);
+            const other = await vault.session("other", replica);
+            const write = await prepare(vault, other, t);
+            const previous = await vault.snapshot();
+            const { password } = vault;
+            const rotation = await vault.passwordRotation();
+            const requests = rotationFirst ? [() => rotation.send(), write] : [write, () => rotation.send()];
+            const answers = await withAccountLocked(server, vault.id, async () => {
+                const sent = [];
+                for (const request of requests) {
+                    sent.push(request());
+                    // Longer than it takes to hash the new password, which comes before the lock
+                    await pause(600);
+                }
+                return sent;
+            }).then((sent) => Promise.all(sent));
+            const [rotationAnswer, answer] = rotationFirst ? answers : answers.reverse();
+            const statuses = [rotationAnswer.status, answer.status];
+            t.diagnostic([rotationAnswer, answer].map(({ status, body }) => `${status} ${body.message ?? ""}`).join(", "));
+            for (const status of statuses) assert.ok([200, 409].includes(status), `answered with ${statuses}`);
+            assert.ok(statuses.includes(200), `neither was done: ${statuses}`);
+
+            if (rotationAnswer.status === 200) rotation.done();
+            else write.done?.();
+            // This fails if anything is under another key than the account
+            const found = await vault.snapshot([password, vault.password]);
+            assert.equal(found.userKey, vault.userKey.toString("hex"));
+            assert.equal(found.password, vault.password);
+            if (answer.status !== 200) assert.deepEqual(found.content, previous.content, "a refused write left something");
+            await write.check?.(answer, rotationAnswer);
+            // Only an approval can be done together with the rotation, as that replaces nothing that depends on it
+            if (!write.check) assert.ok(statuses.includes(409), "both were done");
+            return answer.status === 409;
+        }
+
+        for (const [what, prepare] of writes) {
+            for (const rotationFirst of [true, false]) {
+                await t.test(`${what}, ${rotationFirst ? "sent after the rotation" : "sent before the rotation"}`, async (t) => {
+                    // Whoever waits for SQLite asks again after a while, so the first isn't always served first. Nor is who
+                    // has added a row on PostgreSQL: it shares a lock on the account already, and then gets no place in
+                    // the queue of those who want to change it.
+                    const isOrdered = BACKEND === "mysql" || (BACKEND === "postgresql" && !/^adds an? (item|folder|Send)$/.test(what));
+                    const attempts = isOrdered ? 1 : 8;
+                    for (let i = 1; i <= attempts; i++) {
+                        if (await race(t, prepare, rotationFirst) === rotationFirst) return;
+                    }
+                    assert.ok(!isOrdered, "they were served in another order");
+                    t.diagnostic(`not served in this order in ${attempts} attempts`);
                 });
             }
+        }
+    });
+
+    test("the rotation locks in the order of everybody", needsPostgres, async (t) => {
+        const { proxy, recorder } = await start(t);
+        const vault = await Vault.create(recorder, "lock-order");
+        const tables = ["users_organizations", "ciphers", "attachments", "folders", "sends", "emergency_access", "users"];
+        const isWrite = ({ sql }) => /^(INSERT|UPDATE|DELETE|WITH)/.test(sql);
+        const lock = /^SELECT .* FOR (NO KEY UPDATE|UPDATE|SHARE|KEY SHARE)\b/s;
+        for (const [type, { prepare }] of Object.entries(ROTATIONS)) await t.test(type, async () => {
+            assert.equal((await vault.device.login(vault.masterPasswordHash)).status, 200);
+            const rotation = await prepare(vault);
+            const trips = (await proxy.record(() => succeed(rotation))).filter(({ kind }) => kind === "execute");
+            const locks = trips.filter(({ sql }) => lock.test(sql));
+            assert.deepEqual(
+                locks.map(({ sql, summary }) => `${summary}: ${lock.exec(sql)[1]}`),
+                tables.map((table) => `SELECT ${table}: NO KEY UPDATE`),
+            );
+            assert.ok(trips.findIndex(isWrite) > trips.indexOf(locks.at(-1)), "something is written before the locks");
+            // The new keys, and the revision. An upsert would have to wait for whoever has added something that refers to
+            // the account.
+            const saves = trips.filter(isWrite).map(({ summary }) => summary).filter((text) => /\busers\b/.test(text));
+            assert.deepEqual(saves, ["UPDATE users", "UPDATE users"]);
+        });
+    });
+
+    test("another session has stored something and not committed it", needsPostgres, async (t) => {
+        const { server, proxy, recorder } = await start(t);
+        const vault = await Vault.create(recorder, "paused");
+        const replica = await start(t, { RSA_KEY_FILENAME: join(server.dataFolder, "rsa_key") });
+        for (const [who, { at, waits, expected, prepare }] of Object.entries(PAUSED)) {
+            await t.test(who, async () => {
+                const other = await vault.session("other", replica.recorder);
+                const write = await prepare(vault);
+                const rotation = await vault.passwordRotation(other);
+                const { password } = vault;
+                const fault = proxy.interrupt("hold", at);
+                const answer = write();
+                await until("the write is held", () => fault.fired);
+                let isAnswered = false;
+                const rotationAnswer = rotation.send().finally(() => (isAnswered = true));
+                // Longer than the rotation takes, and shorter than anybody waits for a lock
+                await Promise.race([rotationAnswer, pause(2_500)]);
+                proxy.clear();
+                assert.equal(!isAnswered, waits, "whether the rotation waits");
+                const answers = await Promise.all([rotationAnswer, answer]);
+                assert.deepEqual(answers.map(({ status }) => status), expected);
+                if (expected[0] === 200) rotation.done();
+                await vault.snapshot([password, vault.password]);
+                assert.equal((await vault.device.login(vault.masterPasswordHash)).status, 200);
+            });
+        }
+    });
+
+    // Each change of an item of the organization revises both
+    test("two members change the same items, which are favorites of both", async (t) => {
+        const { server, recorder } = await start(t);
+        const vault = await Vault.create(recorder, "favorites");
+        const replica = Proxy ? (await start(t, { RSA_KEY_FILENAME: join(server.dataFolder, "rsa_key") })).recorder : recorder;
+        const { owner, organizationId } = vault;
+        const change = await vault.memberChange();
+        assert.equal((await change()).status, 200);
+        const ids = [];
+        const item = (favorite) => ({ ...vault.itemData("shared item", { key: newKey() }), organizationId, favorite });
+        for (let i = 0; i < 2; i++) {
+            const body = { cipher: item(true), collectionIds: [change.collectionId] };
+            ids.push((await owner.device.ok("POST", "/api/ciphers/create", body)).id);
+        }
+
+        for (let round = 0; round < 6; round++) {
+            const member = await vault.session("other", replica);
+            const rotation = await vault.keyRotation();
+            const edit = (device, id) => device.call("PUT", `/api/ciphers/${id}`, item(round % 2 === 1));
+            // The rotation comes after the others at first, and before them in the end
+            const offset = (round - 2) * 15;
+            const [rotationAnswer, ...answers] = await Promise.all([
+                pause(Math.max(0, -offset)).then(() => rotation.send()),
+                ...[...ids.map((id) => [owner.device, id]), ...ids.toReversed().map((id) => [member, id])]
+                    .map(([device, id]) => pause(Math.max(0, offset)).then(() => edit(device, id))),
+            ]);
+            const statuses = [rotationAnswer, ...answers].map(({ status }) => status);
+            t.diagnostic(statuses.join(", "));
+            assert.deepEqual(statuses.slice(1, 3), [200, 200]);
+            for (const status of statuses) assert.ok([200, 409].includes(status), `answered with ${statuses}`);
+            if (rotationAnswer.status === 200) rotation.done();
+            await vault.snapshot();
+            assert.equal((await vault.device.login(vault.masterPasswordHash)).status, 200);
         }
     });
 });
