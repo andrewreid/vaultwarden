@@ -378,6 +378,11 @@ VW_BASELINE_FILE_STORAGE=s3 node --test tools/standalone-baseline/fil-03.test.mj
 | 18 | Standalone is unchanged: requests to S3, sizes, replacement, hints | None. The build before this change and this one also sent the same SQL to PostgreSQL and the same requests to S3 for 27 uploads, reservations, shares and deletions |
 | 19 | S3 handles a request after its process died: refused if something is there, Unreferenced after a deletion | Request released after the kill |
 
+**The second point of drill 4.** At its first write the rotation has its locks, so the deletion waits for it. It is then refused with 409 `The account was changed by another
+request. Sync and try again.`, as the rotation has ended the session that sent it. That is accepted on the condition that the refusal leaves the row, as the rotation wrote it, and the bytes untouched, which the drill asserts.
+Nothing was acknowledged, and the same deletion succeeds after a new login. This was observed in a trial merge with the head `80ee6ab0` of #42. That pull request is still being changed, so the drill has to
+run again on what is merged.
+
 That a writer reports `Unsupported`, and which errors are outages, is covered by unit tests in `src/storage`.
 
 **Not verified by these**

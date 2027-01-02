@@ -964,8 +964,9 @@ test("interrupted uploads and deletions on two managed replicas", { timeout: 300
             const own = await newAccount();
             const target = await (isUploading ? reserve[kind](own.A) : uploaded(own.A, kind));
             const write = isUploading && await held(own, target, fill("z"));
-            const rotate = await rotation(own.B, kind === "send" ? { sends: [{ ...sendData, id: target.parent, key: encrypted("Send key under the new account key") }] }
-                : { ciphers: [{ id: target.parent, type: 2, name: encrypted("rotated"), secureNote: { type: 0 }, attachments2: { [target.file]: { fileName: FILE_NAME, key: encrypted("rotated file key") } } }] });
+            const key = encrypted("under the new account key");
+            const rotate = await rotation(own.B, kind === "send" ? { sends: [{ ...sendData, id: target.parent, key }] }
+                : { ciphers: [{ id: target.parent, type: 2, name: encrypted("rotated"), secureNote: { type: 0 }, attachments2: { [target.file]: { fileName: FILE_NAME, key } } }] });
             const removal = () => kind === "send" ? remove(own.B, target) : own.B.call("DELETE", `/api/ciphers/${target.parent}`);
             const rows = () => sql(`SELECT count(*) FROM ${kind === "send" ? "sends" : "ciphers"} WHERE uuid = '${target.parent}'`);
             const name = `${kind}${isUploading ? " during its upload" : ""}, ${point}`;
@@ -985,6 +986,7 @@ test("interrupted uploads and deletions on two managed replicas", { timeout: 300
                 B.proxy.clear();
             }
             const left = await rows();
+            const [found, bytes] = [await state(target), object(target)];
             if (write) {
                 write.release();
                 await write.answer;
@@ -996,8 +998,14 @@ test("interrupted uploads and deletions on two managed replicas", { timeout: 300
                 expected.push(`${name}: Gone, 0 rows`);
                 continue;
             }
-            // The rotation was first, and has ended the session of the deletion, which has changed nothing
+            // The rotation was first, and has ended the session of the deletion. That is refused, and has touched neither the
+            // row, which is as the rotation wrote it, nor the bytes
             assert.deepEqual([point, rotated, deleted], ["at its first write", 200, 409], name);
+            assert.deepEqual([found, bytes], isUploading ? ["Reserved", undefined] : ["Valid", fill("o")], name);
+            assert.equal(await sql(kind === "send" ? `SELECT akey FROM sends WHERE uuid = '${target.parent}'`
+                : `SELECT akey FROM attachments WHERE id = '${target.file}'`), key, name);
+            assert.deepEqual(object(target), fill(isUploading ? "z" : "o"), name);
+            assert.deepEqual(deletesOf(target), [], name);
             expected.push(`${name}: Valid, 1 rows`);
             await own.B.login();
             ok(await removal());
