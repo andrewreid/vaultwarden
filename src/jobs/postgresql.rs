@@ -4,12 +4,12 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, TimeDelta, TimeZone, Utc};
 use diesel::{
-    Connection, OptionalExtension, QueryableByName, RunQueryDsl,
+    OptionalExtension, QueryableByName, RunQueryDsl,
     connection::SimpleConnection,
     pg::{PgConnection, sql_state},
     result::QueryResult,
     sql_query,
-    sql_types::{Array, BigInt, Bool, Double, Integer, Nullable, Text, Timestamptz},
+    sql_types::{BigInt, Bool, Double, Integer, Nullable, Text, Timestamptz},
 };
 use job_scheduler_ng::Schedule;
 use rocket::http::Status;
@@ -29,6 +29,8 @@ use crate::{
 };
 
 #[cfg(test)]
+use diesel::Connection;
+#[cfg(test)]
 mod tests;
 
 struct Migration {
@@ -46,7 +48,13 @@ const MIGRATIONS: &[Migration] = &[
         version: "20270102180000",
         sql: include_str!("../../migrations/job-store-postgresql/2027-01-02-180000_lease_job_runs/up.sql"),
     },
+    Migration {
+        version: "20270103120000",
+        sql: include_str!("../../migrations/job-store-postgresql/2027-01-03-120000_bound_job_attempts/up.sql"),
+    },
 ];
+
+const MAX_GENERATIONS: i64 = 3;
 
 /// Apply only after core migrations and only for a selected PostgreSQL job store.
 /// A separate version table keeps standalone and older core migration readers independent.
@@ -129,47 +137,65 @@ impl PostgresJobStore {
     }
 
     async fn claim_due(&self, job: Job, schedule: &Schedule) -> Result<Option<Claim>, JobStoreError> {
-        let (owner, length) = (self.owner, self.times.length);
-        self.transaction(|conn| {
-            let cursor = sql_query(
-                "SELECT evaluated_through, clock_timestamp() AS observed_at
+        let (owner, length) = (self.owner, self.times.length.min(self.times.attempt));
+        let (inserted, taken) = self
+            .transaction(|conn| {
+                let cursor = sql_query(
+                    "SELECT evaluated_through, clock_timestamp() AS observed_at
                    FROM job_schedule_cursors WHERE job = $1 FOR UPDATE SKIP LOCKED",
-            )
-            .bind::<Text, _>(job.key())
-            .get_result::<Cursor>(conn)
-            .optional()?;
-            let Some(cursor) = cursor else {
-                // On the first poll, establish a starting time. A locked cursor or another
-                // process initializing it is also a no-op.
-                sql_query(
-                    "INSERT INTO job_schedule_cursors (job, evaluated_through)
-                     VALUES ($1, clock_timestamp()) ON CONFLICT (job) DO NOTHING",
                 )
                 .bind::<Text, _>(job.key())
-                .execute(conn)?;
-                return Ok(None);
-            };
-            let Some(occurrence) = due(schedule, &cursor) else {
-                return Ok(None);
-            };
-            let claim = insert_claim(
-                conn,
-                Run {
-                    job,
-                    occurrence,
-                    partition: None,
-                },
-                owner,
-                length,
-            )?;
-            // Even if the occurrence was already recorded, the cursor can move past it.
-            sql_query("UPDATE job_schedule_cursors SET evaluated_through = $2 WHERE job = $1")
-                .bind::<Text, _>(job.key())
-                .bind::<Timestamptz, _>(cursor.observed_at)
-                .execute(conn)?;
-            Ok(claim)
-        })
-        .await
+                .get_result::<Cursor>(conn)
+                .optional()?;
+                let cursor = if let Some(cursor) = cursor {
+                    cursor
+                } else {
+                    let initialized = sql_query(
+                        "INSERT INTO job_schedule_cursors (job, evaluated_through)
+                         VALUES ($1, clock_timestamp()) ON CONFLICT (job) DO NOTHING
+                         RETURNING evaluated_through, evaluated_through AS observed_at",
+                    )
+                    .bind::<Text, _>(job.key())
+                    .get_result::<Cursor>(conn)
+                    .optional()?;
+                    let Some(cursor) = initialized else {
+                        return Ok((None, None));
+                    };
+                    cursor
+                };
+                if let Some(expired) = first_expired(conn, job)? {
+                    let taken = replace_expired(conn, job, expired, owner, length)?;
+                    return Ok((None, taken));
+                }
+                if sql_query("SELECT 1 FROM job_runs WHERE job = $1 AND partition IS NULL AND outcome IS NULL")
+                    .bind::<Text, _>(job.key())
+                    .execute(conn)?
+                    != 0
+                {
+                    return Ok((None, None));
+                }
+                let Some(occurrence) = due(schedule, &cursor) else {
+                    return Ok((None, None));
+                };
+                let claim = insert_claim(
+                    conn,
+                    Run {
+                        job,
+                        occurrence,
+                        partition: None,
+                    },
+                    owner,
+                    length,
+                )?;
+                // Even if the occurrence was already recorded, the cursor can move past it.
+                sql_query("UPDATE job_schedule_cursors SET evaluated_through = $2 WHERE job = $1")
+                    .bind::<Text, _>(job.key())
+                    .bind::<Timestamptz, _>(cursor.observed_at)
+                    .execute(conn)?;
+                Ok((claim, None))
+            })
+            .await?;
+        Ok(inserted.or_else(|| taken.and_then(|taken| taken.claim(job))))
     }
 
     async fn finish(&self, claim: Claim, outcome: &'static str) -> Result<(), JobStoreError> {
@@ -259,7 +285,7 @@ impl JobStore for PostgresJobStore {
     }
 
     async fn claim(&self, run: Run) -> Result<Option<Claim>, JobStoreError> {
-        let (owner, length) = (self.owner, self.times.length);
+        let (owner, length) = (self.owner, self.times.length.min(self.times.attempt));
         self.transaction(move |conn| insert_claim(conn, run, owner, length)).await
     }
 
@@ -271,13 +297,15 @@ impl JobStore for PostgresJobStore {
         let length = self.times.length.as_secs_f64();
         self.update_held(claim, |conn, job, occurrence, partition| {
             sql_query(
-                "UPDATE job_runs SET lease_expires_at = clock_timestamp() + make_interval(secs => $4)
+                "UPDATE job_runs SET lease_expires_at = LEAST(
+                    clock_timestamp() + make_interval(secs => $4), claimed_at + make_interval(secs => $5))
                   WHERE job = $1 AND occurrence = $2 AND partition IS NOT DISTINCT FROM $3",
             )
             .bind::<Text, _>(job)
             .bind::<Timestamptz, _>(occurrence)
             .bind::<Nullable<Text>, _>(partition)
             .bind::<Double, _>(length)
+            .bind::<Double, _>(self.times.attempt.as_secs_f64())
             .execute(conn)
         })
         .await
@@ -288,52 +316,26 @@ impl JobStore for PostgresJobStore {
     }
 
     async fn fail(&self, claim: Claim) -> Result<(), JobStoreError> {
-        self.finish(claim, "failed").await
-    }
-
-    /// Takes the run that expired first, and ends what still works on it. So an earlier holder can't keep a run for longer
-    /// than its claim lasts, whatever state it is in, and runs that expire later don't come first. If one can't be taken, the
-    /// next one is, as it would otherwise be in the way of all the others.
-    async fn recover(&self, job: Job) -> Result<Option<Claim>, JobStoreError> {
-        let (owner, length) = (self.owner, self.times.length);
-        let (taken, failed) = self
-            .transaction(move |conn| {
-                let (mut tried, mut failed) = (Vec::new(), None);
-                while let Some(expired) = first_expired(conn, job, &tried)? {
-                    let taken = conn.transaction(|conn| {
-                        end_handlers(conn, job, expired.id)?;
-                        take_over(conn, expired.id, owner, length)
-                    });
-                    match taken {
-                        Ok(taken) => return Ok((taken, None)),
-                        Err(error) => {
-                            let error = classify(error);
-                            warn!("Could not take over scheduled job {job:?} of {}: {error:?}", expired.occurrence);
-                            tried.push(expired.id);
-                            failed.get_or_insert(error);
-                        }
-                    }
-                }
-                Ok((None, failed))
-            })
-            .await?;
-        if let Some(error) = failed {
-            return Err(error);
+        if claim.generation >= MAX_GENERATIONS {
+            return self.finish(claim, "failed").await;
         }
-        Ok(taken.map(|taken| {
-            info!(
-                "Taking over scheduled job {job:?} of {} from process {} as generation {}",
-                taken.occurrence, taken.previous_owner, taken.generation
-            );
-            Claim {
-                run: Run {
-                    job,
-                    occurrence: taken.occurrence,
-                    partition: taken.partition,
-                },
-                generation: taken.generation,
-            }
-        }))
+        let delay = if claim.generation == 1 {
+            15.0
+        } else {
+            30.0
+        };
+        self.update_held(&claim, |conn, job, occurrence, partition| {
+            sql_query(
+                "UPDATE job_runs SET retry_at = clock_timestamp() + make_interval(secs => $4)
+                  WHERE job = $1 AND occurrence = $2 AND partition IS NOT DISTINCT FROM $3",
+            )
+            .bind::<Text, _>(job)
+            .bind::<Timestamptz, _>(occurrence)
+            .bind::<Nullable<Text>, _>(partition)
+            .bind::<Double, _>(delay)
+            .execute(conn)
+        })
+        .await
     }
 }
 
@@ -405,7 +407,7 @@ fn lock_held(
         "WITH claim AS MATERIALIZED (
              SELECT id, lease_expires_at FROM job_runs
               WHERE job = $1 AND occurrence = $2 AND partition IS NOT DISTINCT FROM $3
-                AND owner = $4::uuid AND generation = $5 AND outcome IS NULL {lock})
+                AND owner = $4::uuid AND generation = $5 AND outcome IS NULL AND retry_at IS NULL {lock})
          SELECT lease_expires_at > clock_timestamp() AS held{mark} FROM claim"
     ))
     .bind::<Text, _>(run.job.key())
@@ -418,25 +420,24 @@ fn lock_held(
     Ok(held.is_some_and(|row| row.held))
 }
 
-#[derive(QueryableByName)]
+#[derive(Clone, Copy, QueryableByName)]
 struct Expired {
     #[diesel(sql_type = Integer)]
     id: i32,
-    #[diesel(sql_type = Timestamptz)]
-    occurrence: DateTime<Utc>,
+    #[diesel(sql_type = Bool)]
+    was_released: bool,
 }
 
-/// Locks the run of this job that is the first to have expired, but for those that were tried. This doesn't wait for
-/// handlers, but for a renewal that is under way, and keeps any other out. So if the claim has expired once this has the
-/// lock, it has for good.
-fn first_expired(conn: &mut PgConnection, job: Job, tried: &[i32]) -> QueryResult<Option<Expired>> {
+/// Locks the unpartitioned run if its lease or backoff has elapsed. Handler transactions
+/// can hold this row under KEY SHARE until their sessions are fenced.
+fn first_expired(conn: &mut PgConnection, job: Job) -> QueryResult<Option<Expired>> {
     sql_query(
-        "SELECT id, occurrence FROM job_runs
-          WHERE job = $1 AND outcome IS NULL AND lease_expires_at <= clock_timestamp() AND id <> ALL($2)
-          ORDER BY lease_expires_at LIMIT 1 FOR NO KEY UPDATE",
+        "SELECT id, retry_at IS NOT NULL AS was_released FROM job_runs
+          WHERE job = $1 AND partition IS NULL AND outcome IS NULL
+            AND COALESCE(retry_at, lease_expires_at) <= clock_timestamp()
+          FOR NO KEY UPDATE",
     )
     .bind::<Text, _>(job.key())
-    .bind::<Array<Integer>, _>(tried)
     .get_result(conn)
     .optional()
 }
@@ -464,21 +465,39 @@ fn end_handlers(conn: &mut PgConnection, job: Job, id: i32) -> QueryResult<()> {
 
 /// Claims a run that `first_expired` has locked. This waits for a stronger lock, so no transaction of an earlier holder is
 /// open once it has it.
-fn take_over(conn: &mut PgConnection, id: i32, owner: Uuid, length: Duration) -> QueryResult<Option<Taken>> {
+fn replace_expired(
+    conn: &mut PgConnection,
+    job: Job,
+    expired: Expired,
+    owner: Uuid,
+    length: Duration,
+) -> QueryResult<Option<Taken>> {
+    if !expired.was_released {
+        end_handlers(conn, job, expired.id)?;
+    }
     sql_query(
         "WITH expired AS MATERIALIZED (
-             SELECT id, owner FROM job_runs
-              WHERE id = $1 AND outcome IS NULL AND lease_expires_at <= clock_timestamp() FOR UPDATE)
+             SELECT id, owner, generation >= $4 AS exhausted FROM job_runs
+              WHERE id = $1 AND outcome IS NULL AND COALESCE(retry_at, lease_expires_at) <= clock_timestamp()
+              FOR UPDATE)
          UPDATE job_runs AS run
-            SET owner = $2::uuid, generation = run.generation + 1, claimed_at = clock_timestamp(),
-                lease_expires_at = clock_timestamp() + make_interval(secs => $3)
+            SET owner = CASE WHEN expired.exhausted THEN run.owner ELSE $2::uuid END,
+                generation = CASE WHEN expired.exhausted THEN run.generation ELSE run.generation + 1 END,
+                claimed_at = CASE WHEN expired.exhausted THEN run.claimed_at ELSE clock_timestamp() END,
+                lease_expires_at = CASE WHEN expired.exhausted THEN run.lease_expires_at
+                                        ELSE clock_timestamp() + make_interval(secs => $3) END,
+                retry_at = NULL,
+                outcome = CASE WHEN expired.exhausted THEN 'failed' END,
+                finished_at = CASE WHEN expired.exhausted THEN clock_timestamp() END
            FROM expired
           WHERE run.id = expired.id
-         RETURNING run.occurrence, run.partition, run.generation, expired.owner::text AS previous_owner",
+         RETURNING run.occurrence, run.partition, run.generation, expired.owner::text AS previous_owner,
+                   expired.exhausted",
     )
-    .bind::<Integer, _>(id)
+    .bind::<Integer, _>(expired.id)
     .bind::<Text, _>(owner.to_string())
     .bind::<Double, _>(length.as_secs_f64())
+    .bind::<BigInt, _>(MAX_GENERATIONS)
     .get_result(conn)
     .optional()
 }
@@ -493,6 +512,29 @@ struct Taken {
     generation: i64,
     #[diesel(sql_type = Text)]
     previous_owner: String,
+    #[diesel(sql_type = Bool)]
+    exhausted: bool,
+}
+
+impl Taken {
+    fn claim(self, job: Job) -> Option<Claim> {
+        if self.exhausted {
+            warn!("Scheduled job {job:?} of {} exhausted its attempts", self.occurrence);
+            return None;
+        }
+        info!(
+            "Taking over scheduled job {job:?} of {} from process {} as generation {}",
+            self.occurrence, self.previous_owner, self.generation
+        );
+        Some(Claim {
+            run: Run {
+                job,
+                occurrence: self.occurrence,
+                partition: self.partition,
+            },
+            generation: self.generation,
+        })
+    }
 }
 
 #[derive(QueryableByName)]
@@ -533,7 +575,7 @@ fn insert_claim(conn: &mut PgConnection, run: Run, owner: Uuid, length: Duration
     let inserted = sql_query(
         "INSERT INTO job_runs (job, occurrence, partition, owner, lease_expires_at)
          VALUES ($1, $2, $3, $4::uuid, clock_timestamp() + make_interval(secs => $5))
-         ON CONFLICT (job, occurrence, (partition IS NULL), (COALESCE(partition, ''))) DO NOTHING
+         ON CONFLICT DO NOTHING
          RETURNING generation",
     )
     .bind::<Text, _>(run.job.key())

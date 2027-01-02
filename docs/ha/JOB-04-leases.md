@@ -118,6 +118,8 @@ same poll goes on with the next expired run. That one can be free or have a hold
 **A server that the database refuses** doesn't come that far, such as one whose database now belongs to another deployment. It gets
 no connection, so it ends nothing and takes nothing, and reports `Unavailable`. It has no lock either, so the other servers go on.
 
+[JOB-05](JOB-05-retries-and-effects.md) serializes unpartitioned scheduled runs. With that policy, a stale session that cannot be ended keeps that job from claiming a newer occurrence until the session ends. Independent jobs can continue.
+
 ### The scheduler
 
 A store that declares `Fenced` is asked at each tick for one lost run of each job, next to what is due. The local store
@@ -207,8 +209,8 @@ even if a later answer says otherwise.
   steps could leave a file whose row is already gone, which no later run would find.
 - It can't store anything any more: `DbConn` refuses each new transaction without asking, and doesn't commit one that is
   open. This holds while the database is unreachable too.
-- It doesn't start another mail or file deletion. One that it is already in ends normally. A mail is limited by
-  `SMTP_TIMEOUT`.
+- It doesn't start another mail or file deletion. One that it is already in ends normally. A coordinated mail has a
+  fixed 40-second overall budget, including sendmail, independent of `SMTP_TIMEOUT`.
 - After the rows of a cipher or Send are committed as deleted, its files are still removed. Nobody else would.
 - When it returns, neither `completed` nor `failed` is recorded.
 
