@@ -20,6 +20,8 @@ const lab = new Lab({ DATABASE_MIN_CONNS: "1", DATABASE_MAX_CONNS: "2", JOB_POLL
 const files = ["src/db/mod.rs", "src/db/writer.rs"];
 const originals = new Map(files.map((file) => [file, readFileSync(join(root, file), "utf8")]));
 const restore = () => { for (const [file, source] of originals) writeFileSync(join(root, file), source); };
+const checkoutTask = originals.get("src/db/writer.rs").split("        let task = tokio::task::spawn_blocking")[1].split("        let (conn, permit)")[0];
+const beforeTask = "        let task = tokio::task::spawn_blocking" + checkoutTask;
 const mutants = [
     ["checkout-ping-only", 0, "return writer::verify(conn).map_err(|_| pool_error(&\"the database writer is unavailable\"));", "return conn.ping().map_err(|_| pool_error(&\"the database writer is unavailable\"));"],
     ["current-read-only-ignored", 1, "AND pg_catalog.current_setting('transaction_read_only') = 'off'", "AND true"],
@@ -36,6 +38,13 @@ const mutants = [
     ["configured-wait-extended", 1, ".min(ACQUIRE_LIMIT)", ".max(ACQUIRE_LIMIT)", "lab"],
     ["commit-error-is-400", 0, "committed.map_err(Error::auth_storage)?;", "committed?;", "lab"],
     ["deployment-uses-standalone-checkout", 0, "if self.deployment {\n            return self.get_writer().await;", "if !self.deployment {\n            return self.get_writer().await;", "lab"],
+    ["ceiling-removed", 1, ".min(ACQUIRE_LIMIT)", "", "checkout"],
+    ["separate-queue-deadlines", 1, "timeout_at(deadline, task)", "tokio::time::timeout(duration, task)", "checkout"],
+    ["permit-released-early", 1, beforeTask, "        let semaphore = Arc::clone(&self.semaphore);\n        drop(permit);\n" + beforeTask.replace("(conn, permit)", "(conn, semaphore.try_acquire_owned().unwrap())"), "checkout"],
+    ["inner-r2d2-unbounded", 1, "pool.get_timeout(remaining)", "pool.get()", "checkout"],
+    ["commit-error-swallowed", 0, "committed.map_err(Error::auth_storage)?;", "let _ = committed;", "commit"],
+    ["idle-cap-on-standalone", 0, "        } else {\n            idle\n", "        } else {\n            idle.min(writer::POOL_IDLE)\n", "idle"],
+    ["idle-limit-twenty-seconds", 1, "POOL_IDLE: Duration = Duration::from_secs(5)", "POOL_IDLE: Duration = Duration::from_secs(20)", "idle"],
     // Expected equivalent on stock PostgreSQL: recovery also forces transaction_read_only. Report survival honestly.
     ["physical-role-ignored", 1, "NOT pg_catalog.pg_is_in_recovery()", "true", "lab"],
 ];
@@ -49,16 +58,22 @@ const unit = async () => {
         });
     }
 };
+const selected = mutants.filter(([name]) => !process.env.VW_DB07_MUTANT_FILTER || process.env.VW_DB07_MUTANT_FILTER.split(",").includes(name));
+const contract = (kind) => exec(process.execPath, ["--test", "--test-name-pattern=" + ({ checkout: "shared deadline", commit: "COMMIT result", idle: "idle cap" }[kind]),
+    "tools/fault-environment/writer-checkout.test.mjs"], { cwd: root, env, timeout: 150_000, maxBuffer: 4_000_000 });
 const report = [];
 let finished = false;
 const interrupt = () => { restore(); void lab.close().finally(() => process.exit(130)); };
 process.once("SIGINT", interrupt);
 process.once("SIGTERM", interrupt);
 try {
-    await lab.start();
-    await unit(); // A failing baseline is not a mutant kill.
-    for (const [name, index, before, after, kind] of mutants.filter(([name]) =>
-        !process.env.VW_DB07_MUTANT_FILTER || process.env.VW_DB07_MUTANT_FILTER.split(",").includes(name))) {
+    if (selected.some(([, , , , kind]) => !["checkout", "commit", "idle"].includes(kind))) {
+        await lab.start();
+        await unit(); // A failing baseline is not a mutant kill.
+    } else {
+        for (const kind of new Set(selected.map(([, , , , kind]) => kind))) await contract(kind);
+    }
+    for (const [name, index, before, after, kind] of selected) {
         restore();
         const file = files[index];
         const source = originals.get(file);
@@ -72,14 +87,15 @@ try {
                 if (kind === "lab") {
                     await exec(process.execPath, ["--test", "--test-name-pattern=DB-07 planned", "tools/fault-environment/writer-changes.test.mjs"],
                         { cwd: root, env: { ...env, VW_DB07_REPETITIONS: "1" }, timeout: 180_000, maxBuffer: 4_000_000 });
-                } else await unit();
+                } else if (["checkout", "commit", "idle"].includes(kind)) await contract(kind);
+                else await unit();
                 status = "survived";
             } catch (error) {
                 status = error.killed ? "unverified-timeout" : "killed";
                 writeFileSync(join(scratch, `${name}.log`), `${error.stdout ?? ""}\n${error.stderr ?? ""}`);
             }
         }
-        report.push({ name, status, killingTest: kind === "lab" ? "DB-07 planned" : "writer_session_contract / deployment_checkout_has_a_five_second_ceiling" });
+        report.push({ name, status, killingTest: kind === "lab" ? "DB-07 planned" : ["checkout", "commit", "idle"].includes(kind) ? `writer-checkout / ${kind}` : "writer_session_contract / deployment_checkout_has_a_five_second_ceiling" });
         console.log(JSON.stringify(report.at(-1)));
     }
     finished = true;

@@ -157,3 +157,181 @@ fn writer_tls_connection_cost() {
     times.sort_unstable();
     println!("DB07 tls-connect samples=100 p50_us={} p95_us={} p99_us={}", times[49], times[94], times[98]);
 }
+
+#[cfg(postgresql)]
+#[test]
+#[ignore = "needs a synchronous writer/standby pair, run by DB-07 planned drill"]
+fn writer_migration_contract() {
+    use super::super::{
+        DbConnType,
+        bootstrap::{self, Incompatible, MigrationError, Turns},
+    };
+    use diesel::{RunQueryDsl, sql_types::Text};
+    let primary = std::env::var("VW_DB07_DATABASE_URL").unwrap();
+    let standby = std::env::var("VW_DB07_STANDBY_URL").unwrap();
+    let mut control = bootstrap::connect(&DbConnType::Postgresql, &primary).unwrap();
+    let version: String =
+        diesel::dsl::sql::<Text>("SELECT version FROM __diesel_schema_migrations ORDER BY version DESC LIMIT 1")
+            .get_result(&mut control)
+            .unwrap();
+    for pending in [false, true] {
+        if pending {
+            control
+                .batch_execute(&format!("DELETE FROM __diesel_schema_migrations WHERE version='{version}'"))
+                .unwrap();
+        }
+        for (name, url) in [("standby", &standby), ("read-only primary", &primary)] {
+            let mut conn = bootstrap::connect(&DbConnType::Postgresql, url).unwrap();
+            if name == "read-only primary" {
+                conn.batch_execute("SET default_transaction_read_only=on").unwrap();
+            }
+            let result =
+                bootstrap::migrate(&mut conn, false, &mut Turns::new(Duration::from_secs(2), Incompatible::Refuse));
+            assert!(matches!(result, Err(MigrationError::NotWriter)), "{name} pending={pending}: {result:?}");
+        }
+        if pending {
+            control
+                .batch_execute(&format!("INSERT INTO __diesel_schema_migrations(version) VALUES ('{version}')"))
+                .unwrap();
+        }
+    }
+    println!("DB07 migration-non-writer standby/readonly x current/pending=NotWriter");
+}
+
+#[cfg(postgresql)]
+#[test]
+#[ignore = "needs VW_DB07_DATABASE_URL; run by DB-07 contract drill"]
+fn writer_commit_result() {
+    use super::super::{DbConnType, RevisionScope, bootstrap};
+    use diesel::{RunQueryDsl, sql_types::Integer};
+    rocket::execute(async {
+        let url = std::env::var("VW_DB07_DATABASE_URL").unwrap();
+        let writer = bootstrap::WriterUrl::parse(&url).unwrap();
+        let pool = DbPool::open_deployment(&writer, "db07-lab").unwrap();
+        let conn = pool.get().await.unwrap();
+        let pid = conn
+            .run(|conn| diesel::dsl::sql::<Integer>("SELECT pg_backend_pid()").get_result::<i32>(conn))
+            .await
+            .unwrap();
+        let result = conn
+            .transaction(RevisionScope::Users(vec![]), async || {
+                let mut observer = bootstrap::connect(&DbConnType::Postgresql, &url).unwrap();
+                observer.batch_execute(&format!("SELECT pg_terminate_backend({pid})")).unwrap();
+                Ok(())
+            })
+            .await;
+        // Assert transaction_then's own result, before any later model read can conceal a swallowed COMMIT error.
+        assert_eq!(result.unwrap_err().get_code(), 503);
+        println!("DB07 commit-outcome=503 closure=Ok later-model-read=none");
+    });
+}
+
+#[cfg(postgresql)]
+#[test]
+#[ignore = "controlled by writer-checkout.test.mjs over stdin/stdout"]
+fn writer_checkout_driver() {
+    use super::super::bootstrap;
+    use std::io::{BufRead, Write};
+    rocket::execute(async {
+        let url = std::env::var("VW_DB07_DATABASE_URL").unwrap();
+        let writer = bootstrap::WriterUrl::parse(&url).unwrap();
+        let pool = if std::env::var_os("VW_DB07_LAB_STANDALONE").is_some() {
+            DbPool::open(&url)
+        } else {
+            DbPool::open_deployment(&writer, "db07-lab")
+        }
+        .unwrap();
+        let held = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let mut raw = Vec::new();
+        let mut permits = Vec::new();
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                if send.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        println!("DB07 {{\"event\":\"ready\"}}");
+        std::io::stdout().flush().unwrap();
+        while let Some(command) = receive.recv().await {
+            let words: Vec<_> = command.split_whitespace().collect();
+            match words[0] {
+                "get" | "hold" => {
+                    let save = words[0] == "hold";
+                    let id = words[1].to_owned();
+                    let pool = pool.clone();
+                    let held = Arc::clone(&held);
+                    tokio::spawn(async move {
+                        let start = std::time::Instant::now();
+                        let result = pool.get().await;
+                        let status = match result {
+                            Ok(conn) => {
+                                if save {
+                                    held.lock().await.push(conn);
+                                }
+                                200
+                            }
+                            Err(e) => e.get_code(),
+                        };
+                        println!(
+                            "DB07 {{\"event\":\"get\",\"id\":\"{id}\",\"status\":{status},\"ms\":{}}}",
+                            start.elapsed().as_millis()
+                        );
+                    });
+                }
+                "query" => {
+                    let pool = pool.clone();
+                    tokio::spawn(async move {
+                        let conn = pool.get().await.unwrap();
+                        let start = std::time::Instant::now();
+                        let result = conn.run(|conn| conn.batch_execute("SELECT pg_sleep(30)")).await;
+                        assert!(result.is_err(), "in-flight query must lose its silently failed peer");
+                        println!("DB07 {{\"event\":\"query-lost\",\"ms\":{}}}", start.elapsed().as_millis());
+                    });
+                }
+                "release" => {
+                    held.lock().await.pop();
+                    println!("DB07 {{\"event\":\"released\"}}");
+                }
+                "permithold" => {
+                    for _ in 0..2 {
+                        permits.push(Arc::clone(&pool.semaphore).acquire_owned().await.unwrap());
+                    }
+                    println!("DB07 {{\"event\":\"permitsheld\"}}");
+                }
+                "permitrelease" => {
+                    permits.pop();
+                }
+                "rawhold" => {
+                    for _ in 0..2 {
+                        raw.push(pool.pool.as_ref().unwrap().get().unwrap());
+                    }
+                    println!("DB07 {{\"event\":\"rawheld\"}}");
+                }
+                "rawrelease" => {
+                    raw.clear();
+                    println!("DB07 {{\"event\":\"rawreleased\"}}");
+                }
+                "state" => println!("DB07 {{\"event\":\"state\",\"permits\":{}}}", pool.semaphore.available_permits()),
+                "quit" => break,
+                _ => panic!("unknown checkout command"),
+            }
+            std::io::stdout().flush().unwrap();
+        }
+    });
+}
+
+#[cfg(postgresql)]
+#[test]
+#[ignore = "controlled by planned migration lock/promotion drill"]
+fn writer_migrate_once() {
+    use super::super::{
+        DbConnType,
+        bootstrap::{self, Incompatible, Turns},
+    };
+    let url = std::env::var("VW_DB07_DATABASE_URL").unwrap();
+    let mut conn = bootstrap::connect(&DbConnType::Postgresql, &url).unwrap();
+    let result = bootstrap::migrate(&mut conn, false, &mut Turns::new(Duration::from_secs(5), Incompatible::Refuse));
+    println!("DB07 migration-result={result:?}");
+}

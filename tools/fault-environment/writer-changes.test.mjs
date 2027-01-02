@@ -155,12 +155,19 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
             if (scenario === "planned") {
                 const url = new URL(lab.db.url("contract"));
                 url.searchParams.set("sslmode", "disable");
-                const { stdout } = await promisify(execFile)(resolve(process.env.VW_BASELINE_TEST_BIN),
-                    ["--exact", "db::writer::tests::writer_session_contract", "--ignored", "--nocapture"],
-                    { timeout: 30_000, env: { ...process.env, VW_DB07_DATABASE_URL: url.href, ENV_FILE: "/dev/null",
-                        DATABASE_TIMEOUT: "2", DATABASE_MIN_CONNS: "1", DATABASE_MAX_CONNS: "2" } });
-                assert.match(stdout, /1 passed; 0 failed/);
-                lab.event("writer-session-contract", { results: stdout.split("\n").filter((line) => line.startsWith("DB07 ")) });
+                const standbyUrl = new URL(url.href);
+                // Both URLs still use loopback; the second bypasses the writer endpoint for a deliberate standby probe.
+                const standbyAddress = await lab.db.runtime.addressFor(5433);
+                standbyUrl.port = standbyAddress.split(":")[1];
+                for (const name of ["writer_session_contract", "writer_migration_contract", "writer_commit_result"]) {
+                    const { stdout } = await promisify(execFile)(resolve(process.env.VW_BASELINE_TEST_BIN),
+                        ["--exact", `db::writer::tests::${name}`, "--ignored", "--nocapture"],
+                        { timeout: 30_000, env: { ...process.env, VW_DB07_DATABASE_URL: url.href,
+                            VW_DB07_STANDBY_URL: standbyUrl.href, ENV_FILE: "/dev/null",
+                            DATABASE_TIMEOUT: "2", DATABASE_MIN_CONNS: "1", DATABASE_MAX_CONNS: "2" } });
+                    assert.match(stdout, /1 passed; 0 failed/);
+                    lab.event("writer-session-contract", { contract: name, results: stdout.split("\n").filter((line) => line.startsWith("DB07 ")) });
+                }
             }
             const revoke = await lab.control(ledger, "A", { kind: "stamp", email: victim.account.email, actor: "operator" }, async () => {
                 await pair.sql(5432, `UPDATE users SET security_stamp = 'db07-revoked' WHERE email = ${literal(victim.account.email)}`);
@@ -268,9 +275,31 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
                 pendingRead = sync("A");
                 await reached(held);
             }
+            let migrationWait;
+            let lockHolder;
+            const migrationAttempt = async () => {
+                const url = new URL(lab.db.url("db07-migration-wait"));
+                url.searchParams.set("sslmode", "disable");
+                return promisify(execFile)(resolve(process.env.VW_BASELINE_TEST_BIN),
+                    ["--exact", "db::writer::tests::writer_migrate_once", "--ignored", "--nocapture"],
+                    { timeout: 15000, env: { ...process.env, VW_DB07_DATABASE_URL: url.href, ENV_FILE: "/dev/null" } });
+            };
+            if (scenario === "planned") {
+                lockHolder = pair.db.sql("BEGIN; SELECT pg_advisory_xact_lock(8536411918178607476); SELECT pg_sleep(60)",
+                    { application: "db07-migration-lock", timeout: 65000 }).catch(() => {});
+                await until("migration lock held", async () => await pair.sql(5432,
+                    "SELECT count(*) FROM pg_stat_activity WHERE application_name='db07-migration-lock' AND wait_event='PgSleep'") === "1");
+                migrationWait = migrationAttempt();
+                await delay(1200);
+                assert.equal(await pair.sql(5432, "SELECT count(*) FROM pg_stat_activity WHERE application_name='vw-db07-migration-wait'"), "1");
+            }
             const faultAt = performance.now();
             lab.event("writer-fault-start", { scenario });
             await pair.stopPrimary(scenario === "crash");
+            if (migrationWait) {
+                assert.match((await migrationWait).stdout, /migration-result=Err\(Unavailable/);
+                await lockHolder;
+            }
             lab.proxies.A.clear();
             if (pending) expectUnavailable(await pending, "old writer demoted mid-transaction");
             if (pendingRead) {
@@ -285,6 +314,10 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
             assert.ok(performance.now() - faultAt < 10_000);
             const promotionAt = performance.now();
             await pair.promote();
+            if (migrationWait) {
+                assert.match((await migrationAttempt()).stdout, /migration-result=Ok/);
+                lab.event("migration-promotion-while-waiting", { old: "Unavailable", promoted: "Ok", terminalFailure: false });
+            }
             assert.equal((await write("B")).status, 200);
             lab.event("first-write-after-promotion", { durationMs: performance.now() - promotionAt,
                 fromFaultMs: performance.now() - faultAt, targetMs: 60_000 });

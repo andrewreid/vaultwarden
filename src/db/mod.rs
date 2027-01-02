@@ -334,6 +334,7 @@ impl DbPool {
             .build(DbConnManager::new(url))
             .unwrap_or_else(|_| panic!("could not open the fault fixture pool"));
         Self {
+            deployment: false,
             pool: Some(pool),
             semaphore: Arc::new(Semaphore::new(1)),
             #[cfg(mysql)]
@@ -405,6 +406,7 @@ impl DbPool {
                     return Err(Error::new("Failed to run DATABASE_CONN_INIT", e.to_string()));
                 }
                 Err(MigrationError::Unavailable(e)) => return Err(e.into()),
+                Err(MigrationError::NotWriter) => return Err(writer::unavailable()),
             }
         }
 
@@ -420,7 +422,7 @@ impl DbPool {
     /// The same for an independent bootstrap. Each new connection is only used if its database belongs to the deployment.
     #[allow(dead_code, reason = "pending provider integration")]
     pub(crate) fn open_deployment(writer: &WriterUrl, deployment_id: &str) -> Result<Self, Error> {
-        let limit = Duration::from_secs(u64::from(CONFIG.database_timeout()));
+        let limit = Duration::from_secs(u64::from(CONFIG.database_timeout())).min(writer::ACQUIRE_LIMIT);
         let manager = DbConnManager {
             database: Database::Deployment(writer.for_libpq(limit)),
         };
@@ -439,8 +441,14 @@ impl DbPool {
         };
         let builder =
             Pool::builder().max_size(max_conns).min_idle(Some(CONFIG.database_min_conns())).idle_timeout(Some(idle));
+        let duration = Duration::from_secs(u64::from(CONFIG.database_timeout()));
+        let duration = if deployment {
+            duration.min(writer::ACQUIRE_LIMIT)
+        } else {
+            duration
+        };
         let pool = builder
-            .connection_timeout(Duration::from_secs(u64::from(CONFIG.database_timeout())))
+            .connection_timeout(duration)
             .connection_customizer(Box::new(PoolConnOptions {
                 deployment_id,
                 options: DbConnOptions {

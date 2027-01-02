@@ -4,7 +4,7 @@ This package changes only `Database::Deployment`. CFG-05 PR 4 still owns managed
 PostgreSQL, SQLite and MySQL/MariaDB startup paths do not select any of this behavior.
 
 **Deployment precondition: infrastructure fences the previous writer, including existing sessions, before promoting
-another writer.** The single application endpoint must route new sessions exclusively to the elected writer. A role
+another writer. For a TCP-terminating proxy that acknowledges packets while its backend is gone, the proxy must also terminate the old application sessions within the failover budget.** The single application endpoint must route new sessions exclusively to the elected writer. A role
 check cannot distinguish two writable primaries, a diverged clone carrying the deployment comment, or a primary that
 has stopped meeting the required synchronous-copy rule. Promotion needs a verified recovery point. Neither a database
 comment nor a successful ping proves authority or durability.
@@ -67,7 +67,7 @@ The pool-idle bound is **35 seconds: a five-second idle limit plus r2d2's 30-sec
 35-second authority lease. It applies only while the connection is back in the pool. A handle held by a request,
 including one waiting without SQL, has **no finite age bound**. The corrected forced-demotion drill holds a sync
 past a complete reaper interval on a live read-only server and records the successful read as a fencing-precondition
-finding. Real stop/restart/crash demotion ends those sessions; a transaction preflight refuses a new write transaction
+finding. The tested fast stop/restart and SIGKILL paths deliver a connection failure. A power loss or dropped network path may deliver no FIN/RST; the deployment TCP defaults described below detect that silent peer. A transaction preflight refuses a new write transaction
 on a held read-only handle. It cannot revoke a read or transaction already past the check.
 
 The lab allows two seconds for observation of idle reaping and records the actual interval. The checkout caller has
@@ -82,6 +82,55 @@ keeps acknowledging TCP but never answers a query can still stall an already exe
 system must bound or terminate those streams and fence old sessions. Otherwise stuck checkouts can consume the whole
 bounded pool, and recovery after promotion is unverified until those sessions end. AVL-03 must not interpret the pool
 check alone as commit readiness or permission to advertise a lagging/isolated application replica.
+
+## Migration admission and silent peers (review correction)
+
+DB-07 owns writer checks in `bootstrap::postgresql_lock::in_turn`. `Turns` with `Incompatible::Refuse` is the existing
+managed bootstrap contract. Inside each step transaction it verifies writer role before `try_lock`, then again after
+acquiring the lock, including after a wait. A non-writer returns **`bootstrap::MigrationError::NotWriter`**: no migration
+or conversion step ran; remain unready and reconnect/retry within the managed startup budget. A failed role query
+returns `Unavailable`, not a terminal migration failure. `Incompatible::Warn` is standalone and executes no new SQL.
+CFG-05 PR 4 must map `NotWriter` to bounded waiting; whichever PR merges second must merge main and wire the exhaustive
+mapping. Current/pending schema on a real standby and read-only primary, plus promotion during a lock wait, are tested.
+
+Only `WriterUrl::for_libpq` adds missing defaults: `tcp_user_timeout=5000` milliseconds, `keepalives=1`,
+`keepalives_idle=2`, `keepalives_interval=1`, `keepalives_count=3`. On Linux these bound an unacknowledged query or
+failed keepalive exchange to approximately five seconds, with kernel/scheduling granularity; the caller's independent
+five-second deadline remains necessary. Explicit URL values (including disabling keepalives or a longer timeout) stay
+authoritative and can weaken recovery guarantees. The socket options are platform dependent: no five-second TCP
+failure-detection claim is made for platforms that do not implement `TCP_USER_TIMEOUT`. Standalone URLs are untouched.
+The deployment pool's r2d2 `connection_timeout` and default connect budget are also capped at five seconds (retain a
+smaller configured budget); replacement backoff therefore no longer grows with the default `DATABASE_TIMEOUT=30`.
+The review measured 10.3 s recovery after a 45 s outage at the old 30 s setting, versus 0.45 s at 2 s. Those are review
+measurements of the superseded configuration, not new-policy timing results.
+
+`writer-checkout.test.mjs` exercises actual five-second caller deadlines with `DATABASE_TIMEOUT=30`, shared queue
+budgets, retained cancellation permits, the inner r2d2 timeout and the COMMIT result itself, before any later read can
+hide an error. Its idle test returns a whole cohort just before a reaper pass and distinguishes a 20 s regression from
+the 5 s limit; a standalone cohort must survive. The Linux-only silent-peer drill drops packets in both directions for
+all ten old libpq socket tuples, stops/fences the writer, promotes its standby and keeps the endpoint unchanged. New tuples
+reach the promoted writer; it records first success and holds the complete pool again. It requires Linux `ss` and
+passwordless `sudo iptables`, runs in the dedicated CI job and is skipped on native macOS. This proves transport failure
+recovery, not proxy backend health: an ACKing proxy must enforce the session-termination precondition above.
+
+Admission now accepts and range-validates `keepalives_count` (0 through signed 32-bit maximum, as libpq accepts), and
+preserves explicit values; `keepalives_retries` remains refused at this interface. The existing PostgreSQL notification
+listener maps the count to tokio-postgres' `keepalives_retries`, including percent-encoded parameter names. Other
+parameters are preserved. Defaults added only by `for_libpq` are not present in the original URL seen by this listener.
+**BUS-05 must supply equivalent bounded silent-peer detection/session termination for its long-lived listener**:
+otherwise an acknowledged-but-dead stream can delay reconnect and notification hints indefinitely relative to failover
+targets. This package does not qualify that independent listener's recovery.
+
+FND-02 remains PROPOSED: it allocates two seconds to acquisition and five seconds to a reply. The current pool allows
+up to five seconds **per `get`**. An authentication guard and handler each acquiring a connection can spend approximately
+10 seconds just acquiring, plus query/handler time; repeated acquisitions or stalled SQL make the full handler bound
+larger or unbounded. Thus this is a bounded pool wait, **not compliance with those proposed per-request targets**.
+Target approval/reconciliation belongs to FND-02/AVL-03; neither target is silently changed here.
+
+Existing `util::retry` can retry non-transactional writes such as `Device::save` up to ten times on the same handle,
+adding about 4.5 seconds before returning an error. There is no automatic mutation replay on a replacement writer.
+Changing those retries is handed to DB-05/IAM-05: deployment outages should bypass futile same-handle retries after a
+typed connection loss, with mutation/state ambiguity preserved. This package leaves that shared standalone helper alone.
 
 ## Reproduction and evidence
 
@@ -147,8 +196,12 @@ The earlier five-repetition series passed all 20 tests before the retirement pol
 [results](evidence/DB-07/before-pool-only-retirement/results.json) and
 [raw evidence](evidence/DB-07/before-pool-only-retirement/raw-ledgers-and-timelines.json.gz) remain explicitly labelled
 **before pool-only retirement**: those runs used the superseded five-second PostgreSQL idle timers. They are not
-evidence for the final idle-retirement mechanism or healthy held-handle behavior. No full five-repetition series was
-rerun after that correction; the affected four-drill recheck is separate.
+evidence for the final idle-retirement mechanism or healthy held-handle behavior. Subsequently, Linux CI on `bb2c7251` ran five repetitions of the final idle-only policy: **20/20 passed**,
+with 510 acknowledged supported scenario writes present and none lost (enrollment counted separately).
+[CI results](evidence/DB-07/ci-bb2c7251/results.json) and
+[raw ledgers/timelines](evidence/DB-07/ci-bb2c7251/raw-ledgers-and-timelines.json.gz) were retrieved from the
+[writer-evidence artifact](https://github.com/andrewreid/vaultwarden/actions/runs/53254394747/artifacts/18449382460).
+This predates the migration/TCP review corrections below; it is not evidence that the silent-peer correction passed.
 
 Measured on macOS 27.3 arm64, Rust 1.100.1, Node 24.15.0, libpq 19.0 and PostgreSQL 18.7, using the debug build with
 debug information disabled, two Rocket workers per replica, two pool connections per replica and a two-second
@@ -309,9 +362,9 @@ for a real divergent database.
 
 | Owner | Required connection |
 | --- | --- |
-| CFG-05 PR 4 | After admission, serialized migrations and credential conversion, open exactly `DbPool::open_deployment(&WriterUrl, deployment_id)`. Do not call the standalone `DbPool::open`/`from_config` for admitted deployment traffic. Use the same writer endpoint and trust binding for all PostgreSQL extensions. Keep positive bootstrap connection limits. No production startup wiring is included here. |
-| CFG-05 / AVL-03 | Connect the database capability declaration to deployment guarantees only when fencing, authority and required copies are verified. Existing capability selection remains unchanged here; this package does not authorize activation by itself. |
+| CFG-05 PR 4 | Use `Turns(Incompatible::Refuse)` for serialized migrations and conversions; map `MigrationError::NotWriter` to waiting/unready and reconnect within the startup deadline. Then open exactly `DbPool::open_deployment(&WriterUrl, deployment_id)`. Do not call the standalone `DbPool::open`/`from_config` for admitted deployment traffic. Use the same writer endpoint and trust binding for all PostgreSQL extensions. Keep positive bootstrap connection limits. No production startup wiring is included here. |
+| CFG-05 / AVL-03 | CFG-05 owns `src/provider.rs` Writer capability declarations in PR 5/6. DB-07 supplies checkout/pre-transaction writable-role checks, bounded acquisition/transport defaults and pool-idle retirement; it does not establish fencing, election or synchronous-copy durability. Declare only with those external guarantees verified. BUS-05 remains blocked in release builds until the declaration is wired. Existing capability selection remains unchanged here; this package does not authorize activation by itself. |
 | AVL-03/04 | Fence authoritative sync and writes on isolated/lagging application replicas. Role/read-only success is insufficient for readiness and does not prove required WAL copies. A blocked commit or dead stream must withdraw admission without a fleet restart loop. |
-| IAM-05 | Repeat logout, disabled-user, membership and security-stamp portability at target load and with the supported client cohorts. This package proves the stamp path, not every revocation mechanism or concurrent refresh race. |
+| IAM-05 | Repeat logout, disabled-user, membership and security-stamp portability at target load and with the supported client cohorts. This package proves only a security stamp set by direct SQL. Device/session removal, membership revocation, API keys and concurrent refresh races are not covered here; IAM-05 owns them. |
 | LAB-01/02/03 | Supply an elected, fenced writer endpoint; enforce/measure synchronous durability and old-stream termination; repeat on independent hosts at FND-02 load with clock offsets and all applicable operation probes. |
 | BUS-05 / JOB-06 | Recover dedicated subscriptions and worker sessions separately. This pool does not fence an independent listener or an old worker's external effects. |

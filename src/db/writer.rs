@@ -10,7 +10,7 @@ use super::{DbConn, DbConnInner, DbPool};
 use crate::{CONFIG, error::Error};
 
 /// Leave room within FND-02's proposed ten-second withdrawal target. One deadline covers both queues and validation.
-const ACQUIRE_LIMIT: Duration = Duration::from_secs(5);
+pub(super) const ACQUIRE_LIMIT: Duration = Duration::from_secs(5);
 
 /// r2d2 retires connections unused for this interval only while they are idle in the pool. Its fixed 30-second reaper gives a maximum
 /// idle retirement interval of 35 seconds. In-use handles survive long external steps; failover must fence them.

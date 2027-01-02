@@ -236,7 +236,6 @@ fn writer_url_rejects_unsupported_libpq_parameters() {
         "passfile=%2Fpasswords",
         "gssencmode=disable",
         "client_encoding=UTF8",
-        "keepalives_count=3",
         "fallback_application_name=vaultwarden",
     ] {
         assert!(matches!(Writer::new(&format!("{URL}?{option}")), Err(StartError::InvalidWriterUrl)), "{option}");
@@ -311,4 +310,13 @@ async fn postgres_bus_shutdown_drains_healthy_publications() {
     .await;
     assert_eq!(delivered, QUEUED_HINTS, "shutdown drain ended with {completion:?}");
     peer_bus.shutdown().await;
+}
+
+#[test]
+fn admitted_keepalive_count_reaches_listener() {
+    for name in ["keepalives_count", "keepalives%5Fcount"] {
+        let writer =
+            Writer::new(&format!("postgresql://user:marker@127.0.0.1/vault?sslmode=disable&{name}=7")).unwrap();
+        assert_eq!(writer.config.get_keepalives_retries(), Some(7));
+    }
 }

@@ -207,10 +207,21 @@ impl Writer {
             let options = options
                 .split('&')
                 .map(|option| {
+                    use std::borrow::Cow;
                     if option == "sslmode=verify-full" {
-                        "sslmode=require"
+                        Cow::Borrowed("sslmode=require")
+                    } else if let Some((name, value)) = option.split_once('=') {
+                        // libpq's spelling is admitted by CFG-05; tokio-postgres names the same setting retries.
+                        if url::form_urlencoded::parse(format!("{name}=x").as_bytes())
+                            .next()
+                            .is_some_and(|(name, _)| name == "keepalives_count")
+                        {
+                            Cow::Owned(format!("keepalives_retries={value}"))
+                        } else {
+                            Cow::Borrowed(option)
+                        }
                     } else {
-                        option
+                        Cow::Borrowed(option)
                     }
                 })
                 .collect::<Vec<_>>()
