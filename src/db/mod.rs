@@ -412,15 +412,14 @@ impl DbPool {
         let deployment = deployment_id.is_some();
         let conn_type = manager.conn_type()?;
         let max_conns = CONFIG.database_max_conns();
-        let builder = Pool::builder()
-            .max_size(max_conns)
-            .min_idle(Some(CONFIG.database_min_conns()))
-            .idle_timeout(Some(Duration::from_secs(u64::from(CONFIG.database_idle_timeout()))));
-        let builder = if deployment {
-            builder.max_lifetime(Some(writer::POOL_AGE))
+        let idle = Duration::from_secs(u64::from(CONFIG.database_idle_timeout()));
+        let idle = if deployment {
+            idle.min(writer::POOL_IDLE)
         } else {
-            builder
+            idle
         };
+        let builder =
+            Pool::builder().max_size(max_conns).min_idle(Some(CONFIG.database_min_conns())).idle_timeout(Some(idle));
         let pool = builder
             .connection_timeout(Duration::from_secs(u64::from(CONFIG.database_timeout())))
             .connection_customizer(Box::new(PoolConnOptions {

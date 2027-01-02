@@ -12,9 +12,9 @@ use crate::{CONFIG, error::Error};
 /// Leave room within FND-02's proposed ten-second withdrawal target. One deadline covers both queues and validation.
 const ACQUIRE_LIMIT: Duration = Duration::from_secs(5);
 
-/// r2d2 retires expired connections only while they are idle in the pool. Its fixed 30-second reaper gives a maximum
+/// r2d2 retires connections unused for this interval only while they are idle in the pool. Its fixed 30-second reaper gives a maximum
 /// idle retirement interval of 35 seconds. In-use handles survive long external steps; failover must fence them.
-pub(super) const POOL_AGE: Duration = Duration::from_secs(5);
+pub(super) const POOL_IDLE: Duration = Duration::from_secs(5);
 
 /// A ping proves neither writer role nor authorization freshness. Check both physical recovery and this session's
 /// current/default read-only state. Nothing authoritative is read until this succeeds at checkout.

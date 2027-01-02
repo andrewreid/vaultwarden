@@ -27,7 +27,7 @@ const mutants = [
     ["any-role-accepted", 1, "if writer {", "if writer || !writer {"],
     ["writer-refused", 1, "if writer {", "if !writer {"],
     ["new-session-role-unchecked", 0, "        writer::verify(conn).map_err(|_| pool_error(&\"the database writer is unavailable\"))\n", "        Ok(())\n"],
-    ["pool-max-age-extended", 0, "max_lifetime(Some(writer::POOL_AGE))", "max_lifetime(Some(writer::POOL_AGE + Duration::from_secs(3600)))", "lab"],
+    ["pool-idle-limit-extended", 0, ".min(writer::POOL_IDLE)", ".max(writer::POOL_IDLE)", "lab"],
     ["transaction-body-error-is-400", 0, "result.map_err(Error::auth_storage)", "result", "lab"],
     ["transaction-preflight-removed", 0, "self.run(writer::verify).await.map_err(|_| writer::unavailable())?;", "// preflight removed"],
     ["handle-loses-deployment", 1, "deployment: true,", "deployment: false,"],

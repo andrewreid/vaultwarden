@@ -133,7 +133,27 @@ fn writer_pool_lab_replica() {
             url.query_pairs_mut().append_pair("sslmode", "disable");
         }
         let writer = bootstrap::WriterUrl::parse(url.as_str()).unwrap();
-        let pool = DbPool::open_deployment(&writer, "db07-lab").unwrap();
+        let pool = if std::env::var_os("VW_DB07_LAB_STANDALONE").is_some() {
+            DbPool::open(url.as_str()).unwrap()
+        } else {
+            DbPool::open_deployment(&writer, "db07-lab").unwrap()
+        };
         crate::launch_rocket(pool, true).await.unwrap();
     });
+}
+
+#[cfg(postgresql)]
+#[test]
+#[ignore = "needs VW_DB07_DATABASE_URL, run by writer-pool-cost.mjs"]
+fn writer_tls_connection_cost() {
+    let writer = crate::db::bootstrap::WriterUrl::parse(&std::env::var("VW_DB07_DATABASE_URL").unwrap()).unwrap();
+    let mut times = Vec::new();
+    for _ in 0..100 {
+        let start = std::time::Instant::now();
+        let conn = crate::db::bootstrap::connect_within(&writer, Duration::from_secs(5)).unwrap();
+        times.push(start.elapsed().as_micros());
+        drop(conn);
+    }
+    times.sort_unstable();
+    println!("DB07 tls-connect samples=100 p50_us={} p95_us={} p99_us={}", times[49], times[94], times[98]);
 }

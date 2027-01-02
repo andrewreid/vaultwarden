@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 
-const [input, output] = process.argv.slice(2).map((path) => resolve(path));
+const [input, output] = process.argv.slice(2, 4).map((path) => resolve(path));
 const recheck = process.argv[4] === "--recheck";
 assert.ok(input && output, "supply an evidence directory and an output directory");
 const root = resolve(import.meta.dirname, "../..");

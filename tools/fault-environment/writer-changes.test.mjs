@@ -62,7 +62,7 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
             await lab.start();
             lab.event("db07-scope", { scenario, repetition, targets: "FND-02 PROPOSED: withdraw 10s, API restore 60s, SQL RPO 0",
                 clock: "one host monotonic performance.now; UTC wall clock; cross-host offset not qualified",
-                retirement: "pool max_lifetime 5s; r2d2 reaper 30s; idle retirement <=35s; held handles are not reaped",
+                retirement: "pool idle_timeout <=5s; r2d2 reaper 30s; idle retirement <=35s; held handles are not reaped",
                 workload: "diagnostic two-replica workload, not FND-02 steady load",
                 build: process.env.VW_DB07_BUILD ?? process.env.GITHUB_SHA ?? "unrecorded" });
 
@@ -133,7 +133,7 @@ for (let repetition = 1; repetition <= repetitions; repetition++) {
             await pair.sql(5432, "SELECT pg_reload_conf()");
             try {
                 if (activeRead) {
-                    await delay(35_000); // Cross the pool age plus a complete reaper interval without returning the handle.
+                    await delay(35_000); // Cross the pool idle limit plus a complete reaper interval without returning the handle.
                     heldRead.release();
                     assert.equal((await activeRead).status, 200, "read-only does not fence a read already past checkout");
                     lab.proxies.A.clear();
