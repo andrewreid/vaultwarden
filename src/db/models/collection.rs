@@ -407,6 +407,28 @@ impl Collection {
         Self::try_find_by_uuid_and_org(uuid, org_uuid, conn).await.ok().flatten()
     }
 
+    /// Protect a destination collection and the grants used to add an item to it.
+    pub(crate) async fn lock(
+        uuid: &CollectionId,
+        org: &OrganizationId,
+        user: &UserId,
+        conn: &DbConn,
+    ) -> Result<Option<Self>, crate::Error> {
+        assert!(conn.in_transaction());
+        let _ = user;
+        db_run! { conn:
+            postgresql {
+                collections::table.filter(collections::uuid.eq(uuid)).filter(collections::org_uuid.eq(org))
+                    .first::<Self>(conn).optional()
+            }
+            mysql, sqlite {
+                collections::table.filter(collections::uuid.eq(uuid)).filter(collections::org_uuid.eq(org))
+                    .first::<Self>(conn).optional()
+            }
+        }
+        .map_res("Error locking collection")
+    }
+
     pub(crate) async fn try_find_by_uuid_and_org(
         uuid: &CollectionId,
         org_uuid: &OrganizationId,
@@ -542,7 +564,7 @@ impl Collection {
         // A concurrent request can create one of these between the read and insert. Retry when the unique index
         // rejects the insert, which MySQL and MariaDB often report as a deadlock instead of a unique violation; the
         // next read omits the collections created by the racer.
-        for attempt in 0..3 {
+        for attempt in 0..conn.max_tries(3) {
             if attempt > 0 {
                 // Give the concurrent request time to commit, so the next read sees what it created
                 sleep(Duration::from_millis(100)).await;
@@ -563,7 +585,7 @@ impl Collection {
                 ]))
                 .select(users_organizations::user_uuid);
             let result = conn
-                .transaction(RevisionScope::Users(user_uuids.clone()), async || {
+                .transaction(RevisionScope::organization(&org_uuid, &user_uuids), async || {
                     let changed = db_run! { conn:
                         mysql, postgresql {
                             // A concurrent removal locks the same membership before converting its collection.
@@ -591,7 +613,7 @@ impl Collection {
                             _,
                         )),
                     );
-                    if !retryable {
+                    if !retryable || attempt + 1 == conn.max_tries(3) {
                         return Err(error);
                     }
                 }
@@ -1005,6 +1027,19 @@ impl CollectionUser {
         conn: &DbConn,
     ) -> EmptyResult {
         conn.transaction(RevisionScope::user(user_uuid), async || {
+            // A new direct grant can replace group-derived write access with read-only access.
+            // There is no grant row to lock yet. Lock this user's membership, which cipher
+            // authorization holds in SHARE mode; unrelated members remain independent.
+            db_run! { conn:
+                postgresql {
+                    let org = collections::table.find(collection_uuid).select(collections::org_uuid);
+                    users_organizations::table.filter(users_organizations::user_uuid.eq(user_uuid))
+                        .filter(users_organizations::org_uuid.eq_any(org)).order(users_organizations::uuid)
+                        .select(users_organizations::uuid).for_no_key_update().load::<MembershipId>(conn).map(|_| ())
+                }
+                mysql, sqlite { let _ = conn; QueryResult::Ok(()) }
+            }
+            .map_res("Error locking membership for a direct collection grant")?;
             User::try_update_uuid_revision(user_uuid, conn).await?;
 
             let values = (
@@ -1041,6 +1076,18 @@ impl CollectionUser {
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
         conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+            #[cfg(postgresql)]
+            let grant = &self;
+            db_run! { conn:
+                postgresql {
+                    let org = collections::table.find(&grant.collection_uuid).select(collections::org_uuid);
+                    users_organizations::table.filter(users_organizations::user_uuid.eq(&grant.user_uuid))
+                        .filter(users_organizations::org_uuid.eq_any(org)).order(users_organizations::uuid)
+                        .select(users_organizations::uuid).for_no_key_update().load::<MembershipId>(conn).map(|_| ())
+                }
+                mysql, sqlite { let _ = conn; QueryResult::Ok(()) }
+            }
+            .map_res("Error fencing collection grant deletion")?;
             User::try_update_uuid_revision(&self.user_uuid, conn).await?;
 
             conn.run(move |conn| {

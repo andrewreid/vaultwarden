@@ -25,14 +25,14 @@ const NOW = {
     "password change, interrupted": CURRENT, // DB-05, which has to take it on: no package names it
     "item edit, interrupted": TARGET, // DB-06
     "item delete, interrupted": TARGET, // DB-06
-    "organization creation, interrupted": CURRENT, // DB-06
-    "collection access, interrupted": CURRENT, // DB-06
+    "organization creation, interrupted": TARGET, // DB-06
+    "collection access, interrupted": TARGET, // DB-06
     "member removal, failed": TARGET, // BUS-04
     "member revocation, revision lost": TARGET, // DB-04
     "import, revision lost": TARGET, // DB-04
     "import, answer to the commit lost": TARGET, // DB-04
     "sync between a revision and its data": TARGET, // DB-04
-    "file Send delete, interrupted": CURRENT, // FIL-03
+    "file Send delete, interrupted": TARGET, // DB-06 rows before bytes
     "sync, query failed": TARGET, // IAM-04
     "session, query failed": TARGET, // IAM-04
     "session, write failed": TARGET, // IAM-04
@@ -223,7 +223,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         for (const [i, [stage, fault, current]] of stages.entries()) {
             await t.test(stage, async () => {
                 const { device, rotate } = await accountToRotate(recorder, `rotation-${i}`);
-                assert.equal((await interrupted(fault, rotate)).status, 400);
+                assert.equal((await interrupted(fault, rotate)).status, i === 2 || i === 3 ? 503 : 400);
                 const state = {
                     ...(await keysOf(device, proxy)),
                     access: (await device.call("GET", "/api/accounts/revision-date")).status,
@@ -336,7 +336,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
                         attachments2: { [attachmentId]: { fileName: encrypted(NEW), key: encrypted(`${NEW} key`) } },
                     }),
                 );
-                assert.equal(status, 400);
+                assert.equal(status, 503);
                 const item = await alice.ok("GET", `/api/ciphers/${id}`);
                 const age = (value, suffix = "") => [OLD, NEW].find((name) => value === encrypted(name + suffix));
                 const state = {
@@ -364,7 +364,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         const download = async () => (await recorder.call("anyone", "GET", granted.url)).body;
         assert.equal(await download(), fileContent);
         const { status } = await interrupted(["cut", deleteFrom("ciphers")], () => alice.call("DELETE", `/api/ciphers/${id}`));
-        assert.equal(status, 400);
+        assert.equal(status, 503);
         const item = await alice.ok("GET", `/api/ciphers/${id}`);
         const state = {
             inFolder: item.folderId !== null,
@@ -384,7 +384,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         const { status } = await interrupted(["cut", into("collections")], () =>
             alice.call("POST", "/api/organizations", organizationData(alice)),
         );
-        assert.equal(status, 400);
+        assert.equal(status, 503);
         // From the tables, as rows that the account can't see are left behind just the same
         const org = `SELECT uuid FROM organizations WHERE billing_email = '${alice.account.email}'`;
         const [counts] = await proxy.query(`SELECT (SELECT count(*) FROM (${org}) AS orgs),
@@ -419,7 +419,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
                     users: ids.map((id) => ({ id, readOnly: false, hidePasswords: false, manage: false })),
                 }),
             );
-            assert.equal(status, 400);
+            assert.equal(status, 503);
             // From the tables, as a row that nobody can see is left behind just the same
             const rows = await proxy.query(`SELECT c.uuid, a.user_uuid FROM collections c
                 LEFT JOIN users_collections a ON a.collection_uuid = c.uuid
@@ -445,12 +445,12 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             const before = await revisionOf(bob);
             assert.ok(before > initial, "committing the grant advances the recipient's revision");
             assert.ok((await sync(bob)).collections.some((collection) => collection.name === granted));
-            const answer = await interrupted(["fail", REVISION, { skip: 1 }], () =>
+            const answer = await interrupted(["fail", REVISION], () =>
                 alice.call("POST", `/api/organizations/${org.id}/collections`, {
                     name, externalId: null, groups: [],
                     users: [{ id: ids[0], readOnly: false, hidePasswords: false, manage: false }],
                 }));
-            assert.equal(answer.status, 400);
+            assert.equal(answer.status, 503);
             assert.equal(await revisionOf(bob), before);
             assert.ok(!(await sync(bob)).collections.some((collection) => collection.name === name));
         });
@@ -460,7 +460,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             const { status } = await interrupted(["fail", deleteFrom("users_organizations")], () =>
                 alice.call("DELETE", `/api/organizations/${org.id}/users/${ids[0]}`),
             );
-            assert.equal(status, 400);
+            assert.equal(status, 503);
             assert.equal(await organizationsOf(bob), 1, "the member is still there");
             const announced = (await notified(hub, bob)).includes(SYNC_ORG_KEYS);
             leaves("member removal, failed", { announced }, { current: { announced: true }, target: { announced: false } });
@@ -587,8 +587,8 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         const readRevision = /^SELECT "users"\."updated_at" FROM "users"/;
         const response = await interrupted(["fail", readRevision], () =>
             alice.call("POST", "/api/ciphers/import", importData(2)));
-        assert.equal(response.status, 400);
-        assert.equal(response.body.message, "Error reading user revision");
+        assert.equal(response.status, 503);
+        expectUnavailable(response);
         assert.equal((await sync(alice)).ciphers.length, 0);
         assert.equal(await revisionOf(alice), revision);
     });
@@ -600,7 +600,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         const before = await revisionOf(alice);
         const result = await interrupted(["fail", REVISION, { always: true }], () =>
             alice.call("DELETE", `/api/folders/${folder.id}`));
-        assert.equal(result.status, 400);
+        assert.equal(result.status, 503);
         assert.equal(await revisionOf(alice), before);
         assert.ok((await sync(alice)).folders.some(({ id }) => id === folder.id));
     });
@@ -623,7 +623,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             const { status } = await interrupted(["cut", deleteFrom("sends")], () =>
                 alice.call("DELETE", `/api/sends/${send.id}`),
             );
-            assert.equal(status, 400);
+            assert.equal(status, 503);
             const state = {
                 listed: (await sync(alice)).sends.length === 1,
                 file: (await download()) === fileContent,
@@ -643,7 +643,11 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             assert.equal((await alice.ok("GET", `/api/sends/${send.id}`)).accessCount, 0);
             const { status } = await interrupted(["cut-after", /\bUPDATE "sends"/, { completed: "UPDATE 1" }], access);
             assert.equal(status, 503);
-            // Nobody saw it and nobody will. That is the side to fail on, so there is no other target.
+            // Losing the statement reply before COMMIT rolls back the entire access.
+            assert.equal((await alice.ok("GET", `/api/sends/${send.id}`)).accessCount, 0);
+            const lostCommit = await interrupted(["cut-after", COMMIT, { completed: "COMMIT" }], access);
+            assert.equal(lostCommit.status, 503);
+            // A lost commit acknowledgement is ambiguous and must not replay a one-use access.
             assert.equal((await alice.ok("GET", `/api/sends/${send.id}`)).accessCount, 1);
             assert.equal((await access()).status, 404);
         });
@@ -914,7 +918,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
     });
 
     test("cipher edits and delete commit their revisions at every statement boundary", async (t) => {
-        const { recorder, proxy, interrupted } = await start(t, { ORG_GROUPS_ENABLED: "true" });
+        const { recorder, proxy, interrupted } = await start(t, { ORG_GROUPS_ENABLED: "true", DATABASE_MAX_CONNS: "1", DATABASE_MIN_CONNS: "1" });
         const alice = await signUp(recorder, "db04-owner");
         const bob = await signUp(recorder, "db04-direct-and-group");
         const carol = await signUp(recorder, "db04-group-only");
