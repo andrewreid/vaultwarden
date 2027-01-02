@@ -58,13 +58,33 @@ pub struct Config {
     rocket_shutdown_handle: Mutex<Option<rocket::Shutdown>>,
 }
 
+/// As `load_dotenv` reports it for a standalone server, without the text of the line.
+fn refuse_dotenv(env_file: &str, line: Option<usize>) -> ! {
+    let line = line.map_or_else(String::new, |line| format!("\nIn the entry that ends on line {line}"));
+    println!(
+        "[ERROR] Failed parsing environment file: `{env_file}`{line}\nThe text isn't shown on a managed server, as it can \
+         have a credential.\nPlease fix and restart!\n"
+    );
+    exit(255);
+}
+
 fn load_dotenv() {
     let env_file = get_env("ENV_FILE").unwrap_or_else(|| String::from(".env"));
+    // A value with a NUL byte isn't an error of dotenv, but a panic that shows it
+    if crate::provider::asks_for_managed()
+        && let Some(line) = release::malformed_dotenv_line(&env_file)
+    {
+        refuse_dotenv(&env_file, Some(line));
+    }
     match dotenvy::from_path(&env_file) {
         Ok(()) => {
             println!("[INFO] Using environment file `{env_file}` for configuration.\n");
         }
         Err(e) => match e {
+            // The file itself can ask for a managed server, before the line with the error
+            dotenvy::Error::LineParse(..) if crate::provider::asks_for_managed() => {
+                refuse_dotenv(&env_file, release::malformed_dotenv_line(&env_file));
+            }
             dotenvy::Error::LineParse(msg, pos) => {
                 println!(
                     "[ERROR] Failed parsing environment file: `{env_file}`\nNear {msg:?} on position {pos}\nPlease fix and restart!\n"

@@ -1694,6 +1694,16 @@ mod tests {
             let reason = check_signing_key(Some(pem.to_vec()), pin).unwrap_err();
             assert_eq!(reason, "signing key: the file at rsa_key_filename isn't the one that the release names");
         }
+        // Every digit counts
+        for i in "sha256:".len()..digest.len() {
+            let other = if digest.as_bytes()[i] == b'0' {
+                "1"
+            } else {
+                "0"
+            };
+            let pin = [&digest[..i], other, &digest[i + 1..]].concat();
+            check_signing_key(Some(b"marker".to_vec()), &pin).unwrap_err();
+        }
         let reason = check_signing_key(None, &digest).unwrap_err();
         assert_eq!(reason, "signing key: no file at rsa_key_filename, and a managed server doesn't create one");
     }

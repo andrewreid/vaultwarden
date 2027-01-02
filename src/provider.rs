@@ -529,6 +529,12 @@ fn read_positive(
     }
 }
 
+/// Whether the environment asks for a server that isn't standalone. While dotenv fails, that is what the process got and what
+/// the file has before the error.
+pub(crate) fn asks_for_managed() -> bool {
+    read_input(ConfigMode::KEY).map_or(true, |mode| mode.is_some_and(|mode| mode != DEFAULT.config_mode.name()))
+}
+
 /// Reads an input from the variable `key` or from the file that `{key}_FILE` names.
 /// Unlike `util::get_env_str_value` this doesn't panic, nor does it take a value that isn't Unicode for a missing one.
 pub(crate) fn read_input(key: &str) -> Result<Option<String>, Refusal> {

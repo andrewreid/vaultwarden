@@ -165,7 +165,7 @@ fn assert_refused(args: &[&str], code: i32, reason: &str, configure: impl FnOnce
 
 const UNAVAILABLE: &str = "database: unavailable";
 
-/// The server connects before it reads the release, and only then.
+/// The server connects once its release is valid.
 #[test]
 fn a_database_that_refuses_the_login() {
     for log_level in ["info", "trace,vaultwarden::db::query_logger=debug"] {
@@ -176,7 +176,6 @@ fn a_database_that_refuses_the_login() {
         });
     }
     let mut fixture = Fixture::new(&[]);
-    fixture.command.env("VW_HA_POLICY_REVISION", format!("sha256:{}", "0".repeat(64)));
     fixture.run();
     assert_eq!(fixture.connections(), 2);
 }
@@ -200,20 +199,26 @@ fn offline_commands_do_not_connect() {
     assert_eq!(fixture.connections(), 0);
 }
 
+/// A server that would serve finds all of these before it connects, as it would migrate the database next.
 #[test]
 fn a_release_that_is_not_the_pinned_one() {
-    const OFFLINE: &[&str] = &["--version"];
-    assert_refused(OFFLINE, 12, "policy: no release at the configured location", |fixture| {
+    for args in [&[][..], &["--version"]] {
+        refuses_releases_other_than_the_pinned_one(args);
+    }
+}
+
+fn refuses_releases_other_than_the_pinned_one(args: &[&str]) {
+    assert_refused(args, 12, "policy: no release at the configured location", |fixture| {
         fs::remove_file(fixture.root.join("data/config.json")).unwrap();
     });
-    assert_refused(OFFLINE, 12, "policy: no release at the configured location", |fixture| {
+    assert_refused(args, 12, "policy: no release at the configured location", |fixture| {
         fixture.command.env("CONFIG_FILE", "data/fixture-secret.json");
     });
-    assert_refused(OFFLINE, 1, "policy: store unavailable", |fixture| {
+    assert_refused(args, 1, "policy: store unavailable", |fixture| {
         fixture.command.env("CONFIG_FILE", "data");
     });
     let pin = format!("sha256:{}", "0".repeat(64));
-    assert_refused(OFFLINE, 12, &format!("policy: the release is not revision {pin}"), |fixture| {
+    assert_refused(args, 12, &format!("policy: the release is not revision {pin}"), |fixture| {
         fixture.command.env("VW_HA_POLICY_REVISION", &pin);
     });
 
@@ -232,7 +237,7 @@ fn a_release_that_is_not_the_pinned_one() {
         ("unknown field", "", SECRET, Some(json!(SECRET))),
         ("signups_allowed has an invalid value", "", "signups_allowed", Some(json!(SECRET))),
     ] {
-        assert_refused(OFFLINE, 12, &format!("policy: {reason}"), |fixture| {
+        assert_refused(args, 12, &format!("policy: {reason}"), |fixture| {
             let mut release = release();
             let parent = release.pointer_mut(parent).unwrap().as_object_mut().unwrap();
             match value {
@@ -315,6 +320,47 @@ fn dotenv_does_not_replace_what_is_not_unicode() {
     );
 }
 
+/// The error of dotenv has the entry that it can't parse, which a standalone server shows.
+#[test]
+fn a_malformed_dotenv_file_is_not_shown() {
+    let mode = "VW_HA_CONFIG_MODE=managed";
+    let long = "x".repeat(20_000);
+    // The mode is known if the process has it, or if it is in the file before the error
+    for (from_process, content, line) in [
+        (true, format!("fixture-secret\n{mode}\n"), 1),
+        (true, format!("\u{feff}A={long}\n\n# fixture-secret\r\nADMIN_TOKEN='a' fixture-secret\r\nB=1\n"), 4),
+        (true, "A='1\n2'\nSMTP_PASSWORD=fixture-secret word".to_owned(), 3),
+        (true, "ADMIN_TOKEN=\"fixture-secret\nB=1\nC=2\n".to_owned(), 3),
+        (true, "A=1\nADMIN_TOKEN=fixture-secret\0\n".to_owned(), 2),
+        (false, format!("{mode}\nDATABASE_URL=\"fixture-secret\\q\"\n"), 2),
+    ] {
+        let mut fixture = Fixture::new(&[]);
+        if !from_process {
+            fixture.command.env_remove("VW_HA_CONFIG_MODE");
+        }
+        fixture.write(".env", content);
+        let (code, stdout, stderr) = fixture.run();
+        assert_eq!((code, stderr.as_str()), (Some(255), ""), "{stdout}");
+        let expected = format!(
+            "[ERROR] Failed parsing environment file: `.env`\nIn the entry that ends on line {line}\nThe text isn't shown \
+             on a managed server, as it can have a credential.\nPlease fix and restart!\n\n"
+        );
+        assert!(stdout.ends_with(&expected), "{stdout}");
+        assert_eq!(fixture.connections(), 0);
+    }
+
+    // Nothing says that these servers are managed, or only what follows the error does
+    for (mode, content) in [(None, format!("marker\n{mode}\n")), (Some("standalone"), "marker\n".to_owned())] {
+        let mut fixture = Fixture::new(&[]);
+        fixture.command.env_remove("VW_HA_CONFIG_MODE").envs(mode.map(|mode| ("VW_HA_CONFIG_MODE", mode)));
+        fixture.write(".env", content);
+        let (code, stdout, _) = fixture.run();
+        assert_eq!(code, Some(255));
+        let expected = "[ERROR] Failed parsing environment file: `.env`\nNear \"marker\" on position 6\nPlease fix and restart!\n\n";
+        assert!(stdout.ends_with(expected), "{stdout}");
+    }
+}
+
 #[test]
 fn a_local_setting_that_is_not_valid() {
     let reason = "policy: JOB_POLL_INTERVAL_MS contains an invalid value in the environment";
@@ -323,16 +369,20 @@ fn a_local_setting_that_is_not_valid() {
     });
 }
 
-/// `backup` only loads the config in a build with SQLite, and then validates it.
-#[cfg(sqlite)]
+/// These are before the server connects too.
 #[test]
 fn a_release_whose_settings_are_not_valid() {
     for (reason, name, value) in [
         ("invalid effective configuration: domain", "domain", json!("fixture-secret")),
         ("invalid effective configuration: log_level", "log_level", json!("fixture-secret")),
         ("HTTPS_PROXY would bypass http_request_block_non_global_ips", "signups_allowed", json!(false)),
+        (
+            "database_conn_init isn't supported on a managed server",
+            "database_conn_init",
+            json!("SET search_path = \"fixture-secret\""),
+        ),
     ] {
-        assert_refused(&["backup"], 12, &format!("policy: {reason}"), |fixture| {
+        assert_refused(&[], 12, &format!("policy: {reason}"), |fixture| {
             let mut release = release();
             release[name] = value;
             fixture.deploy(&release);
@@ -343,7 +393,7 @@ fn a_release_whose_settings_are_not_valid() {
     }
 
     // Builds for tests have this setting, and the others say that they don't
-    let mut fixture = Fixture::new(&["backup"]);
+    let mut fixture = Fixture::new(&[]);
     let mut release = release();
     release["client_kdf_iter"] = json!(700_000);
     fixture.deploy(&release);

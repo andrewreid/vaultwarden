@@ -523,6 +523,29 @@ fn a_refused_configuration_names_the_setting() {
     }
 }
 
+/// Admission doesn't run these statements, so it could migrate another schema than the one that the pool uses.
+#[test]
+fn statements_for_each_connection_are_refused() {
+    for statements in ["SET search_path = fixture_secret", " "] {
+        let mut release = fixture();
+        release["database_conn_init"] = json!(statements);
+        let release = decode(&serde_json::to_vec(&release).unwrap()).unwrap();
+        let builder = assemble(release, &ConfigBuilder::default(), &[], &bootstrap("test", 3, 5)).unwrap();
+        let store = ManagedJsonRelease::new("unused.json".to_owned(), expectations(&fixture_bytes()));
+        assert_refusal(
+            ConfigManager::activate(builder, store, ConfigFileStatus::Loaded),
+            12,
+            "database_conn_init isn't supported on a managed server",
+        );
+    }
+    let mut empty = fixture();
+    empty["database_conn_init"] = json!("");
+    let release = decode(&serde_json::to_vec(&empty).unwrap()).unwrap();
+    let builder = assemble(release, &ConfigBuilder::default(), &[], &bootstrap("test", 3, 5)).unwrap();
+    let store = ManagedJsonRelease::new("unused.json".to_owned(), expectations(&fixture_bytes()));
+    assert!(ConfigManager::activate(builder, store, ConfigFileStatus::Loaded).is_ok());
+}
+
 #[tokio::test]
 async fn managed_s3_paths_require_the_feature() {
     let bytes = fixture_bytes();

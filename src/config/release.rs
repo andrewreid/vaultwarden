@@ -1,6 +1,12 @@
 //! Verify and assemble an immutable configuration release before startup activation.
 
-use std::{env, fmt, num::NonZeroU32, sync::atomic::Ordering};
+use std::{
+    cell::Cell,
+    env, fmt, fs,
+    io::{self, Read},
+    num::NonZeroU32,
+    sync::atomic::Ordering,
+};
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor, value::MapAccessDeserializer};
 use serde_json::{Map, Value};
@@ -34,6 +40,43 @@ pub(super) fn garbled_input() -> Option<String> {
     })
 }
 
+/// The last line of the first entry that dotenv can't parse or set. Its error has the entry, which can be a secret, but not
+/// the line.
+pub(super) fn malformed_dotenv_line(path: &str) -> Option<usize> {
+    /// Passes on one line at a time, so that no line is counted before dotenv needs it.
+    struct Lines<'a> {
+        rest: &'a [u8],
+        count: &'a Cell<usize>,
+    }
+
+    impl Read for Lines<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let line = self.rest.iter().position(|byte| *byte == b'\n').map_or(self.rest.len(), |end| end + 1);
+            let (chunk, rest) = self.rest.split_at(line.min(buffer.len()));
+            buffer[..chunk.len()].copy_from_slice(chunk);
+            self.rest = rest;
+            if !chunk.is_empty() && chunk.len() == line {
+                self.count.set(self.count.get() + 1);
+            }
+            Ok(chunk.len())
+        }
+    }
+
+    // Anything else, such as a pipe, can only be read once
+    if !fs::metadata(path).is_ok_and(|file| file.is_file()) {
+        return None;
+    }
+    let content = fs::read(path).ok()?;
+    let count = Cell::new(0);
+    let lines = Lines {
+        rest: content.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&content),
+        count: &count,
+    };
+    dotenvy::from_read_iter(lines)
+        .find(|entry| entry.as_ref().map_or(true, |(_, value)| value.contains('\0')))
+        .map(|_| count.get())
+}
+
 /// Refuses what a standalone server ignores or panics on, before `ConfigBuilder::from_env` reads the same variables.
 /// `garbled` is from before dotenv.
 pub(super) fn check_environment(garbled: Option<String>) -> Result<(), Refusal> {
@@ -55,7 +98,8 @@ fn shared_in_environment(name: &str) -> ReleaseError {
     ReleaseError::policy(format!("{name} is shared policy and can't be set in the environment"))
 }
 
-/// Admits the server to its database, and then activates the release that the bootstrap inputs pin.
+/// Activates the release that the bootstrap inputs pin, and then admits the server to its database. Nothing about a release
+/// needs the database, so a server with a wrong one never connects.
 pub(super) async fn start(
     env: &ConfigBuilder,
     selection: &Selection,
@@ -67,10 +111,6 @@ pub(super) async fn start(
     };
     let data_folder = provider::read_input("DATA_FOLDER")?.unwrap_or_else(|| "data".to_owned());
     let path = provider::read_input("CONFIG_FILE")?.unwrap_or_else(|| storage::join_path(&data_folder, "config.json"));
-
-    if !provider::OFFLINE_COMMAND.load(Ordering::Relaxed) {
-        admit(independent)?;
-    }
 
     let store = ManagedJsonRelease::new(
         path,
@@ -109,6 +149,9 @@ pub(super) async fn start(
     let builder = assemble(release, env, &invalid, &boot)?;
     let manager = ConfigManager::activate(builder, SelectedConfigStore::Managed(store), ConfigFileStatus::Loaded)?;
 
+    if !provider::OFFLINE_COMMAND.load(Ordering::Relaxed) {
+        admit(independent)?;
+    }
     provider::record(provider::Report {
         policy_fingerprint: effective_policy_fingerprint(&manager.active().config),
         signing_key,
@@ -445,6 +488,12 @@ pub(super) fn validate_managed(config: &ConfigItems, proxy_allowed_by_release: b
                 return Err(ReleaseError::policy(format!("{name} would bypass http_request_block_non_global_ips")));
             }
         }
+    }
+
+    // Only the pool would run these statements. One that sets `search_path` would give it other tables than those that the
+    // admission migrated.
+    if !config.database_conn_init.is_empty() {
+        return Err(ReleaseError::policy("database_conn_init isn't supported on a managed server"));
     }
 
     // Managed activation runs before logging starts. Strict validation also avoids the legacy stdout

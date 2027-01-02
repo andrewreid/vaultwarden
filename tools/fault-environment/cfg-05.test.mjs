@@ -31,6 +31,8 @@ const migrations = readdirSync(folder).sort().map((name) => ({
 }));
 const versions = migrations.map(({ version }) => version);
 const sha256 = (bytes) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+// The same digest but for its last digit
+const otherEnd = (digest) => digest.slice(0, -1) + (digest.endsWith("0") ? "1" : "0");
 const pem = () => generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
 
 describe("CFG-05 managed startup", { timeout: 300_000 }, () => {
@@ -85,7 +87,8 @@ describe("CFG-05 managed startup", { timeout: 300_000 }, () => {
 
     const appliedVersions = async ({ sql }) =>
         (await sql("SELECT version FROM __diesel_schema_migrations ORDER BY xmin::text::bigint")).split("\n");
-    const isEmpty = async ({ sql }) => await sql("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'") === "0";
+    const isEmpty = async ({ sql }) => await sql("SELECT count(*) FROM pg_class JOIN pg_namespace n ON n.oid = relnamespace " +
+        "WHERE nspname !~ '^(pg_|information_schema)'") === "0";
 
     // Stores a release, and returns what a server needs to use it.
     function deploy(policy = {}, header = {}) {
@@ -247,14 +250,15 @@ describe("CFG-05 managed startup", { timeout: 300_000 }, () => {
 
     // Starts a server that has to exit with `code` and `reason`, and returns what it asked its database.
     async function refused(t, database, env, code, reason, output = `Error loading config:\n  ${reason}\n\n`) {
-        const { proxy, start } = await replica(t, database, "site-b", env);
-        const server = () => servers.at(-1);
-        const trips = await proxy.record(() => assert.rejects(start(), /The server exited/), { connections: true });
-        assert.ok(server().log.includes(output), `${reason}: ${server().log}`);
-        assert.equal(server().exitCode, code, reason);
-        for (const text of [LAUNCHED, "Managed release", "Job scheduler"]) assert.ok(!server().log.includes(text), text);
+        const own = await replica(t, database, "site-b", env);
+        const trips = await own.proxy.record(() => assert.rejects(own.start(), /The server exited/), { connections: true });
+        const { log, exitCode } = own.server;
+        assert.ok(log.includes(output), `${reason}: ${log}`);
+        assert.equal(exitCode, code, reason);
+        for (const text of [LAUNCHED, "Managed release", "Job scheduler"]) assert.ok(!log.includes(text), text);
         return trips;
     }
+
     test("a server that isn't for this database changes nothing there", async (t) => {
         const release = deploy();
         for (const [deployment, reason] of [
@@ -298,8 +302,35 @@ describe("CFG-05 managed startup", { timeout: 300_000 }, () => {
         const libpq = "database: PGOPTIONS must not be set, as only DATABASE_URL may describe the connection";
         assert.equal(await connections({ ...release, PGOPTIONS: "-c role=marker" }, 12, libpq), 0);
         assert.ok(await isEmpty(database));
-        const pin = sha256("another release");
-        await refused(t, database, { ...release, VW_HA_POLICY_REVISION: pin }, 12, `policy: the release is not revision ${pin}`);
+    });
+
+    // It would migrate a database that it can't serve, before its peers are ready for that
+    test("a server with the wrong release doesn't touch the database", async (t) => {
+        const database = await createDatabase();
+        const release = deploy();
+        for (const pin of [sha256("another release"), otherEnd(release.VW_HA_POLICY_REVISION)]) {
+            const trips = await refused(t, database, { ...release, VW_HA_POLICY_REVISION: pin }, 12,
+                `policy: the release is not revision ${pin}`);
+            assert.equal(trips.length, 0);
+        }
+        for (const [policy, header, reason] of [
+            [{}, { contracts: { config: 1, database: 2, bus: 1, jobs: 1, auth_state: 1, availability: 1 } },
+                "release pins a different database contract version"],
+            [{ domain: "marker" }, {}, "invalid effective configuration: domain"],
+        ]) assert.equal((await refused(t, database, deploy(policy, header), 12, `policy: ${reason}`)).length, 0);
+        assert.ok(await isEmpty(database));
+    });
+
+    // Only the pool would run these statements, and then look for its tables in another schema than the migrations
+    test("two servers refuse statements for each connection", async (t) => {
+        const database = await createDatabase();
+        await database.sql(`CREATE SCHEMA tenant AUTHORIZATION ${ROLE}`);
+        const release = deploy({ database_conn_init: "SET search_path = tenant" });
+        const reason = "policy: database_conn_init isn't supported on a managed server";
+        const trips = await Promise.all([1, 2].map(() => refused(t, database, release, 12, reason)));
+        assert.deepEqual(trips, [[], []]);
+        assert.ok(await isEmpty(database));
+        assert.ok(servers.slice(-2).every(({ log }) => !log.includes("tenant")));
     });
 
     test("a signing key that is missing or isn't that of the others", async (t) => {
@@ -315,6 +346,8 @@ describe("CFG-05 managed startup", { timeout: 300_000 }, () => {
         const trips = await refused(t, database, release, 12, "different key", different);
         assert.equal(trips.filter(({ kind }) => kind === "connect").length, 1, "the pool wasn't opened");
         writeFileSync(join(own, "key.pem"), key);
+        const almost = deploy({ rsa_key_filename: join(own, "key") }, { signing_key: otherEnd(sha256(key)) });
+        await refused(t, database, almost, 12, "a key that only almost matches", different);
         const { start } = await replica(t, database, "site-b", release);
         await start();
     });
