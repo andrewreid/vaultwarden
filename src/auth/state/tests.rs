@@ -157,13 +157,29 @@ async fn sso_contract(a: &impl AuthenticationStateStore, b: &impl Authentication
     assert!(answered.code_response.is_none() && answered.auth_response.is_none());
     assert!(b.find_sso_by_code(&code).await.unwrap().is_none());
 
+    answered.code_response = Some(new_code());
+    assert!(b.answer_sso(&answered).await.unwrap());
+    let mut replaced = a.find_sso_by_code(answered.code_response.as_ref().unwrap()).await.unwrap().unwrap();
     answered.code_response = Some(code.clone());
     assert!(b.answer_sso(&answered).await.unwrap());
+    // The identity of a code that was replaced since isn't that of the authorization
+    replaced.auth_response = Some(identity("issuer/mallory"));
+    assert!(!a.identify_sso(&replaced).await.unwrap());
+
     let mut identified = a.find_sso_by_code(&code).await.unwrap().unwrap();
+    assert!(identified.auth_response.is_none());
     assert_eq!(*identified.state, *started.state);
     assert_eq!(*identified.client_challenge, *started.client_challenge);
     identified.auth_response = Some(identity("issuer/alice"));
     assert!(a.identify_sso(&identified).await.unwrap());
+
+    // With an identity, no other answer or identity replaces it
+    answered.code_response = Some(new_code());
+    assert!(!b.answer_sso(&answered).await.unwrap());
+    assert!(b.find_sso_by_code(answered.code_response.as_ref().unwrap()).await.unwrap().is_none());
+    let mut second = b.find_sso_by_code(&code).await.unwrap().unwrap();
+    second.auth_response = Some(identity("issuer/mallory"));
+    assert!(!b.identify_sso(&second).await.unwrap());
 
     // The identity stays for a login that is asked for its second factor first
     for found in [a.find_sso_by_code(&code).await, b.find_sso_by_code(&code).await] {

@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { Authenticator, claims, totpCodes } from "./authenticators.mjs";
 import { applyClientResponse, expectUnavailable } from "./iam04-client.mjs";
 import { sql, withLatin1Mysql } from "./database.mjs";
-import { EXTERNAL_URL, PASSWORD_HASH, Recorder, Server, signUp, encrypted } from "./lib.mjs";
+import { EXTERNAL_URL, PASSWORD_HASH, Recorder, Server, encrypted, signUp, until } from "./lib.mjs";
 import { clientId, provider, signIn, subject } from "./oidc-provider.mjs";
 
 import { migrate, needsPostgres, startThroughProxy } from "./through-proxy.mjs";
@@ -122,8 +122,9 @@ test("OIDC consumes the code and associates a trusted device with its account", 
     assert.equal(refused.body.message, "This user has been disabled");
 });
 
-test("OIDC asks for the second factor of the account, and checks the client again", ownServer, async (t) => {
-    const { server, idp, recorder } = await start(t, {}, { SSO_ONLY: "false", SSO_SIGNUPS_MATCH_EMAIL: "true" });
+// An account with TOTP that SSO finds by its email address, and a code that it can log in with
+async function startWithTotp(t, env = {}) {
+    const { server, idp, recorder } = await start(t, {}, { SSO_ONLY: "false", SSO_SIGNUPS_MATCH_EMAIL: "true", ...env });
     const alice = await signUp(recorder, "alice");
     idp.setEmail(alice.account.email);
     const secret = { masterPasswordHash: PASSWORD_HASH };
@@ -131,6 +132,11 @@ test("OIDC asks for the second factor of the account, and checks the client agai
     const { key } = authenticator;
     const [first, code] = await totpCodes(key);
     await alice.ok("PUT", "/api/two-factor/authenticator", { key, token: first, userVerificationToken });
+    return { server, idp, alice, code };
+}
+
+test("OIDC asks for the second factor of the account, and checks the client again", ownServer, async (t) => {
+    const { server, idp, alice, code } = await startWithTotp(t);
 
     const submit = await signIn(server, idp, alice);
     const refused = async (extra, message) => {
@@ -151,6 +157,25 @@ test("OIDC asks for the second factor of the account, and checks the client agai
     assert.equal(login.status, 200, JSON.stringify(login.body));
     assert.deepEqual(idp.calls, ["authorization_code", "userinfo"]);
     await refused(totp(code), /^Invalid code cannot retrieve sso auth$/);
+});
+
+test("OIDC refuses a callback once there is an identity, without naming the state", ownServer, async (t) => {
+    // At the level of a server in production, as debug logs the redirect of each login
+    const { server, idp, alice, code } = await startWithTotp(t, { LOG_LEVEL: "info" });
+    const submit = await signIn(server, idp, alice);
+    assert.deepEqual((await submit()).body.TwoFactorProviders, ["0"]);
+
+    const late = await submit.callAgain();
+    const body = await late.text();
+    assert.equal(late.status, 400, body);
+    for (const state of submit.states) assert.ok(!body.includes(state), "the response has the state");
+    await until("the refusal is logged", () => server.log.includes("SSO authorization was already used"));
+    for (const state of submit.states) assert.ok(!server.log.includes(state), "the log has the state");
+
+    // The login goes on with the identity that it had
+    const login = await submit({ twoFactorProvider: 0, twoFactorToken: code });
+    assert.equal(login.status, 200, JSON.stringify(login.body));
+    assert.deepEqual(idp.calls, ["authorization_code", "userinfo"]);
 });
 
 test("OIDC dependency errors preserve a provider-backed session and genuine rejection ends it", ownServer, async (t) => {

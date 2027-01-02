@@ -100,7 +100,8 @@ export async function provider(t, { email, name, hasRefreshToken = false, access
 }
 
 // Signs in at the provider, and returns what redeems its code. `callbackServer` can be another process of the same server.
-// With `providerError` the provider refuses, and the code redeems that.
+// With `providerError` the provider refuses, and the code redeems that. The result also has the `states` of the
+// authorization, as the client and as the provider know it, and `callAgain` for another callback of the same browser.
 export async function signIn(server, idp, device, { callbackServer = server, providerError } = {}) {
     const verifier = randomBytes(32).toString("base64url");
     const state = randomBytes(32).toString("hex");
@@ -122,7 +123,8 @@ export async function signIn(server, idp, device, { callbackServer = server, pro
     callback.host = new URL(callbackServer.url).host;
     callback.searchParams.set(providerError ? "error" : "code", providerError ?? randomBytes(16).toString("hex"));
     callback.searchParams.set("state", authorization.searchParams.get("state"));
-    const signedIn = await boundedFetch(callback, { redirect: "manual", headers: { Cookie: binding.split(";")[0] } });
+    const answer = () => boundedFetch(callback, { redirect: "manual", headers: { Cookie: binding.split(";")[0] } });
+    const signedIn = await answer();
     assert.equal(signedIn.status, 307);
     assert.match(signedIn.headers.get("set-cookie"), /^VW_SSO_BINDING=;/);
     const connector = new URL(signedIn.headers.get("location"));
@@ -137,5 +139,12 @@ export async function signIn(server, idp, device, { callbackServer = server, pro
         deviceName: device.name,
         deviceType: "9",
     };
-    return (extra, on = device) => on.tokenRequest({ ...form, ...extra });
+    const submit = (extra, on = device) => on.tokenRequest({ ...form, ...extra });
+    return Object.assign(submit, {
+        states: [state, callback.searchParams.get("state")],
+        callAgain: () => {
+            callback.searchParams.set("code", randomBytes(16).toString("hex"));
+            return answer();
+        },
+    });
 }

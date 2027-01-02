@@ -1663,7 +1663,7 @@ async fn oidcsignin_redirect(
     sso_auth.code_response_error = error;
     sso_auth.updated_at = Utc::now().naive_utc();
     if !store.answer_sso(&sso_auth).await? {
-        err!(format!("Cannot retrieve sso_auth for {}", state.escape_debug()))
+        err!("SSO authorization was already used")
     }
 
     cookies

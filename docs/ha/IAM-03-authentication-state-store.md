@@ -191,6 +191,10 @@ Each mutation was built and run on its own. All of them fail, and without one ev
 | SSO authorization: not deleted | `sql_store_on_sqlite` |
 | SSO authorization: expiry not checked by code | `sql_store_on_sqlite` |
 | SSO authorization: expiry not checked by state | `sql_store_on_sqlite` |
+| SSO authorization: answered again after it has an identity | `sql_store_on_sqlite`, and `oidc.test.mjs`, a late callback |
+| SSO authorization: identity recorded for a code that was replaced | `sql_store_on_sqlite` |
+| SSO authorization: identity replaced by another one | `sql_store_on_sqlite` |
+| SSO authorization: a refused callback names the state, in the answer or only in the log | `oidc.test.mjs`, a late callback |
 | Challenge: used although its data changed | `sql_store_on_sqlite` |
 | Challenge: consumption succeeds on a miss | `sql_store_on_sqlite` |
 | Code: attempt ignores what was stored since | `sql_store_on_sqlite` |
