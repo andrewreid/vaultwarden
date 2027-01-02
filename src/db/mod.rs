@@ -309,12 +309,13 @@ impl DbConnType {
             if std::path::Path::new(url).exists() {
                 return Ok(Self::Sqlite);
             }
-            err!(format!(
+            // Don't show the value, a mistyped or quoted URL can contain the database password
+            err!(
                 "`DATABASE_URL` does not match any known database scheme (mysql://, mariadb://, postgresql://, sqlite://) \
-                    and no existing SQLite database was found at '{url}'. \
+                    and no existing SQLite database was found. \
                     If you intend to use SQLite, use an explicit `sqlite://` scheme in your `DATABASE_URL`. \
                     Otherwise, check your DATABASE_URL for typos or quoting issues."
-            ))
+            )
         }
 
         #[cfg(not(sqlite))]

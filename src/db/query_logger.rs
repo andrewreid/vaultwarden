@@ -8,21 +8,20 @@ thread_local! {
 
 pub fn simple_logger() -> Option<Box<dyn Instrumentation>> {
     Some(Box::new(|event: InstrumentationEvent<'_>| match event {
+        // Don't log the URL of a connection, it contains the database password
         InstrumentationEvent::StartEstablishConnection {
-            url,
             ..
         } => {
-            debug!("Establishing connection: {url}");
+            debug!("Establishing connection");
         }
         InstrumentationEvent::FinishEstablishConnection {
-            url,
             error,
             ..
         } => {
             if let Some(e) = error {
-                error!("Error during establishing a connection with {url}: {e:?}");
+                error!("Error during establishing a connection: {e:?}");
             } else {
-                debug!("Connection established: {url}");
+                debug!("Connection established");
             }
         }
         InstrumentationEvent::StartQuery {
