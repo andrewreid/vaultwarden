@@ -27,10 +27,21 @@ A missing relation is an internal error on PostgreSQL and the MySQL family when 
 
 The MySQL diagnostic text is documented in the [client error reference](https://dev.mysql.com/doc/mysql-errors/8.4/en/client-error-reference.html) and [server error reference](https://dev.mysql.com/doc/mysql-errors/8.4/en/server-error-reference.html).
 
+A checked-out PostgreSQL connection can outlive its server session. With Diesel 2.4.1, libpq 19.0 and PostgreSQL 18.7, a first prepared statement after session termination produced `ClosedConnection` with SQLSTATE `57P01`. A first `batch_execute("SELECT 1")` instead produced `ClosedConnection` without SQLSTATE. Subsequent commands on that same connection produced `UnableToSendCommand`, no SQLSTATE, and exactly `no connection to the server\n`. Vaultwarden's `DbConn::transaction` starts with `batch_execute("BEGIN")`: after the connection is already known to be broken this also produces `UnableToSendCommand`. Diesel's own transaction-manager API can instead produce `BrokenTransactionManager`; that is not how Vaultwarden starts this transaction. Terminating an idle pooled session before checkout without a health check gave the same prepared-statement sequence.
+
+A loopback TCP proxy also reproduced failures on the first large prepared statement after socket closure. A 16 KiB parameter after a reset and a 2 MiB parameter after a clean close produced `UnableToSendCommand` without SQLSTATE and a diagnostic beginning `server closed the connection unexpectedly\n`, followed by libpq's abnormal-termination explanation. A TLS peer closed without `close_notify` produced `SSL error: unexpected eof while reading\n`: `ClosedConnection` for 16 KiB and `UnableToSendCommand` for 1 MiB. A large TLS reset also accumulated repeated server-closed diagnostics. These sizes describe the local reproduction, not thresholds guaranteed by libpq or the operating system.
+
+`ClosedConnection` and `BrokenTransactionManager` already return 503 at IAM-04 boundaries. For `UnableToSendCommand`, the classifier requires PostgreSQL, no SQLSTATE, and either exact `no connection to the server\n`, exact `SSL error: unexpected eof while reading\n`, or the anchored `server closed the connection unexpectedly\n` prefix. The kind alone is insufficient: Diesel also uses it for protocol failures such as too many bind parameters. Other diagnostics and existing constraint, syntax, data and serialization classifications keep their responses. A translated libpq diagnostic does not match this English allow-list and remains 500 for this error kind. SQLite and MySQL/MariaDB behavior is unchanged.
+
+These changes apply only where `Error::auth_storage` maps the database error: the login/token and refresh handlers, authentication and authorization guards, and the other IAM-04 paths enumerated in the before-and-after table below, including authoritative sync/profile reads, individual cipher reads and Send access. A database error outside those boundaries, including one propagated only through `map_res`, retains its previous response. This mapping scope also applies in standalone deployments.
+
+The regression in `tools/fault-environment/iam04.test.mjs` holds required new-device SMTP delivery after SQL checkout, stops and restarts PostgreSQL, then releases delivery. The final device save retries on the same dead connection and must return the complete 503 response without tokens and leave the device row unchanged from the SMTP barrier. The scenario depends on the retry loop in `Device::save`; classifier unit tests pin the individual diagnostic arms. The same valid login and sync succeed after recovery. Before this follow-up, that scenario returned 500. Run it with `VW_BASELINE_BIN=/absolute/path/to/vaultwarden node --test tools/fault-environment/iam04.test.mjs` using a PostgreSQL build.
+
 Device identifiers are opaque. Login permits empty identifiers and follows the column limits of 36 characters on MySQL and MariaDB, 40 on PostgreSQL, and no length limit on SQLite. The approval table has a 36-character column on PostgreSQL. Both unauthenticated routes reject NUL before account lookup.
 
 The compatibility differences from standalone `main` include the following.
 
+- At the `Error::auth_storage` boundaries described above, a PostgreSQL statement with an allow-listed dead-connection diagnostic returns 503 instead of 500, including standalone deployments. Database errors propagated only through `map_res` keep their previous response.
 - A NUL in a login device identifier gets 400 on SQLite, MariaDB, and MySQL. Previously those logins could succeed. PostgreSQL already rejected this input.
 - Values refused by the database, such as a NUL in a PostgreSQL device name, a MySQL-family approval key longer than its column allows, or a value unrepresentable in a `latin1` column, get 500 where the previous response was 400.
 - An oversized MariaDB field above `max_allowed_packet` yields 503 when it causes the connection to be lost.
@@ -138,6 +149,10 @@ Each disposable mutant built successfully and the corresponding fixture failed.
 | Treat provider refresh 5xx as rejection | OIDC dependency error and recovery |
 | Omit the retry hint | SQLite guard and grant matrix |
 | Turn verified refresh rejection into 503 | SQLite refresh tokens |
+
+For the dead-connection follow-up, ten additional classifier mutants compiled and were killed by the classifier unit tests, with zero survivors: disabling the rule; removing either the MySQL exclusion or the no-SQLSTATE requirement; using substring, prefix or suffix matching; trimming the diagnostic; inverting the diagnostic comparison; accepting every send failure; and dropping the diagnostic's newline. The disposable harness compiled the classifier and its unchanged unit tests directly from `src/error.rs`, linked against the same Diesel and Rocket build artifacts.
+
+The large-write follow-up added twelve more disposable mutants, all compiled and killed with zero survivors: remove each of the three diagnostics; remove the PostgreSQL or no-SQLSTATE guard; accept both non-MySQL backends; use a substring or omit the line delimiter for the server-closed diagnostic; use substring or prefix matching for TLS EOF; use substring matching for no-connection; and require the server-closed diagnostic to equal only its first line. The same extracted-source harness ran the updated unit tests.
 
 ## Statement-level regression checks
 

@@ -117,3 +117,40 @@ test("IAM-04 guard and refresh retain a usable client cache across a database fa
     }
     lab.event("iam04-recovery", { sync: caughtUp.status, refresh: resumed.status, rejection: rejected.status });
 });
+
+test("IAM-04 login on a checked-out connection lost during PostgreSQL restart is retryable", { timeout: 100_000 }, async (t) => {
+    const { Mailbox } = await import("../standalone-baseline/authenticators.mjs");
+    const mailbox = await Mailbox.open();
+    const lab = new Lab({ ...mailbox.env, REQUIRE_DEVICE_EMAIL: "true", SMTP_TIMEOUT: "30" });
+    t.after(async () => {
+        await lab.close();
+        mailbox.close();
+        if (!lab.keepEvidence) rmSync(lab.evidence, { recursive: true, force: true });
+    });
+    await lab.start();
+    const recorder = new Recorder(lab.server("A"));
+    const alice = await signUp(recorder, "dead-connection");
+    const device = recorder.device(alice.account, "restart-during-required-mail");
+    const hold = mailbox.holdDelivery();
+    const pending = device.login();
+    const deviceFingerprint = async () => createHash("sha256").update(
+        await lab.db.sql(`SELECT json_agg(devices) FROM devices WHERE uuid = '${device.id}'`),
+    ).digest("hex");
+    let before;
+    // Observe SMTP only after the handler has checked out and used its SQL connection.
+    // Keep that same connection across a complete restart, then let the final save run.
+    try {
+        await Promise.race([hold.arrived, pending.then(() => assert.fail("login returned before the SMTP barrier"))]);
+        before = await deviceFingerprint();
+        await lab.db.stop();
+        await lab.db.restart();
+    } finally {
+        hold.release();
+    }
+    const failed = await pending;
+    expectUnavailable(failed, "final device save on the pre-restart connection");
+    assert.equal(await deviceFingerprint(), before, "the failed final save leaves the device row unchanged");
+    assert.equal((await device.login()).status, 200, "the same valid input succeeds after recovery");
+    assert.equal((await device.ok("GET", "/api/sync")).profile.email, alice.account.email);
+    lab.event("iam04-dead-connection-recovery", { failed: failed.status, recovered: 200 });
+});
