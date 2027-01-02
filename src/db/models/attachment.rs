@@ -18,8 +18,6 @@ use crate::{
 };
 use macros::IdFromParam;
 
-#[cfg(postgresql)]
-use super::User;
 use super::{Cipher, CipherId, OrganizationId, UserId};
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
@@ -100,20 +98,6 @@ impl Attachment {
 /// Database methods
 impl Attachment {
     pub async fn save_with_revision(&self, cipher: &Cipher, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
-        #[cfg(postgresql)]
-        if let Some(owner) = &cipher.user_uuid
-            && conn.is_postgresql().await
-        {
-            let () = db_run! { conn:
-                postgresql {
-                    Self::require_saved(User::write_with_revision(self.postgresql_write(), owner, conn))
-                }
-                mysql, sqlite { let _ = conn; unreachable!() }
-            }
-            .map_res("Error saving attachment")?;
-            return Ok(vec![owner.clone()]);
-        }
-
         conn.transaction(RevisionScope::for_cipher(cipher, None), async || {
             let users = cipher.revise_users(conn).await?;
             self.save(conn).await?;
@@ -235,6 +219,19 @@ impl Attachment {
     pub(crate) async fn try_find_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| attachments::table.filter(attachments::cipher_uuid.eq(cipher_uuid)).load::<Self>(conn))
             .await
+    }
+
+    /// The attachments of the user's own items.
+    pub(crate) async fn try_find_owned_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
+        conn.run(move |conn| {
+            attachments::table
+                .inner_join(ciphers::table)
+                .filter(ciphers::user_uuid.eq(user_uuid))
+                .filter(ciphers::organization_uuid.is_null())
+                .select(attachments::all_columns)
+                .load::<Self>(conn)
+        })
+        .await
     }
 
     pub async fn size_by_user(user_uuid: &UserId, conn: &DbConn) -> i64 {

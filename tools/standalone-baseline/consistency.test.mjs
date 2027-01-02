@@ -20,9 +20,9 @@ const CURRENT = "current";
 const TARGET = "target";
 
 const NOW = {
-    "rotation, interrupted": CURRENT, // DB-05
-    "rotation, item added meanwhile": CURRENT, // DB-05
-    "password change, interrupted": CURRENT, // DB-05, which has to take it on: no package names it
+    "rotation, interrupted": TARGET, // DB-05
+    "rotation, item added meanwhile": TARGET, // DB-05
+    "password change, interrupted": TARGET, // DB-05
     "item edit, interrupted": TARGET, // DB-06
     "item delete, interrupted": TARGET, // DB-06
     "organization creation, interrupted": CURRENT, // DB-06
@@ -53,6 +53,7 @@ function leaves(name, state, states) {
 const into = (table) => new RegExp(`^(?:WITH changed AS \\()?INSERT INTO "${table}"`);
 const from = (table) => new RegExp(`^SELECT .* FROM \\(*"${table}"`, "s");
 const deleteFrom = (table) => new RegExp(`^DELETE\\s+FROM "${table}"`);
+const DEVICE_KEYS = /^UPDATE "devices"/;
 const REVISION = /\bUPDATE (?:"users"|users) SET "?updated_at"?/;
 const COMMIT = /^COMMIT/;
 
@@ -195,9 +196,10 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             ...{ account: OLD, device: OLD, folder: OLD, send: OLD, items: [OLD, OLD] },
             ...{ access: 200, refresh: 200 },
         };
-        // In the order of the writes
+        // What each left when the writes were in this order and each was on its own, see rotation.test.mjs for every step of
+        // the transaction that they are in now
         const stages = [
-            ["before the trusted device", ["cut", into("devices")], { ...nothing, folder: NEW }],
+            ["before the trusted device", ["cut", DEVICE_KEYS], { ...nothing, folder: NEW }],
             ["before the Send", ["cut", into("sends")], { ...nothing, folder: NEW, device: NEW }],
             ["before the first item", ["cut", into("ciphers")], { ...nothing, folder: NEW, device: NEW, send: NEW }],
             [
@@ -207,7 +209,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
             ],
             [
                 "before the sessions end",
-                ["cut", into("devices"), { skip: 1 }],
+                ["cut", into("devices")],
                 { ...nothing, folder: NEW, device: NEW, send: NEW, items: [NEW, NEW] },
             ],
             [
@@ -220,7 +222,7 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         for (const [i, [stage, fault, current]] of stages.entries()) {
             await t.test(stage, async () => {
                 const { device, rotate } = await accountToRotate(recorder, `rotation-${i}`);
-                assert.equal((await interrupted(fault, rotate)).status, 400);
+                expectUnavailable(await interrupted(fault, rotate));
                 const state = {
                     ...(await keysOf(device, proxy)),
                     access: (await device.call("GET", "/api/accounts/revision-date")).status,
@@ -282,13 +284,13 @@ describe("interrupted between writes", { ...needsPostgres, concurrency: 4 }, () 
         const alice = await signUp(recorder, "alice");
         const second = await secondDevice(alice);
         const hub = await second.hub(t);
-        const { status } = await interrupted(["cut", into("users")], () =>
+        const answer = await interrupted(["cut", into("users")], () =>
             alice.call("POST", "/api/accounts/password", {
                 ...{ masterPasswordHash: PASSWORD_HASH, masterPasswordHint: null },
                 ...{ newMasterPasswordHash: NEW_PASSWORD, key: encrypted(`account, ${NEW} key`) },
             }),
         );
-        assert.equal(status, 400);
+        expectUnavailable(answer);
         assert.equal((await recorder.device(alice.account, "afterwards").login()).status, 200, "the password is the old one");
         // This needs the access token of the second device, which is still good
         const loggedOut = (await notified(hub, second)).includes(LOG_OUT);

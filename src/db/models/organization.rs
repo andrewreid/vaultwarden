@@ -73,6 +73,9 @@ pub struct Membership {
     pub akey: String,
     pub status: i32,
     pub atype: i32,
+    /// The user key for the organization. [`Self::save`] leaves the stored one and the upgrade token alone, as the copy
+    /// that it saves can be from before a key rotation: use [`Self::save_with_recovery_key`].
+    #[diesel(skip_update)]
     pub reset_password_key: Option<String>,
     pub external_id: Option<String>,
 
@@ -89,6 +92,7 @@ pub struct Membership {
     manage_reset_password: bool,
 
     /// The user's v2 upgrade token, for the org to unwrap the v2 user key after an upgrade. Opaque to us.
+    #[diesel(skip_update)]
     pub v2_upgrade_token: Option<String>,
 }
 
@@ -1077,6 +1081,29 @@ impl Membership {
         })
     }
 
+    /// [`Self::save`], and replaces the account recovery key with its upgrade token.
+    pub async fn save_with_recovery_key(&self, conn: &DbConn) -> EmptyResult {
+        conn.transaction(RevisionScope::user(&self.user_uuid), async || {
+            self.save(conn).await?;
+            self.save_recovery_key(conn).await
+        })
+        .await
+    }
+
+    /// Only the account recovery key and its upgrade token, in a transaction that revises the user.
+    pub async fn save_recovery_key(&self, conn: &DbConn) -> EmptyResult {
+        conn.run(|conn| {
+            diesel::update(users_organizations::table.find(&self.uuid))
+                .set((
+                    users_organizations::reset_password_key.eq(&self.reset_password_key),
+                    users_organizations::v2_upgrade_token.eq(&self.v2_upgrade_token),
+                ))
+                .execute(conn)
+                .map_res("Error saving account recovery key")
+        })
+        .await
+    }
+
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
         conn.transaction(RevisionScope::user(&self.user_uuid), async || {
             // The legacy `access_all` flag reaches every collection, which a Custom role may only do through its
@@ -1564,11 +1591,12 @@ impl Membership {
     }
 
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_by_user(user_uuid, conn).await.expect("Error loading user organizations")
+    }
+
+    pub(crate) async fn try_find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
-            users_organizations::table
-                .filter(users_organizations::user_uuid.eq(user_uuid))
-                .load::<Self>(conn)
-                .expect("Error loading user organizations")
+            users_organizations::table.filter(users_organizations::user_uuid.eq(user_uuid)).load::<Self>(conn)
         })
         .await
     }

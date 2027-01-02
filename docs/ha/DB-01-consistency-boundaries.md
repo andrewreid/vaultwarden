@@ -510,9 +510,9 @@ It acts on the statement itself, so nothing depends on timing.
 
 | Test | DB-01 observation | Target | Package |
 |---|---|---|---|
-| Rotation, lost before each kind of write | The vault is under two keys, and finally all under one that the password doesn't give. The wrap that is stored for a trusted device is of the new key. Access tokens are still accepted | All old, and refresh tokens still work | DB-05 |
-| Rotation, another device adds an item | Both succeed, and the item is under the old key | One of them is refused | DB-05 |
-| Password change, lost before the account | Old password, other device logged out and its refresh token refused. Its access token is still accepted | Nothing changed | DB-05, owner to confirm |
+| Rotation, lost before each kind of write | The vault is under two keys, and finally all under one that the password doesn't give. The wrap that is stored for a trusted device is of the new key. Access tokens are still accepted | DB-05 · Target verified: all old, and refresh tokens still work |
+| Rotation, another device adds an item | Both succeed, and the item is under the old key | DB-05 · Target verified: one of them is refused |
+| Password change, lost before the account | Old password, other device logged out and its refresh token refused. Its access token is still accepted | DB-05 · Target verified: nothing changed |
 | Edit with folder, favorite and attachment, lost at three points | Each time a part, and a newer revision. First the name and the key of the attachment | DB-06 · SQL target verified by DB-04 |
 | Delete of an item, lost before its own row | An item without folder, favorite, attachment and file | DB-04 · Target verified for standalone hard delete |
 | New organization, lost before its collection | The rows of the organization and the membership, and no collection | No rows | DB-06 |
@@ -535,6 +535,10 @@ It acts on the statement itself, so nothing depends on timing.
 asserts its target for SQL rows. The interrupted standalone hard delete fixture asserts that both SQL rows and
 attachment bytes survive a cut before the cipher delete commits. See [DB-04](DB-04-revisions-with-data.md) for the new boundaries and
 measurements.
+
+**DB-05 verification.** The two rotation fixtures and the password change assert their target. Hazards 1 and 2 are closed, and
+hazard 9 for the password, the address and the security stamp. Recovery by an organization and taking over an account are
+as they were, and still need an owner. See [DB-05](DB-05-atomic-key-rotation.md).
 
 **To flip one**, change its line in `NOW` at the top of the file from `CURRENT` to `TARGET`. Both states are written in
 the test, and a test fails when the server is at the other, or at neither. Statuses are compared exactly. Where a

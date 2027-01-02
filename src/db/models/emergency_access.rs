@@ -21,6 +21,9 @@ pub struct EmergencyAccess {
     pub grantor_uuid: UserId,
     pub grantee_uuid: Option<UserId>,
     pub email: Option<String>,
+    /// The user key of the grantor for the grantee. [`Self::save`] leaves the stored one alone, as the copy that it
+    /// saves can be from before a key rotation: use [`Self::save_with_key`].
+    #[diesel(skip_update)]
     pub key_encrypted: Option<String>,
     pub atype: i32,  //EmergencyAccessType
     pub status: i32, //EmergencyAccessStatus
@@ -195,6 +198,30 @@ impl EmergencyAccess {
                         .map_res("Error saving emergency access")
                 }
             }
+        })
+        .await
+    }
+
+    /// [`Self::save`], and replaces the key.
+    pub async fn save_with_key(&mut self, conn: &DbConn) -> EmptyResult {
+        conn.transaction(RevisionScope::Users(self.lock_users()), async || {
+            self.save(conn).await?;
+            self.save_key(conn).await
+        })
+        .await
+    }
+
+    /// Only the key, in a transaction that revises the grantor.
+    pub async fn save_key(&mut self, conn: &DbConn) -> EmptyResult {
+        self.updated_at = Utc::now().naive_utc();
+        conn.run(|conn| {
+            diesel::update(emergency_access::table.find(&self.uuid))
+                .set((
+                    emergency_access::key_encrypted.eq(&self.key_encrypted),
+                    emergency_access::updated_at.eq(self.updated_at),
+                ))
+                .execute(conn)
+                .map_res("Error saving emergency access key")
         })
         .await
     }
@@ -397,12 +424,18 @@ impl EmergencyAccess {
     }
 
     pub async fn find_all_confirmed_by_grantor_uuid(grantor_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_all_confirmed_by_grantor_uuid(grantor_uuid, conn).await.expect("Error loading emergency_access")
+    }
+
+    pub(crate) async fn try_find_all_confirmed_by_grantor_uuid(
+        grantor_uuid: &UserId,
+        conn: &DbConn,
+    ) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             emergency_access::table
                 .filter(emergency_access::grantor_uuid.eq(grantor_uuid))
                 .filter(emergency_access::status.ge(EmergencyAccessStatus::Confirmed as i32))
                 .load::<Self>(conn)
-                .expect("Error loading emergency_access")
         })
         .await
     }

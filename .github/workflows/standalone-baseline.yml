@@ -34,7 +34,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       # Short enough that the runs and builds fit in the job's time, should a harness hang
-      VW_BASELINE_DEADLINE_SECONDS: "480"
+      VW_BASELINE_DEADLINE_SECONDS: "660"
       VW_BASELINE_BIN: ${{ github.workspace }}/target/debug/vaultwarden
     steps:
       - name: "Install dependencies Ubuntu"

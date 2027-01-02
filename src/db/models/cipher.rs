@@ -1212,11 +1212,14 @@ impl Cipher {
 
     // Find all ciphers directly owned by the specified user.
     pub async fn find_owned_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_owned_by_user(user_uuid, conn).await.expect("Error loading ciphers")
+    }
+
+    pub(crate) async fn try_find_owned_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             ciphers::table
                 .filter(ciphers::user_uuid.eq(user_uuid).and(ciphers::organization_uuid.is_null()))
                 .load::<Self>(conn)
-                .expect("Error loading ciphers")
         })
         .await
     }

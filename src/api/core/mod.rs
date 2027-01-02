@@ -281,7 +281,7 @@ async fn accept_org_invite(
 
     OrgPolicy::check_user_allowed(&member, "join", conn).await?;
 
-    member.save(conn).await?;
+    member.save_with_recovery_key(conn).await?;
 
     if CONFIG.mail_enabled() {
         let Some(org) = Organization::find_by_uuid(&member.org_uuid, conn).await else {
