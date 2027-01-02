@@ -123,26 +123,25 @@ is at version 2.
 
 The writes of SQLite and MySQL are counted by triggers, where an upsert counts for its insert and its update.
 
-Commands, with the results of the last run:
+Commands, with the results of the last run, after the merge of DB-03 and BUS-04:
 
 | Command | Result |
 |---|---|
-| `tools/standalone-baseline/run.sh sqlite` | 159 passed, 32 skipped |
-| `tools/standalone-baseline/run.sh postgresql`, with `VW_BASELINE_TEST_BIN` | 302 passed, 24 skipped |
-| `tools/standalone-baseline/run.sh mariadb`, with `VW_BASELINE_TEST_BIN` | 168 passed, 26 skipped |
-| `tools/standalone-baseline/run.sh mysql`, with `VW_BASELINE_TEST_BIN` | 168 passed, 26 skipped |
+| `tools/standalone-baseline/run.sh sqlite` | 169 passed, 33 skipped |
+| `tools/standalone-baseline/run.sh postgresql`, with `VW_BASELINE_TEST_BIN` | 357 passed, 24 skipped |
+| `tools/standalone-baseline/run.sh mariadb`, with `VW_BASELINE_TEST_BIN` | 178 passed, 27 skipped |
+| `tools/standalone-baseline/run.sh mysql`, with `VW_BASELINE_TEST_BIN` | 178 passed, 27 skipped |
 | The same for MariaDB and MySQL with `--test-name-pattern="statement-based binary logging\|unplanned revision"` | passed |
 | `cargo test` with each feature set of `build.yml` | passed |
 | `cargo clippy --workspace --all-targets` with the features of `build.yml`, `cargo fmt --all -- --check` | clean |
 | `node --test tools/standalone-baseline/checks/*.test.mjs` | 18 passed |
 
-On MySQL the three tests that refuse a row write first failed because of their own trigger, and passed in a run of their own
-after that was corrected. The count is of both runs. The databases ran in Apple `container` on macOS. The skipped tests need
+The databases ran in Apple `container` on macOS. The skipped tests need
 another database, Linux or an opt-in.
 
 The push relay needs a server that trusts a certificate for the length of a test, which works on Linux. On macOS the
 suite reports that it ran without push. The interrupted rotations were also run there on each database with a build that
-accepts a relay over HTTP, and CI runs them as they are.
+accepts a relay over HTTP. CI runs them as they are, with push, and passed on each database.
 
 `consistency.test.mjs` has its three lines for this package at `TARGET`: *rotation, interrupted*, *rotation, item added
 meanwhile* and *password change, interrupted*.
