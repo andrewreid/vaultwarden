@@ -37,6 +37,10 @@ container and reports why startup cannot proceed if the CLI or running system is
 `VW_CONTAINER_RUNTIME=docker` explicitly to use Docker Compose on macOS. Linux CI defaults to Docker Compose.
 SQLite and external-server runs need neither engine.
 
+The port of a server isn't held until the server binds it, so another process can take it in between. The harness only
+counts a server as ready once its own log says that it has launched, and starts it on another port if it found this one
+taken. A restart keeps the address, and fails if something else has it by then.
+
 - Apple needs a compatible Apple-silicon Mac with a running Apple container system. Start it with
   `container system start` if needed. The harness was exercised on macOS 27.3 with `container` 1.8.0.
 - Apple allocates 2 CPUs and 2 GiB per database by default. Set `VW_CONTAINER_CPUS` or `VW_CONTAINER_MEMORY`

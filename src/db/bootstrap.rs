@@ -202,10 +202,11 @@ pub(super) mod postgresql_lock {
     /// can have as its default, it would see what was there before it asked for the lock.
     const SEE_WHAT_OTHERS_STORED: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 
-    /// The other columns let PostgreSQL end the transaction, and with it the lock, if the server that has it is gone or
-    /// hangs. It does that after 30 seconds without a statement. That works through a connection pooler too, which still
-    /// answers for a server that is gone. The keep-alives notice one that is gone during a statement, or while it gets the
-    /// answer. All of them end with the transaction.
+    /// The other columns limit how long a server that is gone or hangs keeps the lock: PostgreSQL ends its session, and with
+    /// it the transaction, after 30 seconds in the transaction without a statement. That works through a connection pooler
+    /// too, which still answers for a server that is gone. None of them limits a statement that runs, as PostgreSQL doesn't
+    /// look at the connection meanwhile. The keep-alives only tell it that a peer has vanished, once it uses the connection
+    /// again. All of them end with the transaction. See "Waiting" in docs/ha/DB-03-serialized-migrations.md.
     const TRY_LOCK: &str = "SELECT pg_catalog.pg_try_advisory_xact_lock($1) AS acquired, \
         pg_catalog.set_config('idle_in_transaction_session_timeout', '30s', true), \
         pg_catalog.set_config('tcp_keepalives_idle', '30', true), \
