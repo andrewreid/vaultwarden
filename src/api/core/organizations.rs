@@ -2417,83 +2417,84 @@ struct BulkCollectionsData {
 async fn post_bulk_collections(data: Json<BulkCollectionsData>, headers: Headers, conn: DbConn) -> EmptyResult {
     let data: BulkCollectionsData = data.into_inner();
 
-    let Some(member) =
-        Membership::find_confirmed_by_user_and_org(&headers.user.uuid, &data.organization_id, &conn).await
-    else {
-        err!("You need to be a Member of the Organization to call this endpoint")
-    };
-    // A member who may edit any collection may use every collection of the organization
-    let can_edit_any_collection = member.can_edit_any_collection();
-
-    // Get all the collection available to the user in one query
-    // Also filter based upon the provided collections
-    let collections = if can_edit_any_collection {
-        Collection::find_by_organization(&data.organization_id, &conn).await
-    } else {
-        Collection::find_by_organization_and_user_uuid(&data.organization_id, &headers.user.uuid, &conn).await
-    };
-    let user_collections: HashMap<CollectionId, Collection> = collections
-        .into_iter()
-        // Like upstream, never another member's My Items collection, not even for those who may edit any collection
-        .filter(|c| c.default_user_uuid.as_ref().is_none_or(|owner| owner == &headers.user.uuid))
-        .filter_map(|c| data.collection_ids.contains(&c.uuid).then(|| (c.uuid.clone(), c)))
-        .collect();
-
-    // Like upstream's CanEditItemsInCollections, the highest ranked assignment to a collection must write to it, unless
-    // the member writes to every one: who may edit any collection, or as before has access to all through a group
-    let writes_all = can_edit_any_collection
-        || (CONFIG.org_groups_enabled()
-            && GroupUser::has_full_access_by_member(&data.organization_id, &member.uuid, &conn).await);
-    // Verify if all the collections requested exists and are writable for the user, else abort
-    for collection_uuid in &data.collection_ids {
-        match user_collections.get(collection_uuid) {
-            Some(collection)
-                if writes_all
-                    || collection
-                        .assigned_access(&headers.user.uuid, &conn)
-                        .await
-                        .is_some_and(|(read_only, _hide_passwords, _manage)| !read_only) => {}
-            _ => err_code!("Resource not found", "User does not have access to a collection", 404),
-        }
-    }
-
-    let mut ciphers = Vec::with_capacity(data.cipher_ids.len());
-    for cipher_id in &data.cipher_ids {
-        // Like upstream's ValidateBulkCollectionAssignmentAsync and CanModifyCipherCollectionsAsync, every cipher must
-        // be one of the organization whose highest ranked assignment edits and shows passwords, else nothing changes
-        let Some(cipher) = Cipher::find_by_uuid_and_org(cipher_id, &data.organization_id, &conn).await else {
-            err_code!("Resource not found", "Cipher not found in the organization", 404)
-        };
-        if !cipher
-            .get_access_restrictions(&headers.user.uuid, CipherAccessScope::OrganizationAdmin, None, &conn)
-            .await
-            .is_some_and(|(read_only, hide_passwords, _manage)| !read_only && !hide_passwords)
-        {
-            err_code!("Resource not found", "User may not change the collections of a cipher", 404)
-        }
-        // Upstream rejects sharing an item held only in somebody else's My Items,
-        // even when all destination collections are ordinary shared collections.
-        if !data.remove_collections && cipher.is_personal_to_another_member(&headers.user.uuid, &conn).await {
-            err_code!("Resource not found", "Cannot share another member's My Items", 404)
-        }
-        ciphers.push(cipher);
-    }
-
-    // Only the user's own My Items collection can be among them, check all ciphers before changing any
-    let my_items =
-        user_collections.values().find(|c| c.is_default_user_collection()).filter(|_| !data.remove_collections);
-    if let Some(my_items) = my_items {
-        for cipher in &ciphers {
-            my_items.check_cipher_assignment(
-                &HashSet::from_iter(cipher.get_accessible_collections(headers.user.uuid.clone(), &conn).await),
-                &CollectionCipher::find_my_items_of_cipher(&cipher.uuid, &conn).await,
-            )?;
-        }
-    }
-
     // Like upstream changes them for all the ciphers together, in one transaction: a failure must not leave them
-    // half changed
+    // half changed. Lock the membership before checking access, so membership changes wait for this transaction.
     conn.transaction(async || {
+        let Some(member) =
+            Membership::find_confirmed_by_user_and_org_for_update(&headers.user.uuid, &data.organization_id, &conn)
+                .await
+        else {
+            err!("You need to be a Member of the Organization to call this endpoint")
+        };
+        // A member who may edit any collection may use every collection of the organization
+        let can_edit_any_collection = member.can_edit_any_collection();
+
+        // Get all the collection available to the user in one query
+        // Also filter based upon the provided collections
+        let collections = if can_edit_any_collection {
+            Collection::find_by_organization(&data.organization_id, &conn).await
+        } else {
+            Collection::find_by_organization_and_user_uuid(&data.organization_id, &headers.user.uuid, &conn).await
+        };
+        let user_collections: HashMap<CollectionId, Collection> = collections
+            .into_iter()
+            // Like upstream, never another member's My Items collection, not even for those who may edit any collection
+            .filter(|c| c.default_user_uuid.as_ref().is_none_or(|owner| owner == &headers.user.uuid))
+            .filter_map(|c| data.collection_ids.contains(&c.uuid).then(|| (c.uuid.clone(), c)))
+            .collect();
+
+        // Like upstream's CanEditItemsInCollections, the highest ranked assignment to a collection must write to it, unless
+        // the member writes to every one: who may edit any collection, or as before has access to all through a group
+        let writes_all = can_edit_any_collection
+            || (CONFIG.org_groups_enabled()
+                && GroupUser::has_full_access_by_member(&data.organization_id, &member.uuid, &conn).await);
+        // Verify if all the collections requested exists and are writable for the user, else abort
+        for collection_uuid in &data.collection_ids {
+            match user_collections.get(collection_uuid) {
+                Some(collection)
+                    if writes_all
+                        || collection
+                            .assigned_access(&headers.user.uuid, &conn)
+                            .await
+                            .is_some_and(|(read_only, _hide_passwords, _manage)| !read_only) => {}
+                _ => err_code!("Resource not found", "User does not have access to a collection", 404),
+            }
+        }
+
+        let mut ciphers = Vec::with_capacity(data.cipher_ids.len());
+        for cipher_id in &data.cipher_ids {
+            // Like upstream's ValidateBulkCollectionAssignmentAsync and CanModifyCipherCollectionsAsync, every cipher must
+            // be one of the organization whose highest ranked assignment edits and shows passwords, else nothing changes
+            let Some(cipher) = Cipher::find_by_uuid_and_org(cipher_id, &data.organization_id, &conn).await else {
+                err_code!("Resource not found", "Cipher not found in the organization", 404)
+            };
+            if !cipher
+                .get_access_restrictions(&headers.user.uuid, CipherAccessScope::OrganizationAdmin, None, &conn)
+                .await
+                .is_some_and(|(read_only, hide_passwords, _manage)| !read_only && !hide_passwords)
+            {
+                err_code!("Resource not found", "User may not change the collections of a cipher", 404)
+            }
+            // Upstream rejects sharing an item held only in somebody else's My Items,
+            // even when all destination collections are ordinary shared collections.
+            if !data.remove_collections && cipher.is_personal_to_another_member(&headers.user.uuid, &conn).await {
+                err_code!("Resource not found", "Cannot share another member's My Items", 404)
+            }
+            ciphers.push(cipher);
+        }
+
+        // Only the user's own My Items collection can be among them, check all ciphers before changing any
+        let my_items =
+            user_collections.values().find(|c| c.is_default_user_collection()).filter(|_| !data.remove_collections);
+        if let Some(my_items) = my_items {
+            for cipher in &ciphers {
+                my_items.check_cipher_assignment(
+                    &HashSet::from_iter(cipher.get_accessible_collections(headers.user.uuid.clone(), &conn).await),
+                    &CollectionCipher::find_my_items_of_cipher(&cipher.uuid, &conn).await,
+                )?;
+            }
+        }
+
         for cipher in &ciphers {
             // When selecting a specific collection from the left filter list, and use the bulk option, you can remove an item from that collection
             // In these cases the client will call this endpoint twice, once for adding the new collections and a second for deleting.

@@ -1531,6 +1531,28 @@ impl Membership {
         .await
     }
 
+    /// Also locks the membership, so that a concurrent update or removal of it waits for the end of the transaction.
+    /// Must be the first query in `DbConn::transaction()`: MySQL keeps reading the state of its first unlocked read.
+    pub async fn find_confirmed_by_user_and_org_for_update(
+        user_uuid: &UserId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> Option<Self> {
+        let member = users_organizations::table
+            .filter(users_organizations::user_uuid.eq(user_uuid))
+            .filter(users_organizations::org_uuid.eq(org_uuid))
+            .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32));
+        db_run! { conn:
+            mysql, postgresql {
+                member.for_update().first::<Self>(conn).ok()
+            }
+            sqlite {
+                // No row locks: `DbConn::transaction()` already holds the database write lock.
+                member.first::<Self>(conn).ok()
+            }
+        }
+    }
+
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
             users_organizations::table
