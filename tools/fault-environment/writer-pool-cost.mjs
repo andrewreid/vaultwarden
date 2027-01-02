@@ -55,7 +55,7 @@ try {
     }
     for (const query of ["ALTER SYSTEM SET ssl_cert_file = '/tmp/db07-server.crt'",
         "ALTER SYSTEM SET ssl_key_file = '/tmp/db07-server.key'", "ALTER SYSTEM SET ssl = on", "SELECT pg_reload_conf()"]) await lab.db.sql(query);
-    assert.equal(await lab.db.sql("SHOW ssl"), "on");
+    await until("PostgreSQL enables TLS", async () => await lab.db.sql("SHOW ssl") === "on");
     const urls = {};
     for (const replica of ["A", "B"]) {
         const url = new URL(lab.db.url(replica));
@@ -108,6 +108,7 @@ try {
         return sessions();
     }
     const initial = new Set(await fill());
+    lab.event("pool-cost-steady-start", { mode, tlsSessions: initial.size, requestsPerSecond: 20, durationSeconds: 120 });
     const seen = new Set(initial);
     const observations = [{ seconds: 0, sessions: initial.size, newConnections: 0 }];
     const samples = [];
@@ -124,6 +125,7 @@ try {
             for (const pid of current) seen.add(pid);
             observations.push({ seconds: (performance.now() - start) / 1000, sessions: current.length,
                 newConnections: [...seen].filter((pid) => !initial.has(pid)).length });
+            lab.event("pool-cost-progress", observations.at(-1));
             nextObservation += 5_000;
         }
     }
@@ -132,14 +134,25 @@ try {
     for (const pid of current) seen.add(pid);
     const steady = stats(samples);
     assert.equal(steady.statuses[200], 2400);
+    lab.event("pool-cost-steady-complete", steady);
     const generation = await fill();
     const idleStart = performance.now();
-    await delay(35_000);
-    const remaining = (await sessions()).filter((pid) => generation.includes(pid));
+    let remaining;
+    if (mode === "deployment") {
+        await until("whole unused TLS generation retired", async () => {
+            remaining = (await sessions()).filter((pid) => generation.includes(pid));
+            return remaining.length === 0;
+        }, 37_000);
+    } else {
+        await delay(35_000);
+        remaining = (await sessions()).filter((pid) => generation.includes(pid));
+    }
+    const observedIdleMs = performance.now() - idleStart;
     if (mode === "deployment") assert.equal(remaining.length, 0, "idle timeout retires the whole unused generation, including min_idle");
     else assert.equal(remaining.length, 20, "standalone does not get the five-second idle limit");
     const coldWave = stats(await Promise.all(Array.from({ length: 40 }, (_, i) => sample(i % 2 ? "B" : "A"))));
     assert.equal(coldWave.statuses[200], 40, "healthy acquisition recovers after generation retirement");
+    lab.event("pool-cost-cold-wave", { mode, observedIdleMs, retained: remaining.length, ...coldWave });
     const setup = await reconcile(ledger.path, async (effect) => {
         const query = effect.kind === "user" ? `SELECT count(*) FROM users WHERE email=${literal(effect.email)}`
             : `SELECT count(*) FROM devices WHERE uuid=${literal(effect.device)}`;
@@ -149,8 +162,8 @@ try {
     writeFileSync(resolve(output), JSON.stringify({ mode, diagnostic: true, profile: { max: 10, min: 2, replicas: 2,
         requestsPerSecond: 20, steadySeconds: 120, dataset: "one synthetic personal account, empty vault", tls: "verify-full; private test CA; loopback virtual endpoint" },
         connect, steady, newConnectionsDuringSteady: [...seen].filter((pid) => !initial.has(pid)).length,
-        observations, wholeGeneration: { initial: 20, retainedAfter35Seconds: remaining.length,
-            observedIdleMs: performance.now() - idleStart, requestWave: coldWave }, setup }, null, 2) + "\n");
+        observations, wholeGeneration: { initial: 20, retainedAfterIdle: remaining.length,
+            observedIdleMs, requestWave: coldWave }, setup }, null, 2) + "\n");
     complete = true;
 } finally {
     await lab.close();

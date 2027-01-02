@@ -27,10 +27,15 @@ session-mode endpoint is required; transaction-mode pooling is not qualified.
 * Each connection is checked after `DATABASE_CONN_INIT`, and r2d2 validates it on **every checkout** using
   `NOT pg_is_in_recovery()`, `transaction_read_only = off` and `default_transaction_read_only = off`. A read-only
   server that answers `SELECT 1` is rejected and r2d2 drops that connection. Driver details never enter pool errors.
-* PostgreSQL gets `idle_session_timeout=5s` and `idle_in_transaction_session_timeout=5s`. The database retires unused
-  sessions without waiting for a checkout or r2d2's 30-second reaper. This also covers an idle checked-out handle.
-  The settings run after custom initialization so that it cannot remove the retirement bound. PostgreSQL 14 or later
-  is required for the idle-session setting; the lab pins PostgreSQL 18.7.
+* The deployment pool caps r2d2's `idle_timeout` at five seconds, retaining a smaller configured value. The
+  fixed 30-second reaper retires a continuously pool-idle connection within at most 35 seconds. In pinned r2d2 0.8.10,
+  `min_idle` does not exempt an idle connection from reaping; the pool replaces its minimum afterwards. An idle limit
+  therefore gives the same idle-retirement interval as the earlier lifetime policy without retiring a recently used
+  connection at each sweep. `max_lifetime` retains its existing 30-minute default. Checked-out handles are not reaped:
+  healthy handlers can hold them across mail, SSO, icon, factor-provider or object-store calls.
+  No PostgreSQL `idle_session_timeout` or `idle_in_transaction_session_timeout` is imposed: the no-external-work contract
+  does not establish a five-second bound on every CPU or scheduling pause in a shipping transaction. The lab pins
+  PostgreSQL 18.7. None of these deployment-specific idle settings apply to standalone pools.
 * An outer `DbConn::transaction` checks the role once more, before `BEGIN` or the mutation closure. Nested operations
   retain their existing transaction. This adds one SQL exchange per outer deployment transaction. It prevents a held
   handle from starting a new transaction after its session has become read-only. It cannot fence a transaction that
@@ -52,17 +57,24 @@ The bounds below distinguish rejection at checkout from the authority of an alre
 
 | Path | Idle pool connection | Already checked-out/active connection | What the lab observes |
 | --- | --- | --- | --- |
-| Clean switchover with old-session fencing | PostgreSQL closes it at fencing; otherwise unused sessions expire after 5 s of database-observed idle time | The old server closes its sessions before promotion. A held authorization lookup fails with IAM-04 503. No stale success after the fence | `held-authorization-fenced`, `writer-withdrawn`, `first-write-after-promotion` |
+| Clean switchover with old-session fencing | PostgreSQL closes it at fencing; otherwise pool-idle sessions retire within 35 s | The old server closes its sessions before promotion. A held authorization lookup fails with IAM-04 503. No stale success after the fence | `held-authorization-fenced`, `writer-withdrawn`, `first-write-after-promotion` |
 | Forced demotion with restart/stop | Same as clean switchover; checkout also rejects a live read-only server | A held COMMIT loses its connection. The uncommitted rows and revision roll back; the reply is ambiguous 503 and state is checked | `forced-demotion`, `ambiguous-commit-checked`, ledger comparison |
-| Standby promoted while the old primary stays reachable from applications | An unused old session expires after 5 s, provided the old server can run its timers. A newly opened connection obeys the virtual endpoint | **Unbounded.** Continued traffic can keep an old session active indefinitely. Both the checkout check and the transaction preflight see a writable primary. Authorization and writes can succeed against its obsolete history | Deliberate `unfenced-split-brain` finding; stale authorization success and an acknowledged write absent from the promoted history |
+| Standby promoted while the old primary stays reachable from applications | A pool-idle old session retires within 35 s. A checked-out handle does not expire merely by age. A newly opened connection obeys the virtual endpoint | **Unbounded.** Continued traffic can keep an old session active indefinitely. Both the checkout check and the transaction preflight see a writable primary. Authorization and writes can succeed against its obsolete history | Deliberate `unfenced-split-brain` finding; stale authorization success and an acknowledged write absent from the promoted history |
 | Previous writer returns as hot standby at the same endpoint | Checked before any authoritative read/write; recovery/read-only check refuses it | Real PostgreSQL re-entry as a standby requires a restart, which ended the former sessions. A newly checked-out handle cannot serve authoritative state from it | `old-standby-refused`, zero successful stale syncs, 503 mutation and later recovery |
-| Live read-only server, no restart | Rejected at next checkout; untouched sessions expire after 5 s of idle time | A transaction preflight refuses new transactions. A read or transaction already past validation has **no finite authority guarantee** without fencing. Read-only settings do not revoke an existing read snapshot | An intercepted sync already holding its connection completes with 200 after read-only is enabled (`held-read-without-fence`); subsequent sync/write checkouts return 503 while a ping succeeds |
+| Live read-only server, no restart | Rejected at next checkout; pool-idle sessions retire within 35 s | A transaction preflight refuses new transactions. A read or transaction already past validation has **no finite authority guarantee** without fencing. Read-only settings do not revoke an existing read snapshot | An intercepted sync already holding its connection completes with 200 after read-only is enabled (`held-read-without-fence`); subsequent sync/write checkouts return 503 while a ping succeeds |
 
-The idle bound is **5 seconds since the last statement**, not 5 seconds since authority loss. It does not apply while
-the postmaster/host is paused, while a statement is executing, or when an endpoint terminates TCP and retains a dead
-backend indefinitely. PostgreSQL's timer scheduling and host scheduling add observational uncertainty; the lab allows
-2 seconds for observation and records the actual interval. The checkout caller has its independent ≤5 s deadline
-(2 s in the lab), even when that timer or the validation query is frozen.
+The pool-idle bound is **35 seconds: a five-second idle limit plus r2d2's 30-second reaper interval**, not a
+35-second authority lease. It applies only while the connection is back in the pool. A handle held by a request,
+including one waiting without SQL, has **no finite age bound**. The corrected forced-demotion drill holds a sync
+past a complete reaper interval on a live read-only server and records the successful read as a fencing-precondition
+finding. Real stop/restart/crash demotion ends those sessions; a transaction preflight refuses a new write transaction
+on a held read-only handle. It cannot revoke a read or transaction already past the check.
+
+The lab allows two seconds for observation of idle reaping and records the actual interval. The checkout caller has
+its independent ≤5 s acquisition deadline (2 s in the lab), even when validation is frozen. Each `get` has its own
+deadline; it is not a whole-handler deadline.
+The reaper must be able to run: a suspended process or saturated, blocked pool worker threads can delay idle
+retirement. The measured interval is not a substitute for the infrastructure fence or an end-to-end request deadline.
 
 There is no client-side deadline around every `DbConn::run` operation. It returns arbitrary model types and does not
 have a typed rejection channel; wrapping every query would require a separate driver/API change. A server/proxy that
@@ -118,8 +130,123 @@ node tools/fault-environment/writer-evidence.mjs /tmp/db07-evidence docs/ha/evid
 ```
 
 It preserves the raw off-system ledgers and timelines in a compressed JSON archive alongside the readable results.
-The archive excludes server logs. Decompress it with `gzip -dc docs/ha/evidence/DB-07/raw-ledgers-and-timelines.json.gz`.
+The archive excludes server logs. Decompress an archive with `gzip -dc <path>/raw-ledgers-and-timelines.json.gz`.
 The dedicated CI job repeats all twenty drills and uploads the uncompressed evidence directory.
+
+## Recorded results and evidence scope
+
+The final idle-only version was rechecked once for each fault: **4/4 passed**. [Final results](evidence/DB-07/idle-timeout-retirement-recheck/results.json) and the
+[raw ledgers and timelines](evidence/DB-07/idle-timeout-retirement-recheck/raw-ledgers-and-timelines.json.gz) identify the
+tested source and record all observations. Use `writer-evidence.mjs <input> <output> --recheck` to collate this scope.
+The intermediate five-second maximum-lifetime policy also passed four drills; its
+[results](evidence/DB-07/pool-max-lifetime-recheck/results.json) and
+[raw archive](evidence/DB-07/pool-max-lifetime-recheck/raw-ledgers-and-timelines.json.gz) remain historical evidence,
+not the final idle-only policy's measurement.
+
+The earlier five-repetition series passed all 20 tests before the retirement policy changed. Its
+[results](evidence/DB-07/before-pool-only-retirement/results.json) and
+[raw evidence](evidence/DB-07/before-pool-only-retirement/raw-ledgers-and-timelines.json.gz) remain explicitly labelled
+**before pool-only retirement**: those runs used the superseded five-second PostgreSQL idle timers. They are not
+evidence for the final idle-retirement mechanism or healthy held-handle behavior. No full five-repetition series was
+rerun after that correction; the affected four-drill recheck is separate.
+
+Measured on macOS 27.3 arm64, Rust 1.100.1, Node 24.15.0, libpq 19.0 and PostgreSQL 18.7, using the debug build with
+debug information disabled, two Rocket workers per replica, two pool connections per replica and a two-second
+acquisition setting. Both database members share one 2-CPU/1536-MiB container and one host failure domain.
+
+| Final-version diagnostic | Observed | Working target / interpretation |
+| --- | --- | --- |
+| Three simultaneous requests with checkout validation held | 2.004–2.006 s to IAM-04 503 | Configured acquisition limit 2 s, plus scheduling/HTTP overhead |
+| Original sessions retired while idle in the pool | 24.281–27.199 s | Configured maximum 35 s plus 2 s observation allowance |
+| Healthy checked-out handle and open transaction idle for 6 s each | Both succeeded | No arbitrary server idle timer; checked-out handles are not age-reaped |
+| Held sync released on a live read-only server | HTTP 200 after 35.204 s | Finding: in-use handles have no finite authority lease; fencing is required |
+| Writer-fault withdrawal in the supported fenced paths | 2.284–3.219 s | FND-02 proposed ≤10 s |
+| First successful write, measured from promotion start | 0.337–2.770 s | Diagnostic recovery measurement |
+| First successful write, measured from fault | 2.622–5.989 s | FND-02 proposed API restore ≤60 s |
+| Start of each 30 s write/sync restore window | 9.120–13.408 s after fault; 90/90 probes succeeded | Only Write and authoritative sync/read-back, not every FND-02 operation column |
+| Supported mutation reconciliation | 114 acknowledged operations present, including 12 enrollment writes; 3 ambiguous-present and 13 ambiguous-absent; no duplicates or phantom creates | Zero acknowledged SQL loss for the tested process-failure paths |
+| Revocation on first authorization through the new writer | Both replicas refused the pre-switch stamped token immediately | Synchronous WAL durability plus replay verification; no asynchronous-replication claim |
+| Unfenced promotion and returning stale primary | Two acknowledged creates absent from the new history; stale authorization succeeded | Expected detection of an invalid topology, not a safe-failover pass |
+
+The added transaction preflight's 100-operation diagnostic measured p50 1.813 ms / p95 35.590 ms / p99 95.147 ms for the
+deployment handle, versus 0.898 / 5.704 / 15.027 ms for the held standalone handle. The local median difference was
+0.915 ms. These are one uncontrolled-host sample per path, not steady-load percentiles or a remote-site latency claim.
+
+## Default-pool TLS and churn cost
+
+The final pool policy uses `idle_timeout`, rather than a five-second `max_lifetime`, because both bound continuously
+pool-idle sessions to the same 35-second reaper window. A maximum lifetime would also recycle recently used
+connections on a reaper pass. The idle-only policy preserves those connections while still retiring unused sessions;
+its minimum idle sessions can expire and be replaced again, so its connection cost is not zero. Standalone retains
+its configured idle timeout and the existing maximum-lifetime default.
+
+The [standalone results](evidence/DB-07/tls-cost-standalone.json),
+[deployment results](evidence/DB-07/tls-cost-deployment.json) and
+[raw timeline/setup-ledger archive](evidence/DB-07/tls-cost-raw-ledgers-and-timelines.json.gz) record separate runs of
+the **same final executable**, selecting the two pool modes through the test-only entry point. Each replica uses the
+default maximum 10/minimum 2 pool, two Rocket workers, and a 30-second configured acquisition setting (the deployment
+caller still caps it at five seconds). TLS uses `verify-full` and a private test CA through the loopback virtual
+endpoint. Each run first fills both pools to 20 verified TLS sessions, then issues 20 authoritative sync requests/s
+for 120 seconds, alternating replicas. The dataset is one synthetic personal account with an empty vault.
+
+| Diagnostic | Standalone pool | Deployment pool |
+| --- | --- | --- |
+| 100 new TLS connections, p50 / p95 / p99 | 7.221 / 8.643 / 9.158 ms | 7.682 / 9.343 / 10.414 ms |
+| Successful new TLS backend PIDs during the 120 s steady window | 0; 0/min | 24; 12/min across both replicas, 6/min per replica on average |
+| 2,400 steady sync requests, p50 / p99 | 10.229 / 16.209 ms | 11.951 / 24.975 ms |
+| Steady responses | 2,400 HTTP 200; zero errors | 2,400 HTTP 200; zero errors |
+| Original cohort remaining after a fully idle interval | All 20 remained after 35.076 s | All 20 retired within 28.114 s, including minimum idle connections |
+| 40 simultaneous sync requests after that interval, p50 / p99 / maximum | 40.818 / 55.537 / 55.537 ms | 79.528 / 94.252 / 94.252 ms |
+| Post-idle responses | 40 HTTP 200; zero errors | 40 HTTP 200; zero errors |
+
+The reaper can remove a whole unused cohort together; r2d2 asynchronously replenishes the minimum and grows toward
+the maximum for the following burst. That burst's full HTTP time includes acquisition and TLS handshakes. It remained
+well below the five-second deployment acquisition ceiling in this healthy local run. The separate frozen-validation
+drill proves the bounded failure response when a new writer cannot answer. Successful reconnect counts come from
+backend-PID snapshots every five seconds plus the final snapshot; they exclude initial connections and do not count
+failed attempts. Minimum replenishment and transient request concurrency explain why the observed cost depends on
+load as well as the configured pool size.
+
+The observed steady p50 increase was 1.722 ms and p99 increase 8.766 ms. These sequential, uncontrolled-host diagnostic
+samples include checkout validation and full sync work; they do not isolate all latency causes or establish an FND-02
+latency regression budget. The transaction-preflight diagnostic above measures a different path. TLS connection cost
+is local, not intersite. The failover drills themselves use cleartext only inside the disposable lab; a combined TLS
+failover qualification remains with LAB-01/REL-01.
+
+```sh
+VW_FAULT_EVIDENCE_DIR=/tmp/db07-cost node tools/fault-environment/writer-pool-cost.mjs standalone /tmp/db07-standalone.json
+VW_FAULT_EVIDENCE_DIR=/tmp/db07-cost node tools/fault-environment/writer-pool-cost.mjs deployment /tmp/db07-deployment.json
+```
+
+These commands also need the build/test-binary and resource environment from the reproduction section. They are
+sequential and each owns one disposable PostgreSQL server; their setup mutations reconcile in the ledger.
+
+## Validation
+
+The [validation manifest](evidence/DB-07/validation.json) records feature results, baseline counts and executable/log hashes.
+All checks below passed locally; feature groups match CI, run with the native test/dev profiles and debug information
+disabled. The Linux CI profile and MSRV still need their normal hosted checks.
+
+| Check | Result |
+| --- | --- |
+| `cargo test --locked --features sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode` | Main binary: 283 passed, 20 ignored; integration suites: 41 passed |
+| `cargo test --locked --features sqlite,mysql,postgresql` | Main binary: 275 passed, 20 ignored; integration suites: 41 passed |
+| `cargo test --locked --features sqlite` | Main binary: 254 passed, 3 ignored; integration suites: 38 passed |
+| `cargo test --locked --features mysql` | Main binary: 205 passed, 3 ignored; integration suites: 22 passed |
+| `cargo test --locked --features postgresql` | Main binary: 222 passed, 19 ignored; integration suites: 23 passed |
+| Workspace/all-target clippy, all CI features, `-D warnings` | Passed |
+| Standalone SQLite baseline | 104 passed, 30 skipped, zero failed |
+| Standalone MariaDB baseline | 105 passed, 29 skipped, zero failed |
+| Standalone MySQL baseline | 105 passed, 29 skipped, zero failed |
+| Standalone PostgreSQL baseline | 280 passed, 30 skipped, zero failed |
+| Deployment-pool admission, selected live test with all-backend test executable | Passed; identity/role admission remains fail-closed |
+| Ledger and PostgreSQL proxy unit tests | 5 passed, zero failed |
+| Format, changed-file spelling, Node syntax, shell runners, Docker pair compose configuration | Passed |
+
+The standalone baselines used the all-backend standard executable before the final deployment-idle-only edit;
+that edit does not select the standalone branch. Skips include optional slow/WebSocket/oversize cases, Linux-only
+checks, optional test-binary entry points and cases for another backend. The ignored writer tests are exercised
+explicitly by the fault harness. No real client profile or opt-in IAM-06 suite was used.
 
 ## Mutation checks
 
@@ -131,7 +258,11 @@ Run it in a checkout with no concurrent edits or builds:
 VW_DB07_MUTANT_REPORT=/tmp/db07-mutants.json node tools/fault-environment/writer-mutants.mjs
 ```
 
-**16 written, 15 killed, 1 survivor, 0 invalid builds.** The first physical-role run timed out because the test barrier
+**Current mutation definitions: 16; killed: 15; survived: 1; invalid builds: 0.**
+The [mutation report](evidence/DB-07/mutants.json) preserves the run provenance. Thirteen unchanged definitions retain
+original evidence. The initial-connection and transaction-body definitions were checked after removing the server
+timers; the idle-timeout definition was checked again after the final idle-only correction. The historical lifetime
+and server-timer definitions are not counted as additional current mutations. The first physical-role run timed out because the test barrier
 matched the removed SQL clause; that result was unverified, not a kill. The barrier was decoupled and bounded, and the
 mutant was rerun. Its actual result was survival. The remaining current/default read-only checks rejected the tested
 stock PostgreSQL standby. The explicit recovery check remains defense in depth; no claim is made that these tests
@@ -145,8 +276,8 @@ distinguish every server speaking the PostgreSQL protocol.
 | Accept either role | Killed | `writer_session_contract`, read-only refusals |
 | Refuse the writable role | Killed | `writer_session_contract`, initial connection |
 | Skip initial connection role check | Killed | `writer_session_contract`, initialization on a read-only connection |
-| Disable idle-session timeout | Killed | `writer_session_contract`, setting/retirement check |
-| Disable idle-transaction timeout | Killed | `writer_session_contract`, setting check |
+| Extend deployment idle limit to the configured ten-minute value | Killed after correction | `DB-07 planned`, idle sessions must retire within 35 s plus observation allowance |
+| Keep 400 on a transaction-body connection loss | Killed after correction | `DB-07 planned`, cut before the cipher INSERT requires IAM-04 503 and no COMMIT |
 | Remove outer transaction preflight | Killed | `writer_session_contract`, closure must not run after a read-only transition |
 | Mark deployment handle standalone | Killed | `writer_session_contract`, same closure check |
 | Return 500 for unavailable writer | Killed | `deployment_checkout_has_a_five_second_ceiling` |
@@ -156,7 +287,7 @@ distinguish every server speaking the PostgreSQL protocol.
 | Use standalone checkout for deployment pool | Killed | `DB-07 planned`, stalled validation deadline |
 | Remove `pg_is_in_recovery` | Survived | No killing test; overlapping read-only evidence as described above |
 
-The live session contract also measures 100 empty outer transactions on the held deployment connection and 100 on a
+The live session contract proves a healthy checked-out handle survives six seconds idle and a six-second idle transaction. It also measures 100 empty outer transactions on the held deployment connection and 100 on a
 standalone connection, reporting p50/p95/p99. This isolates the added transaction preflight. It is a diagnostic local
 latency comparison, not the FND-02 steady-load latency test. The preflight adds one SQL exchange per outer transaction;
 a remote deployment therefore also pays its actual round-trip cost. No such query is added to standalone transactions.
@@ -166,8 +297,8 @@ a remote deployment therefore also pays its actual round-trip cost. No such quer
 Standalone behavior remains unchanged: the existing pool manager, ping, configuration defaults, connection initialization,
 semaphore/r2d2 waits, SQL statements, migration path, transaction error handling and model dispatch remain selected.
 The new boolean fields do not change its wire or logging behavior. SQLite, MySQL/MariaDB and standalone PostgreSQL
-do not get role checks, idle-session settings or shortened waits. Deployment mode deliberately adds these checks and
-settings and returns IAM-04 503 on transaction outages. Startup still cannot select it without CFG-05 integration.
+do not get role checks, a shortened idle timeout or shortened waits. Deployment mode deliberately adds these checks and
+pool-idle retirement and returns IAM-04 503 on transaction outages. Startup still cannot select it without CFG-05 integration.
 
 There is no schema/data migration to roll back. Reverting this package removes deployment retirement and deadline
 protection; withdraw deployment traffic before doing that. Never use a downgrade to bypass the fencing requirement.

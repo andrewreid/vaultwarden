@@ -1,0 +1,1516 @@
+{
+  "targetStatus": "FND-02 PROPOSED; diagnostic workload, no HA release claim",
+  "harnessRevision": "15df9ade21202bfbb4993b4b1a58acc78f723f7c",
+  "sourceSha256": {
+    "src/db/mod.rs": "1deb5a4f4aaacc78ca62b5d5c526bf0f358f8a52040a4eec086177656f27fbc5",
+    "src/db/writer.rs": "e5436ceb54705dc30c251baf54527c250569fda350d4f64edb4d92c99cb1e046",
+    "src/db/writer/tests.rs": "ed81dbc1f10ee9f50222ed5e28a3c83bda94bf3562ae0005850d0cd230335a2a",
+    "tools/fault-environment/lab.mjs": "af354e2bbdaca6a2762d3217aa18730f4385cef1996ba3c17c33f46dd270df7d",
+    "tools/fault-environment/writer-changes.test.mjs": "4a17e49a2827337f5923d5d80c4c3c494ec5f6e34909a31bb967c9d4b35c473d",
+    "tools/fault-environment/writer-pair.mjs": "25ac9f228ddce119fed83a5e340661f8f14c6b0b4ef89540aff5e90fba801ca4",
+    "tools/standalone-baseline/container-runtime.mjs": "83362ab2cb24fbde232a24b7aa11ff49a52e953fce552c7448dfba1201b733be"
+  },
+  "results": [
+    {
+      "scenario": "planned",
+      "repetition": 1,
+      "directory": "vw-fault-evidence-G2dW1Q",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 4,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:04:04.629Z",
+          "elapsedMs": 6909,
+          "durationMs": 2006.006292,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:04:09.747Z",
+          "elapsedMs": 12027,
+          "durationMs": 4993.05375,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "writer-session-contract",
+          "utc": "2027-01-02T04:04:25.233Z",
+          "elapsedMs": 27513,
+          "results": [
+            "DB07 transaction-latency deployment p50_us=633 p95_us=906 p99_us=974",
+            "DB07 transaction-latency standalone p50_us=320 p95_us=414 p99_us=491"
+          ]
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:04:26.003Z",
+          "elapsedMs": 28282,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        },
+        {
+          "event": "held-authorization-fenced",
+          "utc": "2027-01-02T04:04:26.003Z",
+          "elapsedMs": 28283,
+          "durationMs": 253.23633300000074,
+          "staleSuccesses": 0
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:04:28.007Z",
+          "elapsedMs": 30286,
+          "durationMs": 2256.732333,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:04:29.398Z",
+          "elapsedMs": 31677,
+          "durationMs": 1390.5729169999977,
+          "fromFaultMs": 3647.5095409999994,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:04:35.918Z",
+          "elapsedMs": 38197,
+          "durationMs": 6030.393167000002,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:05:05.918Z",
+          "elapsedMs": 68197,
+          "durationMs": 30000.310709000005,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 10167.672290999999,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "forced-demotion",
+      "repetition": 1,
+      "directory": "vw-fault-evidence-HBtwrS",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 5,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:05:19.012Z",
+          "elapsedMs": 81291,
+          "durationMs": 2004.0126660000096,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:05:24.124Z",
+          "elapsedMs": 86402,
+          "durationMs": 5009.055791000006,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "held-read-without-fence",
+          "utc": "2027-01-02T04:05:24.300Z",
+          "elapsedMs": 86578,
+          "finding": true,
+          "status": 200,
+          "durationMs": 114.0437910000037,
+          "bound": "unbounded if the active request keeps reading"
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:05:32.293Z",
+          "elapsedMs": 94571,
+          "mode": "fast-shutdown",
+          "appSessions": 4
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:05:34.295Z",
+          "elapsedMs": 96574,
+          "durationMs": 2283.9347500000003,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:05:35.702Z",
+          "elapsedMs": 97981,
+          "durationMs": 1406.7305000000051,
+          "fromFaultMs": 3690.8507910000044,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:05:43.561Z",
+          "elapsedMs": 105839,
+          "durationMs": 6023.987708999994,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:06:13.561Z",
+          "elapsedMs": 135839,
+          "durationMs": 29999.424291000003,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 11549.731875000012,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "crash",
+      "repetition": 1,
+      "directory": "vw-fault-evidence-Ol3QsH",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 4,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:06:23.091Z",
+          "elapsedMs": 145370,
+          "durationMs": 2002.9680410000146,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:06:28.175Z",
+          "elapsedMs": 150453,
+          "durationMs": 4994.507083000004,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:06:36.024Z",
+          "elapsedMs": 158302,
+          "mode": "SIGKILL",
+          "appSessions": 4
+        },
+        {
+          "event": "held-authorization-fenced",
+          "utc": "2027-01-02T04:06:36.024Z",
+          "elapsedMs": 158302,
+          "durationMs": 132.53424999999697,
+          "staleSuccesses": 0
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:06:38.028Z",
+          "elapsedMs": 160306,
+          "durationMs": 2136.0351669999945,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:06:39.409Z",
+          "elapsedMs": 161687,
+          "durationMs": 1381.0729169999831,
+          "fromFaultMs": 3517.2372920000053,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:06:45.934Z",
+          "elapsedMs": 168212,
+          "durationMs": 6030.880499999999,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:07:15.936Z",
+          "elapsedMs": 198213,
+          "durationMs": 30000.795375000016,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 10042.872499999998,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "unfenced-split-brain",
+      "repetition": 1,
+      "directory": "vw-fault-evidence-o7C2yV",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 3,
+        "ambiguous-absent": 3,
+        "ambiguous-present": 1,
+        "acknowledged-and-LOST": 2
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:07:32.543Z",
+          "elapsedMs": 214820,
+          "durationMs": 2006.6413749999774,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:07:37.661Z",
+          "elapsedMs": 219938,
+          "durationMs": 5028.069208999979,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "fencing-precondition-violated",
+          "utc": "2027-01-02T04:07:52.935Z",
+          "elapsedMs": 235212,
+          "finding": true,
+          "staleReadObservedMs": 6326.857959000015,
+          "staleReadResponses": 13,
+          "worstCaseWindowMs": null,
+          "worstCase": "unbounded while old sessions stay active",
+          "staleWriteAccepted": true
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:07:53.188Z",
+          "elapsedMs": 235465,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        },
+        {
+          "event": "returning-stale-writer-accepted",
+          "utc": "2027-01-02T04:07:53.528Z",
+          "elapsedMs": 235805,
+          "finding": true,
+          "status": 200,
+          "presentOnOld": true,
+          "absentOnNew": true
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:07:54.961Z",
+          "elapsedMs": 237238,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        }
+      ]
+    },
+    {
+      "scenario": "planned",
+      "repetition": 2,
+      "directory": "vw-fault-evidence-tt9hce",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 4,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:08:01.231Z",
+          "elapsedMs": 243508,
+          "durationMs": 2003.3708750000224,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:08:06.293Z",
+          "elapsedMs": 248570,
+          "durationMs": 4975.619833000004,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "writer-session-contract",
+          "utc": "2027-01-02T04:08:19.730Z",
+          "elapsedMs": 262007,
+          "results": [
+            "DB07 transaction-latency deployment p50_us=494 p95_us=644 p99_us=714",
+            "DB07 transaction-latency standalone p50_us=311 p95_us=439 p99_us=486"
+          ]
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:08:20.493Z",
+          "elapsedMs": 262770,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        },
+        {
+          "event": "held-authorization-fenced",
+          "utc": "2027-01-02T04:08:20.493Z",
+          "elapsedMs": 262770,
+          "durationMs": 246.72354099998483,
+          "staleSuccesses": 0
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:08:22.497Z",
+          "elapsedMs": 264774,
+          "durationMs": 2250.2010829999927,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:08:23.880Z",
+          "elapsedMs": 266157,
+          "durationMs": 1382.8237080000108,
+          "fromFaultMs": 3633.1940409999806,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:08:30.358Z",
+          "elapsedMs": 272635,
+          "durationMs": 6021.580916000006,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:09:00.359Z",
+          "elapsedMs": 302636,
+          "durationMs": 30001.007958000002,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 10111.449124999985,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "forced-demotion",
+      "repetition": 2,
+      "directory": "vw-fault-evidence-2zmfUg",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 5,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:09:09.156Z",
+          "elapsedMs": 311433,
+          "durationMs": 2003.5423749999609,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:09:14.262Z",
+          "elapsedMs": 316539,
+          "durationMs": 5028.036875000049,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "held-read-without-fence",
+          "utc": "2027-01-02T04:09:14.396Z",
+          "elapsedMs": 316673,
+          "finding": true,
+          "status": 200,
+          "durationMs": 96.75245799997356,
+          "bound": "unbounded if the active request keeps reading"
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:09:22.101Z",
+          "elapsedMs": 324378,
+          "mode": "fast-shutdown",
+          "appSessions": 4
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:09:24.104Z",
+          "elapsedMs": 326381,
+          "durationMs": 2300.295416000008,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:09:25.473Z",
+          "elapsedMs": 327749,
+          "durationMs": 1368.751042000018,
+          "fromFaultMs": 3669.1970410000067,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:09:31.870Z",
+          "elapsedMs": 334146,
+          "durationMs": 6021.148999999976,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:10:01.871Z",
+          "elapsedMs": 364147,
+          "durationMs": 30000.85620899999,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 10066.211415999976,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "crash",
+      "repetition": 2,
+      "directory": "vw-fault-evidence-OHLxTF",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 4,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:10:12.428Z",
+          "elapsedMs": 374704,
+          "durationMs": 2003.786832999962,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:10:17.496Z",
+          "elapsedMs": 379772,
+          "durationMs": 4975.628749999974,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:10:25.236Z",
+          "elapsedMs": 387511,
+          "mode": "SIGKILL",
+          "appSessions": 4
+        },
+        {
+          "event": "held-authorization-fenced",
+          "utc": "2027-01-02T04:10:25.236Z",
+          "elapsedMs": 387511,
+          "durationMs": 141.1724159999867,
+          "staleSuccesses": 0
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:10:27.239Z",
+          "elapsedMs": 389514,
+          "durationMs": 2144.144333000004,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:10:28.602Z",
+          "elapsedMs": 390878,
+          "durationMs": 1363.4250420000171,
+          "fromFaultMs": 3507.7567909999634,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:10:35.079Z",
+          "elapsedMs": 397355,
+          "durationMs": 6022.905417000002,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:11:05.079Z",
+          "elapsedMs": 427355,
+          "durationMs": 29999.78879099997,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 9984.738000000012,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "unfenced-split-brain",
+      "repetition": 2,
+      "directory": "vw-fault-evidence-moS8zs",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 3,
+        "ambiguous-absent": 3,
+        "ambiguous-present": 1,
+        "acknowledged-and-LOST": 2
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:11:16.524Z",
+          "elapsedMs": 438800,
+          "durationMs": 2002.8645840000245,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:11:21.601Z",
+          "elapsedMs": 443876,
+          "durationMs": 4981.660957999993,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "fencing-precondition-violated",
+          "utc": "2027-01-02T04:11:36.450Z",
+          "elapsedMs": 458725,
+          "finding": true,
+          "staleReadObservedMs": 6447.747499999998,
+          "staleReadResponses": 13,
+          "worstCaseWindowMs": null,
+          "worstCase": "unbounded while old sessions stay active",
+          "staleWriteAccepted": true
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:11:36.714Z",
+          "elapsedMs": 458989,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        },
+        {
+          "event": "returning-stale-writer-accepted",
+          "utc": "2027-01-02T04:11:37.073Z",
+          "elapsedMs": 459349,
+          "finding": true,
+          "status": 200,
+          "presentOnOld": true,
+          "absentOnNew": true
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:11:38.231Z",
+          "elapsedMs": 460506,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        }
+      ]
+    },
+    {
+      "scenario": "planned",
+      "repetition": 3,
+      "directory": "vw-fault-evidence-3HVFVZ",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 4,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:11:44.288Z",
+          "elapsedMs": 466563,
+          "durationMs": 2003.033999999985,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:11:49.375Z",
+          "elapsedMs": 471650,
+          "durationMs": 5005.54241699999,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "writer-session-contract",
+          "utc": "2027-01-02T04:12:02.788Z",
+          "elapsedMs": 485063,
+          "results": [
+            "DB07 transaction-latency deployment p50_us=658 p95_us=947 p99_us=1174",
+            "DB07 transaction-latency standalone p50_us=249 p95_us=438 p99_us=518"
+          ]
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:12:03.541Z",
+          "elapsedMs": 485816,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        },
+        {
+          "event": "held-authorization-fenced",
+          "utc": "2027-01-02T04:12:03.541Z",
+          "elapsedMs": 485816,
+          "durationMs": 238.6368750000256,
+          "staleSuccesses": 0
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:12:05.545Z",
+          "elapsedMs": 487820,
+          "durationMs": 2241.8776670000516,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:12:06.905Z",
+          "elapsedMs": 489180,
+          "durationMs": 1360.342209000024,
+          "fromFaultMs": 3602.425209000008,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:12:13.392Z",
+          "elapsedMs": 495667,
+          "durationMs": 6020.564834000019,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:12:43.392Z",
+          "elapsedMs": 525667,
+          "durationMs": 29998.95424999995,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 10089.973084000056,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "forced-demotion",
+      "repetition": 3,
+      "directory": "vw-fault-evidence-RKMCPW",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 5,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:12:52.763Z",
+          "elapsedMs": 535037,
+          "durationMs": 2003.7351659999695,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:12:57.852Z",
+          "elapsedMs": 540126,
+          "durationMs": 4999.191082999925,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "held-read-without-fence",
+          "utc": "2027-01-02T04:12:58.063Z",
+          "elapsedMs": 540337,
+          "finding": true,
+          "status": 200,
+          "durationMs": 145.1532920000609,
+          "bound": "unbounded if the active request keeps reading"
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:13:05.836Z",
+          "elapsedMs": 548111,
+          "mode": "fast-shutdown",
+          "appSessions": 4
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:13:07.840Z",
+          "elapsedMs": 550114,
+          "durationMs": 2277.3716249999125,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:13:08.210Z",
+          "elapsedMs": 550485,
+          "durationMs": 370.2459590000799,
+          "fromFaultMs": 2647.7627499999944,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:13:15.456Z",
+          "elapsedMs": 557731,
+          "durationMs": 6023.406958000036,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:13:45.457Z",
+          "elapsedMs": 587731,
+          "durationMs": 30000.339749999926,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 9893.949625000008,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "crash",
+      "repetition": 3,
+      "directory": "vw-fault-evidence-LWIuIb",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 4,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:13:56.034Z",
+          "elapsedMs": 598308,
+          "durationMs": 2003.1192919999594,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:14:01.154Z",
+          "elapsedMs": 603427,
+          "durationMs": 5020.666041999939,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:14:08.881Z",
+          "elapsedMs": 611155,
+          "mode": "SIGKILL",
+          "appSessions": 4
+        },
+        {
+          "event": "held-authorization-fenced",
+          "utc": "2027-01-02T04:14:08.881Z",
+          "elapsedMs": 611155,
+          "durationMs": 149.06325000000652,
+          "staleSuccesses": 0
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:14:10.884Z",
+          "elapsedMs": 613157,
+          "durationMs": 2151.5167499999516,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:14:12.249Z",
+          "elapsedMs": 614523,
+          "durationMs": 1365.5507919999072,
+          "fromFaultMs": 3517.2639999999665,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:14:18.686Z",
+          "elapsedMs": 620960,
+          "durationMs": 6024.132790999953,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:14:48.688Z",
+          "elapsedMs": 650961,
+          "durationMs": 30000.766042000032,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 9954.587916999939,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "unfenced-split-brain",
+      "repetition": 3,
+      "directory": "vw-fault-evidence-K5KDtr",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 3,
+        "ambiguous-absent": 3,
+        "ambiguous-present": 1,
+        "acknowledged-and-LOST": 2
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:14:58.743Z",
+          "elapsedMs": 661016,
+          "durationMs": 2004.611333000008,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:15:03.817Z",
+          "elapsedMs": 666090,
+          "durationMs": 4971.679125000024,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "fencing-precondition-violated",
+          "utc": "2027-01-02T04:15:18.508Z",
+          "elapsedMs": 680781,
+          "finding": true,
+          "staleReadObservedMs": 6219.143583999947,
+          "staleReadResponses": 13,
+          "worstCaseWindowMs": null,
+          "worstCase": "unbounded while old sessions stay active",
+          "staleWriteAccepted": true
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:15:18.783Z",
+          "elapsedMs": 681056,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        },
+        {
+          "event": "returning-stale-writer-accepted",
+          "utc": "2027-01-02T04:15:19.118Z",
+          "elapsedMs": 681392,
+          "finding": true,
+          "status": 200,
+          "presentOnOld": true,
+          "absentOnNew": true
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:15:20.304Z",
+          "elapsedMs": 682577,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        }
+      ]
+    },
+    {
+      "scenario": "planned",
+      "repetition": 4,
+      "directory": "vw-fault-evidence-biW6oT",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 4,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:15:28.499Z",
+          "elapsedMs": 690772,
+          "durationMs": 2003.8317919999827,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:15:33.583Z",
+          "elapsedMs": 695856,
+          "durationMs": 5004.651792000048,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "writer-session-contract",
+          "utc": "2027-01-02T04:15:46.927Z",
+          "elapsedMs": 709200,
+          "results": [
+            "DB07 transaction-latency deployment p50_us=367 p95_us=872 p99_us=1028",
+            "DB07 transaction-latency standalone p50_us=201 p95_us=272 p99_us=329"
+          ]
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:15:47.646Z",
+          "elapsedMs": 709919,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        },
+        {
+          "event": "held-authorization-fenced",
+          "utc": "2027-01-02T04:15:47.646Z",
+          "elapsedMs": 709919,
+          "durationMs": 226.9264999999432,
+          "staleSuccesses": 0
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:15:49.649Z",
+          "elapsedMs": 711922,
+          "durationMs": 2229.809416999924,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:15:51.011Z",
+          "elapsedMs": 713284,
+          "durationMs": 1362.1800000000512,
+          "fromFaultMs": 3592.117499999935,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:15:57.485Z",
+          "elapsedMs": 719758,
+          "durationMs": 6026.556875000009,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:16:27.487Z",
+          "elapsedMs": 749759,
+          "durationMs": 30000.859707999974,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 10066.315541999997,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "forced-demotion",
+      "repetition": 4,
+      "directory": "vw-fault-evidence-RoyI6l",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 5,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:16:37.839Z",
+          "elapsedMs": 760111,
+          "durationMs": 2004.4773750000168,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:16:42.903Z",
+          "elapsedMs": 765176,
+          "durationMs": 4968.955791999935,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "held-read-without-fence",
+          "utc": "2027-01-02T04:16:43.085Z",
+          "elapsedMs": 765357,
+          "finding": true,
+          "status": 200,
+          "durationMs": 123.1942079999717,
+          "bound": "unbounded if the active request keeps reading"
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:16:52.658Z",
+          "elapsedMs": 774930,
+          "mode": "fast-shutdown",
+          "appSessions": 4
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:16:54.663Z",
+          "elapsedMs": 776935,
+          "durationMs": 2844.1104999999516,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:16:56.101Z",
+          "elapsedMs": 778373,
+          "durationMs": 1438.3892500000075,
+          "fromFaultMs": 4282.68366599991,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:17:02.751Z",
+          "elapsedMs": 785023,
+          "durationMs": 6043.059499999974,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:17:32.752Z",
+          "elapsedMs": 815024,
+          "durationMs": 30000.416791999945,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 10932.425665999996,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "crash",
+      "repetition": 4,
+      "directory": "vw-fault-evidence-fs0wEI",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 4,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:17:43.667Z",
+          "elapsedMs": 825939,
+          "durationMs": 2003.8679590000538,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:17:48.762Z",
+          "elapsedMs": 831034,
+          "durationMs": 4991.397916999995,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:17:57.379Z",
+          "elapsedMs": 839651,
+          "mode": "SIGKILL",
+          "appSessions": 4
+        },
+        {
+          "event": "held-authorization-fenced",
+          "utc": "2027-01-02T04:17:57.379Z",
+          "elapsedMs": 839651,
+          "durationMs": 179.41520899999887,
+          "staleSuccesses": 0
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:17:59.382Z",
+          "elapsedMs": 841654,
+          "durationMs": 2181.994166999939,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:18:00.748Z",
+          "elapsedMs": 843019,
+          "durationMs": 1365.5784170000115,
+          "fromFaultMs": 3547.69991700002,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:18:07.184Z",
+          "elapsedMs": 849456,
+          "durationMs": 6023.55700000003,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:18:37.185Z",
+          "elapsedMs": 879456,
+          "durationMs": 30000.14275,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 9984.36383399996,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "unfenced-split-brain",
+      "repetition": 4,
+      "directory": "vw-fault-evidence-GbuvvM",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 3,
+        "ambiguous-absent": 3,
+        "ambiguous-present": 1,
+        "acknowledged-and-LOST": 2
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:18:47.408Z",
+          "elapsedMs": 889679,
+          "durationMs": 2003.472833000007,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:18:52.658Z",
+          "elapsedMs": 894929,
+          "durationMs": 5167.641916999943,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "fencing-precondition-violated",
+          "utc": "2027-01-02T04:19:07.367Z",
+          "elapsedMs": 909638,
+          "finding": true,
+          "staleReadObservedMs": 6280.940583999967,
+          "staleReadResponses": 13,
+          "worstCaseWindowMs": null,
+          "worstCase": "unbounded while old sessions stay active",
+          "staleWriteAccepted": true
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:19:07.638Z",
+          "elapsedMs": 909909,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        },
+        {
+          "event": "returning-stale-writer-accepted",
+          "utc": "2027-01-02T04:19:08.065Z",
+          "elapsedMs": 910337,
+          "finding": true,
+          "status": 200,
+          "presentOnOld": true,
+          "absentOnNew": true
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:19:09.364Z",
+          "elapsedMs": 911635,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        }
+      ]
+    },
+    {
+      "scenario": "planned",
+      "repetition": 5,
+      "directory": "vw-fault-evidence-eWl8PD",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 4,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:19:17.771Z",
+          "elapsedMs": 920042,
+          "durationMs": 2003.6774170000572,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:19:22.810Z",
+          "elapsedMs": 925081,
+          "durationMs": 4960.284749999992,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "writer-session-contract",
+          "utc": "2027-01-02T04:19:36.200Z",
+          "elapsedMs": 938471,
+          "results": [
+            "DB07 transaction-latency deployment p50_us=550 p95_us=777 p99_us=857",
+            "DB07 transaction-latency standalone p50_us=423 p95_us=548 p99_us=625"
+          ]
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:19:37.035Z",
+          "elapsedMs": 939306,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        },
+        {
+          "event": "held-authorization-fenced",
+          "utc": "2027-01-02T04:19:37.035Z",
+          "elapsedMs": 939306,
+          "durationMs": 250.1015409999527,
+          "staleSuccesses": 0
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:19:39.039Z",
+          "elapsedMs": 941310,
+          "durationMs": 2253.6747500000056,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:19:40.409Z",
+          "elapsedMs": 942681,
+          "durationMs": 1370.6971250000643,
+          "fromFaultMs": 3624.576040999964,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:19:46.890Z",
+          "elapsedMs": 949161,
+          "durationMs": 6028.708584000007,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:20:16.891Z",
+          "elapsedMs": 979162,
+          "durationMs": 30000.6163750001,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 10104.8924159999,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "forced-demotion",
+      "repetition": 5,
+      "directory": "vw-fault-evidence-L0u8SA",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 5,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:20:39.122Z",
+          "elapsedMs": 1001392,
+          "durationMs": 2019.248041999992,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:20:44.432Z",
+          "elapsedMs": 1006703,
+          "durationMs": 5040.7004169999855,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "held-read-without-fence",
+          "utc": "2027-01-02T04:20:44.858Z",
+          "elapsedMs": 1007129,
+          "finding": true,
+          "status": 200,
+          "durationMs": 293.03195800003596,
+          "bound": "unbounded if the active request keeps reading"
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:20:52.935Z",
+          "elapsedMs": 1015206,
+          "mode": "fast-shutdown",
+          "appSessions": 4
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:20:54.941Z",
+          "elapsedMs": 1017211,
+          "durationMs": 2351.9946660000132,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:20:56.300Z",
+          "elapsedMs": 1018570,
+          "durationMs": 1358.4915420000907,
+          "fromFaultMs": 3710.683291000081,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:21:02.791Z",
+          "elapsedMs": 1025061,
+          "durationMs": 6024.8566669999855,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:21:32.791Z",
+          "elapsedMs": 1055061,
+          "durationMs": 29999.649000000092,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 10202.280750000034,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "crash",
+      "repetition": 5,
+      "directory": "vw-fault-evidence-RwSeem",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 34,
+        "ambiguous-absent": 4,
+        "ambiguous-present": 1
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:21:49.298Z",
+          "elapsedMs": 1071568,
+          "durationMs": 2004.6816249999683,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:21:54.345Z",
+          "elapsedMs": 1076615,
+          "durationMs": 4892.737458999967,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:22:02.474Z",
+          "elapsedMs": 1084744,
+          "mode": "SIGKILL",
+          "appSessions": 4
+        },
+        {
+          "event": "held-authorization-fenced",
+          "utc": "2027-01-02T04:22:02.474Z",
+          "elapsedMs": 1084744,
+          "durationMs": 239.54020899999887,
+          "staleSuccesses": 0
+        },
+        {
+          "event": "writer-withdrawn",
+          "utc": "2027-01-02T04:22:04.478Z",
+          "elapsedMs": 1086748,
+          "durationMs": 2243.751750000054,
+          "targetMs": 10000
+        },
+        {
+          "event": "first-write-after-promotion",
+          "utc": "2027-01-02T04:22:05.914Z",
+          "elapsedMs": 1088184,
+          "durationMs": 1435.70404099999,
+          "fromFaultMs": 3679.6527090000454,
+          "targetMs": 60000
+        },
+        {
+          "event": "old-standby-refused",
+          "utc": "2027-01-02T04:22:12.753Z",
+          "elapsedMs": 1095023,
+          "durationMs": 6026.140667000087,
+          "staleAuthoritativeSuccesses": 0
+        },
+        {
+          "event": "api-restore-window",
+          "utc": "2027-01-02T04:22:42.753Z",
+          "elapsedMs": 1125023,
+          "durationMs": 29999.72641699994,
+          "probes": 30,
+          "successes": 30,
+          "startAfterFaultMs": 10518.968792000087,
+          "targetMs": 60000
+        }
+      ]
+    },
+    {
+      "scenario": "unfenced-split-brain",
+      "repetition": 5,
+      "directory": "vw-fault-evidence-01623G",
+      "build": "8cee3d9208e623b0114c5318119cb8bd22cb1dc0",
+      "outcomes": {
+        "acknowledged-and-present": 3,
+        "ambiguous-absent": 3,
+        "ambiguous-present": 1,
+        "acknowledged-and-LOST": 2
+      },
+      "observations": [
+        {
+          "event": "bounded-validation-wait",
+          "utc": "2027-01-02T04:22:56.107Z",
+          "elapsedMs": 1138377,
+          "durationMs": 2004.9288749999832,
+          "configuredLimitMs": 2000,
+          "requests": 3
+        },
+        {
+          "event": "idle-sessions-retired",
+          "utc": "2027-01-02T04:23:01.158Z",
+          "elapsedMs": 1143428,
+          "durationMs": 4967.755957999965,
+          "limitMs": 5000,
+          "schedulingAllowanceMs": 2000
+        },
+        {
+          "event": "fencing-precondition-violated",
+          "utc": "2027-01-02T04:23:16.469Z",
+          "elapsedMs": 1158739,
+          "finding": true,
+          "staleReadObservedMs": 6371.381667000009,
+          "staleReadResponses": 13,
+          "worstCaseWindowMs": null,
+          "worstCase": "unbounded while old sessions stay active",
+          "staleWriteAccepted": true
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:23:16.769Z",
+          "elapsedMs": 1159038,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        },
+        {
+          "event": "returning-stale-writer-accepted",
+          "utc": "2027-01-02T04:23:17.158Z",
+          "elapsedMs": 1159427,
+          "finding": true,
+          "status": 200,
+          "presentOnOld": true,
+          "absentOnNew": true
+        },
+        {
+          "event": "old-writer-fenced",
+          "utc": "2027-01-02T04:23:18.536Z",
+          "elapsedMs": 1160805,
+          "mode": "fast-shutdown",
+          "appSessions": 2
+        }
+      ]
+    }
+  ],
+  "evidenceScope": "Before pool-only retirement correction: five repetitions per fault with the superseded PostgreSQL idle timers"
+}
