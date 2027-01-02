@@ -239,7 +239,7 @@
     "linuxBuild": "3GiB attempt thrashed; stopped-image compiled cache invalid; clean build completed in4minutes with permitted4CPU/6GiB, CAP_NET_ADMIN only, no swap. Owned container/cache removed."
   },
   "remainingQualification": [
-    "FND02 PROPOSED targets and per-request gap require owner reconciliation; no full FND02/P1 release claim.",
+    "FND-02 PROPOSED targets and per-request gap require owner reconciliation; no full FND-02/P1 release claim.",
     "LocalLinux transport test has no application mutation; native API fault drills and historicalCI20 are distinct scopes.",
     "No combinedTLS failover, independent database hosts, real clients, every revocation kind, MSRV or Linux-hosted full feature matrix locally.",
     "ACKing proxy termination/fencing and synchronous-copy admission remain deployment preconditions."
