@@ -197,7 +197,7 @@ On PostgreSQL. "Unready" means: no job, no listener.
 |---|---|---|
 | A migration fails | Panic, exit 101 (134 in a release build), as before. Earlier migrations stay, the failed one is rolled back | Take their turn, fail the same way, stop |
 | A conversion fails | The same. All conversions are rolled back, and the migrations stay | The same |
-| It is killed, or loses its connection, during a step | It ends, and PostgreSQL rolls the step back, after the statement that runs. A lost connection shows as the error of that step | The next one does that step |
+| It is killed, or loses its connection, during a step | It ends, and PostgreSQL rolls the step back, after the statement that runs. A lost connection shows as the error of that step. A managed server connects again and goes on, see [CFG-05](CFG-05-provider-selection.md#3-deployment-identity) | The next one does that step |
 | It hangs, or its host vanishes, during a step | If it comes back, the step fails as with a lost connection | Wait for half a minute longer, and [without a limit](#waiting) while a statement runs |
 | The database isn't reachable | Retries, then exit 1, as before | The same |
 | The schema has migrations that this version doesn't know | **Warns which, and starts**, as before | A newer one runs |
@@ -225,7 +225,7 @@ changed what it uses
 **CFG-05 turns that into a refusal for a managed server**, where an older version on a newer schema must stay unready. The
 code is there: with `Incompatible::Refuse` instead of `Warn` as the argument of `DbPool::from_config`, the server
 changes nothing, names the migrations in an error, and ends with exit code 12, that of FND-05 for incompatible versions.
-Nothing but a test passes it, and no setting does.
+Nothing but a test passes it there. A managed server does the same in `bootstrap::admit`, before it has a config.
 
 **Every** unknown migration counts, and not only one that is later than all known ones. Migrations come with branches
 that took long, so their dates say little: 17 of those for PostgreSQL were added when a later one was there already.

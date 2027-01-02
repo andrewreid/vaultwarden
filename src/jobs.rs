@@ -259,11 +259,15 @@ pub(crate) trait JobStore: Clone + Send + Sync + 'static {
 /// For a server that is the only one on its database. It grants every claim and keeps nothing, so it neither keeps
 /// another process from doing the same, nor knows of a run that was lost.
 #[derive(Clone, Copy)]
-struct LocalJobStore;
+pub(crate) struct LocalJobStore;
+
+impl LocalJobStore {
+    pub(crate) const CAPABILITIES: &'static [Capability] = &[];
+}
 
 impl JobStore for LocalJobStore {
     fn capabilities(&self) -> &'static [Capability] {
-        &[]
+        Self::CAPABILITIES
     }
 
     fn claim(&self, run: Run) -> impl Future<Output = Result<Option<Claim>, JobStoreError>> + Send {

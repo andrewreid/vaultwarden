@@ -1,17 +1,191 @@
 //! Verify and assemble an immutable configuration release before startup activation.
 
-use std::{env, fmt, num::NonZeroU32};
+use std::{
+    cell::Cell,
+    env, fmt, fs,
+    io::{self, Read},
+    num::NonZeroU32,
+    sync::atomic::Ordering,
+};
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor, value::MapAccessDeserializer};
 use serde_json::{Map, Value};
 
 use super::{
     ConfigBuilder, ConfigItems, FIELD_METADATA,
+    manager::ConfigManager,
     schema::{self, Scope},
+    store::{ConfigFileStatus, ManagedJsonRelease, SelectedConfigStore, read_file},
 };
-use crate::crypto::sha256_hex;
+use crate::{
+    auth::accept_signing_key,
+    crypto::sha256_hex,
+    db::bootstrap::admit,
+    error::Error,
+    provider::{self, Independent, Refusal, Selection},
+    storage,
+    util::INVALID_ENV_VARS,
+};
 
-/// Values supplied by provider selection once managed startup is wired.
+/// What `Config::database_url` returns on a managed server. Only `Independent::database` has the URL, which has a password
+/// and which nothing else needs.
+const DATABASE_URL: &str = "postgresql://***";
+
+/// The name of the first variable with configuration that isn't valid Unicode. dotenv would replace it.
+pub(super) fn garbled_input() -> Option<String> {
+    let fields = FIELD_METADATA.iter().map(|field| field.name.to_ascii_uppercase());
+    fields.chain(["CONFIG_FILE", "ENV_FILE"].map(String::from)).find_map(|name| {
+        [format!("{name}_FILE"), name]
+            .into_iter()
+            .find(|name| env::var_os(name).is_some_and(|value| value.to_str().is_none()))
+    })
+}
+
+/// The last line of the first entry that dotenv can't parse or set. Its error has the entry, which can be a secret, but not
+/// the line.
+pub(super) fn malformed_dotenv_line(path: &str) -> Option<usize> {
+    /// Passes on one line at a time, so that no line is counted before dotenv needs it.
+    struct Lines<'a> {
+        rest: &'a [u8],
+        count: &'a Cell<usize>,
+    }
+
+    impl Read for Lines<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let line = self.rest.iter().position(|byte| *byte == b'\n').map_or(self.rest.len(), |end| end + 1);
+            let (chunk, rest) = self.rest.split_at(line.min(buffer.len()));
+            buffer[..chunk.len()].copy_from_slice(chunk);
+            self.rest = rest;
+            if !chunk.is_empty() && chunk.len() == line {
+                self.count.set(self.count.get() + 1);
+            }
+            Ok(chunk.len())
+        }
+    }
+
+    // Anything else, such as a pipe, can only be read once
+    if !fs::metadata(path).is_ok_and(|file| file.is_file()) {
+        return None;
+    }
+    let content = fs::read(path).ok()?;
+    let count = Cell::new(0);
+    let lines = Lines {
+        rest: content.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&content),
+        count: &count,
+    };
+    dotenvy::from_read_iter(lines)
+        .find(|entry| entry.as_ref().map_or(true, |(_, value)| value.contains('\0')))
+        .map(|_| count.get())
+}
+
+/// Refuses what a standalone server ignores or panics on, before `ConfigBuilder::from_env` reads the same variables.
+/// `garbled` is from before dotenv.
+pub(super) fn check_environment(garbled: Option<String>) -> Result<(), Refusal> {
+    if let Some(name) = garbled {
+        return Err(Refusal::config(format!("{name} is not valid Unicode")));
+    }
+    for field in FIELD_METADATA {
+        let name = field.name.to_ascii_uppercase();
+        if field.scope != Scope::Shared {
+            // `ConfigBuilder::from_env` reads the file again, and a pipe would then be empty or never answer
+            let file = format!("{name}_FILE");
+            if env::var_os(&file).is_some_and(|path| fs::metadata(path).is_ok_and(|file| !file.is_file())) {
+                return Err(Refusal::config(format!("{file} must name a regular file, as it is read more than once")));
+            }
+            provider::read_source(&name)?;
+        } else if let Some(name) = [format!("{name}_FILE"), name].iter().find(|name| env::var_os(name).is_some()) {
+            return Err(shared_in_environment(name).into());
+        }
+    }
+    Ok(())
+}
+
+fn shared_in_environment(name: &str) -> ReleaseError {
+    ReleaseError::policy(format!("{name} is shared policy and can't be set in the environment"))
+}
+
+/// Activates the release that the bootstrap inputs pin, takes the signing key that it names, and then admits the server to
+/// its database. Neither needs the database, so a server with a wrong one never connects.
+pub(super) async fn start(
+    env: &ConfigBuilder,
+    selection: &Selection,
+    independent: &Independent,
+) -> Result<ConfigManager<SelectedConfigStore>, Refusal> {
+    // Saved settings don't say which of them are safe to keep for a deployment, so for now only a release is
+    let Some(revision) = &independent.policy_revision else {
+        return Err(Refusal::config("VW_HA_CONFIG_MODE=standalone isn't implemented for this selection"));
+    };
+    let data_folder = provider::read_input("DATA_FOLDER")?.unwrap_or_else(|| "data".to_owned());
+    let path = provider::read_input("CONFIG_FILE")?.unwrap_or_else(|| storage::join_path(&data_folder, "config.json"));
+
+    let store = ManagedJsonRelease::new(
+        path,
+        ExpectedRelease {
+            revision: revision.as_str().to_owned(),
+            deployment: independent.deployment_id.clone(),
+            profile: selection.profile.name().to_owned(),
+            providers: Providers {
+                config: selection.config.name().to_owned(),
+                bus: selection.bus.name().to_owned(),
+                jobs: selection.jobs.name().to_owned(),
+                availability: selection.availability.name().to_owned(),
+            },
+            contracts: Contracts {
+                config: provider::CONFIG_CONTRACT_VERSION,
+                database: provider::DATABASE_CONTRACT_VERSION,
+                bus: provider::BUS_CONTRACT_VERSION,
+                jobs: provider::JOBS_CONTRACT_VERSION,
+                auth_state: provider::AUTH_STATE_CONTRACT_VERSION,
+                availability: provider::AVAILABILITY_CONTRACT_VERSION,
+            },
+        },
+    );
+    let release = store.load_release().await?;
+    let signing_key = release.signing_key().to_owned();
+    let boot = BootstrapConfig {
+        data_folder,
+        database_url: DATABASE_URL.to_owned(),
+        db_connection_retries: independent.db_attempts,
+        database_timeout: u32::try_from(independent.db_timeout.as_secs())
+            .ok()
+            .and_then(NonZeroU32::new)
+            .expect("selection read it as a positive u32"),
+    };
+    let invalid = INVALID_ENV_VARS.lock().unwrap().clone();
+    let builder = assemble(release, env, &invalid, &boot)?;
+    let manager = ConfigManager::activate(builder, SelectedConfigStore::Managed(store), ConfigFileStatus::Loaded)?;
+
+    if !provider::OFFLINE_COMMAND.load(Ordering::Relaxed) {
+        take_signing_key(&manager.active().config.rsa_key_filename, &signing_key).await?;
+        admit(independent)?;
+    }
+    provider::record(provider::Report {
+        policy_fingerprint: effective_policy_fingerprint(&manager.active().config),
+        local_settings: local_settings(env),
+    });
+    Ok(manager)
+}
+
+/// `CONFIG` isn't there yet, so this has the name of the file from `Config::private_rsa_key`.
+async fn take_signing_key(rsa_key_filename: &str, pinned: &str) -> Result<(), Refusal> {
+    let pem = match read_file(&storage::with_extension(rsa_key_filename, "pem")).await {
+        Ok(pem) => Some(pem),
+        Err(ReleaseError::NotFound) => None,
+        Err(_) => return Err(Refusal::unavailable("signing key: the file at rsa_key_filename can't be read")),
+    };
+    accept_signing_key(pem, pinned)
+}
+
+fn local_settings(env: &ConfigBuilder) -> Vec<&'static str> {
+    let fields = builder_fields(env);
+    FIELD_METADATA
+        .iter()
+        .filter(|field| field.scope != Scope::Bootstrap && fields.contains_key(field.name))
+        .map(|field| field.name)
+        .collect()
+}
+
+/// What provider selection expects of a release.
 pub(super) struct ExpectedRelease {
     pub(super) revision: String,
     pub(super) deployment: String,
@@ -66,6 +240,9 @@ struct Header {
     providers: Providers,
     #[serde(deserialize_with = "deserialize_object")]
     contracts: Contracts,
+    /// The SHA-256 of the file `rsa_key_filename` names, in the form of a revision. All replicas sign with this key, so none
+    /// of them may create one.
+    signing_key: String,
 }
 
 // Serde's struct visitor also accepts positional arrays. The release format requires objects.
@@ -113,6 +290,7 @@ fn deserialize_policy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Map<
 
 pub(super) struct Release {
     policy: ConfigBuilder,
+    signing_key: String,
 }
 
 #[derive(Debug)]
@@ -146,13 +324,25 @@ impl fmt::Display for ReleaseError {
     }
 }
 
+impl From<ReleaseError> for Refusal {
+    fn from(error: ReleaseError) -> Self {
+        Self {
+            code: error.exit_code(),
+            reason: error.to_string(),
+        }
+    }
+}
+
+fn is_revision(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 impl Release {
     pub(super) fn from_bytes(bytes: &[u8], expected: &ExpectedRelease) -> Result<Self, ReleaseError> {
         // The pin normally comes from selection. Restrict its grammar here before including it in any error.
-        let valid_pin = expected.revision.strip_prefix("sha256:").is_some_and(|digest| {
-            digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        });
-        if !valid_pin {
+        if !is_revision(&expected.revision) {
             return Err(ReleaseError::policy("invalid revision pin"));
         }
         if revision(bytes) != expected.revision {
@@ -166,8 +356,13 @@ impl Release {
         header.check(expected)?;
         schema::validate_release(&policy).map_err(ReleaseError::policy)?;
         Ok(Self {
-            policy: decode_policy(policy)?,
+            policy: decode_policy(&policy)?,
+            signing_key: header.signing_key,
         })
+    }
+
+    pub(super) fn signing_key(&self) -> &str {
+        &self.signing_key
     }
 
     pub(super) fn into_policy(self) -> ConfigBuilder {
@@ -220,12 +415,27 @@ impl Header {
                 return Err(ReleaseError::policy(format!("release pins a different {name} contract version")));
             }
         }
+        if !is_revision(&self.signing_key) {
+            return Err(ReleaseError::policy(
+                "signing_key in $release must be sha256: followed by 64 lowercase hex digits",
+            ));
+        }
         Ok(())
     }
 }
 
-fn decode_policy(policy: Map<String, Value>) -> Result<ConfigBuilder, ReleaseError> {
-    serde_json::from_value(Value::Object(policy)).map_err(|_| ReleaseError::policy("invalid configuration field value"))
+fn decode_policy(policy: &Map<String, Value>) -> Result<ConfigBuilder, ReleaseError> {
+    // The error of serde can have the value, so look for the field instead
+    let invalid = |(name, value): (&String, &Value)| {
+        let field = Map::from_iter([(name.clone(), value.clone())]);
+        serde_json::from_value::<ConfigBuilder>(Value::Object(field)).is_err().then(|| name.clone())
+    };
+    serde_json::from_value(Value::Object(policy.clone())).map_err(|_| {
+        ReleaseError::policy(match policy.iter().find_map(invalid) {
+            Some(name) => format!("{name} has an invalid value"),
+            None => "invalid configuration field value".to_owned(),
+        })
+    })
 }
 
 fn builder_fields(builder: &ConfigBuilder) -> Map<String, Value> {
@@ -246,10 +456,7 @@ pub(super) fn assemble(
     for field in FIELD_METADATA {
         match field.scope {
             Scope::Shared if local.contains_key(field.name) => {
-                return Err(ReleaseError::policy(format!(
-                    "{} is shared policy and can't be set in the environment",
-                    field.name.to_ascii_uppercase()
-                )));
+                return Err(shared_in_environment(&field.name.to_ascii_uppercase()));
             }
             Scope::Bootstrap => {
                 local.remove(field.name);
@@ -263,7 +470,7 @@ pub(super) fn assemble(
 
     let merged = schema::apply_site_overrides(builder_fields(&release.into_policy()), local)
         .map_err(|error| ReleaseError::policy(error.to_string()))?;
-    let mut builder = decode_policy(merged)?;
+    let mut builder = decode_policy(&merged)?;
     builder.data_folder = Some(boot.data_folder.clone());
     builder.database_url = Some(boot.database_url.clone());
     builder.db_connection_retries = Some(boot.db_connection_retries.get());
@@ -299,9 +506,49 @@ pub(super) fn validate_managed(config: &ConfigItems, proxy_allowed_by_release: b
         }
     }
 
+    // Only the pool would run these statements. One that sets `search_path` would give it other tables than those that the
+    // admission migrated.
+    if !config.database_conn_init.is_empty() {
+        return Err(ReleaseError::policy("database_conn_init isn't supported on a managed server"));
+    }
+
     // Managed activation runs before logging starts. Strict validation also avoids the legacy stdout
-    // warning that includes unrecognized feature flag values. Never propagate legacy error details.
-    super::validate_config(config, true).map_err(|_| ReleaseError::policy("invalid effective configuration"))
+    // warning that includes unrecognized feature flag values. Never propagate legacy error details, which can have the value.
+    super::validate_config(config, true).map_err(|error| {
+        let setting = failing_setting(&error).unwrap_or("unknown setting");
+        ReleaseError::policy(format!("invalid effective configuration: {setting}"))
+    })?;
+    // Else this would only fail in `init_logging`, which shows the value
+    if !super::log_level_format().is_ok_and(|format| format.is_match(&config.log_level.to_lowercase())) {
+        return Err(ReleaseError::policy("invalid effective configuration: log_level"));
+    }
+    Ok(())
+}
+
+/// The setting that an error of `validate_config` is about. Most of them name it, and do so before they show a value.
+fn failing_setting(error: &Error) -> Option<&'static str> {
+    const OTHERS: [(&str, &str); 10] = [
+        ("Unable to write to log file", "log_file"),
+        ("Misconfigured Push Notification service", "push_installation_id"),
+        ("Unrecognized experimental client feature flags", "experimental_client_feature_flags"),
+        ("All Duo options", "duo_host"),
+        ("sendmail command", "sendmail_command"),
+        ("failed to access sendmail command", "sendmail_command"),
+        ("To enforce email 2FA", "email_2fa_enforce_on_verified_invite"),
+        ("To use email 2FA", "email_2fa_auto_fallback"),
+        ("Icon service URL", "icon_service"),
+        ("Only HTTP 301/302", "icon_redirect_code"),
+    ];
+
+    let message = error.message();
+    let field = |name: &str| FIELD_METADATA.iter().map(|field| field.name).find(|field| *field == name);
+    if let Some((_, name)) = OTHERS.iter().find(|(start, _)| message.starts_with(start)) {
+        return field(name);
+    }
+    if message.starts_with("To enable email 2FA") {
+        return field("_enable_email_2fa");
+    }
+    message.split(|c: char| c != '_' && !c.is_ascii_alphanumeric()).find_map(|word| field(&word.to_ascii_lowercase()))
 }
 
 pub(super) fn effective_policy_fingerprint(config: &ConfigItems) -> String {
