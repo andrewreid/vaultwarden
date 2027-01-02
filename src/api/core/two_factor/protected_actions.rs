@@ -117,8 +117,9 @@ async fn verify_otp(data: Json<ProtectedActionVerify>, headers: Headers, conn: D
 }
 
 pub async fn validate_protected_action_otp(otp: &str, user_id: &UserId, conn: &DbConn) -> EmptyResult {
-    let mut pa = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::ProtectedActions, conn)
+    let mut pa = TwoFactor::try_find_by_user_and_type(user_id, TwoFactorType::ProtectedActions, conn)
         .await
+        .map_err(Error::auth_storage)?
         .map_res("Protected action token not found, try sending the code again or restart the process")?;
     let mut pa_data = ProtectedActionData::from_json(&pa.data)?;
 
@@ -131,7 +132,7 @@ pub async fn validate_protected_action_otp(otp: &str, user_id: &UserId, conn: &D
     // Check if the token has expired (Using the email 2fa expiration time)
     let max_time = i64::from(CONFIG.email_expiration_time());
     if pa_data.time_since_sent().num_seconds() > max_time {
-        pa.delete(conn).await?;
+        pa.delete(conn).await.map_err(Error::auth_storage)?;
         err!("Token has expired")
     }
 
@@ -139,11 +140,11 @@ pub async fn validate_protected_action_otp(otp: &str, user_id: &UserId, conn: &D
         pa_data.add_attempt();
         pa.data = pa_data.to_json();
 
-        pa.save(conn).await?;
+        pa.save(conn).await.map_err(Error::auth_storage)?;
         err!("Token is invalid")
     }
 
-    pa.delete(conn).await?;
+    pa.delete(conn).await.map_err(Error::auth_storage)?;
 
     Ok(())
 }

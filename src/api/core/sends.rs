@@ -17,6 +17,7 @@ use crate::{
         DbConn, DbPool,
         models::{Device, DeviceType, EventType, OrgPolicy, Send, SendAuthType, SendFileId, SendId, SendType, UserId},
     },
+    error::Error,
     util::{NumberOrString, save_temp_file},
 };
 
@@ -417,7 +418,7 @@ async fn post_send_file_v2_data(
 
 #[post("/sends/access")]
 async fn post_access(headers: SendHeaders, client: ClientHeaders, conn: DbConn, nt: Notify<'_>) -> JsonResult {
-    let Some(mut send) = Send::find_by_uuid(&headers.send_id, &conn).await else {
+    let Some(mut send) = Send::try_find_by_uuid(&headers.send_id, &conn).await.map_err(Error::auth_storage)? else {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     };
     if !send.is_accessible() {
@@ -425,7 +426,7 @@ async fn post_access(headers: SendHeaders, client: ClientHeaders, conn: DbConn, 
     }
     // Files are incremented and logged during the download, like upstream
     if send.atype == SendType::Text as i32 {
-        if !send.register_access(&conn).await? {
+        if !send.register_access(&conn).await.map_err(Error::auth_storage)? {
             err_code!(SEND_INACCESSIBLE_MSG, 404)
         }
         log_send_event(EventType::SendAccessedText, &send, client.device_type, Some(&client.ip.ip), &conn).await;
@@ -455,14 +456,14 @@ async fn post_access_file(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    let Some(mut send) = Send::find_by_uuid(&headers.send_id, &conn).await else {
+    let Some(mut send) = Send::try_find_by_uuid(&headers.send_id, &conn).await.map_err(Error::auth_storage)? else {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     };
     if !send.is_accessible() {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     }
     check_send_file_id(&send, &file_id)?;
-    if !send.register_access(&conn).await? {
+    if !send.register_access(&conn).await.map_err(Error::auth_storage)? {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     }
     process_access_file(send, file_id, host, client, conn, nt).await
@@ -506,7 +507,7 @@ async fn process_access_file(
     })))
 }
 
-async fn download_url(host: &Host, send_id: &SendId, file_id: &SendFileId) -> Result<String, crate::Error> {
+async fn download_url(host: &Host, send_id: &SendId, file_id: &SendFileId) -> Result<String, Error> {
     let operator = CONFIG.opendal_operator_for_path_type(&PathType::Sends)?;
 
     if crate::storage::is_fs_operator(&operator) {

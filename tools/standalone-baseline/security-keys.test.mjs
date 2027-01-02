@@ -4,6 +4,7 @@
 
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import { Authenticator } from "./authenticators.mjs";
 import { PASSWORD_HASH, signUp } from "./lib.mjs";
@@ -15,6 +16,10 @@ const MAX_TRIES = 20; // As in src/db/models/two_factor.rs
 const secret = { masterPasswordHash: PASSWORD_HASH };
 
 const STORES_KEYS = /^UPDATE "twofactor"/;
+// A removal is a transaction, which first locks the account, then the keys. Before it changes those, it forgets the
+// devices that the account trusts.
+const LOCKS_ACCOUNT = /^SELECT "users"\."uuid" FROM "users" .*FOR UPDATE/;
+const FORGETS_DEVICES = /^UPDATE "devices"/;
 const TAKES_CHALLENGE = /^DELETE FROM "twofactor" WHERE \(?"twofactor"\."uuid" = \$1\)?$/;
 
 // Sends a request and waits until it is about to run a statement that matches `pattern`. Others can then be held as well.
@@ -163,24 +168,50 @@ describe("requests at the same time that change the security keys of an account"
             assert.deepEqual(await account.counters(), { a: 1, b: 1 });
         });
 
+        // Neither is a reason to refuse the key. The client has to know that it can try again.
+        for (const [name, statement] of [["read", /^SELECT .* FROM "twofactor" WHERE/s], ["stored", STORES_KEYS]]) {
+            scenario(`a login whose keys can't be ${name}`, ["a"], async (account, one, other) => {
+                const release = await hold(other, TAKES_CHALLENGE, await account.login(other, "a"));
+                const fault = other.proxy.interrupt("fail", statement);
+                const { status, body } = await release();
+                assert.deepEqual([fault.fired, status, body], [true, 503, { error: "temporarily_unavailable" }]);
+                assert.deepEqual(await account.counters(), { a: 1 });
+            });
+        }
+
         // The removal was confirmed for the keys that there were, so it has to be confirmed again
-        scenario("the last key is removed while another is added", ["a"], async (account, one) => {
-            const release = await hold(one, /^DELETE FROM "twofactor"/, await account.removal("a"));
+        scenario("a key is added before the last one is removed", ["a"], async (account, one) => {
             const added = await account.registration("c");
+            const release = await hold(one, LOCKS_ACCOUNT, await account.removal("a"));
             const statuses = statusesOf([await added(), await release()]);
             assert.deepEqual({ statuses, counters: await account.counters() }, { statuses: [200, 400], counters: { a: 1, c: 1 } });
         });
 
-        for (const [change, request, left] of [
-            ["a key is removed", (account) => account.removal("b"), {}],
-            ["a key is added", (account) => account.registration("c"), { b: 1, c: 1 }],
-        ]) {
-            scenario(`${change} while another logs in`, ["a", "b"], async (account, one, other) => {
-                const login = await account.login(other, "a");
-                const release = await hold(one, STORES_KEYS, await request(account));
-                const statuses = statusesOf([await login(), await release()]);
-                assert.deepEqual({ statuses, counters: await account.counters() }, { statuses: [200, 200], counters: { a: 2, ...left } });
-            });
-        }
+        // Both have read the keys, and the removal has the lock
+        const duringRemoval = async (account, server, name, releaseOther) => {
+            const release = await hold(server, FORGETS_DEVICES, await account.removal(name));
+            const other = releaseOther();
+            assert.equal(await Promise.race([other, sleep(500, "waits")]), "waits");
+            return statusesOf([await release(), await other]);
+        };
+
+        scenario("the last key is removed while another is added", ["a"], async (account, one) => {
+            const release = await hold(one, STORES_KEYS, await account.registration("c"));
+            const statuses = await duringRemoval(account, one, "a", release);
+            assert.deepEqual({ statuses, counters: await account.counters() }, { statuses: [200, 200], counters: { c: 1 } });
+        });
+
+        scenario("a key is removed while another logs in", ["a", "b"], async (account, one, other) => {
+            const release = await hold(other, STORES_KEYS, await account.login(other, "a"));
+            const statuses = await duringRemoval(account, one, "b", release);
+            assert.deepEqual({ statuses, counters: await account.counters() }, { statuses: [200, 200], counters: { a: 2 } });
+        });
+
+        scenario("a key is added while another logs in", ["a", "b"], async (account, one, other) => {
+            const login = await account.login(other, "a");
+            const release = await hold(one, STORES_KEYS, await account.registration("c"));
+            const statuses = statusesOf([await login(), await release()]);
+            assert.deepEqual({ statuses, counters: await account.counters() }, { statuses: [200, 200], counters: { a: 2, b: 1, c: 1 } });
+        });
     }
 });

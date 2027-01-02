@@ -127,25 +127,52 @@ impl TwoFactor {
     }
 
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_by_user(user_uuid, conn).await.expect("Error loading twofactor")
+    }
+
+    pub(crate) async fn try_find_by_user(user_uuid: &UserId, conn: &DbConn) -> QueryResult<Vec<Self>> {
         conn.run(move |conn| {
             twofactor::table
                 .filter(twofactor::user_uuid.eq(user_uuid))
                 .filter(twofactor::atype.lt(1000)) // Filter implementation types
                 .load::<Self>(conn)
-                .expect("Error loading twofactor")
         })
         .await
     }
 
     pub async fn find_by_user_and_type(user_uuid: &UserId, atype: TwoFactorType, conn: &DbConn) -> Option<Self> {
+        Self::try_find_by_user_and_type(user_uuid, atype, conn).await.ok().flatten()
+    }
+
+    pub(crate) async fn try_find_by_user_and_type(
+        user_uuid: &UserId,
+        atype: TwoFactorType,
+        conn: &DbConn,
+    ) -> QueryResult<Option<Self>> {
         conn.run(move |conn| {
             twofactor::table
                 .filter(twofactor::user_uuid.eq(user_uuid))
                 .filter(twofactor::atype.eq(atype as i32))
                 .first::<Self>(conn)
-                .ok()
+                .optional()
         })
         .await
+    }
+
+    /// The same in a transaction, until the end of which nobody else can change or delete it. It is the latest one, also if
+    /// the transaction has read an older one before.
+    pub(crate) async fn lock_by_user_and_type(
+        user_uuid: &UserId,
+        atype: TwoFactorType,
+        conn: &DbConn,
+    ) -> QueryResult<Option<Self>> {
+        let query =
+            twofactor::table.filter(twofactor::user_uuid.eq(user_uuid)).filter(twofactor::atype.eq(atype as i32));
+        db_run! { conn:
+            mysql, postgresql { query.for_update().first::<Self>(conn).optional() }
+            // The transaction already acquired SQLite's writer lock.
+            sqlite { query.first::<Self>(conn).optional() }
+        }
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
@@ -173,17 +200,6 @@ impl TwoFactor {
     /// The same for a request.
     pub async fn update_data(&self, data: &str, conn: &DbConn) -> Result<bool, Error> {
         conn.run(move |conn| self.replace_data(data, conn)).await
-    }
-
-    /// Deletes it under the same condition, and returns whether it did.
-    pub async fn delete_if_unchanged(self, conn: &DbConn) -> Result<bool, Error> {
-        conn.run(move |conn| {
-            diesel::delete(twofactor::table.filter(twofactor::uuid.eq(self.uuid)).filter(twofactor::data.eq(self.data)))
-                .execute(conn)
-                .map(|deleted| deleted != 0)
-                .map_res("Error deleting twofactor")
-        })
-        .await
     }
 
     /// Runs `convert` until it has converted every row, which it returns. Only a server without the lock, such as an older

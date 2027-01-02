@@ -252,7 +252,7 @@ pub async fn exchange_code(
 ) -> ApiResult<(SsoAuth, OIDCAuthenticatedUser)> {
     use openidconnect::OAuth2TokenResponse;
 
-    let Some(mut sso_auth) = SsoAuth::find_by_code(code, conn).await else {
+    let Some(mut sso_auth) = SsoAuth::find_by_code(code, conn).await? else {
         err!("Invalid code cannot retrieve sso auth")
     };
 
@@ -269,6 +269,9 @@ pub async fn exchange_code(
                 re.error.escape_debug(),
                 re.error_description.as_deref().unwrap_or_default().escape_debug()
             );
+            if matches!(re.error.as_str(), "server_error" | "temporarily_unavailable") {
+                err_code!(error_msg, 503);
+            }
             sso_auth.delete(conn).await?;
             err!(error_msg);
         }

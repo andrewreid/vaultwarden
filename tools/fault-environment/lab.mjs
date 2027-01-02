@@ -15,12 +15,11 @@ import { databaseEndpoint, pushStub, s3Stub, smtpStub } from "./stubs.mjs";
 const exec = promisify(execFile);
 const { POSTGRES_USER, POSTGRES_DB, POSTGRES_PASSWORD } = readSettings();
 
+// The state letter in a Linux /proc/<pid>/stat line. The parenthesized command name may itself contain spaces or parentheses.
+const procState = (stat) => stat[stat.lastIndexOf(")") + 2];
+
 async function processStopped(pid) {
-    if (process.platform === "linux") {
-        const stat = await readFile(`/proc/${pid}/stat`, "utf8");
-        // The parenthesized command name may itself contain spaces or parentheses.
-        return stat[stat.lastIndexOf(")") + 2] === "T";
-    }
+    if (process.platform === "linux") return procState(await readFile(`/proc/${pid}/stat`, "utf8")) === "T";
     const { stdout } = await exec("ps", ["-o", "state=", "-p", String(pid)], { timeout: 500 });
     return stdout.includes("T");
 }
@@ -29,6 +28,9 @@ async function processStopped(pid) {
 class Postgres {
     project = `vw-fault-${process.pid}-${randomBytes(4).toString("hex")}`;
     #paused = false;
+    #heldBackend;
+    // A shutdown or crash has begun and restart() has not completed.
+    #down = false;
     #endpoint;
     #controls = new Set();
     #startup = new AbortController();
@@ -72,8 +74,8 @@ class Postgres {
         await withReadinessLogs(() => this.ready(), this.runtime.logs, this.#startup.signal);
     }
 
-    url(replica) {
-        const url = new URL(`postgresql://127.0.0.1:${this.#endpoint.port}/${encodeURIComponent(POSTGRES_DB)}`);
+    url(replica, database = POSTGRES_DB) {
+        const url = new URL(`postgresql://127.0.0.1:${this.#endpoint.port}/${encodeURIComponent(database)}`);
         url.username = POSTGRES_USER;
         url.password = POSTGRES_PASSWORD;
         url.search = new URLSearchParams({ application_name: `vw-${replica}`, connect_timeout: "2" });
@@ -96,14 +98,22 @@ class Postgres {
         }, 45_000);
     }
 
-    sql(statement, { application = "observer", timeout = 8_000 } = {}) {
+    sql(statement, { application = "observer", timeout = 8_000, database = POSTGRES_DB } = {}) {
         return this.runtime.exec(["-e", `PGPASSWORD=${POSTGRES_PASSWORD}`, "-e", "PGCONNECT_TIMEOUT=2",
             "-e", `PGAPPNAME=${application}`, "-e", "PGOPTIONS=-c default_transaction_read_only=off"],
-            ["psql", "-qXh", "127.0.0.1", "-U", POSTGRES_USER, "-d", POSTGRES_DB,
+            ["psql", "-qXh", "127.0.0.1", "-U", POSTGRES_USER, "-d", database,
             "-At", "-v", "ON_ERROR_STOP=1", "-c", statement], timeout);
     }
 
+    // The caller must stop the replicas so PostgreSQL can copy the fixture database.
+    async cloneDatabase(name) {
+        assert.match(name, /^[a-z][a-z0-9_]*$/);
+        const source = '"' + POSTGRES_DB.replaceAll('"', '""') + '"';
+        await this.sql(`CREATE DATABASE "${name}" TEMPLATE ${source}`, { database: "postgres" });
+    }
+
     stop() {
+        this.#down = true;
         // Existing sessions remain connected until PostgreSQL stops. Refuse new sessions until it is back.
         this.#endpoint.forwardTo(undefined);
         return this.#control("stop", async () => {
@@ -115,6 +125,7 @@ class Postgres {
     }
 
     crash() {
+        this.#down = true;
         this.#endpoint.forwardTo(undefined);
         return this.#control("crash", async () => {
             await this.runtime.kill();
@@ -129,6 +140,7 @@ class Postgres {
         await this.#control("restart", async () => {
             await this.runtime.restart();
             await this.#connectEndpoint();
+            this.#down = false;
             return { postmasterStarted: await this.sql("SELECT pg_postmaster_start_time()") };
         });
     }
@@ -150,6 +162,72 @@ class Postgres {
 
     resume() {
         return this.#control("resume", () => this.#setPaused(false));
+    }
+
+    // The state letter of a server process in the container, or undefined once it is gone.
+    async #backendState(pid) {
+        assert.ok(Number.isSafeInteger(pid) && pid > 1);
+        const stat = await this.runtime.exec([], ["sh", "-c", `cat /proc/${pid}/stat 2>/dev/null || true`], 8_000);
+        return stat ? procState(stat) : undefined;
+    }
+
+    // Stops one backend, which then keeps its locks, through a shutdown too. Returns once the process is stopped.
+    holdBackend(pid) {
+        assert.equal(this.#heldBackend, undefined);
+        return this.#control("hold-backend", async () => {
+            this.#heldBackend = pid;
+            await this.runtime.exec([], ["sh", "-c", `kill -STOP ${pid}`], 8_000);
+            await until(`backend ${pid} is stopped`, async () => await this.#backendState(pid) === "T", 5_000);
+            return { pid };
+        });
+    }
+
+    releaseBackend() {
+        const pid = this.#heldBackend;
+        assert.ok(pid, "No backend is held");
+        return this.#control("release-backend", async () => {
+            await this.runtime.exec([], ["sh", "-c", `kill -CONT ${pid}`], 8_000);
+            this.#heldBackend = undefined;
+            return { pid };
+        });
+    }
+
+    // A backend that has exited, reaped or not, holds no lock and runs no statement. This works during a shutdown,
+    // when PostgreSQL no longer accepts a session that could ask.
+    backendsExited(pids) {
+        return this.#control("backends-exited", async () => {
+            await until(`backends ${pids.join(", ")} have exited`, async () => (await Promise.all(pids.map((pid) =>
+                this.#backendState(pid)))).every((state) => [undefined, "Z", "X"].includes(state)), 5_000);
+            return { pids };
+        });
+    }
+
+    // The first half of stop(): the same fast shutdown signal, sent from inside. The container still accepts commands
+    // while backends remain, which Apple container refuses once its own stop has begun. Finish with stop().
+    beginStop() {
+        this.#down = true;
+        this.#endpoint.forwardTo(undefined);
+        return this.#control("begin-stop", async () => {
+            await this.runtime.exec([], ["sh", "-c", 'kill -INT "$(head -n 1 "$PGDATA/postmaster.pid")"'], 8_000);
+            return {};
+        });
+    }
+
+    // After a drill that failed part way: no stopped backend, and PostgreSQL running.
+    async recover() {
+        if (this.#heldBackend) {
+            // A container that is already gone took the process with it.
+            await this.releaseBackend().catch((error) => { if (!this.#down) throw error; });
+            this.#heldBackend = undefined;
+        }
+        if (this.#down) {
+            // The shutdown may already be complete. Wait for the exit, whatever its code, before the next start.
+            await this.#control("stop", async () => {
+                await this.runtime.stop();
+                return { exitCode: await this.runtime.exitCode() };
+            });
+            await this.restart();
+        }
     }
 
     async terminateSessions() {
@@ -202,6 +280,7 @@ export class Lab {
     db = new Postgres((event, details) => this.event(event, details));
     pushEnabled = process.platform === "linux";
     #replicas = new Map();
+    #replicaSettings;
     #replicaControls = new Set();
     #env = new Map();
     #services = [];
@@ -211,7 +290,8 @@ export class Lab {
     #offered = new Map();
     #lastPid = new Map();
 
-    constructor() {
+    constructor(replicaSettings = {}) {
+        this.#replicaSettings = replicaSettings;
         const evidenceParent = process.env.VW_FAULT_EVIDENCE_DIR;
         if (evidenceParent) mkdirSync(evidenceParent, { recursive: true });
         this.evidence = mkdtempSync(join(evidenceParent ? resolve(evidenceParent) : tmpdir(), "vw-fault-evidence-"));
@@ -288,7 +368,7 @@ export class Lab {
             if (this.#closing) return;
             const tmp = join(this.dir, `tmp-${replica}`);
             mkdirSync(tmp);
-            const settings = { ...env, TMP_FOLDER: tmp, DATABASE_URL: this.db.url(replica) };
+            const settings = { ...env, TMP_FOLDER: tmp, DATABASE_URL: this.db.url(replica), ...this.#replicaSettings };
             // The same storage as each replica mounts it, such as two NFS mounts of one export. See FIL-02.
             const mount = process.env[`VW_FAULT_FILES_${replica}`];
             if (mount && !this.s3) {
@@ -298,7 +378,7 @@ export class Lab {
                 mkdirSync(this.files[replica], { recursive: true });
                 this.mounted = true;
             }
-            if (replica === "B") settings.DOMAIN = this.server("A").url;
+            if (replica === "B") settings.DOMAIN ??= this.server("A").url;
             this.#env.set(replica, settings);
             let server;
             try {

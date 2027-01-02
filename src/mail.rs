@@ -525,7 +525,7 @@ pub async fn send_new_device_logged_in(
         }),
     )?;
 
-    send_email(address, &subject, body_html, body_text).await
+    send_authentication_email(address, &subject, body_html, body_text).await
 }
 
 pub async fn send_recover_twofactor(address: &str, ip: &str, dt: &NaiveDateTime) -> EmptyResult {
@@ -577,7 +577,7 @@ pub async fn send_token(address: &str, token: &str) -> EmptyResult {
         }),
     )?;
 
-    send_email(address, &subject, body_html, body_text).await
+    send_authentication_email(address, &subject, body_html, body_text).await
 }
 
 pub async fn send_change_email(address: &str, token: &str) -> EmptyResult {
@@ -745,6 +745,15 @@ async fn send_with_selected_transport(email: Message) -> EmptyResult {
 }
 
 async fn send_email(address: &str, subject: &str, body_html: String, body_text: String) -> EmptyResult {
+    send_with_selected_transport(build_email(address, subject, body_html, body_text)?).await
+}
+
+async fn send_authentication_email(address: &str, subject: &str, body_html: String, body_text: String) -> EmptyResult {
+    let email = build_email(address, subject, body_html, body_text)?;
+    send_with_selected_transport(email).await.map_err(|err| err.with_code(503))
+}
+
+fn build_email(address: &str, subject: &str, body_html: String, body_text: String) -> crate::api::ApiResult<Message> {
     let smtp_from = Address::from_str(&CONFIG.smtp_from())?;
 
     let body = if CONFIG.smtp_embed_images() {
@@ -773,5 +782,5 @@ async fn send_email(address: &str, subject: &str, body_html: String, body_text: 
         .subject(subject)
         .multipart(body)?;
 
-    send_with_selected_transport(email).await
+    Ok(email)
 }

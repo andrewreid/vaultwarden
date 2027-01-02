@@ -171,6 +171,32 @@ impl Error {
         matches!(self.code, 500..=599)
     }
 
+    /// Preserve typed database failures at authentication boundaries.
+    pub(crate) fn auth_storage(error: impl Into<Self>) -> Self {
+        let error = error.into();
+        let status = match &error.kind {
+            ErrorKind::Db(DieselErr::DatabaseError(kind, info)) => {
+                #[cfg(mysql)]
+                let mysql = crate::db::ACTIVE_DB_TYPE.get() == Some(&crate::db::DbConnType::Mysql);
+                #[cfg(not(mysql))]
+                let mysql = false;
+                storage_error_status(*kind, info.sqlstate(), mysql, info.message())
+            }
+            ErrorKind::Db(
+                DieselErr::BrokenTransactionManager
+                | DieselErr::RollbackErrorOnCommit {
+                    ..
+                },
+            )
+            | ErrorKind::R2d2(_)
+            | ErrorKind::R2d2Pool(_) => Status::ServiceUnavailable,
+            ErrorKind::Db(DieselErr::NotFound) => return error,
+            ErrorKind::Db(_) => Status::InternalServerError,
+            _ => return error,
+        };
+        error.with_code(status.code)
+    }
+
     #[must_use]
     pub fn with_event(mut self, event: ErrorEvent) -> Self {
         self.event = Some(event);
@@ -195,6 +221,145 @@ impl Error {
     pub fn with_silent(mut self, silent: bool) -> Self {
         self.silent = silent;
         self
+    }
+}
+
+// Diesel does not expose the MySQL-family native error number. Match English
+// diagnostic prefixes so quoted values in unrelated errors cannot trigger a retry.
+const MYSQL_RETRYABLE_PREFIXES: &[&str] = &[
+    "Lost connection to MySQL server during query",
+    "Lost connection to MySQL server at ",
+    "Lost connection to server during query",
+    "MySQL server has gone away",
+    "Server has gone away",
+    "Connection reset by peer",
+    "Lock wait timeout exceeded",
+    "Deadlock found when trying to get lock",
+    "Server shutdown in progress",
+    "Query execution was interrupted",
+    "The MySQL server is running with the --read-only option",
+    "The MySQL server is running with the --super-read-only option",
+    "The MariaDB server is running with the --read-only option",
+    "Disk full",
+    "Record has changed since last read",
+    "Prepared statement needs to be re-prepared",
+];
+
+fn storage_error_status(
+    kind: diesel::result::DatabaseErrorKind,
+    sqlstate: Option<diesel::result::SqlState>,
+    mysql: bool,
+    message: &str,
+) -> Status {
+    use diesel::result::DatabaseErrorKind as Kind;
+    let retryable = match kind {
+        Kind::ClosedConnection | Kind::SerializationFailure | Kind::ReadOnlyTransaction => true,
+        Kind::Unknown => match sqlstate {
+            Some(code)
+                if matches!(code.class().as_str(), "08" | "40" | "53" | "57" | "58")
+                    || matches!(code.as_str(), "55P03" | "70100" | "HYT00" | "HYT01") =>
+            {
+                true
+            }
+            // SQLite does not expose an extended result code through Diesel.
+            None if !mysql => true,
+            // Generic MySQL states do not establish a temporary failure.
+            code if mysql && code.is_none_or(|code| matches!(code.as_str(), "HY000" | "S1000")) => {
+                MYSQL_RETRYABLE_PREFIXES.iter().any(|prefix| message.starts_with(prefix))
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if retryable {
+        Status::ServiceUnavailable
+    } else {
+        Status::InternalServerError
+    }
+}
+
+#[cfg(test)]
+mod storage_error_tests {
+    use super::*;
+    use diesel::result::DatabaseErrorKind as Kind;
+
+    #[test]
+    fn classifies_driver_errors() {
+        for code in ["08006", "40P01", "53000", "57014", "58030", "70100", "55P03"] {
+            assert_eq!(
+                storage_error_status(Kind::Unknown, Some(code.parse().unwrap()), false, ""),
+                Status::ServiceUnavailable,
+                "{code}"
+            );
+        }
+        for code in ["42P01", "42S02", "23505", "22001", "22021", "HY000"] {
+            assert_eq!(
+                storage_error_status(Kind::Unknown, Some(code.parse().unwrap()), false, ""),
+                Status::InternalServerError,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn recognizes_each_mysql_retryable_prefix() {
+        let generic = Some("HY000".parse().unwrap());
+        let cases = [
+            "Lost connection to MySQL server during query",
+            "Lost connection to MySQL server at 'reading authorization packet', system error: 54",
+            "Lost connection to server during query",
+            "MySQL server has gone away",
+            "Server has gone away",
+            "Connection reset by peer",
+            "Lock wait timeout exceeded; try restarting transaction",
+            "Deadlock found when trying to get lock; try restarting transaction",
+            "Server shutdown in progress",
+            "Query execution was interrupted",
+            "The MySQL server is running with the --read-only option so it cannot execute this statement",
+            "The MySQL server is running with the --super-read-only option so it cannot execute this statement",
+            "The MariaDB server is running with the --read-only option so it cannot execute this statement",
+            "Disk full (/tmp/fixture); waiting for someone to free some space",
+            "Record has changed since last read in table 'devices'",
+            "Prepared statement needs to be re-prepared",
+        ];
+        for message in cases {
+            assert_eq!(
+                storage_error_status(Kind::Unknown, generic, true, message),
+                Status::ServiceUnavailable,
+                "{message}"
+            );
+            assert_eq!(
+                storage_error_status(Kind::Unknown, None, true, message),
+                Status::ServiceUnavailable,
+                "{message}"
+            );
+            assert_eq!(
+                storage_error_status(Kind::UniqueViolation, generic, true, message),
+                Status::InternalServerError,
+                "{message}"
+            );
+        }
+        for prefix in MYSQL_RETRYABLE_PREFIXES {
+            assert!(cases.iter().any(|message| message.starts_with(prefix)), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn rejects_permanent_mysql_errors_with_generic_state() {
+        for message in [
+            "Conversion from collation utf8mb4_0900_ai_ci into latin1_swedish_ci impossible for parameter",
+            "Illegal mix of collations (latin1_swedish_ci,IMPLICIT) and (utf8mb4_general_ci,COERCIBLE)",
+            "Incorrect string value: 'Disk full' for column 'name' at row 1",
+            "Unknown error",
+        ] {
+            for state in [Some("HY000".parse().unwrap()), None] {
+                assert_eq!(
+                    storage_error_status(Kind::Unknown, state, true, message),
+                    Status::InternalServerError,
+                    "{message}"
+                );
+            }
+        }
     }
 }
 
@@ -340,9 +505,30 @@ impl Responder<'_, 'static> for Error {
         }
 
         let code = Status::from_code(self.code).unwrap_or(Status::BadRequest);
+        if code == Status::ServiceUnavailable {
+            return unavailable_response();
+        }
         let body = self.to_string();
         Response::build().status(code).header(ContentType::JSON).sized_body(Some(body.len()), Cursor::new(body)).ok()
     }
+}
+
+// Rocket discards request-guard errors' bodies. Use the same response for the
+// pool, authentication guards, and dependency failures returned by handlers.
+#[catch(503)]
+pub(crate) fn service_unavailable() -> Error {
+    Error::new_msg("Authentication dependency unavailable").with_code(Status::ServiceUnavailable.code)
+}
+
+fn unavailable_response() -> response::Result<'static> {
+    const BODY: &str = r#"{"error":"temporarily_unavailable"}"#;
+    Response::build()
+        .status(Status::ServiceUnavailable)
+        .header(ContentType::JSON)
+        .raw_header("Retry-After", "5")
+        .raw_header("Cache-Control", "no-cache, no-store, max-age=0")
+        .sized_body(Some(BODY.len()), Cursor::new(BODY))
+        .ok()
 }
 
 //

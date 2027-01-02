@@ -371,12 +371,14 @@ async fn inner_delete_webauthns(
     headers: Headers,
     conn: &DbConn,
 ) -> JsonResult {
-    let user = headers.user;
-
-    let (keys, removed, migrated) = change_registrations(&user.uuid, conn, |keys| {
-        if keys.is_empty() {
+    let user = &headers.user;
+    super::remove_2fa(&headers, conn, async |removal| {
+        // Locked, as the account's lock doesn't stop a login from storing the counter of a key in between
+        let Some(mut tf) = TwoFactor::lock_by_user_and_type(&user.uuid, TwoFactorType::Webauthn, conn).await? else {
             err!("Webauthn data not found!")
-        }
+        };
+
+        let mut keys: Vec<WebauthnRegistration> = serde_json::from_str(&tf.data)?;
         let keys_id: Vec<i32> = keys.iter().map(|r| r.id).collect();
 
         two_factor::validate_webauthn(token, &user.uuid, &keys_id, true)?;
@@ -392,53 +394,72 @@ async fn inner_delete_webauthns(
         if removed.is_empty() {
             err!("Webauthn entry not found")
         }
-        Ok((true, (keys.clone(), removed, migrated)))
-    })
-    .await?;
 
-    if keys.is_empty() {
-        log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
-    }
-
-    // If entry is migrated from u2f, delete the u2f entry as well
-    if migrated && let Some(mut u2f) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::U2f, conn).await {
-        let Ok(mut data) = serde_json::from_str::<Vec<U2FRegistration>>(&u2f.data) else {
-            err!("Error parsing U2F data")
+        // Check both remaining factor records before editing either one.
+        let mut removed_types = Vec::new();
+        if keys.is_empty() {
+            removed_types.push(TwoFactorType::Webauthn as i32);
+        }
+        let legacy = if migrated
+            && let Some(mut factor) = TwoFactor::try_find_by_user_and_type(&user.uuid, TwoFactorType::U2f, conn).await?
+        {
+            let Ok(mut data) = serde_json::from_str::<Vec<U2FRegistration>>(&factor.data) else {
+                err!("Error parsing U2F data")
+            };
+            data.retain(|old| !removed.contains(&old.reg.key_handle));
+            let empty = data.is_empty();
+            if empty {
+                removed_types.push(TwoFactorType::U2f as i32);
+            } else {
+                factor.data = serde_json::to_string(&data)?;
+            }
+            Some((factor, empty))
+        } else {
+            None
         };
 
-        data.retain(|old| !removed.contains(&old.reg.key_handle));
-
-        if data.is_empty() {
-            u2f.delete(conn).await?;
+        removal.prepare(user, &removed_types, conn).await?;
+        if keys.is_empty() {
+            tf.delete(conn).await?;
+            removal.disabled = true;
         } else {
-            let new_data_str = serde_json::to_string(&data)?;
-            u2f.data = new_data_str;
-            u2f.save(conn).await?;
+            tf.data = serde_json::to_string(&keys)?;
+            tf.save(conn).await?;
         }
-    }
 
-    super::check_2fa_state(&user, headers.device.atype, &headers.ip.ip, conn).await?;
+        if let Some((factor, empty)) = legacy {
+            if empty {
+                factor.delete(conn).await?;
+            } else {
+                factor.save(conn).await?;
+            }
+        }
 
-    Ok(Json(json!({
-        "webAuthn": json!({
-            "enabled": !keys.is_empty(),
-            "keys": keys.iter().map(WebauthnRegistration::to_json).collect::<Vec<Value>>(),
-        }),
-    })))
+        Ok(Json(json!({
+            "webAuthn": json!({
+                "enabled": !keys.is_empty(),
+                "keys": keys.iter().map(WebauthnRegistration::to_json).collect::<Vec<Value>>(),
+            }),
+        })))
+    })
+    .await
 }
 
 pub async fn get_webauthn_registrations(
     user_id: &UserId,
     conn: &DbConn,
 ) -> Result<(bool, Vec<WebauthnRegistration>), Error> {
-    match TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Webauthn, conn).await {
+    match TwoFactor::try_find_by_user_and_type(user_id, TwoFactorType::Webauthn, conn)
+        .await
+        .map_err(Error::auth_storage)?
+    {
         Some(tf) => Ok((tf.enabled, serde_json::from_str(&tf.data)?)),
         None => Ok((false, Vec::new())), // If no data, return empty list
     }
 }
 
-/// Changes the keys of an account. `change` gets them as they are stored, and returns whether it changed them, and what
-/// this returns.
+/// Adds a key to an account, or stores what a login tells about one. `change` gets the keys as they are stored, and returns
+/// whether it changed them, and what this returns.
 ///
 /// If another request stored others in the meantime, possibly on another server, `change` gets those and decides again.
 /// So nobody's change is lost or undone, as long as `change` takes nothing from an earlier call.
@@ -448,7 +469,9 @@ async fn change_registrations<T>(
     mut change: impl FnMut(&mut Vec<WebauthnRegistration>) -> Result<(bool, T), Error>,
 ) -> Result<T, Error> {
     for _ in 0..TwoFactor::MAX_TRIES {
-        let stored = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Webauthn, conn).await;
+        let stored = TwoFactor::try_find_by_user_and_type(user_id, TwoFactorType::Webauthn, conn)
+            .await
+            .map_err(Error::auth_storage)?;
         let mut registrations: Vec<WebauthnRegistration> = match &stored {
             Some(stored) => serde_json::from_str(&stored.data)?,
             None => Vec::new(),
@@ -460,13 +483,11 @@ async fn change_registrations<T>(
         }
 
         let data = serde_json::to_string(&registrations)?;
-        let done = match stored {
-            Some(stored) if registrations.is_empty() => stored.delete_if_unchanged(conn).await?,
-            Some(stored) => stored.update_data(&data, conn).await?,
-            None => {
-                TwoFactor::new(user_id.clone(), TwoFactorType::Webauthn, data).save(conn).await?;
-                true
-            }
+        let done = if let Some(stored) = stored {
+            stored.update_data(&data, conn).await?
+        } else {
+            TwoFactor::new(user_id.clone(), TwoFactorType::Webauthn, data).save(conn).await?;
+            true
         };
         if done {
             return Ok(result);
@@ -518,7 +539,9 @@ pub async fn generate_webauthn_login(user_id: &UserId, conn: &DbConn) -> JsonRes
 
 pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &DbConn) -> EmptyResult {
     let mut state = if let Some(tf) =
-        TwoFactor::find_by_user_and_type(user_id, TwoFactorType::WebauthnLoginChallenge, conn).await
+        TwoFactor::try_find_by_user_and_type(user_id, TwoFactorType::WebauthnLoginChallenge, conn)
+            .await
+            .map_err(Error::auth_storage)?
     {
         let state: PasskeyAuthentication = serde_json::from_str(&tf.data)?;
         tf.delete(conn).await?;

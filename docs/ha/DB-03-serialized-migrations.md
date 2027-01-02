@@ -129,9 +129,11 @@ Three differences come with this, the second on every database:
 
 ### Security keys
 
-The keys of an account are one row, and each has the count of its signatures. Whoever changes the row reads it, decides,
-and stores it only if it is still the same. Otherwise it starts over with what is stored by then (`change_registrations`
-in [`webauthn.rs`](../../src/api/core/two_factor/webauthn.rs)). So for logins, and for adding and removing a key:
+The keys of an account are one row, and each has the count of its signatures. A login, and a request that adds a key, read
+the row, decide, and store it only if it is still the same. Otherwise they start over with what is stored by then
+(`change_registrations` in [`webauthn.rs`](../../src/api/core/two_factor/webauthn.rs)). The removal of a key is a
+transaction that also changes other rows. It locks this one when it reads it, so the others wait for its end and then
+start over. That comes to:
 
 - A login is only accepted once its count is stored. A count never goes back.
 - The count has to be higher than the stored one. The library compares it with the one from when the challenge was made,
@@ -405,6 +407,7 @@ workflow does. `T` are the unit tests in [`two_factor.rs`](../../src/db/models/t
 | Unknown migrations: a server warns and starts, and refuses only if the code asks for it | M `one that doesn't know all migrations…`, R `unknown_migrations_are_refused_only_if_asked_to` |
 | Without advisory locks a server warns once and starts, and refuses only if the code asks for it. Any other error of the lock lets nothing run | M `one whose database has no advisory locks…`, R `only_a_database_without_locks_is_migrated_without_one` |
 | A login that never finds the keys as it read them is refused | K `a login that never finds the keys…` |
+| A login whose keys can't be read or stored is unavailable with the status 503, and not refused | K `a login whose keys can't be…` |
 | Conversions without the lock convert once, and are all or nothing | R `conversions_that_run_together_convert_once`, T |
 | A login doesn't undo a change of another server | M `a login doesn't undo…` |
 | Requests at the same time that change the keys of an account, as in [the table](#security-keys) | `K`, which is [`security-keys.test.mjs`](../../tools/standalone-baseline/security-keys.test.mjs), each on one server and on two |
@@ -443,17 +446,18 @@ Each of these changes of the source was made alone, and makes the named tests fa
 | The end of a round counts as having the lock | R `a_server_that_waited_too_long_does_nothing`, `a_step_is_a_transaction_with_the_lock`; M `one waits for longer than a round` |
 | An unknown migration is not refused where the code asks for it | R `unknown_migrations_are_refused_only_if_asked_to`; M `one that doesn't know all migrations of the database stops if it is told to refuse that` |
 | An unknown migration counts only if it is later than all known ones | R `unknown_migrations_are_refused_only_if_asked_to`; M `one that doesn't know all migrations of the database starts with a warning` |
-| An account with U2F keys is converted without a transaction | T `a_conversion_is_all_or_nothing` |
-| A conversion replaces the row without comparing it | R `conversions_that_run_together_convert_once`; T `data_is_only_replaced_if_it_is_unchanged`; M `a U2F key that changes while it is converted`, `a WebAuthn key that changes while it is converted`; K `a key is added while another logs in, on 1 server`, `a key is added while another logs in, on 2 servers` and 12 more |
+| An account with U2F keys is converted without a transaction | T `a_conversion_is_all_or_nothing`; M `that start together on an empty database` |
+| A conversion replaces the row without comparing it | R `conversions_that_run_together_convert_once`; T `data_is_only_replaced_if_it_is_unchanged`; M `a U2F key that changes while it is converted`, `a WebAuthn key that changes while it is converted`; K `a key is added while another logs in, on 1 server`, `a key is added while another logs in, on 2 servers` and 10 more |
 | The end of a round counts as a failed connection, so that retries run out | M `one waits for longer than a round` |
-| A login writes the whole row after it compared it | M `a login doesn't undo what happened on another server since it began`; K `a key is added while another logs in, on 1 server`, `a key is added while another logs in, on 2 servers` and 12 more |
+| A login writes the whole row after it compared it | M `a login doesn't undo what happened on another server since it began`; K `a key is added while another logs in, on 1 server`, `a key is added while another logs in, on 2 servers` and 14 more |
 | A login counts as stored although the row has changed | M `a login doesn't undo what happened on another server since it began`; K `a key is added while another logs in, on 1 server`, `a key is added while another logs in, on 2 servers` and 16 more |
 | A count that equals the stored one is accepted | K `one signature sent twice, on 1 server`, `one signature sent twice, on 2 servers` |
-| A login that starts over brings a removed key back | M `a login doesn't undo what happened on another server since it began`; K `a login while another key is removed, on 1 server`, `a login while another key is removed, on 2 servers` and 2 more |
+| A login that starts over brings a removed key back | M `a login doesn't undo what happened on another server since it began`; K `a key is removed while another logs in, on 1 server`, `a key is removed while another logs in, on 2 servers` and 6 more |
 | The count is not compared with the stored one | K `one signature sent twice, on 1 server`, `one signature sent twice, on 2 servers` and 2 more |
 | A passkey conversion that found another row counts as complete | M `a WebAuthn key that changes while it is converted` |
 | A U2F conversion that found another row counts as complete | M `a U2F key that changes while it is converted` |
-| The last key is removed without comparing the row | K `the last key is removed while another is added, on 1 server`, `the last key is removed while another is added, on 2 servers` |
+| A removal reads the keys without locking the row | K `a key is removed while another logs in, on 1 server`, `a key is removed while another logs in, on 2 servers` and 2 more |
+| A login takes keys that it can't read for none | K `a login whose keys can't be read, on 1 server`, `a login whose keys can't be read, on 2 servers` |
 | The conversions have no `DATABASE_CONN_INIT` | M `the conversions have the settings of DATABASE_CONN_INIT, and the migrations don't` |
 | The transaction has the isolation level of the database | R `a_step_is_a_transaction_with_the_lock` |
 | A server that hangs keeps the lock | R `a_step_is_a_transaction_with_the_lock`; M `one hangs during a migration` |
